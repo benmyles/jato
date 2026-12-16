@@ -8993,6 +8993,13 @@ fn main() {
                     .env("JATO_LOG", "debug")
                     .args(["build", "-p", "app"]),
             );
+            if setting == "first" {
+                let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+                assert!(
+                    why.contains("inside/.rustc_info.json before writing it (owner=nested_cargo "),
+                    "script cache {scripts}: {why}"
+                );
+            }
             assert_eq!(
                 success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
                 setting.as_bytes(),
@@ -13218,6 +13225,92 @@ fn main() {
         assert_eq!(fs::read(alias).unwrap(), b"original");
         p.clean();
         build("cache", b"missing");
+    }
+}
+
+#[test]
+fn a_refused_archive_replacement_explains_the_observation_and_failed_proof() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env,fs,path::PathBuf};
+fn main() {
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("libprobe.a");
+    if path.is_file() {
+        if env::var("PROBE").unwrap() == "read" {
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+        }
+        fs::remove_file(&path).unwrap();
+    }
+    fs::write(path, b"new").unwrap();
+    println!("cargo:rerun-if-env-changed=PROBE");
+}"#,
+    );
+    // Let Cargo choose the output directory. Keep just the predecessor
+    // there for each fresh run so the script must execute.
+    success(
+        p.command()
+            .env("JATO_CACHE_DIR", p.temp.path().join("earlier"))
+            .arg("build"),
+    );
+    let target = p.root.join("target");
+    let archive = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|x| x.ends_with("libprobe.a"))
+            .unwrap(),
+    );
+    for (kind, scripts, expected) in [
+        (
+            "large",
+            "1",
+            "read=0 unlink_attempt=1 old_bytes=17825792 links=1->1 capture=output_file_limit proof=no_predecessor",
+        ),
+        (
+            "read",
+            "0",
+            "read=1 unlink_attempt=1 old_bytes=3 links=1->1 capture=captured proof=changed_bytes",
+        ),
+        (
+            "linked",
+            "1",
+            "read=0 unlink_attempt=1 old_bytes=3 links=2->1 capture=no_attempt proof=links",
+        ),
+    ] {
+        p.clean();
+        write(&archive, "old");
+        match kind {
+            "large" => fs::File::options()
+                .write(true)
+                .open(&archive)
+                .unwrap()
+                .set_len(17 << 20)
+                .unwrap(),
+            "linked" => fs::hard_link(&archive, p.temp.path().join("alias")).unwrap(),
+            // The original read must have a settled stamp at build start.
+            _ => std::thread::sleep(std::time::Duration::from_millis(60)),
+        }
+        let out = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .env("JATO_CACHE_SCRIPTS", scripts)
+                .env("PROBE", kind)
+                .arg("build"),
+        );
+        assert_eq!(fs::read(&archive).unwrap(), b"new");
+        let detail = format!("libprobe.a before writing it (owner=script probe=1 {expected})");
+        for output in [out.stderr, p.run(&["why"]).stdout, p.run(&["stats"]).stdout] {
+            let text = String::from_utf8_lossy(&output);
+            assert!(text.contains(&detail), "{kind}: expected {detail}\n{text}");
+        }
     }
 }
 

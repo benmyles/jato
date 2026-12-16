@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## File replacement reports in 0.22.225
+
+Keep your targets and cache. After a build reports that a program examined a file before writing it, check `jato why` or the last unrecorded build in `jato stats`. For example, `capture=output_file_limit proof=no_predecessor` means the original file exceeded the snapshot limit and Jato had no verified digest for it. The limits and reuse rules are unchanged.
+
 ## Missing diagnostic targets in 0.22.224
 
 Keep your targets and cache. If `jato diag --manifest-path Cargo.toml --no-fallback` keeps reporting a missing plan, run the same selection once from the workspace root without `--no-fallback`. Jato can now learn plans when Cargo receives the equivalent root manifest explicitly. Use `--json` or `jato why` to see which targets lacked plans before the check.

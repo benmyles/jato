@@ -173,11 +173,21 @@ impl State {
         rel: &Path,
         access: &crate::observe::Access,
     ) -> Option<Self> {
+        Self::replacement_result(store, report, root, rel, access).ok()
+    }
+
+    pub(crate) fn replacement_result(
+        store: &mut Store,
+        report: &crate::observe::Report,
+        root: u8,
+        rel: &Path,
+        access: &crate::observe::Access,
+    ) -> Result<Self, &'static str> {
         if access.link.is_some() {
-            return None;
+            return Err("links");
         }
         if access.kind == Kind::Absent {
-            return Some(
+            return Ok(
                 if access.exclusive_create
                     || access.tried_removal
                     || (root == crate::roots::TARGET
@@ -206,18 +216,23 @@ impl State {
             && Manifest::is_build_script_out_path(rel)
         {
             let digest = if let Some(snapshot) = access.probe_snapshot() {
-                snapshot?
+                snapshot.ok_or("no_predecessor")?
             } else {
-                let stamp = access.stamp?;
+                let stamp = access.stamp.ok_or("no_predecessor")?;
                 report
                     .predecessors
                     .get(&stamp)
                     .copied()
-                    .or_else(|| store.recall(&stamp))?
+                    .or_else(|| store.recall(&stamp))
+                    .ok_or("no_predecessor")?
             };
-            return Some(Self::File(digest, access.mode, access.links));
+            return Ok(Self::File(digest, access.mode, access.links));
         }
-        None
+        if access.kind == Kind::File && access.links > 1 {
+            Err("links")
+        } else {
+            Err("ownership_or_order")
+        }
     }
 
     pub fn is_file(&self) -> bool {

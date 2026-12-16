@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.225
+
+When a program examines a file before replacing it, keep the first attempt to capture its old contents separate from the evidence used for reuse. Report the observed owner, operations and failed check without reading the file again.
+
+Verified the reports for a 17 MiB archive, a change that preserved the file size, a hard link and a nested Cargo replacing a configuration file in its target directory. Snapshot limits and cache records stay the same.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 493 unit tests, 595 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.224
 
 A diagnostic could ask Cargo to check a missing target and then fail to learn the plan because it passed the root manifest explicitly. Accept either spelling of `--manifest-path` when the command runs at the root and names that same manifest. Keep member defaults and feature selections separate.

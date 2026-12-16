@@ -8493,22 +8493,34 @@ impl<'a> TargetRewrites<'a> {
     /// Reuse a verified digest for a settled stamp, or re-read through
     /// a descriptor without following links. Count both misses and failed
     /// attempts against the build's verification budget.
-    fn matches(&mut self, store: &Store, path: &Path, now: Stamp, before: Digest) -> bool {
+    fn matches(
+        &mut self,
+        store: &Store,
+        path: &Path,
+        now: Stamp,
+        before: Digest,
+    ) -> Result<(), &'static str> {
         let stamps = store.stamps();
         let digest = if let Some(digest) = stamps.get(&now) {
             digest
         } else {
             let Some(left) = self.remaining.checked_sub(now.size.max(4096)) else {
-                return false;
+                return Err("verify_failed_or_budgeted");
             };
             self.remaining = left;
             let Some(digest) = crate::cas::after_update(stamps, path, now) else {
-                return false;
+                return Err("verify_failed_or_budgeted");
             };
             stamps.put(&now, digest);
             digest
         };
-        digest == before && fs::symlink_metadata(path).is_ok_and(|m| Stamp::of(&m) == now)
+        if digest != before {
+            return Err("changed_bytes");
+        }
+        if !fs::symlink_metadata(path).is_ok_and(|m| Stamp::of(&m) == now) {
+            return Err("verify_failed_or_budgeted");
+        }
+        Ok(())
     }
 
     /// A replacement by Cargo, a file Cargo removed and a compiler
@@ -8520,7 +8532,7 @@ impl<'a> TargetRewrites<'a> {
         rel: &Path,
         a: &observe::Access,
         meta: &fs::Metadata,
-    ) -> Option<State> {
+    ) -> Result<State, &'static str> {
         use std::os::unix::fs::MetadataExt;
         // A linker can open its old output and unlink it before
         // creating the new one. Require one script, one name and
@@ -8532,11 +8544,13 @@ impl<'a> TargetRewrites<'a> {
             && a.read
             && a.tried_removal
             && !a.executed
-            && a.links == 1
-            && meta.nlink() == 1
             && Manifest::is_build_script_out_path(rel);
+        if a.link.is_some()
+            || (!a.nested_cargo && a.kind == Kind::File && (a.links != 1 || meta.nlink() != 1))
+        {
+            return Err("links");
+        }
         if !(a.nested_cargo || generated)
-            || a.link.is_some()
             || a.origin.is_some()
             || a.updated
             || a.exclusive_create
@@ -8544,13 +8558,15 @@ impl<'a> TargetRewrites<'a> {
             || a.own_read
             || a.own_wrote
             || a.by.len() != 1
-            || observe::file_mode(meta) != a.mode
         {
-            return None;
+            return Err("ownership_or_order");
+        }
+        if observe::file_mode(meta) != a.mode {
+            return Err("size_or_mode");
         }
         if a.written {
             if a.removed || a.appeared || !a.created || a.first >= a.made || a.by[0] != a.wrote {
-                return None;
+                return Err("ownership_or_order");
             }
             if a.kind == Kind::Dir
                 && meta.is_dir()
@@ -8558,7 +8574,7 @@ impl<'a> TargetRewrites<'a> {
                 && !a.executed
                 && a.listing.is_some()
             {
-                return Some(State::observed_directory(a));
+                return Ok(State::observed_directory(a));
             }
         } else if !a.removed
             || !a.appeared
@@ -8566,16 +8582,16 @@ impl<'a> TargetRewrites<'a> {
             || a.read
             || (a.executed && (a.links != 1 || meta.nlink() != 1))
         {
-            return None;
+            return Err("ownership_or_order");
         }
         if a.kind != Kind::File || !meta.is_file() {
-            return None;
+            return Err("ownership_or_order");
         }
-        let old = a.stamp?;
+        let old = a.stamp.ok_or("no_predecessor")?;
         if old.size != meta.len() {
-            return None;
+            return Err("size_or_mode");
         }
-        let &digest = self.report.predecessors.get(&old)?;
+        let &digest = self.report.predecessors.get(&old).ok_or("no_predecessor")?;
         let now = Stamp::of(meta);
         let state = match (a.links, meta.nlink()) {
             // Cargo removed the old compiler output. An observed unit
@@ -8601,9 +8617,11 @@ impl<'a> TargetRewrites<'a> {
                     State::File(digest, a.mode, 2)
                 }
             }
-            _ => return None,
+            (1, 1) => return Err("ownership_or_order"),
+            _ => return Err("links"),
         };
-        self.matches(store, path, now, digest).then_some(state)
+        self.matches(store, path, now, digest)?;
+        Ok(state)
     }
 }
 
@@ -9368,27 +9386,30 @@ fn record(
                 && tool.is_none()
                 && (access.nested_cargo || access.tried_removal)
             {
-                now.as_ref().ok().and_then(|m| {
-                    if !access.nested_cargo
-                        && access.kind == Kind::Dir
-                        && listing.is_some()
-                        && !access.stray
-                        && !access.own_wrote
-                        && !access.own_read
-                        && access.wrote != 0
-                        && access.by.as_slice() == [access.wrote]
-                    {
-                        let state = State::recreated_directory(rel, access, m)?;
-                        recreated_dirs.push(rel.to_owned());
-                        Some(state)
-                    } else {
-                        rewrites.condition(store, path, rel, access, m)
-                    }
-                })
+                now.as_ref()
+                    .map_err(|_| "verify_failed_or_budgeted")
+                    .and_then(|m| {
+                        if !access.nested_cargo
+                            && access.kind == Kind::Dir
+                            && listing.is_some()
+                            && !access.stray
+                            && !access.own_wrote
+                            && !access.own_read
+                            && access.wrote != 0
+                            && access.by.as_slice() == [access.wrote]
+                        {
+                            let state = State::recreated_directory(rel, access, m)
+                                .ok_or("ownership_or_order")?;
+                            recreated_dirs.push(rel.to_owned());
+                            Ok(state)
+                        } else {
+                            rewrites.condition(store, path, rel, access, m)
+                        }
+                    })
             } else {
-                None
+                Err("ownership_or_order")
             };
-            let identical = rewrite.is_some();
+            let identical = rewrite.is_ok();
             if !prior_absence
                 && !(root == roots::TARGET
                     && !access.stray
@@ -9408,43 +9429,72 @@ fn record(
                         && now.as_ref().is_ok_and(|m| m.is_file())))
             {
                 let place = (root, rel.to_owned());
-                let Some(state) = rewrite.or_else(|| {
+                let result = rewrite.or_else(|why| {
                     if job.tool && access.probed_before_creation() && access.link.is_none() {
-                        return Some(State::RequiresAbsence);
+                        return Ok(State::RequiresAbsence);
                     }
-                    State::before_replacement(store, report, root, rel, access)
-                }) else {
-                    // Keep the observations for the other units. Cargo has
-                    // to run this script again, with the file it finds there.
-                    if job.test_build()
-                        && root == roots::TARGET
-                        && access.kind == Kind::File
-                        && access.link.is_none()
-                        && !access.own_read
-                        && !access.own_wrote
-                        && !access.stray
-                        && access.by.as_slice() == [access.wrote]
-                        && Manifest::is_build_script_out_path(rel)
-                        && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
-                        && let Some(did) =
-                            scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1))
-                    {
-                        own.insert(place.clone());
-                        did.0.push(place);
-                        manifest.inputs.push(Input {
-                            root,
-                            path: rel.to_owned(),
-                            link: None,
-                            state: State::Replaced,
-                        });
-                        continue;
+                    // A pure metadata probe needs the initial bytes as a
+                    // condition. A read needs the actual rewrite comparison.
+                    State::replacement_result(store, report, root, rel, access).map_err(|probe| {
+                        if why == "ownership_or_order" {
+                            probe
+                        } else {
+                            why
+                        }
+                    })
+                });
+                let state = match result {
+                    Ok(state) => state,
+                    Err(proof) => {
+                        // Keep the observations for the other units. Cargo has
+                        // to run this script again, with the file it finds there.
+                        if job.test_build()
+                            && root == roots::TARGET
+                            && access.kind == Kind::File
+                            && access.link.is_none()
+                            && !access.own_read
+                            && !access.own_wrote
+                            && !access.stray
+                            && access.by.as_slice() == [access.wrote]
+                            && Manifest::is_build_script_out_path(rel)
+                            && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
+                            && let Some(did) =
+                                scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1))
+                        {
+                            own.insert(place.clone());
+                            did.0.push(place);
+                            manifest.inputs.push(Input {
+                                root,
+                                path: rel.to_owned(),
+                                link: None,
+                                state: State::Replaced,
+                            });
+                            continue;
+                        }
+                        timing.tool_decline = crate::stamps::Counter::tool_declined_probe;
+                        let owner = access.replacement_owner(
+                            job.scope == Scope::Build,
+                            job.tool,
+                            &report.programs,
+                        );
+                        let old_bytes = access
+                            .stamp
+                            .map_or_else(|| "?".to_owned(), |s| s.size.to_string());
+                        let links = now.as_ref().map_or_else(
+                            |_| "?".to_owned(),
+                            |m| std::os::unix::fs::MetadataExt::nlink(m).to_string(),
+                        );
+                        return Err(format!(
+                            "{} examined {} before writing it (owner={owner} probe={} read={} unlink_attempt={} old_bytes={old_bytes} links={}->{links} capture={} proof={proof})",
+                            named(access.writer.as_deref()),
+                            path.display(),
+                            u8::from(access.probed),
+                            u8::from(access.read),
+                            u8::from(access.tried_removal),
+                            access.links,
+                            access.capture_outcome(),
+                        ));
                     }
-                    timing.tool_decline = crate::stamps::Counter::tool_declined_probe;
-                    return Err(format!(
-                        "{} examined {} before writing it",
-                        named(access.writer.as_deref()),
-                        path.display()
-                    ));
                 };
                 if matches!(state, State::Dir(..))
                     && let Some(names) = listing
@@ -9545,7 +9595,7 @@ fn record(
                 && let place = (root, rel.to_owned())
                 && parts.is_some_and(|p| p.outputs.contains_key(&place))
                 && let Ok(meta) = &now
-                && let Some(state) = rewrites.condition(store, path, rel, access, meta)
+                && let Ok(state) = rewrites.condition(store, path, rel, access, meta)
             {
                 did.0.push(place.clone());
                 conditional_outputs.insert(place.clone());
@@ -13511,6 +13561,26 @@ mod tests {
             assert!(out == smaller);
             assert!(kept == (extra == 0).then_some(smaller));
         }
+    }
+
+    #[test]
+    fn a_failed_rewrite_check_only_reports_changed_bytes_after_comparison() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let path = tmp.path().join("archive");
+        fs::write(&path, b"new").unwrap();
+        let now = Stamp::of(&fs::metadata(&path).unwrap());
+        let old = *blake3::hash(b"old").as_bytes();
+        let report = Report::default();
+        let mut check = TargetRewrites::new(&report);
+        check.remaining = 0;
+        assert_eq!(
+            check.matches(&store, &path, now, old),
+            Err("verify_failed_or_budgeted")
+        );
+        check.remaining = 4096;
+        assert_eq!(check.matches(&store, &path, now, old), Err("changed_bytes"));
+        assert_eq!(check.remaining, 0);
     }
 
     #[test]

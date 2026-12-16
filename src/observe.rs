@@ -153,6 +153,9 @@ pub fn kind_of(meta: &fs::Metadata) -> Kind {
 /// the common path for the many probes that never replace anything.
 #[derive(Clone, Debug, Default)]
 struct Replacement {
+    /// First attempt to preserve this predecessor, for diagnostics only.
+    /// A settled capture must never substitute for the probe below.
+    capture: Option<&'static str>,
     /// Coarse stamps can describe more than one object. Remember even
     /// an unsuccessful attempt to capture the old digest.
     probe: Option<Option<Digest>>,
@@ -169,6 +172,8 @@ pub struct Access {
     pub kind: Kind,
     pub stamp: Option<Stamp>,
     replacement: Option<Box<Replacement>>,
+    // Live attribution before the first replacement, never a reuse condition.
+    mixed_owner: bool,
     /// How many names the file had then.
     pub links: u64,
     /// Permission bits of the referent on first observation.
@@ -412,6 +417,53 @@ impl ToolWindow {
 }
 
 impl Access {
+    pub(crate) fn replacement_owner(
+        &self,
+        build: bool,
+        tool: bool,
+        programs: &[PathBuf],
+    ) -> &'static str {
+        if self.mixed_owner || self.by.len() > 1 || (self.own_wrote && self.others) {
+            "mixed"
+        } else if tool {
+            "tool"
+        } else if !build {
+            "unknown"
+        } else if self.nested_cargo {
+            "nested_cargo"
+        } else if self.own_wrote {
+            "cargo"
+        } else if !self.stray
+            && self.by.as_slice() == [self.wrote]
+            && programs
+                .get(usize::from(self.wrote).wrapping_sub(1))
+                .is_some()
+        {
+            "script"
+        } else {
+            "unknown"
+        }
+    }
+
+    pub(crate) fn capture_outcome(&self) -> &'static str {
+        self.replacement
+            .as_ref()
+            .and_then(|r| r.capture)
+            .unwrap_or("no_attempt")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn note_capture(&mut self, result: Result<Digest, &'static str>) -> Option<Digest> {
+        if matches!(result, Err("no_attempt")) {
+            return None;
+        }
+        self.replacement
+            .get_or_insert_with(Default::default)
+            .capture
+            .get_or_insert(result.err().unwrap_or("captured"));
+        result.ok()
+    }
+
     pub(crate) fn probe_snapshot(&self) -> Option<Option<Digest>> {
         self.replacement.as_ref()?.probe
     }
@@ -537,6 +589,10 @@ impl Access {
         // the path and the later part observed it absent, the later probe only
         // saw the command's own removal, not what was on disk before.
         let own = whole.created && whole.made <= later.first;
+        // A later reader of our own output does not own the old file.
+        if !own || later.removed || later.written {
+            whole.mixed_owner = true;
+        }
         let saw_own_removal =
             whole.removed && !whole.created && later.kind == Kind::Absent && !later.appeared;
         if later.removed || later.written {
@@ -550,19 +606,31 @@ impl Access {
             // the snapshot just before replacement. Keep that attempt,
             // including failure, with the earliest probe. A different
             // predecessor or overlapping writes give no such proof.
-            if let Some(mut snapshot) = later.probe_snapshot() {
-                if whole.written
-                    || whole.removed
-                    || whole.probe_snapshot().is_some()
-                    || whole.kind != later.kind
-                    || whole.stamp != later.stamp
-                    || whole.mode != later.mode
-                    || whole.links != later.links
-                    || whole.link != later.link
-                {
-                    snapshot = None;
+            if let Some(r) = &later.replacement {
+                let same = !whole.written
+                    && !whole.removed
+                    && whole.kind == later.kind
+                    && whole.stamp == later.stamp
+                    && whole.mode == later.mode
+                    && whole.links == later.links
+                    && whole.link == later.link;
+                if let Some(outcome) = r.capture {
+                    let capture = &mut whole
+                        .replacement
+                        .get_or_insert_with(Default::default)
+                        .capture;
+                    *capture = Some(if same && whole.stamp.is_some() && capture.is_none() {
+                        outcome
+                    } else {
+                        "conflict"
+                    });
                 }
-                whole.remember_probe(snapshot);
+                if let Some(mut snapshot) = r.probe {
+                    if !same || whole.probe_snapshot().is_some() {
+                        snapshot = None;
+                    }
+                    whole.remember_probe(snapshot);
+                }
             }
             whole.replaced_alone = false;
             whole.nested_cargo = false;
@@ -1022,6 +1090,7 @@ impl Report {
                 Access {
                     kind,
                     replacement: None,
+                    mixed_owner: false,
                     stamp,
                     links,
                     mode,
@@ -2181,7 +2250,7 @@ mod imp {
                 // both original names and both snapshots at recording.
                 && (!access.read || matches!(how, Use::Remove { by_cargo:true })
                     || crate::stamps::stamp_at_rest_by(stamp, files.started))
-                && let Some(before) = files.capture_rewrite(&config.roots, path, stamp)
+                && let Some(before) = access.note_capture(files.capture_rewrite(&config.roots, path, stamp))
             {
                 saved.insert(stamp, before);
                 return;
@@ -2231,18 +2300,19 @@ mod imp {
                     && !access.updated
                     && !crate::stamps::stamp_at_rest(stamp)
                 {
-                    access.remember_probe(files.capture_probe(
+                    let probe = access.note_capture(files.capture_probe(
                         &config.roots,
                         path,
                         stamp,
                         access.mode,
                     ));
+                    access.remember_probe(probe);
                     return;
                 }
                 let digest = if update {
                     files.capture_update(&config.roots, path, stamp)
                 } else {
-                    files.capture(&config.roots, path, stamp)
+                    access.note_capture(files.capture(&config.roots, path, stamp))
                 };
                 if let Some(digest) = digest {
                     saved.insert(stamp, digest);
@@ -2362,6 +2432,8 @@ mod imp {
                     self.report.directories.remove(path);
                 }
                 if !access.created || matches!(how, Use::Write { .. } | Use::Remove { .. }) {
+                    access.mixed_owner |=
+                        access.nested_cargo != self.script_cargo || access.others != others;
                     access.nested_cargo &= self.script_cargo;
                 }
                 access.absolute_link |= absolute && matches!(how, Use::ReadLink);
@@ -2469,6 +2541,7 @@ mod imp {
             let mut access = Access {
                 kind,
                 replacement: None,
+                mixed_owner: false,
                 stamp,
                 links,
                 mode,
@@ -4848,6 +4921,7 @@ mod tests {
         Access {
             kind: if there { Kind::File } else { Kind::Absent },
             replacement: None,
+            mixed_owner: false,
             stamp: None,
             links: 1,
             mode: 0o644,
@@ -5022,6 +5096,41 @@ mod tests {
         }
         script.replacement.as_mut().unwrap().removed_at = 3;
         assert!(!writer.repopulates(&object, &script));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn replacement_diagnostics_keep_the_first_attempt_and_ambiguous_ownership() {
+        let scripts = [PathBuf::from("build_script_main")];
+        let owner = |a: &Access| a.replacement_owner(true, false, &scripts);
+        let mut child = made(2, true, 3);
+        child.stamp = Some(Stamp::default());
+        assert_eq!(owner(&child), "unknown");
+        assert_eq!(child.replacement_owner(false, true, &[]), "tool");
+        child.own_wrote = true;
+        assert_eq!(owner(&child), "cargo");
+        child.own_wrote = false;
+        child.others = true;
+        child.wrote = 1;
+        child.by.push(1);
+        assert_eq!(owner(&child), "script");
+        child.nested_cargo = true;
+        assert_eq!(owner(&child), "nested_cargo");
+        assert_eq!(child.capture_outcome(), "no_attempt");
+        assert_eq!(child.note_capture(Err("budget")), None);
+        assert_eq!(child.note_capture(Ok([1; 32])), Some([1; 32]));
+        assert_eq!(child.capture_outcome(), "budget");
+        assert_eq!(child.probe_snapshot(), None);
+        let mut parent = seen(1, true);
+        parent.stamp = child.stamp;
+        let mut other = parent.clone();
+        other.links = 2;
+        parent.absorb(child.clone());
+        assert_eq!(owner(&parent), "mixed");
+        assert_eq!(parent.capture_outcome(), "budget");
+        other.absorb(child);
+        assert_eq!(other.capture_outcome(), "conflict");
+        assert_eq!(other.probe_snapshot(), None);
     }
 
     #[test]
@@ -5237,6 +5346,7 @@ mod tests {
             Access {
                 kind: Kind::File,
                 replacement: None,
+                mixed_owner: false,
                 stamp: Some(Stamp {
                     dev: 1,
                     ino: 2,

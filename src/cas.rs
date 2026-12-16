@@ -4013,19 +4013,24 @@ impl Predecessors {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn capture(&self, roots: &Roots, path: &Path, stamp: Stamp) -> Option<Digest> {
+    pub(crate) fn capture(
+        &self,
+        roots: &Roots,
+        path: &Path,
+        stamp: Stamp,
+    ) -> Result<Digest, &'static str> {
         if !stamp_at_rest(stamp) {
-            return None;
+            return Err("open_or_stamp");
         }
         let target = Self::output_target(roots, path, stamp)?;
         if let Some(digest) = self.stamps.get(&stamp) {
-            return Some(digest);
+            return Ok(digest);
         }
         let digest = self.snapshot_output(stamp, false, || Self::open_output(target, path))?;
         // The enclosing script and the compiler can see the very same
         // replacement. Share the verified raw bytes under the old stamp.
         self.stamps.put(&stamp, digest);
-        Some(digest)
+        Ok(digest)
     }
 
     /// A metadata probe followed by replacement needs the old bytes
@@ -4039,7 +4044,7 @@ impl Predecessors {
         path: &Path,
         stamp: Stamp,
         mode: u16,
-    ) -> Option<Digest> {
+    ) -> Result<Digest, &'static str> {
         use std::os::unix::fs::MetadataExt;
         let target = Self::output_target(roots, path, stamp)?;
         self.snapshot_output(stamp, true, || {
@@ -4057,7 +4062,7 @@ impl Predecessors {
         stamp: Stamp,
         unsettled: bool,
         open: impl FnOnce() -> Option<File>,
-    ) -> Option<Digest> {
+    ) -> Result<Digest, &'static str> {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let out = &self.outputs;
@@ -4067,7 +4072,7 @@ impl Predecessors {
         if unsettled {
             out.unsettled.fetch_add(1, Relaxed);
         }
-        if captured.is_some() {
+        if captured.is_ok() {
             out.reads.fetch_add(1, Relaxed);
             out.bytes.fetch_add(stamp.size, Relaxed);
         } else {
@@ -4093,16 +4098,23 @@ impl Predecessors {
     }
 
     #[cfg(target_os = "linux")]
-    fn output_target<'a>(roots: &'a Roots, path: &Path, stamp: Stamp) -> Option<&'a Path> {
-        if stamp.size > 16 << 20 {
-            return None;
-        }
+    fn output_target<'a>(
+        roots: &'a Roots,
+        path: &Path,
+        stamp: Stamp,
+    ) -> Result<&'a Path, &'static str> {
         // A compiler can run inside OUT_DIR, with that directory as
         // its own working root. Its caller still needs the initial
         // digest when the compiler's observations return to the script.
-        let target = roots.path(crate::roots::TARGET)?;
-        let rel = path.strip_prefix(target).ok()?;
-        Manifest::is_build_script_out_path(rel).then_some(target)
+        let target = roots.path(crate::roots::TARGET).ok_or("no_attempt")?;
+        let rel = path.strip_prefix(target).map_err(|_| "no_attempt")?;
+        if !Manifest::is_build_script_out_path(rel) {
+            return Err("no_attempt");
+        }
+        if stamp.size > 16 << 20 {
+            return Err("output_file_limit");
+        }
+        Ok(target)
     }
 
     #[cfg(target_os = "linux")]
@@ -4121,14 +4133,14 @@ impl Predecessors {
         roots: &Roots,
         path: &Path,
         stamp: Stamp,
-    ) -> Option<Digest> {
-        let target = roots.path(crate::roots::TARGET)?;
-        path.strip_prefix(target).ok()?;
+    ) -> Result<Digest, &'static str> {
+        let target = roots.path(crate::roots::TARGET).ok_or("no_attempt")?;
+        path.strip_prefix(target).map_err(|_| "no_attempt")?;
         if let Some(digest) = self.stamps.get(&stamp) {
-            return Some(digest);
+            return Ok(digest);
         }
         if stamp.size > 128 << 20 {
-            return None;
+            return Err("budget");
         }
         let digest = self.snapshot(&self.cargo, stamp, || {
             crate::target_cleanup::Target::open(target)
@@ -4136,7 +4148,7 @@ impl Predecessors {
                 .ok()
         })?;
         self.stamps.put(&stamp, digest);
-        Some(digest)
+        Ok(digest)
     }
 
     /// An existing file opened for update can stay an input. Inspect it
@@ -4194,10 +4206,12 @@ impl Predecessors {
         remaining: &std::sync::atomic::AtomicUsize,
         stamp: Stamp,
         open: impl FnOnce() -> Option<File>,
-    ) -> Option<Digest> {
+    ) -> Result<Digest, &'static str> {
         // Bound the number of stopped opens even for empty files.
-        reserve_snapshot(remaining, (stamp.size as usize).max(4096))?;
-        hash_snapshot(&self.stamps, open()?, stamp)
+        reserve_snapshot(remaining, (stamp.size as usize).max(4096)).ok_or("budget")?;
+        open()
+            .and_then(|file| hash_snapshot(&self.stamps, file, stamp))
+            .ok_or("open_or_stamp")
     }
 }
 
@@ -8311,21 +8325,21 @@ mod tests {
         let meta = fs::metadata(&object).unwrap();
         let stamp = Stamp::of(&meta);
         let mode = crate::observe::file_mode(&meta);
-        assert_eq!(probes.capture(&roots, &object, stamp), None);
+        assert_eq!(probes.capture(&roots, &object, stamp), Err("open_or_stamp"));
         assert!(probes.output_metrics().is_none());
         probes.outputs.remaining.store(3 * 4096, Relaxed);
         let capture = |stamp, mode| probes.capture_probe(&roots, &object, stamp, mode);
-        assert_eq!(capture(stamp, mode), Some(*blake3::hash(bytes).as_bytes()));
+        assert_eq!(capture(stamp, mode), Ok(*blake3::hash(bytes).as_bytes()));
         assert_eq!(store.stamps().get(&stamp), None);
-        assert_eq!(capture(stamp, mode ^ 0o100), None);
+        assert_eq!(capture(stamp, mode ^ 0o100), Err("open_or_stamp"));
         fs::hard_link(&object, out.join("alias")).unwrap();
         let linked = Stamp::of(&fs::metadata(&object).unwrap());
-        assert_eq!(capture(linked, mode), None);
+        assert_eq!(capture(linked, mode), Err("open_or_stamp"));
         assert_eq!(probes.outputs.remaining.load(Relaxed), 0);
         fs::remove_file(out.join("alias")).unwrap();
         assert_eq!(
             capture(Stamp::of(&fs::metadata(&object).unwrap()), mode),
-            None
+            Err("budget")
         );
         let line = probes.output_metrics().unwrap();
         assert!(line.starts_with(&format!("generated output snapshots reads=1 declined=3 unsettled=4 verified_bytes={} elapsed_us=",bytes.len())), "{line}");
@@ -8354,14 +8368,17 @@ mod tests {
             size: (16 << 20) + 1,
             ..stamp
         };
-        assert_eq!(worker.capture(&roots, &small, big), None);
+        assert_eq!(
+            worker.capture(&roots, &small, big),
+            Err("output_file_limit")
+        );
         assert_eq!(
             worker.capture(&roots, &target.join("metadata"), stamp),
-            None
+            Err("no_attempt")
         );
         assert_eq!(
             worker.capture(&roots, &tmp.path().join("elsewhere"), stamp),
-            None
+            Err("no_attempt")
         );
         assert_eq!(probes.outputs.remaining.load(Relaxed), 32 << 20);
 
@@ -8370,7 +8387,7 @@ mod tests {
         fs::write(&object, &bytes).unwrap();
         crate::stamps::wait_for_stable_stamp(&object);
         let stable = Stamp::of(&fs::metadata(&object).unwrap());
-        let digest = Some(*blake3::hash(&bytes).as_bytes());
+        let digest = Ok(*blake3::hash(&bytes).as_bytes());
         assert_eq!(worker.capture(&roots, &object, stable), digest);
         assert_eq!(probes.outputs.remaining.load(Relaxed), 30 << 20);
         assert_eq!(probes.capture(&roots, &object, stable), digest);
@@ -8380,9 +8397,9 @@ mod tests {
         // Each failed open spends its share too. A stale or missing
         // file cannot let many scripts exceed the shared read budget.
         probes.outputs.remaining.store(4096, Relaxed);
-        assert_eq!(worker.capture(&roots, &small, stamp), None);
+        assert_eq!(worker.capture(&roots, &small, stamp), Err("open_or_stamp"));
         assert_eq!(probes.outputs.remaining.load(Relaxed), 0);
-        assert_eq!(probes.capture(&roots, &small, stamp), None);
+        assert_eq!(probes.capture(&roots, &small, stamp), Err("budget"));
         let line = probes.output_metrics().unwrap();
         assert!(
             line.contains("reads=1 declined=2 unsettled=0 verified_bytes=2097152 "),

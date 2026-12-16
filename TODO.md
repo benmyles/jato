@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Explain why a replacement prevented recording. Distinguish an output snapshot limit, different bytes and multiple links. Check ownership for Cargo running inside a script.
+
 - [x] Name missing diagnostic targets in JSON and `jato why`. Learn plans with an explicit root manifest and check member defaults, feature selection and a direct repeat after Cargo fallback.
 
 - [x] Follow dependencies compiled by rustc during Clippy diagnostics. Recover a displaced plan from observed metadata and check mixed Clippy histories, a cold worktree, backdated edits and missing feature variants.
