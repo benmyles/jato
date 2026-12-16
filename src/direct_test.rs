@@ -1555,13 +1555,14 @@ pub fn prepare_unit_plan(
         && existing.marker == plan.marker
         && existing.primary_artifact_digest == plan.primary_artifact_digest
         && existing.target_deps.len() >= plan.target_deps.len()
-        && plan_guards_valid(
+        && check_plan_guards(
             existing,
             &canon_work,
             stamps,
             false,
             &mut Default::default(),
         )
+        .is_ok()
     {
         return;
     }
@@ -2033,19 +2034,72 @@ pub fn prepare_binding_from_observed(
 
 // ---- guard validation & loading --------------------------------------------
 
-fn plan_guards_valid(
+/// Keep the first failed check from ranking. Looking again when
+/// reporting the fallback could observe a different edit.
+#[derive(Clone, Copy)]
+enum PlanMismatch {
+    Location,
+    Compiler,
+    Input(usize),
+    Linker,
+    Environment,
+    Selection,
+}
+
+impl PlanMismatch {
+    fn explain(self, item: &LoadedBuildPlan, workspace: &Path, target: &Path) -> String {
+        let origin = if item.relocated {
+            "repository"
+        } else {
+            "workspace"
+        };
+        let reason = match self {
+            Self::Location => "location",
+            Self::Compiler => "compiler",
+            Self::Linker => "linker",
+            Self::Environment => "environment",
+            Self::Selection => "selection",
+            Self::Input(i) => {
+                let g = &item.plan.guard_files[i];
+                let path = &g.rel_path;
+                let root = if path.starts_with(target) {
+                    "target"
+                } else if path.is_relative() || path.starts_with(workspace) {
+                    "workspace"
+                } else {
+                    "external"
+                };
+                let kind = if path == Path::new("Cargo.lock") {
+                    "lock"
+                } else if path.ends_with("Cargo.toml") {
+                    "manifest"
+                } else {
+                    crate::manifest::path_kind(path)
+                };
+                let check = g.check;
+                let present = g.digest.is_some();
+                return format!(
+                    "input origin={origin} root={root} kind={kind} check={check:?} recorded={present}"
+                );
+            }
+        };
+        format!("{reason} origin={origin}")
+    }
+}
+
+fn check_plan_guards(
     plan: &BuildPlan,
     workspace_root: &Path,
     stamps: &crate::stamps::StampCache,
     relocated: bool,
     shared: &mut crate::diag::SharedGuards,
-) -> bool {
+) -> Result<(), PlanMismatch> {
     if shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp) {
-        return false;
+        return Err(PlanMismatch::Compiler);
     }
-    for guard in &plan.guard_files {
+    for (i, guard) in plan.guard_files.iter().enumerate() {
         let Ok(cur) = shared.current(guard, workspace_root, stamps) else {
-            return false;
+            return Err(PlanMismatch::Input(i));
         };
         if cur != guard.digest {
             if relocated
@@ -2056,16 +2110,20 @@ fn plan_guards_valid(
             {
                 continue;
             }
-            return false;
+            return Err(PlanMismatch::Input(i));
         }
     }
     for guard in &plan.external_guards {
         if digest_file_fast(&guard.rel_path, stamps) != guard.digest {
-            return false;
+            return Err(PlanMismatch::Linker);
         }
     }
-    crate::overlay::has_overrides(&plan.required_overrides)
-        && crate::diag::watched_env_valid(&plan.watched_env, &plan.env)
+    if !crate::overlay::has_overrides(&plan.required_overrides)
+        || !crate::diag::watched_env_valid(&plan.watched_env, &plan.env)
+    {
+        return Err(PlanMismatch::Environment);
+    }
+    Ok(())
 }
 
 fn plan_sources_changed_cached(
@@ -2088,7 +2146,7 @@ fn plan_sources_changed_cached(
 struct LoadedBuildPlan {
     plan: BuildPlan,
     relocated: bool,
-    guards_valid: bool,
+    mismatch: Option<PlanMismatch>,
     live_artifact_matches: bool,
     sources_match: bool,
 }
@@ -2204,13 +2262,16 @@ fn load_workspace_build_plans(
     let mut shared = crate::diag::SharedGuards::default();
     let location = PlanLocation::new(workspace_root, Root::target(effective_target).as_ref());
     for (relocated, plan) in candidates {
-        let guards_valid = plan.target_alias == location.for_unit(plan.out_dir_rel.is_some())
-            && plan_guards_valid(&plan, workspace_root, stamps, relocated, &mut shared);
+        let mismatch = if plan.target_alias != location.for_unit(plan.out_dir_rel.is_some()) {
+            Some(PlanMismatch::Location)
+        } else {
+            check_plan_guards(&plan, workspace_root, stamps, relocated, &mut shared).err()
+        };
         // The live file checks here only break ties. A unique stem has
         // no competitor in either the target or library index. The
         // selected closure always checks its sources and artifacts again
         // before using any of them.
-        let rank_files = guards_valid && competing[&plan.produced_stem];
+        let rank_files = mismatch.is_none() && competing[&plan.produced_stem];
         let live_artifact_matches = rank_files && {
             let path = effective_target.join(&plan.primary_artifact_rel);
             let usable_here =
@@ -2233,7 +2294,7 @@ fn load_workspace_build_plans(
             && !plan_sources_changed_cached(&plan, workspace_root, stamps, &mut live_src_cache);
         let key = (plan.target_id_hash(), plan.produced_stem.clone());
         let rank = (
-            guards_valid,
+            mismatch.is_none(),
             live_artifact_matches,
             sources_match,
             !relocated,
@@ -2243,7 +2304,7 @@ fn load_workspace_build_plans(
         match best.get(&key) {
             Some(prev)
                 if (
-                    prev.guards_valid,
+                    prev.mismatch.is_none(),
                     prev.live_artifact_matches,
                     prev.sources_match,
                     !prev.relocated,
@@ -2256,7 +2317,7 @@ fn load_workspace_build_plans(
                     LoadedBuildPlan {
                         plan,
                         relocated,
-                        guards_valid,
+                        mismatch,
                         live_artifact_matches,
                         sources_match,
                     },
@@ -3335,13 +3396,15 @@ fn verified_external_library(
         return None;
     }
     let stamps = store.stamps();
-    if !plan_guards_valid(
+    if check_plan_guards(
         &plan,
         dir,
         stamps,
         false,
         &mut crate::diag::SharedGuards::default(),
-    ) || plan.sources.is_empty()
+    )
+    .is_err()
+        || plan.sources.is_empty()
         || plan_sources_changed_cached(&plan, dir, stamps, &mut HashMap::new())
     {
         return None;
@@ -3794,7 +3857,7 @@ pub fn try_run_direct_test(
         &mut workspace_crates,
     );
     let mut matched = None;
-    let mut stale = false;
+    let mut stale = None;
     for (i, candidate) in loaded.iter().enumerate() {
         if candidate.plan.produced_stem != bind.target_stem
             || profile_dir_of(&candidate.plan.profile_deps_rel) != Path::new(&parsed.profile_dir)
@@ -3809,19 +3872,28 @@ pub fn try_run_direct_test(
                 .find(|g| g.check == GuardCheck::Contents && g.rel_path == rel)
                 .and_then(|g| g.digest)
         });
-        if !candidate.guards_valid || configuration != Some(bind.configuration) {
-            stale = true;
+        if let Some(reason) = candidate.mismatch.or_else(|| {
+            (configuration != Some(bind.configuration)).then_some(PlanMismatch::Selection)
+        }) {
+            // Prefer a local explanation when both a repository plan
+            // and the plan from this workspace fail validation.
+            if stale.is_none() || !candidate.relocated {
+                stale = Some((candidate, reason));
+            }
         } else if matched.replace(i).is_some() {
             fallback_log(&mut store, "dt_fb_no_plan", "ambiguous binding BuildPlan");
             return Ok(None);
         }
     }
     let Some(target_idx) = matched else {
-        if stale {
+        if let Some((item, reason)) = stale {
             fallback_log(
                 &mut store,
                 "dt_fb_guard",
-                "binding BuildPlan guard file changed",
+                &format!(
+                    "binding BuildPlan guard file changed reason={}",
+                    reason.explain(item, &workspace_root, &effective_target)
+                ),
             );
         } else {
             fallback_log(
@@ -3888,7 +3960,7 @@ pub fn try_run_direct_test(
         let p = &item.plan;
         if p.library() {
             let rank = (
-                item.guards_valid,
+                item.mismatch.is_none(),
                 item.live_artifact_matches,
                 item.sources_match,
                 !item.relocated,
@@ -3898,7 +3970,7 @@ pub fn try_run_direct_test(
             match by_stem.get(&p.produced_stem).copied() {
                 Some(prev)
                     if (
-                        loaded[prev].guards_valid,
+                        loaded[prev].mismatch.is_none(),
                         loaded[prev].live_artifact_matches,
                         loaded[prev].sources_match,
                         !loaded[prev].relocated,
@@ -3912,7 +3984,7 @@ pub fn try_run_direct_test(
         }
         if !p.test_harness
             && p.target_kind == "bin"
-            && item.guards_valid
+            && item.mismatch.is_none()
             && profile_dir_of(&p.profile_deps_rel) == Path::new(&parsed.profile_dir)
         {
             let bname = p
@@ -3929,7 +4001,7 @@ pub fn try_run_direct_test(
 
     // Move the plans into the mutable execution graph. Retain only
     // the two flags needed after ranking.
-    let guards_ok: Vec<_> = loaded.iter().map(|item| item.guards_valid).collect();
+    let guards_ok: Vec<_> = loaded.iter().map(|item| item.mismatch.is_none()).collect();
     let relocated: Vec<_> = loaded.iter().map(|item| item.relocated).collect();
     let mut plans: Vec<_> = loaded.into_iter().map(|item| item.plan).collect();
     let mut selected: BTreeSet<usize> = BTreeSet::new();

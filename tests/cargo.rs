@@ -33568,7 +33568,8 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     // a local build plan. The new binding must still remember each
     // manifest that Cargo read while selecting the sibling's test.
     let fallbacks = count("direct_test_cargo");
-    success(cmd_in(&wt2).args(portable));
+    let first_trace = dir.path().join("sibling-portable.log");
+    success(cmd_in(&wt2).env("JATO_LOG", &first_trace).args(portable));
     assert_eq!(
         count("direct_test_cargo"),
         fallbacks + 1,
@@ -33599,7 +33600,8 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     assert_eq!(
         count("direct_test_direct"),
         dt_before_wt2 + 1,
-        "{}",
+        "first build in sibling\n{}\nafter clean\n{}",
+        fs::read_to_string(&first_trace).unwrap(),
         fs::read_to_string(&trace).unwrap()
     );
     assert_eq!(count("direct_test_cargo"), cargo_before_wt2);
@@ -33630,7 +33632,9 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     // 9. Soundness fallback: editing `build.rs` rerun-if-changed file (`input.txt`)
     //    must invalidate guards and fall back to Cargo!
     write(repo.join("crates/app/input.txt"), "seed-v2");
+    let trace = dir.path().join("script-change.log");
     let bs_fail = cmd_in(&repo)
+        .env("JATO_LOG", &trace)
         .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
         .output()
         .unwrap();
@@ -33644,6 +33648,17 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     assert!(
         count("dt_fb_guard") >= 1,
         "build-script input edit must attribute fallback to dt_fb_guard"
+    );
+    let log = fs::read_to_string(&trace).unwrap();
+    let guard = log
+        .lines()
+        .find(|line| line.contains("(dt_fb_guard)"))
+        .expect("logged guard");
+    assert!(
+        guard.contains("reason=input ")
+            && guard.contains("root=workspace ")
+            && !guard.contains("input.txt"),
+        "{guard}"
     );
 
     // 10. Non-default feature flag (`--features extra`) falls back once to record a

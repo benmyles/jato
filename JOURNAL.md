@@ -8,6 +8,8 @@ Test changes of target alone and of checkout, including a script in a dependency
 
 Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 450 unit tests, 516 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
 
+On the first CI run both toolchains used Cargo for a cold sibling test that ran directly on the development host. The program saw the edited value. Keep the first failed check from plan ranking and report its category. Include the setup log if the assertion fails. The regression still requires a direct run and now checks that the fallback after a script input edit keeps the input name out of the summary.
+
 ## 2026-12-16 · Jato 0.22.171
 
 Most kernel reports arrive with no earlier file notes to collect. Try one nonblocking receive before preparing the full batch. Reject a malformed or oversized datagram in every open recording, including a compiler inside a build script. Previously only the whole build was rejected. Exercise both the first and a following datagram. Read shorter remote names in smaller pieces, still across page boundaries, and skip rebuilding already clean absolute link paths.

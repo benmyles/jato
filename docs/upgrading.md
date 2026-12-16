@@ -4,6 +4,8 @@
 
 Earlier versions could reuse a script’s result after a move when it emitted a value derived from a directory name. If a script branches on its location, repeat affected checks with this version. Jato learns new script results, whole builds and direct plans automatically. Keep your existing targets and compiler cache. The first build in another worktree or target can take longer as Cargo runs scripts there.
 
+For focused tests, the existing `dt_fb_guard` fallback for a saved plan now distinguishes a location, compiler, input, linker, environment or selection change. The extra fields summarize the original check. No second scan is needed.
+
 ## Observing file calls in 0.22.171
 
 The observer spends less time checking for file notes when none are waiting. If a note is damaged or too long, Jato declines to record all affected commands, including a compiler that a build script started. Supported observation libraries send complete notes. The setting `JATO_NOTES=0` still asks the kernel to report every call.
