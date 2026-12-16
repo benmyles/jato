@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Check sibling headers against one script marker when the profile is locked and every output will be verified. Keep all absence checks for other paths.
+- [ ] Measure the remaining time spent matching script inputs to output records on real native packages with deep include trees.
+
 - [x] Preserve the original result across an executable replacement and two test launches with both direct modes off. Cover an atomic swap and a different path.
 - [ ] Check an existing target after changing Cargo runners or replacing a custom rustc wrapper used for a test dispatch.
 

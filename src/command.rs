@@ -1800,7 +1800,14 @@ fn applied_build(
     if nested.is_some() && inherited_fingerprints(manifest) {
         return None;
     }
-    let existing = live_script_paths(job, store, manifest, nested.as_ref(), Reuse::LiveScript);
+    let existing = live_script_paths(
+        job,
+        store,
+        manifest,
+        nested.as_ref(),
+        Reuse::LiveScript,
+        Some(&locks),
+    );
     if let Some(profiles) = nested {
         profiles.keep(&mut locks);
     }
@@ -2279,7 +2286,7 @@ pub fn verify_live_run<T>(
             if manifest.decode_tail(&tail).is_err() {
                 continue;
             }
-            let existing = existing_script_paths(job, store, &mut manifest, None);
+            let existing = existing_script_paths(job, store, &mut manifest, None, None);
             if script_paths_stamp(&job.roots, &manifest, &existing) != Some(expected)
                 || manifest.holds(&mut here, store).is_err()
             {
@@ -5375,6 +5382,7 @@ fn existing_script_paths(
     store: &mut Store,
     manifest: &mut Manifest,
     nested: Option<&crate::target_lock::NestedProfiles>,
+    verify_all: Option<&crate::target_lock::CargoLocks>,
 ) -> Vec<(usize, State)> {
     use std::os::unix::fs::MetadataExt;
     let mut existing = Vec::new();
@@ -5385,8 +5393,9 @@ fn existing_script_paths(
     let mut markers = None;
     let mut readers = None;
     for script in &manifest.scripts {
-        let mut generated = None;
+        let mut generated: Option<HashMap<&Path, Option<&Output>>> = None;
         let mut checked_parent = PathBuf::new();
+        let mut verified_parent: Option<PathBuf> = None;
         for &index in &script.inputs {
             let input = &manifest.inputs[index as usize];
             let replaced = matches!(input.state, State::File(_, _, 1));
@@ -5396,6 +5405,29 @@ fn existing_script_paths(
                 || manifest.read.binary_search(&index).is_ok()
                 || manifest.strays.binary_search(&index).is_ok()
             {
+                continue;
+            }
+            // For the same script and exact parent, the run marker and
+            // profile are the same. Only applied_build holds the locks
+            // here and checks every output and parent before returning
+            // either answer. Leave a sibling file to those checks. A
+            // replacement, directory or unowned probe needs its own proof.
+            if !replaced
+                && let Some(ref parent) = verified_parent
+                && input
+                    .path
+                    .parent()
+                    .is_some_and(|dir| dir.as_os_str() == parent.as_os_str())
+                && input.path.file_name().is_some()
+                && matches!(
+                    generated
+                        .as_ref()
+                        .and_then(|files| files.get(input.path.as_path())),
+                    Some(Some(_))
+                )
+            {
+                let state = &mut manifest.inputs[index as usize].state;
+                existing.push((index as usize, std::mem::replace(state, State::Absent)));
                 continue;
             }
             let (dir, inner) = if let Some(dir) = script_run_dir(&input.path) {
@@ -5491,6 +5523,9 @@ fn existing_script_paths(
             {
                 checked_parent = parent.to_owned();
             }
+            if verify_all.is_some() && meta.is_file() {
+                verified_parent = input.path.parent().map(Path::to_owned);
+            }
             // For a file, Absent accepts the manifest's own exact
             // output. The live check also requires every file on disk.
             let live = if meta.is_dir() {
@@ -5544,8 +5579,9 @@ fn live_script_paths(
     manifest: &mut Manifest,
     nested: Option<&crate::target_lock::NestedProfiles>,
     reuse: Reuse,
+    verify_all: Option<&crate::target_lock::CargoLocks>,
 ) -> Vec<(usize, State)> {
-    let mut existing = existing_script_paths(job, store, manifest, nested);
+    let mut existing = existing_script_paths(job, store, manifest, nested, verify_all);
     if reuse != Reuse::Other
         && manifest
             .inputs
@@ -5577,7 +5613,7 @@ fn continue_live_edit(
     reuse: Reuse,
 ) -> std::result::Result<Start, &'static str> {
     let nested = nested_script_locks(job, manifest, reuse)?;
-    let existing = live_script_paths(job, store, manifest, nested.as_ref(), reuse);
+    let existing = live_script_paths(job, store, manifest, nested.as_ref(), reuse, None);
     if reuse == Reuse::LiveScript && existing.is_empty() {
         return Err("left_to_cargo_no_script_probe");
     }
@@ -6482,7 +6518,7 @@ fn local_inputs_hold(
     manifest: &mut Manifest,
     here: &mut Here<'_>,
 ) -> bool {
-    let existing = existing_script_paths(job, store, manifest, None);
+    let existing = existing_script_paths(job, store, manifest, None, None);
     let holds = manifest.holds(here, store).is_ok();
     for (i, original) in existing {
         manifest.inputs[i].state = original;

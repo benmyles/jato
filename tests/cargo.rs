@@ -5532,6 +5532,86 @@ fn a_test_after_a_build_only_pass_keeps_a_custom_scripts_generated_headers() {
 }
 
 #[test]
+fn a_live_script_still_checks_each_header_beside_a_verified_one() {
+    if !observes() {
+        return;
+    }
+    for change in ["contents", "missing", "mode", "link", "neighbor"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+            let dir=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("include");
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut flags=String::new();
+            for name in ["a.h","b.h","c.h","d.h"] {
+                let path=dir.join(name);
+                let exists=path.exists();
+                flags.push(if exists {'1'} else {'0'});
+                if !exists && name!="d.h" {
+                    std::fs::write(&path,"header").unwrap();
+                }
+            }
+            println!("cargo:rustc-env=HEADERS={flags}");
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}",env!("HEADERS"));}"#,
+        );
+        let log = p.temp.path().join("siblings.log");
+        let build = || {
+            fs::write(&log, "").unwrap();
+            success(
+                p.command()
+                    .env("JATO_LOG", &log)
+                    .args(["test", "--bin", "app", "--no-run"]),
+            );
+            fs::read_to_string(&log).unwrap()
+        };
+        build();
+        build();
+        let proof = "verified previously applied script outputs in place";
+        let warm = build();
+        assert!(warm.contains(proof), "{change}: {warm}");
+        let target = p.root.join("target");
+        let header = target.join(
+            files_of(&target)
+                .into_iter()
+                .find(|p| p.ends_with("include/c.h"))
+                .unwrap(),
+        );
+        let other = p.temp.path().join("other");
+        match change {
+            "contents" => {
+                fs::remove_file(&header).unwrap();
+                write(&header, "HEADER");
+            }
+            "missing" => fs::remove_file(&header).unwrap(),
+            "mode" => {
+                use std::os::unix::fs::PermissionsExt;
+                fs::remove_file(&header).unwrap();
+                write(&header, "header");
+                fs::set_permissions(&header, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            "link" => {
+                fs::remove_file(&header).unwrap();
+                write(&other, "header");
+                std::os::unix::fs::symlink(&other, &header).unwrap();
+            }
+            "neighbor" => write(header.with_file_name("d.h"), "manual"),
+            _ => unreachable!(),
+        }
+        let changed = build();
+        assert!(!changed.contains(proof), "{change}: {changed}");
+        if change == "link" {
+            assert_eq!(fs::read_to_string(other).unwrap(), "header");
+        }
+    }
+}
+
+#[test]
 fn a_second_cargo_test_after_replacing_the_wrapper_retains_the_script_run() {
     if !observes() {
         return;

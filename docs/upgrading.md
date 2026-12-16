@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Generated headers in 0.22.204
+
+Jato avoids repeated directory and build-script marker checks when it verifies a complete build in place. An edit to a header, a missing file, a permission change, a link or a new file the script looked for still rules out that confirmation. You can keep your current cache and target directories.
+
 ## Testing after a Jato replacement in 0.22.203
 
 On a warm target the Cargo invocation that launched a test could rewrite `.rustc_info.json` after Jato moved or changed. On the next invocation Jato could rerun a script that Cargo would have kept, changing the answer if the script checked for an earlier generated file. Jato now asks Cargo to confirm those results once after the switch. Existing compiler entries and build records remain usable.

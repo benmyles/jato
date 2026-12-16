@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.204
+
+On a repeat with the same target, share the script marker check across adjacent generated headers from that script in the same directory. The live check holds profile locks, checks every parent and compares every output. Keep the individual checks for replacements and unowned paths. Exercise changed contents, mode, removal, a link and an additional header.
+
+Alternated two optimized builds in separate copies of the two-library loop project, 16 warm `test --bin` runs each, with test result caching and direct test compilation off. On a 64-thread x86-64 EPYC 9354, Linux 7.3.4, Btrfs, Rust 1.100.1, dev, two jobs, load 23.5 to 29.4, the medians for 2,048 and 8,192 headers went from 35.6 to 23.7 ms and 95.7 to 47.5 ms. With direct execution also off, they went from 65.1 to 52.2 ms and 122.9 to 76.9 ms.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 478 unit tests, 560 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.203
 
 Replaced Jato at the same path between two successful tests. With direct test execution disabled the second Cargo updated its compiler cache. On the next test Jato ran a previously fresh script again. It reported four existing headers where Cargo kept the original zero. Two copies of the same executable also reproduced it.
