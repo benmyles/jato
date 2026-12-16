@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [ ] Identify the two observations behind an intermittent refusal on a rustc scratch directory in Rust 1.89. Keep the detailed refusal and preserve the consistency check.
+- [x] Keep changed Cargo probes in both serial and parallel comparisons, including the final candidate. Exercise a test-only include and a library edit with old timestamps.
+- [ ] Measure the cost of selecting an earlier build with many concurrent edits across separate worktrees.
+
 - [x] Reuse a verified binary and test verdict after relinking. Check the observed executable separately and catch a backdated edit in a test-only include.
 - [ ] Measure file diagnostics in a worktree without a previous test executable and with a large number of related local crates.
 

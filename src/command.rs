@@ -4636,13 +4636,7 @@ fn try_near(
             return Ok(None);
         }
     };
-    let now = differences
-        .iter()
-        .filter(|difference| manifest.asked.binary_search(&difference.input).is_ok())
-        .filter_map(|difference| {
-            Some((difference.input, manifest.now(difference.input, &mut here)?))
-        })
-        .collect();
+    let now = manifest.current_probes(&differences);
     store.count("build_near", 1);
     store.count("restored_bytes", restored.bytes);
     job.explain(&format!(
@@ -6050,11 +6044,7 @@ fn continue_checked(
             let _ = cleanup.remove_dir(directory);
         }
     }
-    let now = differences
-        .iter()
-        .filter(|difference| manifest.asked.binary_search(&difference.input).is_ok())
-        .filter_map(|difference| Some((difference.input, manifest.now(difference.input, here)?)))
-        .collect();
+    let now = manifest.current_probes(&differences);
     timing.next("plans");
     store.count("build_continued", 1);
     #[cfg(target_os = "linux")]
@@ -7179,11 +7169,7 @@ fn seed_from_in_read(
             return None;
         }
     };
-    let now = differences
-        .iter()
-        .filter(|difference| manifest.asked.binary_search(&difference.input).is_ok())
-        .filter_map(|difference| Some((difference.input, manifest.now(difference.input, here)?)))
-        .collect();
+    let now = manifest.current_probes(&differences);
     store.count("build_seeded", 1);
     store.count("restored_bytes", restored.bytes);
     job.explain(&format!(

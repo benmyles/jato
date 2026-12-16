@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Parallel file checks in 0.22.199
+
+Jato keeps the current digest for a file Cargo probed when comparing a large build. Existing records keep their original checks. Affected targets can pass through Cargo once to update the record.
+
 ## Repeated file checks after linking tests in 0.22.198
 
 Direct diagnostic results are checked afresh once. Existing compiler plans, build records and test binaries stay usable. Jato keeps ordinary files separate from upstream crates even when both share a filename stem.

@@ -450,10 +450,24 @@ pub struct Part {
 pub struct Difference {
     /// Its position among the inputs.
     pub input: u32,
-    /// It is still a file, with other contents.
-    pub contents: bool,
+    /// Digest in the input's own namespace. The last comparison need
+    /// not retain the full table of examined paths to carry this forward.
+    contents: Option<Digest>,
     /// It is still a directory, with other entries.
     pub entries: bool,
+}
+
+impl Difference {
+    fn new(input: u32, change: Changed) -> Self {
+        Self {
+            input,
+            contents: match change {
+                Changed::Contents(digest) => Some(digest),
+                _ => None,
+            },
+            entries: change == Changed::Entries,
+        }
+    }
 }
 
 /// Only Contents and Entries allow a build to continue as an edit.
@@ -2243,11 +2257,7 @@ impl Manifest {
                 if found.len() == most {
                     return Err(format!("{why}, and more than {most} other files"));
                 }
-                found.push(Difference {
-                    input: at as u32,
-                    contents: matches!(changed, Changed::Contents(_)),
-                    entries: changed == Changed::Entries,
-                });
+                found.push(Difference::new(at as u32, changed));
             }
         }
         Ok(found)
@@ -2323,14 +2333,7 @@ impl Manifest {
                                         &mut hashed,
                                     ) {
                                         diff_count.fetch_add(1, Ordering::Relaxed);
-                                        diffs.push((
-                                            Difference {
-                                                input: at as u32,
-                                                contents: matches!(changed, Changed::Contents(_)),
-                                                entries: changed == Changed::Entries,
-                                            },
-                                            why,
-                                        ));
+                                        diffs.push((Difference::new(at as u32, changed), why));
                                     }
                                 }
                             }
@@ -2951,7 +2954,7 @@ impl Manifest {
             // the file holds is the business of whoever reads it.
             let asked = self.asked.binary_search(&at).is_ok();
             // What it finds there this time is for Cargo to plan with.
-            if asked && !difference.contents {
+            if asked && difference.contents.is_none() {
                 if !self.cargo_s_to_plan_with(difference, false) {
                     return Err((at, "which Cargo had found there"));
                 }
@@ -3069,7 +3072,7 @@ impl Manifest {
             if covered && !differences.iter().any(|d| d.input == at) {
                 guarded.push(Difference {
                     input: at,
-                    contents: false,
+                    contents: None,
                     entries: false,
                 });
             }
@@ -3664,20 +3667,23 @@ impl Manifest {
         }
     }
 
-    /// What a file among the inputs holds now, if it is one.
-    pub fn now(&self, position: u32, here: &mut Here<'_>) -> Option<State> {
-        let input = &self.inputs[position as usize];
-        let path = here.roots.join(input.root, &input.path)?;
-        let seen = here.seen.get(&path)?;
-        let (usage, digest) = seen.digest?;
-        if usage != DigestUse::for_input(input) {
-            return None;
-        }
-        match input.state {
-            State::Program(..) => Some(State::Program(digest, seen.mode, seen.links)),
-            State::File(..) => Some(State::File(digest, seen.mode, seen.links)),
-            _ => None,
-        }
+    /// For files Cargo only probed, retain the digest found during
+    /// selection. Both comparisons check links and mode before contents.
+    /// Do not take a second reading after the target has been changed.
+    pub fn current_probes(&self, differences: &[Difference]) -> HashMap<u32, State> {
+        differences
+            .iter()
+            .filter_map(|d| {
+                let digest = d.contents?;
+                self.asked.binary_search(&d.input).ok()?;
+                let state = match self.inputs[d.input as usize].state {
+                    State::Program(_, mode, links) => State::Program(digest, mode, links),
+                    State::File(_, mode, links) => State::File(digest, mode, links),
+                    _ => return None,
+                };
+                Some((d.input, state))
+            })
+            .collect()
     }
 }
 
@@ -4017,6 +4023,62 @@ mod tests {
         check("hard_links");
         fs::remove_file(&file).unwrap();
         check("removed");
+    }
+
+    #[test]
+    fn parallel_edits_keep_changed_cargo_probes_without_a_second_candidate() {
+        use crate::roots::{Root, TARGET};
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let file = target.join("generated.rs");
+        fs::write(&file, format!("// {}", target.display())).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let roots = Roots {
+            work: None,
+            target: Some(Root::at(target)),
+        };
+        let env = Env::new();
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        let stamp = Stamp::of(&fs::metadata(&file).unwrap());
+        let digest = store.digest_placed(&file, stamp, &roots).unwrap();
+        assert_ne!(digest, store.digest_seen(&file, stamp).unwrap());
+
+        let mut manifest = Manifest::default();
+        manifest.inputs.push(Input {
+            root: TARGET,
+            path: "generated.rs".into(),
+            link: None,
+            state: State::File([0; 32], 0o644, 1),
+        });
+        manifest.asked.push(0);
+        for count in [1, 512] {
+            while manifest.inputs.len() < count {
+                manifest.inputs.push(Input {
+                    root: TARGET,
+                    path: format!("missing-{}", manifest.inputs.len()).into(),
+                    link: None,
+                    state: State::Absent,
+                });
+            }
+            for save in [false, true] {
+                let mut here = Here::new(&roots, &env, &[], None, false);
+                let edits = manifest
+                    .differences_with_seen(&mut here, &mut store, 2, save)
+                    .unwrap();
+                assert_eq!(edits.len(), 1);
+                assert_eq!(
+                    manifest.current_probes(&edits).remove(&0),
+                    Some(State::File(digest, 0o644, 1)),
+                    "inputs={count} save={save}"
+                );
+                if count == 512 && !save {
+                    assert!(here.seen.len() <= 1);
+                }
+            }
+        }
     }
 
     #[test]
@@ -4615,12 +4677,12 @@ mod tests {
         };
         let other = |input: u32| Difference {
             input,
-            contents: true,
+            contents: Some([1; 32]),
             entries: false,
         };
         let gone = |input: u32| Difference {
             input,
-            contents: false,
+            contents: None,
             entries: false,
         };
         let again = |differences: &[Difference]| {
@@ -4678,7 +4740,7 @@ mod tests {
         planned.cargos = vec![0, 5, 6];
         let entries = |input: u32| Difference {
             input,
-            contents: false,
+            contents: None,
             entries: true,
         };
         assert_eq!(

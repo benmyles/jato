@@ -8413,6 +8413,73 @@ fn add_side(root: &Path) {
 }
 
 #[test]
+fn a_large_build_is_warm_after_a_test_only_include_changes() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let dir = p.root.join("src");
+    let data = p.root.join("leaf/src");
+    let mut library = String::from("mod value; pub use value::value;\n");
+    // Enough distinct inputs to compare the build in parallel.
+    for index in 0..512 {
+        write(data.join(format!("entry{index}")), "fixture");
+        library.push_str(&format!(
+            "const _: &[u8]=include_bytes!(\"entry{index}\");\n"
+        ));
+    }
+    write(data.join("lib.rs"), &library);
+    let main = |n| {
+        write(
+            dir.join("main.rs"),
+            &format!(
+                r#"
+        fn main() {{println!("{n} {{}}",leaf::value());}}
+        #[test] fn answer() {{assert_eq!(include!("expected.in"),{n});}}
+    "#
+            ),
+        )
+    };
+    let expected = dir.join("expected.in");
+    main(1);
+    write(&expected, "1");
+    p.run(&["check", "--all-targets", "-p", "app"]);
+    let build = || {
+        p.run(&["build", "-p", "app"]);
+    };
+    build();
+    main(2);
+    write(&expected, "2");
+    build();
+    // Cargo has probed the test input but the app no longer needs
+    // that compilation. The library change is found first.
+    let value = data.join("text file");
+    write(&value, "two");
+    make_old(&value);
+    write(&expected, "3");
+    make_old(&expected);
+    build();
+    let before = p.count("build_hit");
+    build();
+    assert_eq!(p.count("build_hit"), before + 1);
+    assert_eq!(
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+        b"2 two:none\n"
+    );
+    // The test harness itself still requires the new contents.
+    let bad = output_retry_etxtbsy(
+        p.command()
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "--bin", "app"]),
+    );
+    assert_eq!(bad.status.code(), Some(101), "{bad:?}");
+    assert!(
+        String::from_utf8_lossy(&bad.stdout).contains("answer ... FAILED"),
+        "{bad:?}"
+    );
+}
+
+#[test]
 fn a_build_of_changed_sources_starts_from_one_made_before() {
     if !observes() {
         return;

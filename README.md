@@ -106,6 +106,8 @@ When a focused test goes through Cargo, `JATO_LOG=debug` can explain which check
 
 If successive edits still need Cargo, look for `skipped diagnostic plans` in `jato why`. Jato groups skipped compiler units by reason and names one example crate per group. For example, `script_inputs` means Jato could not verify the script’s observed inputs.
 
+When Cargo checks for a file that only the tests read, editing it alongside the application no longer costs a second build on a large project. Running the tests still checks the changed file.
+
 After a small edit, Jato can carry a shared input into the new build record once. Every crate that read the file keeps its dependency on it, even if Cargo only rebuilt the final program.
 
 When you alternate between files, `skipped_edits` in `jato why` counts older builds ruled out by a change in their contents. Jato uses up to four files per lookup. The same check runs before `jato run` launches an existing binary. Older builds can still supply unaffected parts of the next build. A match on the edited files still requires checking the rest of the build.

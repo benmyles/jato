@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.199
+
+At 512 inputs a parallel comparison could discard the current digest of a changed file that Cargo only probed. A continued build then inherited the old digest, causing a second miss. Carry the verified digest with the difference, in its original namespace. Use it for in-place edits, partial restores and target seeding. No extra file read or full path table is needed.
+
+Reproduced a redundant Cargo invocation after an edited build in four sequences starting with an all-target check, test compilation, binary test compilation or Clippy. Each unchanged repeat now hits. The regression also backdates the include and checks that the affected test fails.
+
+The first Rust 1.89 run declined a build because observations of a rustc scratch directory disagreed. Both tests in the fixture passed, but the assertion about reusing the earlier build failed. The disagreement did not recur in 48 instrumented repetitions with four running together. Kept the original assertion and the refusal on conflicting observations.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 476 unit tests, 556 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.198
 
 A test link observed the old executable at its output path. The next file check looked for metadata from that same test, so even an unchanged repeat ran rustc. Use the same artifact checks for staging, hashing and building the compiler graph. Verify reuse after two links and change a test-only include without increasing its length or time.
