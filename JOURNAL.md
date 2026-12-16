@@ -8,7 +8,7 @@ Test changes of target alone and of checkout, including a script in a dependency
 
 Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 450 unit tests, 516 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
 
-On the first CI run both toolchains used Cargo for a cold sibling test that ran directly on the development host. The program saw the edited value. Keep the first failed check from plan ranking and report its category. Include the setup log if the assertion fails. The regression still requires a direct run and now checks that the fallback after a script input edit keeps the input name out of the summary.
+Both CI toolchains sent a cold sibling test back to Cargo. Keep the first failed check from plan ranking and report its category without file names or values. Both reported an observed library archive under the target. Reproduced locally with target mounts disabled. Cleaning removed an archive the compiler had referenced by its absolute name. Require a direct run after a dependency edit on the intact target. After cleaning, allow Cargo only for the identified archive check. Exercise the cold direct run separately without a library dependency and still require Cargo for the missing generated file.
 
 ## 2026-12-16 · Jato 0.22.171
 

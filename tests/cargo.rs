@@ -33576,14 +33576,78 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
         "the script must run at its new location"
     );
     success(cmd_in(&wt2).args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"]));
-    success(cmd_in(&wt2).args(["cargo", "clean"]));
-    // Older toolchains also probe the absolute library search directory.
-    // Keep the directory itself, with no artifacts or generated output.
-    fs::create_dir_all(wt2.join("target/debug/deps")).unwrap();
+    // The dependency chain is available in this checkout. Exercise an
+    // edit before cleaning, including on hosts without target mounts.
+    let warm_direct = count("direct_test_direct");
+    let warm_cargo = count("direct_test_cargo");
     write(
         wt2.join("crates/core/src/lib.rs"),
-        "pub fn answer() -> &'static str { \"wt2-edit\" }\n",
+        r#"pub fn answer() -> &'static str { "wt2-warm" }"#,
     );
+    let warm = cmd_in(&wt2).args(portable).output().unwrap();
+    assert!(!warm.status.success());
+    assert!(
+        String::from_utf8_lossy(&warm.stdout).contains("bin-v1:mid:wt2-warm"),
+        "{warm:?}"
+    );
+    assert_eq!(count("direct_test_direct"), warm_direct + 1);
+    assert_eq!(count("direct_test_cargo"), warm_cargo);
+
+    // Without a target mount the compiler can examine an archive by
+    // its absolute name. Cleaning removes that prerequisite. Only this
+    // specific recorded read permits a fallback here.
+    let clean = || {
+        success(cmd_in(&wt2).args(["cargo", "clean"]));
+        // Older toolchains also probe the absolute library search directory.
+        fs::create_dir_all(wt2.join("target/debug/deps")).unwrap();
+    };
+    clean();
+    write(
+        wt2.join("crates/core/src/lib.rs"),
+        r#"pub fn answer() -> &'static str { "wt2-cold" }"#,
+    );
+    let trace = dir.path().join("cold-archive.log");
+    let cold = cmd_in(&wt2)
+        .env("JATO_LOG", &trace)
+        .args(portable)
+        .output()
+        .unwrap();
+    assert!(!cold.status.success());
+    assert!(
+        String::from_utf8_lossy(&cold.stdout).contains("bin-v1:mid:wt2-cold"),
+        "{cold:?}"
+    );
+    let log = fs::read_to_string(trace).unwrap();
+    let missing_archive = log.lines().any(|line| {
+        line.contains("(dt_fb_guard)") && line.contains("reason=input origin=workspace root=target kind=rlib check=ObservedFile recorded=true")
+    });
+    assert_eq!(
+        count("direct_test_cargo"),
+        warm_cargo + u64::from(missing_archive),
+        "{log}"
+    );
+    assert_eq!(
+        count("direct_test_direct"),
+        warm_direct + 1 + u64::from(!missing_archive),
+        "{log}"
+    );
+    if !missing_archive {
+        assert!(!wt2.join("target/debug/build").exists());
+    }
+
+    // Now require a direct run on a cold target regardless of archive
+    // availability, with the same script and pair of integration tests.
+    let manifest = wt2.join("crates/app/Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    write(&manifest, text.split_once("[dependencies]").unwrap().0);
+    let main = wt2.join("crates/app/src/main.rs");
+    let program = r#"fn main() { println!("bin-v1:mid:fixed"); }"#;
+    write(&main, program);
+    let first_trace = dir.path().join("standalone-portable.log");
+    success(cmd_in(&wt2).env("JATO_LOG", &first_trace).args(portable));
+    success(cmd_in(&wt2).args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"]));
+    clean();
+    write(&main, &program.replace("fixed", "wt2-edit"));
     let dt_before_wt2 = count("direct_test_direct");
     let cargo_before_wt2 = count("direct_test_cargo");
     let trace = dir.path().join("after-clean.log");

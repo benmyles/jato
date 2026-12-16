@@ -3,7 +3,8 @@
 ## Unreleased
 
 - [x] Report the first failed check when a focused test rejects its compiler plan. Keep filenames and values out of the new fields.
-- [ ] Compare the cold sibling test on different Linux loaders and filesystems. Preserve the checks on each path a script observed.
+- [x] Exercise cold sibling tests with and without target mounts. Distinguish a missing archive from an unavailable generated path.
+- [ ] Measure absolute archive lookups by compiler and linker in unmounted builds. Check whether they can be avoided while preserving literal path reads.
 
 - [x] Bind script results and their compiler plans to the locations that supplied them. Recheck a moved dependency even when the script emits only one digit.
 - [ ] Measure how much of a moved build Cargo can keep after its scripts run again. Compare a generated file with and without a path inside.

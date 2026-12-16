@@ -76,7 +76,7 @@ Run `jato diag` without a file list to check Rust edits from Git. If you remove 
 
 If a build script starts another Cargo, its compilers can still hit the cache. Jato learns the profile and features for direct checks, tests and launches from the Cargo command you requested. A later check of a package built only by the script needs Cargo once. A library built for a script or procedural macro can have different settings from the target library. If the previous link could be for either one, Jato asks Cargo for the target check.
 
-When a focused test goes through Cargo, `JATO_LOG=debug` can explain which check failed. A `dt_fb_guard` line with `reason=input` reports the plan’s origin, the file category and the check that failed. Other lines in the log can contain paths.
+When a focused test goes through Cargo, `JATO_LOG=debug` can explain which check failed. A `dt_fb_guard` line with `reason=input` reports the plan’s origin, the file category and the check that failed. Other lines in the log can contain paths. A missing library can require Cargo after `cargo clean` if the compiler previously accessed the archive by its absolute name.
 
 If successive edits still need Cargo, look for `skipped diagnostic plans` in `jato why`. Jato groups skipped compiler units by reason and names one example crate per group. For example, `script_inputs` means Jato could not verify the script’s observed inputs.
 
