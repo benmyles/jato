@@ -140,6 +140,8 @@ When a workspace compiler wrapper rejects a version or target query, `jato run` 
 
 Jato leaves repeated quiet flags and conflicts between quiet and verbose flags to Cargo before reusing a build or launching a program. Arguments after `--` still belong to the program or test.
 
+For a Rust test harness, Cargo appends `--quiet` after the filter and test arguments when quiet mode applies. Direct launches do the same. Custom test programs keep their original arguments. Explicit flags override the terminal defaults from the environment and Cargo configuration.
+
 During a diagnostic check, Jato groups each crate’s inputs by producer. When crates share a dependency, it checks the live file once per producer and compares it with each crate’s recorded input.
 If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use. For a crate with hundreds of source files, diagnostics and focused tests check file attributes and cached content digests in parallel. An unsaved edit still takes precedence over the file on disk. Within a single lookup, Jato can use the same regular file's digest, mode and link count to verify a linked test or a saved diagnostic. Files first included by an edit get their own checks.
 A burst of hits on direct diagnostics and test compilations can share a last-use timestamp for up to ten seconds. That timestamp only affects cleanup.

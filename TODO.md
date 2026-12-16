@@ -2,11 +2,14 @@
 
 ## Unreleased
 
+- [x] Exercise CLI, environment and configuration settings with a warm run, a backdated edit, a custom test program and `--exact --nocapture`.
+- [ ] Compare failed direct tests with Cargo for the rerun hint and process status across libraries, binaries, examples and custom tests.
+
 - [x] Let Cargo reject invalid verbosity on a warm build, run or test. Exercise combined options, global flags and forwarded arguments.
 - [ ] Check diagnostic and execution paths for other repeated single-use options after a successful run.
 
 - [x] Distinguish a rejected compiler query from a compilation failure in `jato run`. Check a cached rejection, a signal and a real exit of 143.
-- [ ] Compare direct test harness arguments and launch announcements with Cargo when the caller selects quiet output in configuration or on the command line.
+- [x] Compare direct test harness arguments and launch announcements with Cargo when the caller selects quiet output in configuration or on the command line.
 
 - [x] Retain verified fingerprints when Cargo sees a new runner and after a workspace wrapper rejects a compiler probe. Check that a script reading the configuration still observes the change.
 - [ ] Compare fresh and changed runner settings inherited from a parent directory with runs from nested packages in the same workspace.

@@ -1404,10 +1404,13 @@ pub(crate) fn resolve_binary(
     let Some(runtime_env) = build_runtime_env(target, &ready.roots) else {
         return Ok(None);
     };
+    let Some(quiet) = crate::session::direct_quiet(&cwd, parsed.quiet) else {
+        return Ok(None);
+    };
     Ok(Some(ResolvedBinary {
         target: target.clone(),
         exe_path,
-        quiet: parsed.quiet,
+        quiet,
         diagnostics: ready.diagnostics.clone(),
         program_args: parsed.program_args.to_vec(),
         cwd,
@@ -1522,6 +1525,24 @@ pub(crate) fn implicit_test_package(cwd: &Path) -> Option<String> {
         return Some(manifest.get("package")?.get("name")?.as_str()?.to_owned());
     }
     None
+}
+
+/// Cargo adds --quiet after the filter and harness options. Leave
+/// potential duplicates to Cargo and libtest for the exact diagnostic
+/// and rerun hint. Custom test programs keep the caller's arguments.
+pub(crate) fn harness_args(
+    filter: Option<OsString>,
+    extra: impl IntoIterator<Item = OsString>,
+    quiet_libtest: bool,
+) -> Option<Vec<OsString>> {
+    let mut args: Vec<_> = filter.into_iter().chain(extra).collect();
+    if quiet_libtest {
+        if args.iter().any(|a| a == "--quiet" || a == "-q") {
+            return None;
+        }
+        args.push("--quiet".into());
+    }
+    Some(args)
 }
 
 /// Attempt direct execution of a single-target `jato test` (`--test <name>`,
@@ -1675,13 +1696,13 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
         return Ok(None);
     }
 
-    let mut test_args = Vec::new();
-    if let Some(filter) = test_filter {
-        test_args.push(filter);
-    }
-    if end < args.len() {
-        test_args.extend(args[end + 1..].iter().cloned());
-    }
+    let Some(quiet) = crate::session::direct_quiet(&caller_cwd, quiet) else {
+        return Ok(None);
+    };
+    let Some(test_args) = harness_args(test_filter, args.iter().skip(end + 1).cloned(), quiet)
+    else {
+        return Ok(None);
+    };
 
     let header = if quiet {
         None

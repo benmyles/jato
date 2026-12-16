@@ -5673,6 +5673,172 @@ fn invalid_verbosity_cannot_launch_a_warm_program_or_test() {
 }
 
 #[test]
+fn a_quiet_launch_does_not_bypass_a_later_cargo_terminal_conflict() {
+    if !observes() {
+        return;
+    }
+    for config in [false, true] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        if config {
+            write(p.root.join(".cargo/config.toml"), "[term]\nverbose=true\n");
+        }
+        write(
+            p.root.join("src/main.rs"),
+            "fn main(){println!(\"launched\");}",
+        );
+        write(p.root.join("tests/one.rs"), "#[test]fn passes(){}");
+        for args in [&["run"][..], &["build"], &["test", "--test", "one"]] {
+            let run = |quiet: bool| {
+                let mut cmd = p.command();
+                cmd.env("CARGO_TERM_QUIET", "true")
+                    .env_remove("CARGO_TERM_VERBOSE")
+                    .env("JATO_CACHE_TESTS", "0")
+                    .args(args);
+                if !config {
+                    cmd.env("CARGO_TERM_VERBOSE", "true");
+                }
+                if quiet {
+                    cmd.arg("-q");
+                }
+                output_retry_etxtbsy(&mut cmd)
+            };
+            for _ in 0..2 {
+                let valid = run(true);
+                assert!(valid.status.success(), "{config} {args:?}: {valid:?}");
+                assert!(valid.stderr.is_empty(), "{config} {args:?}: {valid:?}");
+                let invalid = run(false);
+                assert_eq!(
+                    invalid.status.code(),
+                    Some(101),
+                    "{config} {args:?}: {invalid:?}"
+                );
+                assert!(invalid.stdout.is_empty(), "{args:?}: {invalid:?}");
+                let err = String::from_utf8_lossy(&invalid.stderr);
+                assert!(
+                    err.contains("term.verbose") && err.contains("term.quiet"),
+                    "{args:?}: {invalid:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_tests_keep_cargos_quiet_argument_after_the_filter_and_harness_options() {
+    if !observes() {
+        return;
+    }
+    for setting in ["cli", "environment", "configuration"] {
+        let p = Project::whole();
+        let source = p.root.join("tests/line.rs");
+        let edit = |text: &str| {
+            write(
+                &source,
+                &format!(
+                    r##"#[test]fn line() {{
+                println!("result-file={text}");
+                println!("arguments={{:?}}",std::env::args().skip(1).collect::<Vec<_>>());
+            }}"##
+                ),
+            );
+            make_old(&source);
+        };
+        if setting == "configuration" {
+            write(p.root.join(".cargo/config.toml"), "[term]\nquiet=true\n");
+        }
+        let run = |extra: &[&str]| {
+            let mut cmd = p.command();
+            cmd.env_remove("CARGO_TERM_VERBOSE")
+                .env_remove("CARGO_TERM_QUIET")
+                .env("JATO_CACHE_TESTS", "0")
+                .env("JATO_DIRECT_EXEC", "1")
+                .env("JATO_DIRECT_TEST", "1")
+                .arg("test");
+            if setting == "environment" {
+                cmd.env("CARGO_TERM_QUIET", "true");
+            }
+            if setting == "cli" {
+                cmd.arg("-q");
+            }
+            cmd.args(["--test", "line", "line", "--", "--exact", "--nocapture"])
+                .args(extra);
+            output_retry_etxtbsy(&mut cmd)
+        };
+        for text in ["first", "first", "edited", "edited"] {
+            edit(text);
+            let out = run(&[]);
+            assert!(out.status.success(), "{setting}: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.lines().any(|l| l == format!("result-file={text}")),
+                "{setting}: {out:?}"
+            );
+            assert!(
+                stdout.contains(r#"arguments=["line", "--exact", "--nocapture", "--quiet"]"#),
+                "{setting}: {out:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("Running "),
+                "{setting}: {out:?}"
+            );
+        }
+        for opt in ["--quiet", "-q"] {
+            let rejected = run(&[opt]);
+            assert_eq!(rejected.status.code(), Some(101), "{setting}: {rejected:?}");
+            let err = String::from_utf8_lossy(&rejected.stderr);
+            assert!(
+                err.contains("quiet")
+                    && err.contains("to rerun pass")
+                    && err.contains("--test line"),
+                "{setting}: {rejected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn configured_quiet_run_keeps_program_arguments_and_custom_test_harnesses_intact() {
+    let p = Project::whole();
+    let manifest = p.root.join("Cargo.toml");
+    write(
+        &manifest,
+        &format!(
+            "{}\n[[test]]\nname='custom'\nharness=false\n",
+            fs::read_to_string(&manifest).unwrap()
+        ),
+    );
+    let program = r#"fn main(){println!("{:?}",std::env::args().skip(1).collect::<Vec<_>>());}"#;
+    write(p.root.join("src/main.rs"), program);
+    write(p.root.join("tests/custom.rs"), program);
+    write(p.root.join(".cargo/config.toml"), "[term]\nquiet=true\n");
+    for argv in [
+        &["run", "--", "arg"][..],
+        &["test", "--test", "custom", "--", "arg"],
+    ] {
+        for quiet in ["true", "true", "false"] {
+            let mut cmd = p.command();
+            cmd.env_remove("CARGO_TERM_VERBOSE")
+                .env_remove("CARGO_TERM_QUIET")
+                .args(argv);
+            if quiet == "false" {
+                cmd.env("CARGO_TERM_QUIET", "false");
+            }
+            let out = success(&mut cmd);
+            assert_eq!(out.stdout, b"[\"arg\"]\n", "{argv:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr).contains("Running "),
+                quiet == "false",
+                "{argv:?} {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn run_leaves_a_rejected_workspace_probe_to_cargo_run() {
     use std::os::unix::fs::PermissionsExt;
     for setting in [

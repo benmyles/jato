@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.214
+
+A quiet direct test could join its progress text to the first line a program printed. Pass the quiet option last, following Cargo, only for a Rust test harness. Keep arguments on custom test programs intact. Check both terminal settings before a launch or replay and give Cargo the final say on ambiguous options.
+
+Compared arguments and launch announcements in 38 cases each on stable and Rust 1.89. Both duplicate quiet spellings kept the rerun hint. A conflicting pair of terminal defaults now rejects an unqualified command even after a successful explicit quiet launch.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 484 unit tests, 576 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.213
 
 A second quiet flag could reach the launch path without Cargo validating it. Pass conflicting invocations to Cargo before choosing a stored result. Keep valid repeated verbose flags, option values and arguments after `--` intact.

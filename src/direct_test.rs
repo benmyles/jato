@@ -3980,10 +3980,14 @@ pub fn try_run_direct_test(
     if !direct_test_enabled() || !crate::observe::available() {
         return Ok(None);
     }
-    let Some(parsed) = parse_direct_test_args(args, at, dev) else {
+    let Some(mut parsed) = parse_direct_test_args(args, at, dev) else {
         return Ok(None);
     };
     let cwd = env::current_dir()?;
+    let Some(quiet) = crate::session::direct_quiet(&cwd, parsed.quiet) else {
+        return Ok(None);
+    };
+    parsed.quiet = quiet;
     let Some(resolved_pkg) = parsed.package(&cwd) else {
         return Ok(None);
     };
@@ -4683,11 +4687,15 @@ pub fn try_run_direct_test(
         fallback_log(&mut store, "dt_fb_other", "test manifest directory missing");
         return Ok(None);
     }
-    let mut test_args = Vec::new();
-    if let Some(filter) = parsed.test_filter {
-        test_args.push(filter);
-    }
-    test_args.extend(parsed.test_extra_args);
+    // A binding learned when Cargo dispatched the binary can also
+    // select a custom test program built without rustc --test.
+    let Some(test_args) = crate::direct_exec::harness_args(
+        parsed.test_filter,
+        parsed.test_extra_args,
+        parsed.quiet && plans[target_idx].test_harness,
+    ) else {
+        return Ok(None);
+    };
 
     let format_header = |exe_path: &Path| -> Option<String> {
         if parsed.quiet {

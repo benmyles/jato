@@ -1717,24 +1717,24 @@ fn rewrite_executable_line(
 /// that even a quiet build must print. Keep the files on a hit, but ask
 /// Cargo to supply the transcript if it cannot be replayed in this mode.
 pub(crate) fn can_replay(job: &Job, stderr: &[u8]) -> bool {
-    let quiet = job
-        .request
-        .args
-        .iter()
-        .take_while(|a| *a != "--")
-        .any(|a| a == "-q" || a == "--quiet");
+    replay_verbosity(job, stderr).is_some()
+}
+
+fn replay_verbosity(job: &Job, stderr: &[u8]) -> Option<bool> {
+    let quiet = cargo_quiet(job)?;
     // The completion line distinguishes a regular successful Cargo
     // transcript. A quiet one may be empty even with script warnings.
     let regular = stderr.rsplit(|b| *b == b'\n').any(|line| {
         memchr::memmem::find(line, b"Finished").is_some() && shown(line).1 == Line::Finished
     });
     if !quiet {
-        return regular;
+        return regular.then_some(false);
     }
-    !regular
+    (!regular
         || stderr
             .split_inclusive(|b| *b == b'\n')
-            .all(|line| shown(line).1 != Line::Other)
+            .all(|line| shown(line).1 != Line::Other))
+    .then_some(true)
 }
 
 /// What Cargo would print for a build in which nothing had to be done,
@@ -1896,9 +1896,9 @@ fn run_query_exit(
     (code != 0).then_some((i32::from(code), offset))
 }
 
-fn quiet_probe(job: &Job) -> bool {
-    let mut verbose = false;
-    let mut override_quiet = None;
+fn cargo_quiet(job: &Job) -> Option<bool> {
+    let mut cli = None;
+    let mut settings = Terminal::default();
     let mut args = job.request.args.iter();
     while let Some(arg) = args.next() {
         let bytes = arg.as_bytes();
@@ -1911,27 +1911,22 @@ fn quiet_probe(job: &Job) -> bool {
             arg.to_str().and_then(|s| s.strip_prefix("--config="))
         };
         if let Some(text) = setting {
-            if let Ok(table) = text.parse::<toml::Table>()
-                && let Some(q) = table
-                    .get("term")
-                    .and_then(|t| t.get("quiet"))
-                    .and_then(toml::Value::as_bool)
-            {
-                override_quiet = Some(q);
-            }
+            let table = text.parse::<toml::Table>().ok()?;
+            let update = Terminal::from_table(&table)?;
+            settings = update.or(settings);
             continue;
         }
         if bytes == b"--quiet" {
-            return true;
+            cli = Some(true);
         }
         if bytes == b"--verbose" {
-            verbose = true;
+            cli = Some(false);
         }
         if let Some(flags) = bytes.strip_prefix(b"-") {
             for &c in flags {
                 match c {
-                    b'q' => return true,
-                    b'v' => verbose = true,
+                    b'q' => cli = Some(true),
+                    b'v' => cli = Some(false),
                     b'r' => (),
                     _ => break,
                 }
@@ -1941,27 +1936,76 @@ fn quiet_probe(job: &Job) -> bool {
             args.next();
         }
     }
-    if verbose {
-        return false;
+    settings.resolve(&job.request.cwd, cli, |name| {
+        job.request.env.get(OsStr::new(name)).cloned()
+    })
+}
+
+/// The two terminal settings have independent precedence. An explicit
+/// flag wins over both. Leave verbose output and conflicting defaults
+/// to Cargo, which can report a command or reject it before launch.
+#[derive(Default)]
+struct Terminal {
+    quiet: Option<bool>,
+    verbose: Option<bool>,
+}
+
+impl Terminal {
+    fn from_table(table: &toml::Table) -> Option<Self> {
+        let Some(term) = table.get("term") else {
+            return Some(Self::default());
+        };
+        let term = term.as_table()?;
+        let flag = |name: &str| match term.get(name) {
+            Some(value) => value.as_bool().map(Some),
+            None => Some(None),
+        };
+        Some(Self {
+            quiet: flag("quiet")?,
+            verbose: flag("verbose")?,
+        })
     }
-    if let Some(q) = override_quiet {
-        return q;
-    }
-    if let Some(q) = job.request.env.get(OsStr::new("CARGO_TERM_QUIET")) {
-        return q == "true";
-    }
-    for dir in crate::cargo_config_dirs(&job.request.cwd) {
-        if let Ok(Some((_, text))) = crate::read_cargo_config(&dir)
-            && let Ok(config) = text.parse::<toml::Table>()
-            && let Some(quiet) = config
-                .get("term")
-                .and_then(|t| t.get("quiet"))
-                .and_then(toml::Value::as_bool)
-        {
-            return quiet;
+
+    fn or(self, other: Self) -> Self {
+        Self {
+            quiet: self.quiet.or(other.quiet),
+            verbose: self.verbose.or(other.verbose),
         }
     }
-    false
+
+    fn resolve(
+        self,
+        cwd: &Path,
+        cli: Option<bool>,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Option<bool> {
+        let flag = |name| match env(name) {
+            Some(v) => v.to_str()?.parse::<bool>().ok().map(Some),
+            None => Some(None),
+        };
+        let mut settings = self.or(Self {
+            quiet: flag("CARGO_TERM_QUIET")?,
+            verbose: flag("CARGO_TERM_VERBOSE")?,
+        });
+        if let Some(quiet) = cli {
+            return quiet.then_some(true);
+        }
+        for dir in crate::cargo_config_dirs(cwd) {
+            if settings.quiet.is_some() && settings.verbose.is_some() {
+                break;
+            }
+            if let Some((_, text)) = crate::read_cargo_config(&dir).ok()? {
+                let table = text.parse::<toml::Table>().ok()?;
+                settings = settings.or(Self::from_table(&table)?);
+            }
+        }
+        (!settings.verbose.unwrap_or(false)).then_some(settings.quiet.unwrap_or(false))
+    }
+}
+
+/// The direct parsers rule out explicit verbosity and --config.
+pub(crate) fn direct_quiet(cwd: &Path, quiet: bool) -> Option<bool> {
+    Terminal::default().resolve(cwd, quiet.then_some(true), |name| std::env::var_os(name))
 }
 
 /// During a prebuild show progress immediately. Keep everything else
@@ -2429,7 +2473,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     match command::reuse_cached(job, store, recipe, true, Some(&mut cache)) {
         Ok(Some((outcome, manifest))) => {
             let lookup_done = Instant::now();
-            if !can_replay(job, &outcome.stderr) {
+            let Some(quiet) = replay_verbosity(job, &outcome.stderr) else {
                 crate::why::build_event(name, "leaving changed diagnostic verbosity to Cargo");
                 return supervise_unwatched(
                     cmd,
@@ -2438,12 +2482,11 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                     target_lock.as_ref(),
                     None,
                 );
-            }
+            };
             // Cargo reports each artifact it did not have to rebuild.
             let fresh = String::from_utf8_lossy(&outcome.stdout)
                 .replace("\"fresh\":false", "\"fresh\":true");
             io::stdout().write_all(fresh.as_bytes())?;
-            let quiet = cmd.get_args().any(|a| a == "-q" || a == "--quiet");
             let elapsed = begun.elapsed().as_secs_f64();
             let colour = io::stderr().is_terminal();
             let target_ctx = job
@@ -3547,7 +3590,7 @@ fn supervise_once(
     if !whole && !ran.success {
         diagnostics.rewind()?;
         if let Some((_, offset)) = run_exit {
-            if !quiet_probe(&job) {
+            if cargo_quiet(&job) != Some(true) {
                 let stderr = ran.stderr.as_deref().expect("recognized query error");
                 let mut dest = io::stderr().lock();
                 dest.write_all(&stderr[..offset])?;

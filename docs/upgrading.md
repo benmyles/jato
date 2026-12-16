@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Quiet tests and terminal settings in 0.22.214
+
+A direct `jato test -q` could print progress on the same line as output captured with `--nocapture`. The test harness now receives the same final quiet argument as it does through Cargo. A script reading a standalone line no longer has to account for that extra progress text. If both terminal defaults request conflicting modes, a previous successful `-q` command cannot authorize an unqualified launch.
+
 ## Quiet and verbose options in 0.22.213
 
 Previously, `jato run -q -q` could start a program after `jato run -q` had succeeded. Cargo now handles that invalid command directly. Global and subcommand options remain separate, so `jato cargo -q run -q` still works.
