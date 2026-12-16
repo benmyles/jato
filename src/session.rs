@@ -25,7 +25,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -407,6 +407,9 @@ enum Mode {
 }
 
 struct Server {
+    // Only for a prebuild of cargo run. A direct probe failure is
+    // distinct from a crate that failed to compile or a nested Cargo.
+    run_probe: Option<AtomicI32>,
     mode: Mode,
     record_check_plans: Option<Arc<crate::diag::PlanSelection>>,
     roots: Roots,
@@ -895,6 +898,15 @@ impl Server {
         };
         job.selected_by_caller = parent.is_some_and(|pid| self.selected_by_caller(pid));
         if job.selected_by_caller {
+            // Once Cargo selects a crate, a failed compilation is
+            // always a build failure, even if rustc prints probe text.
+            if let Some(probe) = &self.run_probe {
+                if job.facts.compiles() || job.facts.has_emit {
+                    probe.store(-1, Ordering::Relaxed);
+                } else {
+                    let _ = probe.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
+                }
+            }
             job.record_check_plan.clone_from(&self.record_check_plans);
         }
         let mut store = self.store();
@@ -965,6 +977,24 @@ impl Server {
                 in_place_edit,
                 ..
             } => {
+                // Cargo distinguishes exit 143 from SIGTERM. When a
+                // workspace driver is in front of rustc, leave a missed
+                // query in the build's own observation and exec the driver
+                // in the wrapper process, so Cargo sees the real status.
+                if !self.clippy
+                    && job.selected_by_caller
+                    && !job.facts.compiles()
+                    && !job.facts.has_emit
+                    && (!Path::new(&job.request.program).ends_with("rustc")
+                        || job
+                            .request
+                            .args
+                            .first()
+                            .is_some_and(|a| !a.as_bytes().starts_with(b"-")))
+                {
+                    self.return_store(store);
+                    return continue_compiler(stream, &job, &job.argv()).map_err(Into::into);
+                }
                 // Inside a build that is recorded whole, every compilation is.
                 command::choose(&job, &mut store, &recipe, true, *in_place_edit);
                 let argv = job.argv();
@@ -1795,6 +1825,145 @@ pub(crate) fn launch_diagnostics(stderr: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Cargo can also report a cached query failure without asking the
+/// wrapper again. Recognize only the first error at the start of a
+/// build, from this wrapper and before any compilation or script.
+fn run_query_exit(
+    job: &Job,
+    report: &Report,
+    attempted: bool,
+    stderr: &[u8],
+) -> Option<(i32, usize)> {
+    if report.incomplete.is_some() || !report.programs.is_empty() {
+        return None;
+    }
+    if !attempted {
+        let cache = job
+            .roots
+            .path(crate::roots::TARGET)?
+            .join(".rustc_info.json");
+        let access = report.paths.get(&cache)?;
+        if !access.own_read || access.others {
+            return None;
+        }
+    }
+    let wrapper = job.request.env.get(OsStr::new("RUSTC_WRAPPER"))?;
+    // A manifest warning belongs before the blank line Cargo run
+    // puts ahead of the error. Do not search inside a different error.
+    let mut offset = 0;
+    for line in stderr.split_inclusive(|&c| c == b'\n') {
+        let text = unstyled(line);
+        if !text.trim_ascii().is_empty() && !text.starts_with(b"warning: ") {
+            break;
+        }
+        offset += line.len();
+    }
+    let raw = unstyled(&stderr[offset..]);
+    let mut lines = raw.split(|&c| c == b'\n').map(<[u8]>::trim_ascii_end);
+    let first = lines.next()?.strip_prefix(b"error: ")?;
+    let (line, info) =
+        if first == b"failed to run `rustc` to learn about target-specific information" {
+            if !lines.next()?.is_empty() || lines.next()? != b"Caused by:" {
+                return None;
+            }
+            (lines.next()?.strip_prefix(b"  ")?, true)
+        } else {
+            (first, false)
+        };
+    let line = line
+        .strip_prefix(b"process didn't exit successfully: `")?
+        .strip_prefix(wrapper.as_bytes())?
+        .strip_prefix(b" ")?;
+    let split = memchr::memmem::find(line, b"` (exit status: ")?;
+    let (query, code) = line.split_at(split);
+    if query.contains(&b'`') || query.contains(&0) {
+        return None;
+    }
+    if info {
+        if memchr::memmem::find(query, b" - --crate-name ___ --print=file-names ").is_none()
+            || memchr::memmem::find(query, b" --emit").is_some()
+        {
+            return None;
+        }
+    } else if !query.ends_with(b" -vV") {
+        return None;
+    }
+    let code = code.strip_prefix(b"` (exit status: ")?.strip_suffix(b")")?;
+    if code.is_empty() || !code.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let code = std::str::from_utf8(code).ok()?.parse::<u8>().ok()?;
+    (code != 0).then_some((i32::from(code), offset))
+}
+
+fn quiet_probe(job: &Job) -> bool {
+    let mut verbose = false;
+    let mut override_quiet = None;
+    let mut args = job.request.args.iter();
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_bytes();
+        if bytes == b"--" {
+            break;
+        }
+        let setting = if bytes == b"--config" {
+            args.next().and_then(|v| v.to_str())
+        } else {
+            arg.to_str().and_then(|s| s.strip_prefix("--config="))
+        };
+        if let Some(text) = setting {
+            if let Ok(table) = text.parse::<toml::Table>()
+                && let Some(q) = table
+                    .get("term")
+                    .and_then(|t| t.get("quiet"))
+                    .and_then(toml::Value::as_bool)
+            {
+                override_quiet = Some(q);
+            }
+            continue;
+        }
+        if bytes == b"--quiet" {
+            return true;
+        }
+        if bytes == b"--verbose" {
+            verbose = true;
+        }
+        if let Some(flags) = bytes.strip_prefix(b"-") {
+            for &c in flags {
+                match c {
+                    b'q' => return true,
+                    b'v' => verbose = true,
+                    b'r' => (),
+                    _ => break,
+                }
+            }
+        }
+        if arg.to_str().is_some_and(|s| crate::VALUED.contains(&s)) {
+            args.next();
+        }
+    }
+    if verbose {
+        return false;
+    }
+    if let Some(q) = override_quiet {
+        return q;
+    }
+    if let Some(q) = job.request.env.get(OsStr::new("CARGO_TERM_QUIET")) {
+        return q == "true";
+    }
+    for dir in crate::cargo_config_dirs(&job.request.cwd) {
+        if let Ok(Some((_, text))) = crate::read_cargo_config(&dir)
+            && let Ok(config) = text.parse::<toml::Table>()
+            && let Some(quiet) = config
+                .get("term")
+                .and_then(|t| t.get("quiet"))
+                .and_then(toml::Value::as_bool)
+        {
+            return quiet;
+        }
+    }
+    false
+}
+
 /// During a prebuild show progress immediately. Keep everything else
 /// for a failure, since only a successful build has a second command
 /// that can print the diagnostics itself.
@@ -1848,6 +2017,7 @@ impl<W: Write, D: Write> Write for ProgressOnly<W, D> {
 
 /// A Cargo command made ready to be looked up.
 struct Prepared {
+    for_run: bool,
     verified_markers: Option<std::collections::HashSet<PathBuf>>,
     dirs: CargoDirs,
     job: Job,
@@ -1980,6 +2150,7 @@ fn prepare_session(
     crate::scratch::maintain(&mut store, false, true);
     let recipe = job.recipe();
     Ok(Some(Prepared {
+        for_run: false,
         verified_markers: None,
         dirs,
         job,
@@ -2535,6 +2706,7 @@ fn supervise_unwatched(
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let server = Arc::new(Server {
+        run_probe: None,
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
         record_check_plans: crate::diag::PlanSelection::for_command(&job.request.args, &job.roots),
         mode: Mode::Unwatched {
@@ -2627,6 +2799,7 @@ fn supervise(
     start: Option<command::Start>,
     target_lock: Option<&LockedTarget>,
 ) -> Result<Supervised> {
+    let for_run = prepared.for_run;
     let verify_scripts = prepared.verified_markers.is_some();
     let mixed = prepared.job.mixed_target.is_some();
     let result = supervise_once(cmd, prepared, name, begun, whole, start, target_lock)?;
@@ -2648,6 +2821,7 @@ fn supervise(
     if mixed {
         prepared.require_shared_target_checks();
     }
+    prepared.for_run = for_run;
     if verify_scripts {
         prepared.verified_markers =
             command::verified_script_markers(&prepared.job, &mut prepared.store, &prepared.recipe);
@@ -2747,6 +2921,12 @@ pub fn try_run_fresh(
 }
 
 /// Get the build done that a command needs before it runs what was built:
+pub enum Dispatch {
+    Run,
+    Test { verify_fallback: bool },
+    Bench,
+}
+
 /// `cmd` is that command cut down to its build. A recorded build is filled
 /// in without a word. One that has to be made is made here, where it can be
 /// recorded as a whole, showing only what is being compiled; the command
@@ -2754,10 +2934,16 @@ pub fn try_run_fresh(
 /// falls back to Cargo.
 pub fn ready(
     cmd: Command,
-    name: &str,
     index: &mut crate::cas::CommandIndex,
-    verify_fallback: bool,
+    dispatch: Dispatch,
 ) -> Result<ReadyOutcome> {
+    let name = "cargo";
+    let verify_fallback = matches!(
+        dispatch,
+        Dispatch::Test {
+            verify_fallback: true
+        }
+    );
     let begun = Instant::now();
     let disabled = std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
     let Some(mut prepared) = prepare_session(&cmd, name, disabled && !verify_fallback)? else {
@@ -2766,6 +2952,7 @@ pub fn ready(
         }
         return Ok(ReadyOutcome::Ready(None));
     };
+    prepared.for_run = matches!(dispatch, Dispatch::Run);
     if !disabled {
         index.retain(&prepared.store);
     }
@@ -2964,6 +3151,7 @@ fn supervise_once(
         recipe,
         dirs,
         verified_markers,
+        for_run,
     } = prepared;
     let terminal_out = io::stderr().is_terminal();
     let escaped = target_lock.is_some_and(|t| t.unmarked);
@@ -3134,6 +3322,7 @@ fn supervise_once(
         .as_ref()
         .and_then(|s| s.prior_launch(&store, &job.roots));
     let server = Arc::new(Server {
+        run_probe: for_run.then(|| AtomicI32::new(0)),
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
         record_check_plans: crate::diag::PlanSelection::for_command(&job.request.args, &job.roots),
         mode: Mode::Watched {
@@ -3342,9 +3531,32 @@ fn supervise_once(
         file.rewind()?;
         io::copy(file, &mut io::stdout())?;
     }
+    // Cargo run propagates an early compiler query failure, unlike
+    // Cargo build. A compilation failure keeps the normal build status.
+    let run_exit = if let Some(probe) = &server.run_probe
+        && status.code() == Some(101)
+    {
+        let stage = probe.load(Ordering::Relaxed);
+        ran.stderr
+            .as_deref()
+            .filter(|_| stage >= 0)
+            .and_then(|stderr| run_query_exit(&job, &report, stage > 0, stderr))
+    } else {
+        None
+    };
     if !whole && !ran.success {
         diagnostics.rewind()?;
-        io::copy(&mut diagnostics, &mut io::stderr())?;
+        if let Some((_, offset)) = run_exit {
+            if !quiet_probe(&job) {
+                let stderr = ran.stderr.as_deref().expect("recognized query error");
+                let mut dest = io::stderr().lock();
+                dest.write_all(&stderr[..offset])?;
+                dest.write_all(b"\n")?;
+                dest.write_all(&stderr[offset..])?;
+            }
+        } else {
+            io::copy(&mut diagnostics, &mut io::stderr())?;
+        }
     }
     drop(diagnostics);
     drop(pending);
@@ -3412,7 +3624,10 @@ fn supervise_once(
     // look busy even when there is no other Cargo using it.
     drop(cargo_locks);
     after.finish(target_lock, &mut store);
-    Ok(Supervised::Ran(ran.code, ready_exec))
+    Ok(Supervised::Ran(
+        run_exit.map_or(ran.code, |(code, _)| code),
+        ready_exec,
+    ))
 }
 
 #[cfg(test)]

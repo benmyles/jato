@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Rejected compiler queries in 0.22.212
+
+Earlier versions could return the status from `cargo build` when a workspace compiler wrapper rejected a query for `cargo run`. Jato checks the initial Cargo error before any compiler selects a crate. It also handles a query failure Cargo remembers in a populated target. No failed query is stored by Jato.
+
 ## Adding a runner or repairing a workspace wrapper in 0.22.211
 
 On a populated target, adding a runner or recovering from a failed compiler probe could cause a script to see its own old output on an extra run. Jato now checks the script, generated files and Cargo run records in place before leaving its fingerprints to Cargo. Cargo decides how to run the command. Jato saves no whole build from this transition. Existing targets and cache entries remain usable.

@@ -1064,9 +1064,8 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
             if let Some(build) = build_only(args, at) {
                 match session::ready(
                     cargo_command(&build, options)?,
-                    "cargo",
                     &mut index,
-                    verify_fallback,
+                    session::Dispatch::Test { verify_fallback },
                 )? {
                     session::ReadyOutcome::Exit(code) => return Ok(code),
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
@@ -1092,7 +1091,7 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
                 if let Some(code) = session::try_run_fresh(args, at, &build, &mut index)? {
                     return Ok(code);
                 }
-                match session::ready(build, "cargo", &mut index, false)? {
+                match session::ready(build, &mut index, session::Dispatch::Run)? {
                     session::ReadyOutcome::Exit(code) => return Ok(code),
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
                 }
@@ -1109,9 +1108,8 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
             if let Some(build) = build_only(args, at)
                 && let session::ReadyOutcome::Exit(code) = session::ready(
                     cargo_command(&build, options)?,
-                    "cargo",
                     &mut cas::CommandIndex::default(),
-                    false,
+                    session::Dispatch::Bench,
                 )?
             {
                 return Ok(code);

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Distinguish a rejected compiler query from a compilation failure in `jato run`. Check a cached rejection, a signal and a real exit of 143.
+- [ ] Compare direct test harness arguments and launch announcements with Cargo when the caller selects quiet output in configuration or on the command line.
+
 - [x] Retain verified fingerprints when Cargo sees a new runner and after a workspace wrapper rejects a compiler probe. Check that a script reading the configuration still observes the change.
 - [ ] Compare fresh and changed runner settings inherited from a parent directory with runs from nested packages in the same workspace.
 

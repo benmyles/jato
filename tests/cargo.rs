@@ -5612,6 +5612,177 @@ fn a_live_script_still_checks_each_header_beside_a_verified_one() {
 }
 
 #[test]
+fn run_leaves_a_rejected_workspace_probe_to_cargo_run() {
+    use std::os::unix::fs::PermissionsExt;
+    for setting in [
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "config",
+        "cli",
+    ] {
+        let p = Project::whole();
+        let driver = p.temp.path().join("reject");
+        write(&driver, "#!/bin/sh\necho rejected-probe >&2\nexit 42\n");
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+        if setting == "config" {
+            write(
+                p.root.join(".cargo/config.toml"),
+                &format!("[build]\nrustc-workspace-wrapper={:?}\n", driver),
+            );
+        }
+        let invoke = |program: &Path| {
+            let mut cmd = p.command_with(program, &p.root);
+            cmd.env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+                .args(["run", "-q", "-p", "app"]);
+            if setting == "cli" {
+                cmd.arg("--config")
+                    .arg(format!("build.rustc-workspace-wrapper={:?}", driver));
+            } else if setting != "config" {
+                cmd.env(setting, &driver);
+            }
+            output_retry_etxtbsy(&mut cmd)
+        };
+        // Keep the target in place for a second command. Cargo can
+        // remember the rejected query and issue no second wrapper call.
+        fs::create_dir_all(p.root.join("target")).unwrap();
+        let expected = invoke(env!("CARGO").as_ref());
+        let actual = invoke(env!("CARGO_BIN_EXE_jato").as_ref());
+        assert!(!expected.status.success(), "{setting}: {expected:?}");
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{setting}: {actual:?}"
+        );
+        assert_eq!(actual.stdout, expected.stdout, "{setting}");
+        assert_eq!(actual.stderr, expected.stderr, "{setting}");
+        let repeat = invoke(env!("CARGO_BIN_EXE_jato").as_ref());
+        assert_eq!(
+            repeat.status.code(),
+            expected.status.code(),
+            "{setting}: {repeat:?}"
+        );
+        assert_eq!(repeat.stderr, expected.stderr, "{setting}");
+    }
+}
+
+#[test]
+fn run_distinguishes_a_cached_query_exit_from_a_signal_and_a_compile_error() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    for (reject, action) in [
+        ("-vV", "exit 143"),
+        ("-vV", "kill -TERM $$"),
+        ("--print", "exit 37"),
+        ("--emit", "exit 37"),
+    ] {
+        let p = Project::whole();
+        let driver = p.temp.path().join("driver with spaces");
+        write(
+            &driver,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+*{reject}*)
+    echo 'rejected by driver' >&2
+    echo 'error: process did not exit successfully (exit status: 16)' >&2
+    {action};;
+esac
+exec "$@"
+"#
+            ),
+        );
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+        let manifest = p.root.join("Cargo.toml");
+        write(
+            &manifest,
+            &format!(
+                "{}\n[opaque]\nname='unknown'\n",
+                fs::read_to_string(&manifest).unwrap()
+            ),
+        );
+        for args in [
+            &["test", "-q"][..],
+            &["run", "-q"],
+            &["run", "--color=always"],
+            &["run", "--config", "term.quiet=true"],
+            &["run", "-v"],
+        ] {
+            let invoke = |with_jato| {
+                let mut cmd = if with_jato {
+                    p.command()
+                } else {
+                    p.command_with(env!("CARGO").as_ref(), &p.root)
+                };
+                let target = p
+                    .temp
+                    .path()
+                    .join(if with_jato { "wrapped" } else { "plain" });
+                fs::create_dir_all(&target).unwrap();
+                cmd.env("CARGO_TARGET_DIR", target)
+                    .env("RUSTC_WORKSPACE_WRAPPER", &driver)
+                    .env("CARGO_CACHE_RUSTC_INFO", "1")
+                    .env_remove("CARGO_TERM_QUIET")
+                    .env_remove("CARGO_TERM_VERBOSE")
+                    .args(args);
+                output_retry_etxtbsy(&mut cmd)
+            };
+            let plain = invoke(false);
+            let actual = invoke(true);
+            assert!(!plain.status.success(), "{plain:?}");
+            assert_eq!(
+                actual.status.code(),
+                plain.status.code(),
+                "{reject} {action} {args:?}: {actual:?}"
+            );
+            assert_eq!(actual.stdout, plain.stdout, "{reject} {args:?}");
+            let summary = |stderr: &[u8]| {
+                let text = String::from_utf8_lossy(stderr);
+                (
+                    text.is_empty(),
+                    text.contains("unused manifest key"),
+                    text.contains("rejected by driver"),
+                    text.contains("signal: 15"),
+                    text.contains("could not compile"),
+                )
+            };
+            assert_eq!(
+                summary(&actual.stderr),
+                summary(&plain.stderr),
+                "{reject} {action} {args:?}: {actual:?} {plain:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_workspace_driver_keeps_backdated_edits_visible_to_run() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let driver = p.temp.path().join("driver");
+    write(&driver, "#!/bin/sh\nexec \"$@\"\n");
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = || {
+        success(
+            p.command()
+                .env("RUSTC_WORKSPACE_WRAPPER", &driver)
+                .args(["run", "-q"]),
+        )
+        .stdout
+    };
+    assert_eq!(run(), b"one:none\n");
+    let input = p.root.join("leaf/src/text file");
+    write(&input, "two");
+    make_old(&input);
+    assert_eq!(run(), b"two:none\n");
+    assert_eq!(run(), b"two:none\n");
+}
+
+#[test]
 fn cargo_recovers_from_a_rejected_workspace_wrapper_with_its_live_script() {
     use std::os::unix::fs::PermissionsExt;
     if !observes() {

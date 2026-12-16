@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.212
+
+A rejected compiler version query returned 101 through `jato run -q` where Cargo returned 42 and printed nothing. Pass missed queries from a workspace driver through the observed build, keeping the process status Cargo sees. Recognize only the initial process diagnostic for this wrapper, before any compilation or script. A warmed target can supply the same error without invoking the driver again.
+
+Exercised both compiler queries, a warning before the error, the CLI and environment settings, recovery, a signal and a compile error. A backdated change in the library reached the program on the next run.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 484 unit tests, 572 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.211
 
 A test that checked whether its script had seen an earlier header changed from false to true after adding a runner. A workspace wrapper rejecting a compiler probe also removed a script fingerprint before Cargo selected any crate. Verify the live script and its run records under the profile locks. Only a runner added in a new settings file observed solely by Cargo can use this check. When a wrapper changes the compiler probe file, leave that file to Cargo and recheck the other units. The transition publishes no whole build.
