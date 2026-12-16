@@ -44,7 +44,7 @@ If a build script runs Cargo in a second target directory, Jato can reuse a warm
 
 On Btrfs and XFS, Jato shares large files with the cache when the filesystem supports it. It can save small new compiler outputs directly from memory to avoid waiting for disk writes. For a newly linked program between 1 and 16 MiB, Jato can ask Linux to start writing the file while it checks inputs. Jato still verifies the program when it saves it.
 
-The first check in a new cache can use up to four readers for large inputs such as the compiler’s shared libraries. They share a file descriptor. Only one file per process uses extra readers at a time.
+The first check in a new cache can use up to four readers for large inputs such as the compiler’s shared libraries. They share a file descriptor. When a file ends just past a power of two, one reader handles the short tail before all readers share the larger part. Only one file per process uses extra readers at a time.
 
 For large binary outputs, the same readers can also check for embedded workspace and target paths. They compare the bytes on both sides of each boundary before allowing reuse in another checkout.
 
@@ -146,7 +146,7 @@ Jato leaves repeated quiet flags and conflicts between quiet and verbose flags t
 
 For a Rust test harness, Cargo appends `--quiet` after the filter and test arguments when quiet mode applies. Direct launches do the same. Custom test programs keep their original arguments. Explicit flags override the terminal defaults from the environment and Cargo configuration.
 
-A failing test program can return its own exit code. If it dies on a signal or Cargo collects failures with `--no-fail-fast`, `jato test` returns 101. A flag following `--` is still a test argument. For a single named test target, the failure message includes the Cargo options to run it again. Edits keep Cargo’s choice of how to report unused dependencies alongside warnings from the source.
+A failing test program can return its own exit code. If it dies on a signal or Cargo collects failures with `--no-fail-fast`, `jato test` returns 101. A flag following `--` is still a test argument. For a single named test target, the failure message includes the Cargo options to run it again. If a Rust test harness exits abnormally, Jato follows Cargo’s advice for showing captured output. With parallel tests, a failure stops unclaimed tests unless you use `--no-fail-fast`. Tests already claimed by workers finish and report in Cargo order. Edits keep Cargo’s choice of how to report unused dependencies alongside warnings from the source.
 
 If an edited test fails to compile, Jato shows warnings from its dependencies before the test errors. The final summary names the package and target that failed. Jato can reuse successfully compiled dependencies and their warnings on the next edit.
 

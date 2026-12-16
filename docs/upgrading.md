@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Test failures and large files in 0.22.222
+
+If parallel tests previously reported the wrong failure first, rerun the selection. A worker now finishes a test it has claimed even if a later test fails first. A directly launched Rust harness that exits abnormally can also show Cargo’s suggestion for seeing captured output.
+
+Large files with a short final hash subtree use all available readers for the longer part. The file digest stays the same. Keep your targets and cache.
+
 ## Compiler messages after test edits in 0.22.221
 
 An edited test could lose a dependency warning when compilation failed, print an extra warning count or replay a warning in the colours of an earlier terminal. Jato now keeps the warning with the successful compilation and applies the current colour setting when it prints the message. The failure summary identifies the package and target.

@@ -83,6 +83,13 @@ fn target_triple(args: &[OsString]) -> Option<String> {
 }
 
 fn cargo_host_triple(toolchain: Option<&OsStr>) -> Option<String> {
+    cargo_details(toolchain)?
+        .lines()
+        .find_map(|line| line.strip_prefix("host:"))
+        .map(|s| s.trim().to_owned())
+}
+
+fn cargo_details(toolchain: Option<&OsStr>) -> Option<String> {
     let (cargo, unset_cargo) = crate::cargo_program().ok()?;
     let mut cmd = Command::new(cargo);
     if unset_cargo {
@@ -100,10 +107,7 @@ fn cargo_host_triple(toolchain: Option<&OsStr>) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .find_map(|line| line.strip_prefix("host:"))
-        .map(|s| s.trim().to_owned())
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn runner_env_name(triple: &str) -> String {
@@ -887,6 +891,41 @@ fn signal_description(sig: i32) -> &'static str {
     }
 }
 
+/// Cargo 1.91 switched the harness hint to --no-capture and started
+/// recognizing that spelling in the arguments. Ask only on an unusual
+/// numeric exit from a known test harness, never on the normal launch path.
+fn capture_hint(
+    cargo_args: &[OsString],
+    req: &TestRequest,
+    status: ExitStatus,
+    show: bool,
+) -> Option<&'static str> {
+    if !show
+        || matches!(status.code(), None | Some(0 | 101))
+        || req.args.iter().any(|arg| arg == "--nocapture")
+    {
+        return None;
+    }
+    let toolchain = cargo_args
+        .first()
+        .filter(|arg| arg.as_bytes().starts_with(b"+"));
+    let details = cargo_details(toolchain.map(OsString::as_os_str))?;
+    let minor = details
+        .lines()
+        .find_map(|line| line.strip_prefix("release: 1."))?
+        .split('.')
+        .next()?
+        .parse::<u32>()
+        .ok()?;
+    if minor < 91 {
+        Some("--nocapture")
+    } else if req.args.iter().any(|arg| arg == "--no-capture") {
+        None
+    } else {
+        Some("--no-capture")
+    }
+}
+
 /// Recreate the failure for the actual program we launched. This is
 /// outside the test output and must never cause a second execution.
 fn report_failure(
@@ -895,6 +934,7 @@ fn report_failure(
     args: &[OsString],
     status: ExitStatus,
     fail_fast: bool,
+    hint: Option<&str>,
 ) -> io::Result<()> {
     let mut err = io::stderr().lock();
     if let Some(flags) = rerun {
@@ -916,6 +956,12 @@ fn report_failure(
         } else {
             writeln!(err, "` ({status})")?;
         }
+    }
+    if let Some(option) = hint {
+        writeln!(
+            err,
+            "note: test exited abnormally; to see the full output pass {option} to the harness."
+        )?;
     }
     if !fail_fast && let Some(flags) = rerun {
         writeln!(err, "error: 1 target failed:\n    `{flags}`")?;
@@ -1569,13 +1615,24 @@ struct Pool {
     stores: Mutex<TestStores>,
     runner_var: String,
     fail_fast: bool,
-    aborted: AtomicBool,
 }
 
+#[derive(Default)]
 struct PoolState {
     tasks: VecDeque<(usize, TestRequest)>,
     results: HashMap<usize, ParallelResult>,
     closed: bool,
+    aborted: bool,
+}
+
+impl PoolState {
+    // Decide whether to run while claiming the next test. Once a
+    // worker holds a request, a faster failure later in Cargo's order
+    // must not cancel it before the worker starts the program.
+    fn claim(&mut self) -> Option<(usize, TestRequest, bool)> {
+        let (seq, request) = self.tasks.pop_front()?;
+        Some((seq, request, !self.aborted))
+    }
 }
 
 /// Each worker needs its own bookkeeping. Give them the same handles
@@ -1623,7 +1680,7 @@ impl Pool {
             let task = {
                 let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(task) = state.tasks.pop_front() {
+                    if let Some(task) = state.claim() {
                         break Some(task);
                     }
                     if state.closed {
@@ -1632,10 +1689,10 @@ impl Pool {
                     state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let Some((seq, req)) = task else {
+            let Some((seq, req, run)) = task else {
                 return;
             };
-            let outcome = if self.fail_fast && self.aborted.load(Ordering::Acquire) {
+            let outcome = if !run {
                 None
             } else {
                 let run = match self.open_store() {
@@ -1657,13 +1714,10 @@ impl Pool {
                     }
                 }))
             };
-            if let Some(out) = &outcome
-                && !out.status.success()
-                && self.fail_fast
-            {
-                self.aborted.store(true, Ordering::Release);
-            }
             let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if self.fail_fast && outcome.as_ref().is_some_and(|out| !out.status.success()) {
+                state.aborted = true;
+            }
             state.results.insert(
                 seq,
                 ParallelResult {
@@ -1770,6 +1824,7 @@ fn direct_runner(args: &[OsString], cwd: &Path, runtime: Option<&Env>) -> Option
 pub(crate) struct LaunchOutput<'a> {
     pub diagnostics: &'a [u8],
     pub header: Option<&'a str>,
+    pub test_harness: bool,
 }
 
 /// Execute a single verified test binary directly through the observed test
@@ -1862,6 +1917,12 @@ pub(crate) fn run_single_direct(
         &req.args,
         outcome.status,
         fail_fast,
+        capture_hint(
+            cargo_args,
+            &req,
+            outcome.status,
+            output.test_harness && output.header.is_some(),
+        ),
     )?;
     Ok(Some(test_status(outcome.status, fail_fast)))
 }
@@ -2075,17 +2136,12 @@ pub fn run(
     // while our worker pool executes cache hits & observed misses across cores.
 
     let pool = Arc::new(Pool {
-        queue: Mutex::new(PoolState {
-            tasks: VecDeque::new(),
-            results: HashMap::new(),
-            closed: false,
-        }),
+        queue: Mutex::new(PoolState::default()),
         ready: Condvar::new(),
         done: Condvar::new(),
         stores: Mutex::new(TestStores::default()),
         runner_var,
         fail_fast,
-        aborted: AtomicBool::new(false),
     });
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -2216,6 +2272,7 @@ pub fn run(
                 &result.failure_args,
                 outcome.status,
                 fail_fast,
+                None,
             )?;
         }
     }
@@ -2242,6 +2299,30 @@ mod tests {
 
     fn words(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_later_failure_cannot_cancel_a_claimed_test() {
+        let mut queue = PoolState::default();
+        for seq in 0..3 {
+            queue.tasks.push_back((
+                seq,
+                TestRequest {
+                    cwd: PathBuf::new(),
+                    binary: PathBuf::new(),
+                    args: vec![],
+                    env: Env::default(),
+                },
+            ));
+        }
+        // Preempt the first worker immediately after it releases the queue.
+        let first = queue.claim().unwrap();
+        let second = queue.claim().unwrap();
+        assert_eq!((second.0, second.2), (1, true));
+        queue.aborted = true;
+        let third = queue.claim().unwrap();
+        assert_eq!((first.0, first.2), (0, true));
+        assert_eq!((third.0, third.2), (2, false));
     }
 
     #[test]

@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.222
+
+Match Cargo’s capture hint when a directly launched Rust test harness exits with an unusual numeric status. Ask Cargo for the spelling only when needed. Claim a parallel test and decide whether it will run under the same lock. A later failure can no longer cancel an earlier test that a worker already claimed.
+
+Hash a short final BLAKE3 subtree on the calling thread so all readers can share the longer one. Check the serial digest, short reads and embedded checkout paths at the split.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 489 unit tests, 588 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.221
 
 Direct test edits could drop a dependency warning on failure or print rustc’s trailing count alongside Cargo’s summary. Read rendered JSON diagnostics from both compiler paths, preserve source messages with spans and identify the failed target, including example harnesses. Emit diagnostics in dependency order after ruling out a Cargo fallback. Keep successful compilations only when their producers succeeded.

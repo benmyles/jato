@@ -4858,6 +4858,7 @@ pub fn try_run_direct_test(
             runtime_env,
             crate::tests_cache::LaunchOutput {
                 header: header.as_deref(),
+                test_harness: plans[target_idx].test_harness,
                 ..Default::default()
             },
         );
@@ -6151,6 +6152,7 @@ pub fn try_run_direct_test(
         runtime_env,
         crate::tests_cache::LaunchOutput {
             header: header.as_deref(),
+            test_harness: plans[target_idx].test_harness,
             ..Default::default()
         },
     );

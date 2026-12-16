@@ -179,19 +179,29 @@ fn digest_range(
     if workers > 1 && len > blake3::CHUNK_LEN as u64 {
         let left = hazmat::left_subtree_len(len);
         let half = workers / 2;
-        let (a, b) = std::thread::scope(|s| -> io::Result<_> {
-            let child = std::thread::Builder::new().spawn_scoped(s, || {
-                digest_range(file, start, left, workers - half, false, paths)
-            });
-            let b = digest_range(file, start + left, len - left, half, false, paths);
-            let a = match child {
-                Ok(thread) => thread
-                    .join()
-                    .map_err(|_| io::Error::other("hash worker panicked"))??,
-                Err(_) => digest_range(file, start, left, 1, false, paths)?,
-            };
-            Ok((a, b?))
-        })?;
+        // A file just over a power of two has a short final subtree.
+        // Hash that tail here so all readers can share the long subtree.
+        let (a, b) = if len - left < left / workers as u64 {
+            let tail = digest_range(file, start + left, len - left, 1, false, paths)?;
+            (
+                digest_range(file, start, left, workers, false, paths)?,
+                tail,
+            )
+        } else {
+            std::thread::scope(|s| -> io::Result<_> {
+                let child = std::thread::Builder::new().spawn_scoped(s, || {
+                    digest_range(file, start, left, workers - half, false, paths)
+                });
+                let b = digest_range(file, start + left, len - left, half, false, paths);
+                let a = match child {
+                    Ok(thread) => thread
+                        .join()
+                        .map_err(|_| io::Error::other("hash worker panicked"))??,
+                    Err(_) => digest_range(file, start, left, 1, false, paths)?,
+                };
+                Ok((a, b?))
+            })?
+        };
         let hash = if root {
             *hazmat::merge_subtrees_root(&a.hash, &b.hash, Mode::Hash).as_bytes()
         } else {
@@ -713,6 +723,29 @@ mod tests {
         }
         assert_eq!(file.stream_position().unwrap(), bytes.len() as u64);
         assert!(digest_range(&file, 0, bytes.len() as u64 + 1, 4, true, &Paths::new(&[])).is_err());
+    }
+
+    #[test]
+    fn a_short_final_subtree_keeps_its_path_and_offset() {
+        let mut file = tempfile::tempfile().unwrap();
+        let edge = 4 * BLOCK;
+        let name = b"/checkout/target";
+        let mut data = vec![b'#'; edge + BLOCK];
+        let end = edge + 2;
+        data[end - name.len()..end].copy_from_slice(name);
+        file.write_all(&data).unwrap();
+        let paths = Paths::new(&[name, b"/checkout/target#"]);
+        for length in [edge + 1, end, end + 1, edge + BLOCK - 1, edge + BLOCK] {
+            let expected = *blake3::hash(&data[..length]).as_bytes();
+            for workers in 2..=4 {
+                let read = digest_range(&file, 0, length as u64, workers, true, &paths).unwrap();
+                assert_eq!(read.hash, expected, "length={length} readers={workers}");
+                assert_eq!(read.found, [length >= end, length > end]);
+            }
+        }
+        // A short read in the final subtree cannot verify the file.
+        file.set_len((end - 1) as u64).unwrap();
+        assert!(digest_range(&file, 0, end as u64, 4, true, &paths).is_err());
     }
 
     #[test]

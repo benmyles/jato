@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Share the long part of an uneven BLAKE3 split among all readers. Check digests, short reads and checkout names that span the split.
+
 - [x] Keep dependency warnings and verified compilations when an edited test fails. Check the next failure and the repair against Cargo.
 - [x] Honour Cargo’s colour settings on build hits and direct launches. Replay a saved test warning through a pipe, on a terminal and through a pipe again.
 - [ ] Compare warning order with Cargo when two independent dependencies report diagnostics and a third fails to compile.
@@ -16,14 +18,14 @@
 - [x] Compare complete error and warning summaries after direct edits with Cargo, including several error codes and a source message that resembles a compiler summary.
 
 - [x] Report explicit test selectors and abnormal exits on the direct and parallel paths without relaunching a failed test.
-- [ ] Compare Cargo’s extra capture advice after a non-quiet harness exits abnormally. Keep custom test programs separate.
+- [x] Match Cargo’s capture advice after a non-quiet Rust harness exits abnormally. Keep custom test programs separate.
 - [ ] Preserve multi-target rerun summaries in Cargo order under `--no-fail-fast`.
 
 - [x] Check repeated execution options and build-only flags before a warm launch, including command aliases, a package selected twice and mixed documentation selectors.
 - [ ] Compare mixed short flags and Cargo option boundaries across more subcommands and program argument forms.
 
 - [x] Compare signals, explicit test exits and collected failures against Cargo in direct, serial and parallel runs. Include an option forwarded to the test program.
-- [ ] Check the order of failures from several test binaries completing out of order under fail-fast.
+- [x] Preserve the first failure in Cargo order when parallel tests finish out of order. Skip only tests that no worker has claimed.
 
 - [x] Exercise CLI, environment and configuration settings with a warm run, a backdated edit, a custom test program and `--exact --nocapture`.
 - [x] Compare failed direct tests with Cargo for the rerun hint and process status across libraries, binaries, examples and custom tests.

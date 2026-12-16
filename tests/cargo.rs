@@ -5767,6 +5767,71 @@ fn invalid_verbosity_cannot_launch_a_warm_program_or_test() {
 }
 
 #[test]
+fn abnormal_test_exit_keeps_the_harness_hint_after_a_direct_run() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='abnormal'\nversion='0.1.0'\nedition='2021'\n[[test]]\nname='other'\nharness=false\n",
+    );
+    write(
+        p.root.join("src/lib.rs"),
+        "#[test] fn early(){std::process::exit(42)}",
+    );
+    write(
+        p.root.join("tests/other.rs"),
+        "fn main(){std::process::exit(42)}",
+    );
+    let hint = |out: &std::process::Output| {
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .find(|line| line.contains("test exited abnormally"))
+            .map(str::to_owned)
+    };
+    let run = |args: &[&str], mode: &str| {
+        let mut cmd = if mode == "cargo" {
+            let mut c = p.command_with(env!("CARGO").as_ref(), &p.root);
+            c.env("CARGO_TARGET_DIR", p.temp.path().join("plain"));
+            c
+        } else {
+            let mut c = p.command();
+            c.env("JATO_DIRECT_TEST", if mode == "plan" { "1" } else { "0" })
+                .env("JATO_DIRECT_EXEC", "1")
+                .env("JATO_CACHE_TESTS", "0");
+            c
+        };
+        cmd.arg("test").args(args);
+        output_retry_etxtbsy(&mut cmd)
+    };
+    for args in [
+        &["--lib"][..],
+        &["-q", "--lib"],
+        &["--lib", "--", "--quiet"],
+        &["--lib", "--", "--nocapture"],
+        &["--lib", "--", "--no-capture"],
+        &["--lib", "--no-fail-fast"],
+        &["--test", "other"],
+    ] {
+        let reference = run(args, "cargo");
+        if args == ["--lib"] {
+            assert!(hint(&reference).is_some(), "{reference:?}");
+        }
+        assert!(!reference.status.success(), "{reference:?}");
+        for mode in ["exec", "plan", "plan"] {
+            let out = run(args, mode);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{mode} {args:?}: {out:?}"
+            );
+            assert_eq!(hint(&out), hint(&reference), "{mode} {args:?}: {out:?}");
+        }
+    }
+}
+
+#[test]
 fn a_failed_selected_test_reports_what_to_rerun_without_another_launch() {
     if !observes() {
         return;
@@ -5862,6 +5927,91 @@ fn main(){
     make_old(&test);
     let out = run("direct", &["--test", "red-green", "fail"]);
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn parallel_failures_keep_the_first_cargo_status_and_skip_only_unclaimed_tests() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='ordered'\nversion='0.1.0'\nedition='2021'\nautobins=false\nautotests=false\n\
+         [[test]]\nname='alpha'\nharness=false\n\
+         [[test]]\nname='beta'\nharness=false\n\
+         [[test]]\nname='gamma'\nharness=false\n",
+    );
+    write(
+        p.root.join("tests/alpha.rs"),
+        r#"
+fn main() {
+    if std::env::var_os("WAIT_FOR_BETA").is_some() {
+        let start = std::time::Instant::now();
+        while !std::path::Path::new("beta.finished").exists() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    println!("first");
+    std::process::exit(31);
+}
+"#,
+    );
+    write(
+        p.root.join("tests/beta.rs"),
+        r#"
+fn main() {
+    println!("second");
+    std::fs::write("beta.finished", b"done").unwrap();
+    std::process::exit(33);
+}
+"#,
+    );
+    write(
+        p.root.join("tests/gamma.rs"),
+        r#"
+fn main() { println!("third"); }
+"#,
+    );
+    for collect in [false, true] {
+        let run = |parallel: bool| {
+            let _ = fs::remove_file(p.root.join("beta.finished"));
+            let mut cmd = if parallel {
+                let mut cmd = p.command();
+                cmd.env("WAIT_FOR_BETA", "1")
+                    .env("JATO_CACHE_TESTS", "0")
+                    .env("JATO_DIRECT_TEST", "0")
+                    .env("JATO_DIRECT_EXEC", "0")
+                    .env("JATO_PARALLEL_TESTS", "2");
+                cmd
+            } else {
+                let mut cmd = p.command_with(env!("CARGO").as_ref(), &p.root);
+                cmd.env("CARGO_TARGET_DIR", p.temp.path().join("plain"))
+                    .env_remove("WAIT_FOR_BETA");
+                cmd
+            };
+            cmd.args(["test", "--tests", "-q"]);
+            if collect {
+                cmd.arg("--no-fail-fast");
+            }
+            output_retry_etxtbsy(&mut cmd)
+        };
+        let cargo = run(false);
+        let parallel = run(true);
+        assert_eq!(
+            cargo.status.code(),
+            Some(if collect { 101 } else { 31 }),
+            "{cargo:?}"
+        );
+        assert_eq!(parallel.status.code(), cargo.status.code(), "{parallel:?}");
+        let text = String::from_utf8_lossy(&parallel.stdout);
+        assert!(text.starts_with("first\nsecond\n"), "{parallel:?}");
+        assert_eq!(text.contains("third"), collect, "{parallel:?}");
+        if collect {
+            assert_eq!(parallel.stdout, cargo.stdout);
+        }
+    }
 }
 
 #[test]
@@ -17676,6 +17826,13 @@ fn a_large_script_output_cannot_hide_a_checkout_at_a_reader_boundary() {
     if !observes() {
         return;
     }
+    // The midpoint of an even split and the join with a short final
+    // subtree must both catch a checkout name split across readers.
+    script_names_checkout_across(32 << 20, 16 << 20);
+    script_names_checkout_across((32 << 20) + 4096, 32 << 20);
+}
+
+fn script_names_checkout_across(size: u64, boundary: u64) {
     let p = Project::whole();
     add_side(&p.root);
     success(
@@ -17689,14 +17846,16 @@ fn a_large_script_output_cannot_hide_a_checkout_at_a_reader_boundary() {
         let root = checkout(&p, name);
         write(
             root.join("leaf/build.rs"),
-            r#"use std::io::{Seek,SeekFrom,Write};
-fn main(){
+            &format!(
+                r#"use std::io::{{Seek, SeekFrom, Write}};
+fn main() {{
     let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let mut f=std::fs::File::create(out.join("table.bin")).unwrap();
-    f.set_len(32<<20).unwrap();
-    f.seek(SeekFrom::Start((16<<20)-3)).unwrap();
+    f.set_len({size}).unwrap();
+    f.seek(SeekFrom::Start({boundary} - 3)).unwrap();
     f.write_all(std::env::var("CARGO_MANIFEST_DIR").unwrap().as_bytes()).unwrap();
-}"#,
+}}"#
+            ),
         );
         let target = root.join("target");
         success(p.command_in(&root).arg("build"));
@@ -17712,7 +17871,7 @@ fn main(){
         );
         let mut file = fs::File::open(&table).unwrap();
         use std::io::{Read, Seek, SeekFrom};
-        file.seek(SeekFrom::Start((16 << 20) - 3)).unwrap();
+        file.seek(SeekFrom::Start(boundary - 3)).unwrap();
         let expected = root.join("leaf");
         let mut bytes = vec![0; expected.as_os_str().len()];
         file.read_exact(&mut bytes).unwrap();

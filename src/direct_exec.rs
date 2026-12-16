@@ -1735,6 +1735,7 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
         crate::tests_cache::LaunchOutput {
             diagnostics: &display.render(&ready.diagnostics),
             header: header.as_deref(),
+            test_harness: true,
         },
     )
 }
