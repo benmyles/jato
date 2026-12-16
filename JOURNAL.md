@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.169
+
+Over 867 seconds on a shared cache, 126 steady syncs accounted for 60.7 of 69.7 seconds holding the writer. A supervisor can now return a committed compiler result or diagnostic plan to Cargo while a single worker finishes the scheduled sync. Hand the worker the existing lock and join it before reporting final timings. A test pauses the worker and checks that a reader can see the row while a second writer waits. Retries, forced syncs and removals finish inline.
+
+Alternated optimized binaries on Btrfs, Linux 7.3.4, 64 logical EPYC 9354 CPUs, rustc 1.100.1, dev without debug info or incremental compilation, four jobs and fresh Git clones. Two pairs of 138-library chains at load 17–39 ran check, edit, repeat, build, edit and repeat. The worker took 21 of 22 syncs. All eight unchanged runs hit and all programs printed the edited value. With a 160 ms delay added privately to each sync and 130 libraries at load 9–20, three pairs gave median edit checks of 10.31 and 10.21 s. During one sync the next compiler started in 6 ms and finished its plan before the writer became free.
+
+With three builds at once, two trials each with and without compiler slots at load 17–19 gave 12.10–12.50 s before and 12.35–14.01 s after. Overlap helps the compiler that owns a slow sync. Other writers still wait and this sample shows no concurrent speedup.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 448 unit tests, 513 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.168
 
 A build script started a second Cargo for a release build. After a source edit, a direct check used the release settings and missed a development-only compiler error. A feature enabled by the script could hide the same error. Keep observing these compilers for the enclosing build, but only let the caller’s Cargo supply direct plans and launch targets. Retire older bindings.

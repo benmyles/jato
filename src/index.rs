@@ -152,6 +152,89 @@ pub struct WriteGuard<'env> {
     timing: WriterTiming,
 }
 
+/// A supervisor can return a committed unit to Cargo before steady sync.
+/// Transfer the open file description itself: even a process in another
+/// namespace must wait for this sync before starting its next write.
+struct PendingSync {
+    ofd: IndexLock,
+    env: Env,
+    stamps: crate::stamps::StampCache,
+    timing: WriterTiming,
+    reason: &'static str,
+}
+
+impl PendingSync {
+    fn run(mut self) {
+        self.timing.sync(&self.env, &self.stamps, self.reason);
+        drop(self.ofd);
+        let released = Instant::now();
+        self.timing.released = Some(released);
+        self.timing.report(&self.stamps, released, false);
+    }
+}
+
+#[derive(Default)]
+enum SyncState {
+    #[default]
+    Idle,
+    Running(
+        std::sync::mpsc::SyncSender<Box<PendingSync>>,
+        std::thread::JoinHandle<()>,
+    ),
+    Closed,
+}
+
+#[derive(Default)]
+pub(crate) struct SyncWorker(std::sync::Mutex<SyncState>);
+
+impl SyncWorker {
+    fn submit(&self, task: Box<PendingSync>) {
+        use std::sync::mpsc;
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, SyncState::Idle) {
+            let (send, receive) = mpsc::sync_channel::<Box<PendingSync>>(1);
+            *state = match std::thread::Builder::new()
+                .name("jato-sync".into())
+                .spawn(move || {
+                    for task in receive {
+                        task.stamps
+                            .add_counter(crate::stamps::Counter::index_worker_syncs as usize, 1);
+                        task.run();
+                    }
+                }) {
+                Ok(thread) => SyncState::Running(send, thread),
+                Err(_) => SyncState::Closed,
+            };
+        }
+        let pending = match &*state {
+            SyncState::Running(send, _) => match send.try_send(task) {
+                Ok(()) => return,
+                Err(mpsc::TrySendError::Disconnected(t) | mpsc::TrySendError::Full(t)) => t,
+            },
+            _ => task,
+        };
+        drop(state);
+        pending.run();
+    }
+
+    pub(crate) fn close(&self) {
+        let state = std::mem::replace(
+            &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            SyncState::Closed,
+        );
+        if let SyncState::Running(send, thread) = state {
+            drop(send);
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for SyncWorker {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Wall time between consecutive points inside one writer lease.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WritePhases {
@@ -349,6 +432,27 @@ impl WriterTiming {
             close_time: Duration::ZERO,
             removals: None,
         }
+    }
+
+    fn sync(&mut self, env: &Env, stamps: &crate::stamps::StampCache, reason: &'static str) {
+        self.sync_reason = Some(reason);
+        let sync = Instant::now();
+        self.readers_cleared = env.reader_check();
+        self.reader_check = sync.elapsed();
+        // The transaction has committed. Only retry the sync.
+        self.sync_error = env.sync().err();
+        self.sync = sync.elapsed();
+        if self.sync_error.is_none() {
+            stamps.sync_completed();
+        }
+    }
+
+    fn clean_commit(&self) -> bool {
+        self.removals.as_ref().is_none_or(|(variants, capacity)| {
+            [variants, capacity]
+                .into_iter()
+                .all(|r| r.entries == 0 && r.files.is_none() && !r.pending && !r.force_sync)
+        })
     }
 
     fn held_unlink(&self) -> Duration {
@@ -612,6 +716,17 @@ impl<'env> WriteGuard<'env> {
         force: bool,
         on_commit: impl FnOnce(),
     ) -> Result<()> {
+        self.finish_unit(env, stamps, force, None, on_commit)
+    }
+
+    pub(crate) fn finish_unit(
+        self,
+        env: &Env,
+        stamps: &crate::stamps::StampCache,
+        force: bool,
+        worker: Option<&SyncWorker>,
+        on_commit: impl FnOnce(),
+    ) -> Result<()> {
         let Self {
             tx,
             ofd,
@@ -632,16 +747,22 @@ impl<'env> WriteGuard<'env> {
             if let Some(check) = BEFORE_SYNC.take() {
                 check();
             }
-            stamps.sync_if_due(force, |reason| {
-                timing.sync_reason = Some(reason);
-                let sync = Instant::now();
-                timing.readers_cleared = env.reader_check();
-                timing.reader_check = sync.elapsed();
-                // The transaction has committed. Only retry the sync.
-                timing.sync_error = env.sync().err();
-                timing.sync = sync.elapsed();
-                timing.sync_error.is_none()
-            });
+            if let Some(reason) = stamps.sync_due(force) {
+                if let Some(worker) = worker
+                    && matches!(reason, "commits" | "elapsed")
+                    && timing.clean_commit()
+                {
+                    worker.submit(Box::new(PendingSync {
+                        ofd,
+                        env: env.clone(),
+                        stamps: stamps.clone(),
+                        timing,
+                        reason,
+                    }));
+                    return committed;
+                }
+                timing.sync(env, stamps, reason);
+            }
             if let Some((variants, capacity)) = &mut timing.removals {
                 let publish = matches!(timing.operation, "publish" | "remote_publish");
                 // If the batches do not fit together, give the larger
@@ -2638,6 +2759,94 @@ pub fn aux_put(
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn committed_units_keep_the_writer_through_worker_sync() -> Result<()> {
+        use std::sync::mpsc;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        let (send, receive) = mpsc::sync_channel::<Box<PendingSync>>(1);
+        let (paused, reached) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            if let Ok(task) = receive.recv() {
+                paused.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+                task.run();
+            }
+        });
+        let worker = SyncWorker(std::sync::Mutex::new(SyncState::Running(send, thread)));
+        let mut unit = WriteGuard::begin(&env, dir, "publish")?;
+        stamps.sync_at(true, || Duration::ZERO, |_| true);
+        set_u64_setting(&mut unit.tx, &tables, b"example", 17)?;
+        let mut confirmed = false;
+        unit.finish_unit(&env, &stamps, false, Some(&worker), || confirmed = true)?;
+        assert!(confirmed);
+        reached.recv_timeout(Duration::from_secs(10))?;
+        assert_eq!(
+            get_u64_setting(&env.begin_ro()?, &tables, b"example")?,
+            Some(17)
+        );
+        assert!(WriteGuard::try_begin(&env, dir, "publish")?.is_none());
+        assert!(
+            !stamps
+                .read_counters()
+                .iter()
+                .any(|(k, _)| *k == "index_syncs")
+        );
+        resume.send(())?;
+        worker.close();
+        let next = WriteGuard::try_begin(&env, dir, "publish")?.unwrap();
+        // Even after a supervisor joins its recorders, a later local
+        // commit can still fall due. The closed worker must run it inline.
+        stamps.sync_at(true, || Duration::ZERO, |_| true);
+        next.finish_unit(&env, &stamps, false, Some(&worker), || {})?;
+        assert!(stamps.read_counters().contains(&("index_elapsed_syncs", 2)));
+        Ok(())
+    }
+
+    #[test]
+    fn forced_and_retried_syncs_stay_with_the_writer() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, _) = open_index(dir)?;
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        let worker = SyncWorker::default();
+        for force in [true, false] {
+            let writer = WriteGuard::begin(&env, dir, "check_plans")?;
+            if !force {
+                stamps.sync_at(true, || Duration::ZERO, |_| false);
+            }
+            writer.finish_unit(&env, &stamps, force, Some(&worker), || {})?;
+            assert!(matches!(*worker.0.lock().unwrap(), SyncState::Idle));
+        }
+        let counts = stamps.read_counters();
+        assert!(counts.contains(&("index_forced_syncs", 1)));
+        assert!(counts.contains(&("index_sync_retries", 1)));
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_sync_worker_finishes_steady_commits_before_returning() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, _) = open_index(dir)?;
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        let worker = SyncWorker::default();
+        for _ in 0..3 {
+            let writer = WriteGuard::begin(&env, dir, "publish")?;
+            stamps.sync_at(true, || Duration::ZERO, |_| true);
+            writer.finish_unit(&env, &stamps, false, Some(&worker), || {})?;
+        }
+        worker.close();
+        let counts = stamps.read_counters();
+        assert!(counts.contains(&("index_worker_syncs", 3)));
+        assert!(counts.contains(&("index_elapsed_syncs", 3)));
+        Ok(())
+    }
 
     #[test]
     fn grouped_variant_trims_check_all_names_and_bound_the_scan() -> Result<()> {

@@ -54,9 +54,27 @@ pub struct SharedStamps {
     #[cfg(target_os = "linux")]
     pub(crate) hit_plans: HitPlans,
     waiting_units: Mutex<Vec<Option<Batch<JointWrite>>>>,
+    sync_worker: Option<index::SyncWorker>,
 }
 
 impl SharedStamps {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_cargo() -> Self {
+        Self {
+            sync_worker: std::env::var_os("JATO_ASYNC_RECORD")
+                .is_none_or(|v| v != "0")
+                .then(index::SyncWorker::default),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn join_sync(&self) {
+        if let Some(worker) = &self.sync_worker {
+            worker.close();
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -2861,7 +2879,7 @@ impl Store {
             // The association is visible as soon as the transaction
             // commits. A periodic sync can hold up the writer for
             // seconds, during which the other compilers can run.
-            wg.finish(&self.env, &self.stamps, false, || {
+            wg.finish_unit(&self.env, &self.stamps, false, self.sync_worker(), || {
                 for (_, done) in &batch.joined {
                     let _ = done.send(());
                 }
@@ -2905,7 +2923,7 @@ impl Store {
         }
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
         self.write_plans(&mut wg.tx, plans)?;
-        wg.commit_synced(&self.env, &self.stamps)
+        wg.finish_unit(&self.env, &self.stamps, false, self.sync_worker(), || {})
     }
 
     /// Fresh artifacts are independent units. A failed transaction
@@ -6256,6 +6274,13 @@ impl Store {
     /// An uncontended caller proceeds immediately. Peers in the same
     /// session can join only until the writer arrives. No worker hands
     /// over a private file, or returns to Cargo before a committed result.
+    fn sync_worker(&self) -> Option<&index::SyncWorker> {
+        if self.standalone_probe {
+            return None;
+        }
+        self.shared.as_ref()?.sync_worker.as_ref()
+    }
+
     fn submit(
         &self,
         item: Submission<'_>,
@@ -6317,7 +6342,7 @@ impl Store {
             let result = self.group(writer.take().unwrap(), attempt, others, plans, queue);
             #[cfg(target_os = "linux")]
             if let Some(hits) = hits {
-                // The writer and its rollback guard have both been released.
+                // The transaction and its rollback guard have both finished.
                 // A refused or aborted publication cannot lose a valid hit.
                 let count = hits.joined.len() as u64;
                 let counter = if result
@@ -6352,9 +6377,14 @@ impl Store {
             WriteGuard::begin(&self.env, &self.dir, "publish")?
         };
         let mut guard = CommitGuard::new(&self.objects);
+        let sync = if matches!(item.secondary, RecordIndex::Plans(_)) {
+            self.sync_worker()
+        } else {
+            None
+        };
         let result = self.insert_submission(&mut wg, &mut guard, item)?;
         if !matches!(result, Publication::Declined(_)) {
-            wg.finish(&self.env, &self.stamps, result.force(), move || {
+            wg.finish_unit(&self.env, &self.stamps, result.force(), sync, move || {
                 guard.commit();
                 drop(queue.take());
             })?;
@@ -6372,6 +6402,11 @@ impl Store {
     ) -> Result<Publication> {
         let mut guard = CommitGuard::new(&self.objects);
         let limit = leader.entry.limit;
+        let sync = if matches!(leader.secondary, RecordIndex::Plans(_)) {
+            self.sync_worker()
+        } else {
+            None
+        };
         let mut first = self.insert_submission(&mut wg, &mut guard, leader)?;
         if matches!(first, Publication::Declined(_)) {
             return Ok(first);
@@ -6440,7 +6475,7 @@ impl Store {
             force = evicted.force_sync;
             wg.record_group_eviction(evicted);
         }
-        wg.finish(&self.env, &self.stamps, force, move || {
+        wg.finish_unit(&self.env, &self.stamps, force, sync, move || {
             guard.commit();
             drop(queue.take());
             // The rows are visible and no rollback can touch the files.

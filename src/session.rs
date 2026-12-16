@@ -2371,7 +2371,7 @@ fn supervise_unwatched(
     };
     let pid = child.id();
     let cargo_exe = observe::running(pid);
-    let shared = Arc::new(SharedStamps::new());
+    let shared = Arc::new(SharedStamps::for_cargo());
     store.set_shared_stamps(shared.clone());
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
@@ -2407,6 +2407,7 @@ fn supervise_unwatched(
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     #[cfg(target_os = "linux")]
     server.shared.hit_plans.flush(&server.template);
+    server.shared.join_sync();
     if let Some(plans) = &server.record_check_plans {
         plans.report(job.name());
     }
@@ -2945,7 +2946,7 @@ fn supervise_once(
     // here would hide its closing.
     let child_err = child.stderr.take();
     drop(cmd);
-    let shared = Arc::new(SharedStamps::new());
+    let shared = Arc::new(SharedStamps::for_cargo());
     store.set_shared_stamps(shared.clone());
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
@@ -3016,6 +3017,7 @@ fn supervise_once(
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     #[cfg(target_os = "linux")]
     server.shared.hit_plans.flush(&server.template);
+    server.shared.join_sync();
     if let Some(plans) = &server.record_check_plans {
         plans.report(job.name());
     }

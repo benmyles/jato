@@ -258,6 +258,7 @@ counters! {
     index_evict_deferred,
     index_retire_slot_waits,
     index_retire_slot_wait_us,
+    index_worker_syncs,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -1142,16 +1143,11 @@ impl StampCache {
     /// other publisher can increment the shared counter during this call.
     /// Measure the interval from completion so a slow sync cannot leave
     /// another one immediately due for the first writer in the queue.
-    pub fn sync_if_due(&self, force: bool, sync: impl FnOnce(&'static str) -> bool) {
-        self.sync_at(force, unix_time, sync);
+    pub fn sync_due(&self, force: bool) -> Option<&'static str> {
+        self.sync_due_at(force, unix_time)
     }
 
-    fn sync_at(
-        &self,
-        force: bool,
-        clock: impl Fn() -> Duration,
-        sync: impl FnOnce(&'static str) -> bool,
-    ) {
+    fn sync_due_at(&self, force: bool, clock: impl Fn() -> Duration) -> Option<&'static str> {
         let hdr = self.header();
         const INTERVAL: u64 = 128;
         let previous = hdr.txns_since_sync.load(Ordering::Relaxed);
@@ -1168,14 +1164,35 @@ impl StampCache {
             "elapsed"
         } else {
             hdr.txns_since_sync.store(previous + 1, Ordering::Relaxed);
-            return;
+            return None;
         };
         // Even a forced sync can fail or lose its process. Keep it due
         // for the next writer until the environment confirms success.
         hdr.txns_since_sync.store(INTERVAL, Ordering::Relaxed);
-        if sync(reason) {
-            hdr.sync_completed(clock());
-            hdr.txns_since_sync.store(0, Ordering::Relaxed);
+        Some(reason)
+    }
+
+    pub fn sync_completed(&self) {
+        self.sync_completed_at(unix_time());
+    }
+
+    fn sync_completed_at(&self, now: Duration) {
+        let hdr = self.header();
+        hdr.sync_completed(now);
+        hdr.txns_since_sync.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_at(
+        &self,
+        force: bool,
+        clock: impl Fn() -> Duration,
+        sync: impl FnOnce(&'static str) -> bool,
+    ) {
+        if let Some(reason) = self.sync_due_at(force, &clock)
+            && sync(reason)
+        {
+            self.sync_completed_at(clock());
         }
     }
 
@@ -1674,6 +1691,7 @@ mod tests {
         for (index, name) in COUNTER_NAMES.iter().enumerate() {
             assert_eq!(counter_slot(name), Some(index));
         }
+        assert_eq!(counter_slot("index_worker_syncs"), Some(190));
         assert_eq!(counter_slot("index_writer_typo"), None);
         let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), COUNTER_NAMES.len());

@@ -1845,13 +1845,14 @@ fn report(stats: &cas::Stats) -> String {
     if count("index_syncs") > 0 {
         let _ = writeln!(
             out,
-            "Sync       {} attempts, {} forced, {} failed, {} by time, {} by commit count, {} retries",
+            "Sync       {} attempts, {} forced, {} failed, {} by time, {} by commit count, {} retries, {} on a worker",
             count("index_syncs"),
             count("index_forced_syncs"),
             count("index_sync_failures"),
             count("index_elapsed_syncs"),
             count("index_commit_syncs"),
             count("index_sync_retries"),
+            count("index_worker_syncs"),
         );
     }
     const SHOWN: &[&str] = &[
@@ -1861,6 +1862,7 @@ fn report(stats: &cas::Stats) -> String {
         "index_elapsed_syncs",
         "index_commit_syncs",
         "index_sync_retries",
+        "index_worker_syncs",
         "index_writes",
         "index_wait_us",
         "index_held_us",

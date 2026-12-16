@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Steady index sync in 0.22.169
+
+A compiler can finish once its result is committed while a supervisor worker completes a scheduled index sync. The worker retains the writer lock. Other writers can still wait for that sync. Use `jato stats` to see how many syncs ran on a worker. Set `JATO_ASYNC_RECORD=0` to keep this work inline alongside compiler recording. Existing caches and targets need no changes.
+
 ## Nested commands and generated files in 0.22.168
 
 If a build script invokes Cargo, earlier versions could use the inner command’s profile or features for a later direct diagnostic, test or launch. This could hide an error. Repeat affected checks with Cargo or the updated Jato. The first direct check may need Cargo to learn the intended selection.

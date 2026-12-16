@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Let Cargo continue after a unit commits while keeping the index writer through scheduled sync. Check visibility, contention, retries and shutdown.
+- [ ] Compare the time from compiler exit to the next compiler start under sustained index writes. Include the wait shifted to other writers and the last recorder.
+- [ ] Reserve more counter space before adding another shared metric. Keep every existing slot and the stamp buckets at their current offsets.
+
 - [x] Distinguish host library settings from the requested check after a build script or procedural macro compilation.
 - [ ] Count profile checks that need Cargo in workspaces with external dependencies. Measure how many could reuse a library observed in a target compilation.
 - [x] Keep nested Cargo profiles and features out of direct plans, including on compiler hits.
