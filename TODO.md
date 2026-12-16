@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Let build scripts snapshot up to 128 MiB of generated outputs while keeping the shared limit of 8,192 open attempts. Report charged bytes and distinguish both limits in refusal diagnostics.
+
 - [x] Support quiet runs after editing a package-local binary root. Verify explicit and default selections, leave sibling binaries fresh and defer ambiguous or feature-gated selections to Cargo. Report lookup, compilation, verification and publication times in `JATO_LOG`.
 
 - [x] Recompile a single edited `src/main.rs` for quiet native runs. Verify the original Cargo build on every edit, keep direct outputs out of the cache and leave Cargo able to rebuild the binary even on a backdated revert. Test consecutive edits, failures, new inputs and other commands sharing the target.

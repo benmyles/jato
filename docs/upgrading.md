@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Generated output snapshots in 0.22.229
+
+Keep your cache and targets. Native builds can now snapshot up to 128 MiB of existing files in build script output directories. The 16 MiB file limit and 8,192 open attempts per build still apply. In `jato why`, `capture=budget` indicates a byte limit and `capture=output_attempt_limit` indicates the open limit. A tool that changes bytes it read still prevents reuse.
+
 ## Selecting a binary in 0.22.228
 
 Keep your cache and targets. Quiet runs can now recompile an edited binary at its recorded path inside the package. Jato checks `default-run` and defers to Cargo if a fresh or feature-gated sibling leaves the selection unclear. You can name the binary with `--bin`. For a successful direct edit, the `[direct-run]` line in `JATO_LOG` shows both lookups separately. The `direct_run_ms` total covers the subsequent checks, compilation and publication.

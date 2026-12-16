@@ -3916,12 +3916,49 @@ fn read_stamped_bytes(file: &File, stamp: Stamp) -> io::Result<Vec<u8>> {
 /// counters never have to update the shared index or the stamp layout.
 #[derive(Default)]
 struct OutputSnapshots {
-    remaining: std::sync::atomic::AtomicUsize,
+    // Reserve both limits in one operation across all observer scopes.
+    // High 32 bits count attempted opens, low 32 bits count charged bytes.
+    used: std::sync::atomic::AtomicU64,
     reads: std::sync::atomic::AtomicU64,
     declined: std::sync::atomic::AtomicU64,
     unsettled: std::sync::atomic::AtomicU64,
     bytes: std::sync::atomic::AtomicU64,
     nanos: std::sync::atomic::AtomicU64,
+}
+
+impl OutputSnapshots {
+    // Native builds can replace many large objects. Keep the same maximum
+    // number of stopped opens as the former 32 MiB budget at 4 KiB each.
+    const MAX_BYTES: u64 = 128 << 20;
+    const MAX_ATTEMPTS: u64 = 8192;
+
+    fn usage(&self) -> (u64, u64) {
+        let used = self.used.load(std::sync::atomic::Ordering::Relaxed);
+        (used >> 32, used & u32::MAX as u64)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reserve(&self, size: u64) -> Result<(), &'static str> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let charge = size.max(4096);
+        let mut used = self.used.load(Relaxed);
+        loop {
+            if used >> 32 >= Self::MAX_ATTEMPTS {
+                return Err("output_attempt_limit");
+            }
+            if charge > Self::MAX_BYTES - (used & u32::MAX as u64) {
+                return Err("budget");
+            }
+            let next = used + (1 << 32) + charge;
+            match self
+                .used
+                .compare_exchange_weak(used, next, Relaxed, Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(current) => used = current,
+            }
+        }
+    }
 }
 
 /// Script and whole-build reports share one allowance for reading
@@ -4028,10 +4065,7 @@ impl Predecessors {
             }),
             // A native library can have hundreds of object files.
             // Keep replacements separate from external index updates.
-            outputs: Arc::new(OutputSnapshots {
-                remaining: std::sync::atomic::AtomicUsize::new(32 << 20),
-                ..Default::default()
-            }),
+            outputs: Arc::new(OutputSnapshots::default()),
             #[cfg(target_os = "linux")]
             cargo: Arc::new(std::sync::atomic::AtomicUsize::new(128 << 20)),
         }
@@ -4091,7 +4125,9 @@ impl Predecessors {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let out = &self.outputs;
-        let captured = self.snapshot(&out.remaining, stamp, open);
+        let captured = out
+            .reserve(stamp.size)
+            .and_then(|()| self.snapshot(stamp, open));
         out.nanos
             .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         if unsettled {
@@ -4114,8 +4150,9 @@ impl Predecessors {
         if reads == 0 && declined == 0 {
             return None;
         }
+        let (attempts, charged_bytes) = out.usage();
         Some(format!(
-            "generated output snapshots reads={reads} declined={declined} unsettled={} verified_bytes={} elapsed_us={}",
+            "generated output snapshots reads={reads} declined={declined} unsettled={} verified_bytes={} elapsed_us={} attempts={attempts} charged_bytes={charged_bytes}",
             out.unsettled.load(Relaxed),
             out.bytes.load(Relaxed),
             out.nanos.load(Relaxed) / 1000,
@@ -4167,7 +4204,8 @@ impl Predecessors {
         if stamp.size > 128 << 20 {
             return Err("budget");
         }
-        let digest = self.snapshot(&self.cargo, stamp, || {
+        reserve_snapshot(&self.cargo, (stamp.size as usize).max(4096)).ok_or("budget")?;
+        let digest = self.snapshot(stamp, || {
             crate::target_cleanup::Target::open(target)
                 .and_then(|root| root.open_predecessor(path))
                 .ok()
@@ -4228,12 +4266,9 @@ impl Predecessors {
     #[cfg(target_os = "linux")]
     fn snapshot(
         &self,
-        remaining: &std::sync::atomic::AtomicUsize,
         stamp: Stamp,
         open: impl FnOnce() -> Option<File>,
     ) -> Result<Digest, &'static str> {
-        // Bound the number of stopped opens even for empty files.
-        reserve_snapshot(remaining, (stamp.size as usize).max(4096)).ok_or("budget")?;
         open()
             .and_then(|file| hash_snapshot(&self.stamps, file, stamp))
             .ok_or("open_or_stamp")
@@ -8339,7 +8374,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_unsettled_probe_has_its_own_bounded_snapshot() {
-        use std::sync::atomic::Ordering::Relaxed;
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("target");
         let out = target.join("debug/build/pkg/hash/out");
@@ -8364,7 +8398,7 @@ mod tests {
         let mode = crate::observe::file_mode(&meta);
         assert_eq!(probes.capture(&roots, &object, stamp), Err("open_or_stamp"));
         assert!(probes.output_metrics().is_none());
-        probes.outputs.remaining.store(3 * 4096, Relaxed);
+
         let capture = |stamp, mode| probes.capture_probe(&roots, &object, stamp, mode);
         assert_eq!(capture(stamp, mode), Ok(*blake3::hash(bytes).as_bytes()));
         assert_eq!(store.stamps().get(&stamp), None);
@@ -8372,7 +8406,11 @@ mod tests {
         fs::hard_link(&object, out.join("alias")).unwrap();
         let linked = Stamp::of(&fs::metadata(&object).unwrap());
         assert_eq!(capture(linked, mode), Err("open_or_stamp"));
-        assert_eq!(probes.outputs.remaining.load(Relaxed), 0);
+        assert_eq!(probes.outputs.usage(), (3, 3 * 4096));
+        probes
+            .outputs
+            .reserve(OutputSnapshots::MAX_BYTES - 3 * 4096)
+            .unwrap();
         fs::remove_file(out.join("alias")).unwrap();
         assert_eq!(
             capture(Stamp::of(&fs::metadata(&object).unwrap()), mode),
@@ -8381,6 +8419,58 @@ mod tests {
         let line = probes.output_metrics().unwrap();
         assert!(line.starts_with(&format!("generated output snapshots reads=1 declined=3 unsettled=4 verified_bytes={} elapsed_us=",bytes.len())), "{line}");
         COARSE_TEST.set(false);
+
+        // Test the probe path itself with a readable stamp. A lookup would
+        // return the sentinel, and a put would overwrite it.
+        fs::write(&object, bytes).unwrap();
+        crate::stamps::wait_for_stable_stamp(&object);
+        let stable = Stamp::of(&fs::metadata(&object).unwrap());
+        store.stamps().put(&stable, [7; 32]);
+        let fresh = Predecessors::new(store.stamps());
+        assert_eq!(
+            fresh.capture_probe(&roots, &object, stable, mode),
+            Ok(*blake3::hash(bytes).as_bytes())
+        );
+        assert_eq!(store.stamps().get(&stable), Some([7; 32]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generated_output_attempts_are_bounded_across_simultaneous_scopes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let probes = Predecessors::new(store.stamps());
+        let opened = std::sync::atomic::AtomicUsize::new(0);
+        let count = &opened;
+        std::thread::scope(|scope| {
+            for unsettled in [true, false, true, false] {
+                let worker = probes.clone();
+                scope.spawn(move || {
+                    for _ in 0..2049 {
+                        let result = worker.snapshot_output(Stamp::default(), unsettled, || {
+                            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            None
+                        });
+                        assert!(matches!(
+                            result,
+                            Err("open_or_stamp" | "output_attempt_limit")
+                        ));
+                    }
+                });
+            }
+        });
+        assert_eq!(opened.into_inner(), 8192);
+        assert_eq!(probes.outputs.usage(), (8192, 32 << 20));
+        assert_eq!(
+            probes.snapshot_output(Stamp::default(), false, || panic!("over limit")),
+            Err("output_attempt_limit")
+        );
+        let metrics = probes.output_metrics().unwrap();
+        assert!(metrics.contains("reads=0 declined=8197 "), "{metrics}");
+        assert!(
+            metrics.contains("attempts=8192 charged_bytes=33554432"),
+            "{metrics}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -8417,7 +8507,7 @@ mod tests {
             worker.capture(&roots, &tmp.path().join("elsewhere"), stamp),
             Err("no_attempt")
         );
-        assert_eq!(probes.outputs.remaining.load(Relaxed), 32 << 20);
+        assert_eq!(probes.outputs.usage(), (0, 0));
 
         let object = out.join("object.o");
         let bytes = vec![7; 2 << 20];
@@ -8426,23 +8516,34 @@ mod tests {
         let stable = Stamp::of(&fs::metadata(&object).unwrap());
         let digest = Ok(*blake3::hash(&bytes).as_bytes());
         assert_eq!(worker.capture(&roots, &object, stable), digest);
-        assert_eq!(probes.outputs.remaining.load(Relaxed), 30 << 20);
+        assert_eq!(probes.outputs.usage(), (1, 2 << 20));
         assert_eq!(probes.capture(&roots, &object, stable), digest);
-        assert_eq!(probes.outputs.remaining.load(Relaxed), 30 << 20);
+        assert_eq!(probes.outputs.usage(), (1, 2 << 20));
         assert_eq!(probes.updates.remaining.load(Relaxed), 32 << 20);
 
         // Each failed open spends its share too. A stale or missing
         // file cannot let many scripts exceed the shared read budget.
-        probes.outputs.remaining.store(4096, Relaxed);
+        for _ in 0..7 {
+            worker.outputs.reserve(16 << 20).unwrap();
+        }
+        probes.outputs.reserve((14 << 20) - 4096).unwrap();
         assert_eq!(worker.capture(&roots, &small, stamp), Err("open_or_stamp"));
-        assert_eq!(probes.outputs.remaining.load(Relaxed), 0);
+        assert_eq!(probes.outputs.usage(), (10, 128 << 20));
         assert_eq!(probes.capture(&roots, &small, stamp), Err("budget"));
+        // Only a previous verified digest may bypass exhaustion.
+        assert_eq!(worker.capture(&roots, &object, stable), digest);
+        assert_eq!(probes.outputs.usage(), (10, 128 << 20));
+        assert_eq!(probes.cargo.load(Relaxed), 128 << 20);
         let line = probes.output_metrics().unwrap();
         assert!(
             line.contains("reads=1 declined=2 unsettled=0 verified_bytes=2097152 "),
             "{line}"
         );
 
+        assert!(
+            line.contains("attempts=10 charged_bytes=134217728"),
+            "{line}"
+        );
         let external = tmp.path().join("external");
         fs::create_dir(&external).unwrap();
         fs::write(external.join("header"), b"elsewhere").unwrap();

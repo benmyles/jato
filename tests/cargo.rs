@@ -13233,6 +13233,109 @@ fn main() {
 }
 
 #[test]
+fn a_warm_linker_can_replace_a_small_object_after_many_large_predecessors() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("PRIOR"));}"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env,fs,path::PathBuf};
+fn main() {
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let count: usize = env::var("OBJECTS").unwrap().parse().unwrap();
+    for i in 0..count {
+        let path = dir.join(format!("{i}.o"));
+        let size = fs::metadata(&path).unwrap().len();
+        fs::remove_file(&path).unwrap();
+        fs::File::create(&path).unwrap().set_len(size).unwrap();
+    }
+    let path = dir.join("last.o");
+    let prior = if path.is_file() {
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        bytes.len()
+    } else { 0 };
+    fs::write(&path, [7; 2672]).unwrap();
+    println!("cargo:rustc-env=PRIOR={prior}");
+    println!("cargo:rerun-if-env-changed=OBJECTS");
+}"#,
+    );
+    let build = |cache: &str, count: usize| {
+        let out = success(
+            p.command()
+                .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .env("JATO_LOG", "debug")
+                .env("OBJECTS", count.to_string())
+                .arg("build"),
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    // Discover Cargo's OUT_DIR, then start each build with only its old
+    // objects in place. Sparse files exercise the byte boundary cheaply.
+    build("earlier", 0);
+    let target = p.root.join("target");
+    let last = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|f| f.ends_with("last.o"))
+            .unwrap(),
+    );
+    let dir = last.parent().unwrap();
+    for (cache, count, size, refusal) in [
+        ("cache", 3, 12 << 20, None),
+        ("bytes", 8, 16 << 20, Some("budget")),
+        ("opens", 8192, 0, Some("output_attempt_limit")),
+    ] {
+        p.clean();
+        fs::create_dir_all(dir).unwrap();
+        fs::write(&last, [7; 2672]).unwrap();
+        for i in 0..count {
+            fs::File::create(dir.join(format!("{i}.o")))
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+        }
+        // The read before unlink needs a stamp settled by the start of the build.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let trace = build(cache, count);
+        let extra = usize::from(refusal.is_none());
+        let attempts = count + extra;
+        let charged = count as u64 * size.max(4096) + extra as u64 * 4096;
+        let metrics = format!("attempts={attempts} charged_bytes={charged}");
+        assert!(
+            trace.contains(&metrics),
+            "{cache}: expected {metrics}\n{trace}"
+        );
+        let run = || success(&mut Command::new(target.join("debug/app"))).stdout;
+        assert_eq!(run(), b"2672");
+        if let Some(reason) = refusal {
+            let detail = format!(
+                "last.o before writing it (owner=script probe=1 read=1 unlink_attempt=1 old_bytes=2672 links=1->1 capture={reason} proof=no_predecessor)"
+            );
+            assert!(
+                trace.contains(&detail),
+                "{cache}: expected {detail}\n{trace}"
+            );
+        } else {
+            assert_eq!(p.count("build_stored"), 1, "{trace}");
+            let again = build(cache, count);
+            assert_eq!(p.count("build_hit"), 1, "{again}");
+            assert_eq!(run(), b"2672");
+        }
+    }
+}
+
+#[test]
 fn a_refused_archive_replacement_explains_the_observation_and_failed_proof() {
     if !observes() {
         return;
@@ -13284,6 +13387,11 @@ fn main() {
             "read=1 unlink_attempt=1 old_bytes=3 links=1->1 capture=captured proof=changed_bytes",
         ),
         (
+            "unreadable",
+            "0",
+            "read=0 unlink_attempt=1 old_bytes=3 links=1->1 capture=open_or_stamp proof=no_predecessor",
+        ),
+        (
             "linked",
             "1",
             "read=0 unlink_attempt=1 old_bytes=3 links=2->1 capture=no_attempt proof=links",
@@ -13298,6 +13406,14 @@ fn main() {
                 .unwrap()
                 .set_len(17 << 20)
                 .unwrap(),
+            "unreadable" => {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&archive, fs::Permissions::from_mode(0o000)).unwrap();
+                // A privileged test runner can read the file despite mode 000.
+                if fs::File::open(&archive).is_ok() {
+                    continue;
+                }
+            }
             "linked" => fs::hard_link(&archive, p.temp.path().join("alias")).unwrap(),
             // The original read must have a settled stamp at build start.
             _ => std::thread::sleep(std::time::Duration::from_millis(60)),

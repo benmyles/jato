@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.229
+
+A native link ran out of snapshot space before reaching a 2,672-byte object. Allow 128 MiB of generated output snapshots per build. Reserve bytes and attempts together across all scopes. Keep the previous ceiling of 8,192 opens and charge failed opens too. Retain the 16 MiB file limit and the separate budgets for nested Cargo, index updates and final comparisons.
+
+A Cargo build read, unlinked and identically replaced the small object after 36 MiB of larger objects. The repeat hit. Verified separate refusals after 128 MiB and 8,192 empty objects, plus a failed open, a hard link and changed bytes.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 497 unit tests, 605 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.228
 
 Extend quiet direct edits to package-local binary roots. Match the compiler argument, `CARGO_BIN_NAME`, linked plan and Cargo outputs. Honor `default-run` only for an unambiguous selection. Verify sibling binaries and keep their fingerprints intact. Defer aliases, changed target inventories and uncertain feature selections to Cargo.
