@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.194
+
+A real run and a single binary test omitted a successful compilation warning on both cold and warm launches. With a verified transcript, show the diagnostics once before the program starts. Forward compiler warnings in quiet mode too. Borrow plain lines while recognizing Cargo progress and take care to skip the prebuild executable list.
+
+A test compiled with `--no-run` after an edit can introduce a warning without refreshing the launch settings. Remember rendered diagnostics on linked units. With whole builds off, a runner can also lack the build transcript. A workspace test reproduced an omitted build script warning after an edit. Consult the script output already read for the linked plan and ask Cargo to show the warning when needed. Declare the test cfg in the inherited configuration fixture so unexpected flags are errors and its clean repeat exercises direct execution.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 474 unit tests, 549 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.193
 
 On a real Cargo crate, a failed run or test with a 9 MiB compile_error! exited 101 with no diagnostic. A short error duplicated progress. Keep non-progress output for failures, spill large streams to temporary files and bound the line used to recognize progress. Tested a complete error in both commands and in JSON, including the final build status.

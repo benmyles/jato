@@ -2,8 +2,10 @@
 
 ## Unreleased
 
+- [x] Keep warnings when `run` and `test` launch directly, after an edit, an intervening `test --no-run` or a test runner dispatch.
+- [ ] Match Cargo when switching verbosity on a build with script warnings, compiler summaries or executable lists.
+
 - [x] Preserve complete failed prebuild diagnostics and JSON, show progress once, and let a compiler or Cargo use the combined output budget on either stream.
-- [ ] Check warnings across direct launches, quiet repeats and edits, including the second call after `test --no-run`.
 
 - [x] Rule out older rustc results after source and dependency edits. Exercise undo with a second changed input and distinguish workspace files from dependencies of the same name.
 - [ ] Measure how much of the time from the last compiler to Cargo exit comes from resolving paths on builds with many compile-time inputs.

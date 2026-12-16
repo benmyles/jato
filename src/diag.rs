@@ -1723,6 +1723,7 @@ pub(crate) struct BuildScriptMeta {
     stdout_digest: Option<Digest>,
     pub(crate) rustc_env_keys: HashSet<Vec<u8>>,
     pub(crate) emits_cfg_or_flags: bool,
+    pub(crate) emits_warning: bool,
     pub(crate) rerun_if_changed: Vec<PathBuf>,
 }
 
@@ -1762,6 +1763,8 @@ pub(crate) fn parse_build_script_output(target_dir: &Path, out_dir_rel: &Path) -
             {
                 meta.rustc_env_keys.insert(env_kv[..eq].to_vec());
             }
+        } else if rest.starts_with(b"warning=") {
+            meta.emits_warning = true;
         } else if rest.starts_with(b"rustc-cfg=") || rest.starts_with(b"rustc-flags=") {
             meta.emits_cfg_or_flags = true;
         } else if let Some(path_bytes) = rest.strip_prefix(b"rerun-if-changed=")

@@ -1638,6 +1638,12 @@ fn direct_runner(args: &[OsString], cwd: &Path, runtime: Option<&Env>) -> Option
     (!has_custom_runner(args, &triple, &key, cwd)).then_some(key)
 }
 
+#[derive(Default)]
+pub(crate) struct LaunchOutput<'a> {
+    pub diagnostics: &'a [u8],
+    pub header: Option<&'a str>,
+}
+
 /// Execute a single verified test binary directly through the observed test
 /// cache (skipping the second Cargo invocation). Returns `Ok(None)` if direct
 /// execution should defer to `tests_cache::run` (e.g. custom runner, `--list`,
@@ -1649,7 +1655,7 @@ pub(crate) fn run_single_direct(
     cwd: &Path,
     test_args: Vec<OsString>,
     mut req_env: Env,
-    header: Option<&str>,
+    output: LaunchOutput<'_>,
 ) -> Result<Option<i32>> {
     command::started();
     if env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
@@ -1699,7 +1705,8 @@ pub(crate) fn run_single_direct(
         opened = st;
         &mut opened
     };
-    if let Some(hdr) = header {
+    io::stderr().write_all(output.diagnostics)?;
+    if let Some(hdr) = output.header {
         let _ = writeln!(io::stderr(), "{hdr}");
     }
     let req = TestRequest {

@@ -23422,6 +23422,14 @@ fn focused_tests_recheck_inherited_cargo_configuration() {
         return;
     }
     let p = Project::whole();
+    // Declare the test cfg so rustc can check it without emitting a
+    // warning. A warning requires the full Cargo transcript on a repeat.
+    let manifest = p.root.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str(
+        "\n[lints.rust]\nunexpected_cfgs = { level = 'deny', check-cfg = ['cfg(inherited_flags)'] }\n",
+    );
+    write(manifest, &text);
     write(
         p.root.join("tests/spec.rs"),
         r#"#[test] fn flags() {assert!(!cfg!(inherited_flags),"saw inherited flags");}"#,
@@ -24085,6 +24093,142 @@ resolver = "2"
 }
 
 #[cfg(target_os = "linux")]
+fn direct_launch_warnings(commands: &[&[&str]]) {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    let src = p.root.join("src/main.rs");
+    for name in ["first_unused", "second_unused", "_silent", "again_unused"] {
+        write(
+            &src,
+            &format!(
+                "fn main() {{ let {name} = 42; println!(\"hello\"); }}\n#[test]\nfn works() {{ main(); }}\n"
+            ),
+        );
+        for args in commands {
+            let result = success(
+                p.command()
+                    .env("JATO_DIRECT_EXEC", "1")
+                    .env("JATO_DIRECT_TEST", "1")
+                    .args(*args),
+            );
+            let text = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(
+                text.matches("warning: unused variable:").count(),
+                usize::from(name != "_silent"),
+                "{args:?} {name}: {text}"
+            );
+            if name != "_silent" {
+                assert!(text.contains(name), "{args:?} {name}: {text}");
+            }
+            assert!(!text.contains("  Executable "), "{text}");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            if args[0] == "run" {
+                assert_eq!(stdout, "hello\n");
+            } else {
+                assert!(stdout.contains("1 passed"), "{stdout}");
+            }
+        }
+    }
+    assert!(p.count("direct_exec") > 0, "{}", p.stats());
+}
+
+#[test]
+fn direct_test_keeps_script_warnings_after_a_runner_dispatch() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['leaf']\nresolver='2'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() { println!("cargo:warning=script-warn"); }"#,
+    );
+    write(p.root.join("leaf/src/lib.rs"), "pub fn value()->i32 {1}");
+    for edit in [1, 2] {
+        write(
+            p.root.join("src/main.rs"),
+            &format!(
+                "fn main() {{let _ = leaf::value();println!(\"{edit}\");}}\n#[test] fn works() {{main();}}\n"
+            ),
+        );
+        for _ in 0..2 {
+            let result = success(
+                p.command()
+                    .env("CARGO_TARGET_DIR", p.temp.path().join("external"))
+                    .env("JATO_WHOLE_BUILDS", "0")
+                    .env("JATO_CACHE_TESTS", "1")
+                    .env("JATO_DIRECT_EXEC", "1")
+                    .env("JATO_DIRECT_TEST", "1")
+                    .args(["test", "--bin", "app"]),
+            );
+            let text = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(text.matches("script-warn").count(), 1, "{edit}: {text}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+    }
+}
+
+#[test]
+fn direct_test_keeps_warnings_from_an_intervening_no_run() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    let src = p.root.join("src/main.rs");
+    write(&src, "fn main() {}\n#[test] fn works() {main();}\n");
+    let run = |extra: &[&str]| {
+        let r = success(
+            p.command()
+                .env("JATO_DIRECT_EXEC", "1")
+                .env("JATO_DIRECT_TEST", "1")
+                .args(["test", "--bin", "app"])
+                .args(extra),
+        );
+        String::from_utf8(r.stderr).unwrap()
+    };
+    assert!(!run(&[]).contains("unused variable"));
+    write(
+        &src,
+        "fn main() {let warn_here = 5;}\n#[test] fn works() {main();}\n",
+    );
+    for options in [&["--no-run"][..], &[], &["-q"]] {
+        let text = run(options);
+        assert_eq!(
+            text.matches("warning: unused variable:").count(),
+            1,
+            "{options:?}: {text}"
+        );
+        assert!(text.contains("warn_here"), "{text}");
+    }
+}
+
+#[test]
+fn direct_run_replays_warnings_on_build_hit_and_edit() {
+    direct_launch_warnings(&[&["run"], &["run", "-q"], &["run"]]);
+}
+
+#[test]
+fn direct_test_replays_warnings_on_build_hit_and_edit() {
+    direct_launch_warnings(&[
+        &["test", "--bin", "app"],
+        &["test", "--bin", "app", "-q"],
+        &["test", "--bin", "app"],
+    ]);
+}
+
 #[test]
 fn direct_exec_skips_second_cargo_for_run_and_single_target_test() {
     if !observes() {

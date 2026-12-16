@@ -1491,7 +1491,10 @@ enum Line {
 
 /// Text without what sets its colour and weight on a terminal, and
 /// without what makes part of it a link there.
-fn unstyled(text: &[u8]) -> Vec<u8> {
+fn unstyled(text: &[u8]) -> Cow<'_, [u8]> {
+    if memchr::memchr(0x1b, text).is_none() {
+        return Cow::Borrowed(text);
+    }
     let mut plain = Vec::with_capacity(text.len());
     let mut bytes = text.iter().copied().peekable();
     while let Some(b) = bytes.next() {
@@ -1512,7 +1515,7 @@ fn unstyled(text: &[u8]) -> Vec<u8> {
             plain.push(b);
         }
     }
-    plain
+    Cow::Owned(plain)
 }
 
 /// What a terminal would show of a line, which is the text after the last
@@ -1520,6 +1523,9 @@ fn unstyled(text: &[u8]) -> Vec<u8> {
 fn shown(line: &[u8]) -> (&[u8], Line) {
     let shown = line.rsplit(|b| *b == b'\r').find(|part| part.len() > 1);
     let shown = shown.unwrap_or(line);
+    if !matches!(shown.first(), Some(b' ' | 0x1b)) {
+        return (shown, Line::Other);
+    }
     let plain = unstyled(shown);
     let text = String::from_utf8_lossy(&plain);
     let word = text.trim_start().split(' ').next().unwrap_or_default();
@@ -1711,7 +1717,7 @@ fn replayed_for(
                 let rendered = if colour {
                     Cow::Borrowed(shown)
                 } else {
-                    Cow::Owned(unstyled(shown))
+                    unstyled(shown)
                 };
                 if let Some((target, cwd, manifest)) = target_ctx
                     && let Some(rewritten) =
@@ -1723,6 +1729,33 @@ fn replayed_for(
                 }
             }
         }
+    }
+    out
+}
+
+/// An immediate launch bypasses Cargo's usual replay of fresh
+/// diagnostics. It has its own progress and executable announcements.
+pub(crate) fn launch_diagnostics(stderr: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if stderr.is_empty() {
+        return out;
+    }
+    let colour = io::stderr().is_terminal();
+    for line in stderr.split_inclusive(|b| *b == b'\n') {
+        let (shown, kind) = shown(line);
+        if kind != Line::Other {
+            continue;
+        }
+        let shown = shown.strip_prefix(b"\x1b[K").unwrap_or(shown);
+        let plain = unstyled(shown);
+        if plain.starts_with(b" ")
+            && plain.trim_ascii_start().starts_with(b"Executable ")
+            && plain.trim_ascii_end().ends_with(b")")
+            && memchr::memmem::find(&plain, b" (").is_some()
+        {
+            continue;
+        }
+        out.extend_from_slice(if colour { shown } else { &plain });
     }
     out
 }
@@ -3258,13 +3291,18 @@ fn supervise_once(
     } else if let Some(prior) = &mut prior_exec {
         prior.targets.retain(|t| !parts.wrote_target(&t.exe_rel));
     }
-    parts.ready_exec = if ran.success && !overlapped {
+    // Without a complete diagnostic stream only Cargo can launch the
+    // program and report the build's warnings.
+    parts.ready_exec = if ran.success
+        && !overlapped
+        && let Some(stderr) = ran.stderr.as_deref()
+    {
         crate::direct_exec::finalize(
             &job.roots,
             prior_exec,
             std::mem::take(&mut parts.exec_targets),
             &report,
-            ran.stderr.as_deref().unwrap_or_default(),
+            stderr,
         )
     } else {
         None

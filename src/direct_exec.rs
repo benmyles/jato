@@ -89,6 +89,9 @@ pub struct ReadyExec {
     /// `(label, target_or_work_relative_path)` parsed from Cargo's `stderr`
     /// (`Executable <label> (<path>)`).
     pub stderr_executables: Vec<(String, PathBuf)>,
+    // Derived from the verified build's output in this checkout.
+    // Never serialize a second copy or carry it into another build.
+    pub diagnostics: std::sync::Arc<[u8]>,
 }
 
 fn cargo_settings() -> Option<Digest> {
@@ -96,6 +99,16 @@ fn cargo_settings() -> Option<Digest> {
 }
 
 impl ReadyExec {
+    /// A fresh Cargo launch repeats warnings, including those from a build
+    /// script. Compiler tracing such as incremental statistics is transient.
+    pub(crate) fn has_warnings(&self) -> bool {
+        !self.diagnostics.is_empty()
+            && strip_ansi(&self.diagnostics).lines().any(|line| {
+                let line = line.trim_start();
+                line.starts_with("warning:") || line.starts_with("warning[")
+            })
+    }
+
     pub(crate) fn same_settings(&self) -> bool {
         self.settings.is_some() && self.settings == cargo_settings()
     }
@@ -250,6 +263,7 @@ pub(crate) fn load_with_paths(
             roots: roots.clone(),
             targets: stored.targets,
             stderr_executables: stored.stderr_executables,
+            diagnostics: crate::session::launch_diagnostics(stderr).into(),
         },
         stored.applied_paths,
     ))
@@ -874,6 +888,7 @@ pub fn finalize(
         roots: build_roots.clone(),
         targets: merged,
         stderr_executables,
+        diagnostics: crate::session::launch_diagnostics(stderr).into(),
     })
 }
 
@@ -1310,6 +1325,7 @@ pub(crate) struct ResolvedBinary {
     pub target: ExecTarget,
     pub exe_path: PathBuf,
     pub quiet: bool,
+    diagnostics: std::sync::Arc<[u8]>,
     pub program_args: Vec<OsString>,
     pub cwd: PathBuf,
     pub work_dir: PathBuf,
@@ -1392,6 +1408,7 @@ pub(crate) fn resolve_binary(
         target: target.clone(),
         exe_path,
         quiet: parsed.quiet,
+        diagnostics: ready.diagnostics.clone(),
         program_args: parsed.program_args.to_vec(),
         cwd,
         work_dir: work_dir.to_path_buf(),
@@ -1406,6 +1423,7 @@ pub(crate) fn exec_resolved_binary(
     use anyhow::Context;
     use std::os::unix::process::CommandExt;
 
+    io::stderr().write_all(&resolved.diagnostics)?;
     if !resolved.quiet {
         let mut shown = display_rel(&resolved.exe_path, &resolved.cwd, &resolved.work_dir);
         for a in &resolved.program_args {
@@ -1693,7 +1711,10 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
         &test_cwd,
         test_args,
         runtime_env,
-        header.as_deref(),
+        crate::tests_cache::LaunchOutput {
+            diagnostics: &ready.diagnostics,
+            header: header.as_deref(),
+        },
     )
 }
 

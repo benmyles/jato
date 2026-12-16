@@ -125,6 +125,11 @@ struct SourceEntry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BuildPlan {
     version: u32,
+    /// A clean unit is skipped on a direct test. Its compiler may have
+    /// printed a warning since Cargo last launched the harness.
+    compiler_messages: bool,
+    /// Cargo replays script warnings even when the compiler runs again.
+    script_warnings: bool,
     recorded_at_secs: u64,
     package_name: String,
     package_manifest: PathBuf,
@@ -539,6 +544,9 @@ impl BuildPlan {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct DirectTestBinding {
     version: u32,
+    // A previous Cargo diagnostic can come from any unit in the
+    // selection, including a build script. Require the full transcript.
+    needs_diagnostics: bool,
     recorded_at_secs: u64,
     target_stem: String,
     selection: [u8; 16],
@@ -1539,6 +1547,9 @@ pub fn prepare_unit_plan(
     };
 
     let mut plan = BuildPlan {
+        // Unit recording sets this only for rendered diagnostics.
+        compiler_messages: manifest.ansi.is_some(),
+        script_warnings: bs_meta.emits_warning,
         version: if required_overrides.is_empty() {
             BUILD_PLAN_VERSION
         } else {
@@ -1603,6 +1614,8 @@ pub fn prepare_unit_plan(
             < 3600
         && existing.target_alias == plan.target_alias
         && existing.marker == plan.marker
+        && existing.compiler_messages == plan.compiler_messages
+        && existing.script_warnings == plan.script_warnings
         && existing.primary_artifact_digest == plan.primary_artifact_digest
         && existing.target_deps.len() >= plan.target_deps.len()
         && check_plan_guards(
@@ -1925,6 +1938,7 @@ pub fn record_binding_from_ready(args: &[OsString], at: usize, dev: bool, ready:
             &ready.roots,
             stem,
             target.clone(),
+            ready.has_warnings(),
         )
     {
         store.put_unit_plans(&[write]);
@@ -1938,6 +1952,7 @@ fn prepare_binding(
     roots: &Roots,
     stem: &str,
     target: ExecTarget,
+    needs_diagnostics: bool,
 ) -> Option<crate::cas::PlanWrite> {
     let config = crate::overlay::direct_config(&env::current_dir().ok()?)?;
     let selection = parsed.binding_sig(&target.pkg_name, &config);
@@ -1986,6 +2001,7 @@ fn prepare_binding(
         Some(())
     })?;
     let binding = DirectTestBinding {
+        needs_diagnostics,
         binaries,
         version: DirectTestBinding::version_for(&target),
         recorded_at_secs: now_secs(),
@@ -2138,6 +2154,7 @@ pub fn prepare_binding_from_observed(
         &reloc_roots,
         stem,
         target,
+        false,
     )
 }
 
@@ -4038,6 +4055,15 @@ pub fn try_run_direct_test(
         return Ok(None);
     };
 
+    if bind.needs_diagnostics {
+        fallback_log(
+            &mut store,
+            "dt_fb_other",
+            "test needs the complete build diagnostics",
+        );
+        return Ok(None);
+    }
+
     let mut workspace_crates = HashSet::new();
     let loaded = load_workspace_build_plans(
         &store,
@@ -4589,6 +4615,20 @@ pub fn try_run_direct_test(
         }
     }
 
+    // A plan learned from a Cargo runner may have no transcript.
+    // Rebuilding a dirty compiler reproduces its own messages only.
+    if closure.iter().any(|idx| {
+        (!dirty.contains(idx) && plans[*idx].compiler_messages)
+            || (!parsed.quiet && plans[*idx].script_warnings)
+    }) {
+        fallback_log(
+            &mut store,
+            "dt_fb_other",
+            "Cargo has build diagnostics to show",
+        );
+        return Ok(None);
+    }
+
     // Check whether all `CARGO_BIN_EXE_*` binaries and the test binary itself
     // are verified live at their recorded `effective_target` paths.
     let target_live_ok = !dirty.contains(&target_idx)
@@ -4679,7 +4719,10 @@ pub fn try_run_direct_test(
             &test_cwd,
             test_args,
             runtime_env,
-            header.as_deref(),
+            crate::tests_cache::LaunchOutput {
+                header: header.as_deref(),
+                ..Default::default()
+            },
         );
     }
 
@@ -5280,7 +5323,7 @@ pub fn try_run_direct_test(
                     })?
                 });
                 if let Some(hit) = reused {
-                    if !parsed.quiet && !hit.stderr.is_empty() {
+                    if !hit.stderr.is_empty() {
                         let _ = io::stderr().write_all(&hit.stderr);
                     }
                     // A cache hit has both final artifacts. Only the
@@ -5812,7 +5855,7 @@ pub fn try_run_direct_test(
         let Some(item) = st.compile_results.remove(&idx) else {
             continue;
         };
-        if !parsed.quiet && !item.stderr.is_empty() {
+        if !item.stderr.is_empty() {
             let _ = io::stderr().write_all(&item.stderr);
         }
         let plan = &plans[idx];
@@ -5932,7 +5975,10 @@ pub fn try_run_direct_test(
         &test_cwd,
         test_args,
         runtime_env,
-        header.as_deref(),
+        crate::tests_cache::LaunchOutput {
+            header: header.as_deref(),
+            ..Default::default()
+        },
     );
     // Keep `overlay` alive until `run_single_direct` completes!
     drop(overlay);
@@ -6218,6 +6264,8 @@ mod tests {
 
     fn sample_build_plan() -> BuildPlan {
         BuildPlan {
+            compiler_messages: false,
+            script_warnings: false,
             version: BUILD_PLAN_VERSION,
             recorded_at_secs: 1_700_000_000,
             package_name: "up".into(),
@@ -6732,6 +6780,7 @@ mod tests {
         }
 
         let mut binding = DirectTestBinding {
+            needs_diagnostics: false,
             version: BINDING_VERSION,
             recorded_at_secs: 1_700_000_000,
             target_stem: "suite-0123456789abcdef".into(),
@@ -6790,6 +6839,8 @@ mod tests {
     #[test]
     fn pipelined_library_eligibility_and_json_line_parsing() {
         let mut plan = BuildPlan {
+            compiler_messages: false,
+            script_warnings: false,
             version: BUILD_PLAN_VERSION,
             recorded_at_secs: 1_700_000_000,
             package_name: "up".into(),

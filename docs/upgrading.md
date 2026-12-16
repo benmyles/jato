@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Warnings from direct launches in 0.22.194
+
+A successful `run` or single-target `test` could omit compiler warnings when launching the program directly. Jato now shows the verified diagnostics once. An edited test also accounts for warnings from a skipped crate or a build script. Direct test plans and launch settings are learned again. The compiler cache, Cargo targets and whole builds stay usable.
+
 ## Failed prebuild output in 0.22.193
 
 When a build before `run`, `test` or `bench` failed, a stream longer than 4 MiB could disappear, and progress could appear twice on smaller failures. Jato now reports a failed build once with the complete output. A compiler, build script or Cargo build can use its full combined 8 MiB recording allowance on either stream. Larger results still run without being stored. Existing cache entries remain usable.

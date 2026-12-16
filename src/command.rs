@@ -93,7 +93,8 @@ pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v1
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests, workspace
 // discovery and the binary files that Cargo selected for this test.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v20";
+// Bindings also say when a launch needs the complete build diagnostics.
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v21";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
 pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v10";
@@ -126,9 +127,9 @@ pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v9";
 /// A plan can only answer diagnostics in the same Cargo feature context.
 pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v2";
 pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
-// Both kinds of linked plan verify each archive against its raw digest.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 78;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 79;
+// Linked plans also record whether rustc rendered diagnostics.
+pub(crate) const TEST_PLAN_EPOCH: u32 = 80;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 81;
 // Only bindings requiring live overrides use this format.
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 9;
 // Execution records include the observed toolchain library directory
