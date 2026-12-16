@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Recompile a single edited `src/main.rs` for quiet native runs. Verify the original Cargo build on every edit, keep direct outputs out of the cache and leave Cargo able to rebuild the binary even on a backdated revert. Test consecutive edits, failures, new inputs and other commands sharing the target.
+
 - [x] Let a waiting plan or script update share its index transaction with one small publication. Check both arrival orders, size and count limits, separate indexes and independent retries after rollback.
 
 - [x] Explain why a replacement prevented recording. Distinguish an output snapshot limit, different bytes and multiple links. Check ownership for Cargo running inside a script.

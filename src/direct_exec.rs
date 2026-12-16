@@ -37,6 +37,9 @@ const EXEC_MAGIC: &[u8; 4] = b"JEX2";
 pub struct ExecTarget {
     /// `"bin"`, `"example"`, or `"test"`.
     pub kind: String,
+    /// Optional local compiler identity, before Cargo uplifts the executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) run_unit: Option<crate::direct_test::run::Binding>,
     /// Target name (`CARGO_BIN_NAME`, integration test stem, or crate name).
     pub target_name: String,
     /// Rust `--crate-name`.
@@ -599,8 +602,9 @@ fn capture_target(
         .get(OsStr::new("CARGO"))
         .map(|v| v.as_bytes().to_vec());
 
-    Some(ExecTarget {
+    let mut target = ExecTarget {
         kind: kind.to_owned(),
+        run_unit: None,
         target_name,
         crate_name: crate_name.clone(),
         pkg_name,
@@ -614,7 +618,9 @@ fn capture_target(
         required_overrides,
         lib_dirs,
         proxy_lib,
-    })
+    };
+    target.run_unit = crate::direct_test::run::Binding::capture(&target, job);
+    Some(target)
 }
 
 /// Use the standard library the compiler actually opened. Enumerating

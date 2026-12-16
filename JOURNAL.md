@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.227
+
+For a quiet native dev run after an edit to `src/main.rs`, verify the local Cargo build, launch and linked compiler plan together. Compile privately with the checkout’s real paths. Check the source set and recheck inputs and outputs before replacing the executable. Invalidate only the binary’s Cargo fingerprint. Further edits revalidate the original build. No unobserved result enters the cache.
+
+Measured the review build before removing path remapping. The `bench/loop.py` fixture used 12 path libraries, two Cargo jobs and `run -q -p loopbench` in the incremental dev profile. Only an integer in `src/main.rs` changed. All three arms used the same checkout with separate targets and caches. Both Jato versions were release builds with `JATO_LOG` enabled. Excluded one cold run and four warm-up edits per arm. Repeated all six orders four times for 24 rounds. All 24 candidate edits ran directly. Verified the output of all 87 commands and 87 independent launches of the public binaries outside the timed commands.
+
+| Command | Median ms | Mean ms | Min ms | Max ms |
+| --- | ---: | ---: | ---: | ---: |
+| Cargo | 105.235 | 111.4895 | 84.891 | 171.989 |
+| Jato 0.22.226 | 229.365 | 237.3885 | 193.293 | 314.600 |
+| Jato with direct edits | 118.304 | 123.6180 | 99.241 | 181.110 |
+
+On this workload the candidate median was 48.42% lower than 0.22.226 and 13.069 ms above Cargo. The candidate was faster than 0.22.226 in 24/24 rounds and faster than Cargo in 5/24. The median paired differences were −113.9105 ms and +9.3205 ms respectively. The host ran x86_64 Linux on an AMD EPYC 9354 with 64 logical CPUs available, Btrfs and rustc and Cargo 1.100.1. One-minute load ranged from 56.02 to 56.34 with median 56.20.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 495 unit tests, 600 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.226
 
 Let a waiting plan or script update take one small publication for the same index. Apply each request in order, reply after commit and retry separately on rollback.

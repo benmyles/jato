@@ -2341,6 +2341,70 @@ fn build_manifest(
     Manifest::decode_verified(&store.record(candidate)?, recipe, &candidate.key).ok()
 }
 
+/// An edit can use only this target's last observed build of the command.
+/// The history selects a candidate, never the launch or a freshness proof.
+pub(crate) fn run_base(
+    job: &Job,
+    store: &Store,
+    recipe: &Digest,
+    cache: &mut LookupCache,
+) -> Option<(Manifest, crate::direct_exec::ReadyExec)> {
+    let (local, key) = builds_here(&job.roots).pop()?;
+    if &local != recipe || store.built_elsewhere(&key, &job.roots) {
+        return None;
+    }
+    let entry = store.entry(&key).ok()??;
+    let manifest = build_manifest(store, recipe, &entry, Some(cache))?;
+    let (detail, _) = store.detail(&entry)?;
+    if blake3::hash(&detail).as_bytes() != &manifest.detail {
+        return None;
+    }
+    let (0, b"", stderr) = decode_detail(&detail)? else {
+        return None;
+    };
+    let stderr = job.roots.unmark(stderr)?;
+    let ready = crate::direct_exec::load(store, &manifest, &job.roots, &stderr)?;
+    Some((manifest, ready))
+}
+
+/// The sole changed input must belong exclusively to a single compiler.
+/// A change that needs Cargo to select targets again is never a leaf edit.
+pub(crate) fn edited_part(
+    job: &Job,
+    store: &mut Store,
+    manifest: &Manifest,
+    source: &Path,
+) -> Option<usize> {
+    let mut here = Here::new(
+        &job.roots,
+        &job.request.env,
+        &job.path,
+        job.facts.width,
+        job.facts.ansi,
+    );
+    let differences = manifest
+        .differences_with_seen(&mut here, store, 1, false)
+        .ok()?;
+    let [edit] = differences.as_slice() else {
+        return None;
+    };
+    let input = &manifest.inputs[edit.input as usize];
+    if input.root != roots::WORK
+        || input.path != source
+        || input.link.is_some()
+        || !input.state.is_file()
+    {
+        return None;
+    }
+    let stale = manifest
+        .stale_for_selection(&differences, false, false)
+        .ok()?;
+    if !stale.replanned.is_empty() || stale.again.iter().filter(|d| **d).count() != 1 {
+        return None;
+    }
+    stale.again.iter().position(|&d| d)
+}
+
 /// Whether the target already holds most of what this command last
 /// produced. Cargo will then find most of it up to date, and watching all
 /// of Cargo's own work would cost more than recording it could give back.
@@ -3813,7 +3877,7 @@ pub struct Start {
 
 /// Profile directory and unit hash of a Cargo freshness record in either
 /// layout. The profile includes the target triple in a cross build.
-fn cargo_dep_unit(path: &Path) -> Option<(&Path, &[u8])> {
+pub(crate) fn cargo_dep_unit(path: &Path) -> Option<(&Path, &[u8])> {
     path.file_name()?.as_bytes().strip_prefix(b"dep-")?;
     let dir = path.parent()?;
     let parent = dir.parent()?;
@@ -3894,7 +3958,10 @@ fn plain_marker(path: &Path, target: &Path, rel: &Path) -> bool {
 
 /// Descend from the configured root without following links below it,
 /// and check the leaf in the same directory used for removal.
-fn invalidate_marker(root: &crate::target_cleanup::Target<'_>, path: &Path) -> io::Result<()> {
+pub(crate) fn invalidate_marker(
+    root: &crate::target_cleanup::Target<'_>,
+    path: &Path,
+) -> io::Result<()> {
     let dir = root.directory(path.parent().unwrap())?;
     // Early rechecks skip executable files. After Cargo has actually
     // consumed a marker, a changed mode still needs a recheck. Reject

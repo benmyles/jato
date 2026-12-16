@@ -1215,7 +1215,7 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
                 if let Some(code) = session::try_run_fresh(args, at, &build, &mut index)? {
                     return Ok(code);
                 }
-                match session::ready(build, &mut index, session::Dispatch::Run)? {
+                match session::ready(build, &mut index, session::Dispatch::Run { args, at })? {
                     session::ReadyOutcome::Exit(code) => return Ok(code),
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
                 }

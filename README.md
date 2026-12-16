@@ -84,6 +84,8 @@ jato run
 
 `jato run` can launch an up-to-date binary directly. Your program runs every time. To run every test even if Jato has a saved result, use `JATO_CACHE_TESTS=0 jato test`.
 
+When you edit only `src/main.rs`, a quiet run such as `jato run -q -p app` from the workspace root can recompile the binary directly. This requires a recorded native dev build in the same target directory with verified local libraries. Jato runs Cargo for changes to other inputs, new modules, build scripts, procedural macros or custom runners. You can keep editing between runs. A repeat without an edit lets Cargo warm the cache again.
+
 ```sh
 jato watch                # On save, check the edited package first, then the workspace
 jato watch --watch ../schemas  # Follow edits and replacements of an external directory

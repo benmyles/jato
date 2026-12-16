@@ -2998,7 +2998,7 @@ fn alternating_edits_rule_out_builds_by_either_input() {
     }
     let p = Project::whole();
     let log = p.temp.path().join("alternating.log");
-    let build = |app: u32, lib: u32| {
+    let step = |cmd: &str, app: u32, lib: u32| {
         write(
             p.root.join("src/main.rs"),
             &format!(r#"fn main() {{ println!("{app}:{{}}", leaf::value()); }}"#),
@@ -3009,17 +3009,21 @@ fn alternating_edits_rule_out_builds_by_either_input() {
             p.command()
                 .env("JATO_SEED", "0")
                 .env("JATO_LOG", &log)
-                .args(["run", "-q"]),
+                .args([cmd, "-q"]),
         );
-        assert_eq!(out.stdout, format!("{app}:{lib}:none\n").as_bytes());
+        if cmd == "run" {
+            assert_eq!(out.stdout, format!("{app}:{lib}:none\n").as_bytes());
+        }
         String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap()
     };
-    build(0, 0);
+    // Record seven alternating whole builds; quiet `run` edits only src/main.rs
+    // directly without recording a whole build.
+    step("build", 0, 0);
     for edit in 1..=3 {
-        build(edit, edit - 1);
-        build(edit, edit);
+        step("build", edit, edit - 1);
+        step("build", edit, edit);
     }
-    let report = build(4, 3);
+    let report = step("run", 4, 3);
     assert!(
         report.contains("candidates_checked=2, skipped_edits=5"),
         "{report}"
@@ -3034,15 +3038,15 @@ fn alternating_edits_rule_out_builds_by_either_input() {
     // An older pair of contents can still match. A different combination
     // of the same two inputs has to compile.
     p.clean();
-    let report = build(1, 1);
+    let report = step("run", 1, 1);
     assert!(report.contains("restored the complete build"), "{report}");
-    build(1, 1);
+    step("run", 1, 1);
     assert!(
         fs::read_to_string(&log)
             .unwrap()
             .contains("verified live binary")
     );
-    let report = build(1, 2);
+    let report = step("run", 1, 2);
     assert!(!report.contains("restored the complete build"), "{report}");
 }
 
@@ -26345,6 +26349,281 @@ fn direct_test_keeps_warnings_from_an_intervening_no_run() {
         );
         assert!(text.contains("warn_here"), "{text}");
     }
+}
+
+const EDIT_RUN: &[&str] = &["run", "-q", "-p", "app"];
+const DIRECT_EDIT: &str = "[direct-run] compiled and published a private binary edit";
+
+fn edited_run(p: &Project, args: &[&str]) -> (Output, String) {
+    let file = p.temp.path().join("direct-run.log");
+    write(&file, "");
+    let output = output_retry_etxtbsy(p.command().env("JATO_LOG", &file).args(args));
+    let log = fs::read_to_string(&file).unwrap();
+    (output, log)
+}
+
+fn run_marker(p: &Project, name: &str) -> PathBuf {
+    let target = p.root.join("target");
+    target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|f| f.file_name() == Some(OsStr::new(name)))
+            .unwrap(),
+    )
+}
+
+#[test]
+fn direct_run_consecutive_edits_leave_only_the_binary_stale_for_cargo() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let source = p.root.join("src/main.rs");
+    let original = fs::read_to_string(&source).unwrap();
+    assert_eq!(p.run(EDIT_RUN).stdout, b"one:none\n");
+    let marker = run_marker(&p, "dep-bin-app");
+    let leaf = run_marker(&p, "dep-lib-leaf");
+    let stamp = fs::metadata(&leaf).unwrap().modified().unwrap();
+    let exe = p.root.join("target/debug/app");
+    let mut prior = fs::metadata(&exe).unwrap().ino();
+    let before = (p.count("build_miss"), p.misses());
+    for i in 1..=3 {
+        write(
+            &source,
+            &format!(r#"fn main() {{ println!("{{}}-{i}",leaf::value()); }}"#),
+        );
+        make_old(&source);
+        let (out, log) = edited_run(&p, EDIT_RUN);
+        assert!(
+            out.status.success() && log.contains(DIRECT_EDIT),
+            "{out:?}\n{log}"
+        );
+        assert_eq!(out.stdout, format!("one:none-{i}\n").as_bytes());
+        assert!(
+            !marker.exists() && !log.contains("Cargo ran cargo_ms="),
+            "{log}"
+        );
+        let meta = fs::metadata(&exe).unwrap();
+        assert_eq!(meta.nlink(), 2);
+        assert_ne!(meta.ino(), prior);
+        prior = meta.ino();
+        assert_eq!(success(&mut Command::new(&exe)).stdout, out.stdout);
+    }
+    assert_eq!(before, (p.count("build_miss"), p.misses()));
+    write(&source, &original);
+    make_old(&source);
+    let cargo = success(p.command_with(env!("CARGO").as_ref(), &p.root).args([
+        "run",
+        "-q",
+        "-p",
+        "app",
+        "--message-format=json",
+    ]));
+    let text = String::from_utf8(cargo.stdout).unwrap();
+    let artifacts: Vec<_> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["reason"] == "compiler-artifact")
+        .map(|v| {
+            (
+                v["target"]["name"].as_str().unwrap().to_owned(),
+                v["fresh"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        artifacts,
+        [("leaf".to_owned(), true), ("app".to_owned(), false)],
+        "{text}"
+    );
+    assert!(text.ends_with("one:none\n") && marker.is_file(), "{text}");
+    assert_eq!(fs::metadata(leaf).unwrap().modified().unwrap(), stamp);
+}
+
+#[test]
+fn direct_run_repeat_rewarms_with_cargo_and_preserves_launch_contract() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let source = p.root.join("src/main.rs");
+    p.run(EDIT_RUN);
+    let marker = run_marker(&p, "dep-bin-app");
+    write(
+        &source,
+        r#"fn main(){
+        assert_eq!(std::env::current_dir().unwrap(),std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()));
+        assert_eq!(std::env::current_exe().unwrap(),std::env::current_dir().unwrap().join("target/debug/app"));
+        println!("{} {}",leaf::value(),std::env::args().nth(1).unwrap());
+        std::process::exit(23)
+    }"#,
+    );
+    let run = ["run", "-q", "-p", "app", "--", "with spaces"];
+    for index in 0..3 {
+        let (out, log) = edited_run(&p, &run);
+        assert_eq!(out.status.code(), Some(23), "{out:?} {log}");
+        assert_eq!(out.stdout, b"one:none with spaces\n");
+        assert_eq!(log.contains(DIRECT_EDIT), index == 0, "{index}: {log}");
+        assert_eq!(marker.exists(), index > 0, "{index}: {log}");
+        if index == 2 {
+            assert!(log.contains("verified live binary"), "{log}");
+        }
+    }
+}
+
+#[test]
+fn direct_run_compile_failure_preserves_binary_and_marker_and_matches_cargo() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    p.run(EDIT_RUN);
+    let marker = run_marker(&p, "dep-bin-app");
+    let exe = p.root.join("target/debug/app");
+    let state = || [&marker, &exe].map(|p| (fs::metadata(p).unwrap().ino(), fs::read(p).unwrap()));
+    let old = state();
+    for (intent, failed) in [
+        ("let _: u32 = false;", true),
+        ("let unused_name = 1;", false),
+    ] {
+        write(
+            p.root.join("src/main.rs"),
+            &format!(r#"fn main(){{ {intent} println!("{{}}",leaf::value()); }}"#),
+        );
+        let cargo = output_retry_etxtbsy(
+            p.command_with(env!("CARGO").as_ref(), &p.root)
+                .env("CARGO_TARGET_DIR", p.temp.path().join("reference"))
+                .args(EDIT_RUN),
+        );
+        let (out, log) = edited_run(&p, EDIT_RUN);
+        assert_eq!(
+            out.status.code(),
+            Some(if failed { 101 } else { 0 }),
+            "{out:?}\n{log}"
+        );
+        assert_eq!(out.status.code(), cargo.status.code());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&cargo.stderr),
+            "{log}"
+        );
+        assert!(!out.stderr.is_empty());
+        if failed {
+            assert!(log.contains("[direct-run] compiler error"), "{log}");
+            assert_eq!(old, state());
+        } else {
+            assert!(log.contains(DIRECT_EDIT), "{log}");
+        }
+    }
+}
+
+#[test]
+fn direct_run_defers_new_inputs_and_non_leaf_changes_to_cargo() {
+    if !observes() {
+        return;
+    }
+    for kind in [
+        "module", "include", "library", "manifest", "script", "flags",
+    ] {
+        let p = Project::whole();
+        let source = p.root.join("src/main.rs");
+        let module = p.root.join("src/added.rs");
+        let data = p.root.join("src/data");
+        write(&module, "pub const S:&str=\"module\";");
+        write(&data, "include");
+        if kind == "script" {
+            write(p.root.join("build.rs"), "fn main(){}");
+        }
+        p.run(EDIT_RUN);
+        let mut app = format!("fn main(){{println!(\"{kind}\");}}");
+        match kind {
+            "module" => app = r#"mod added; fn main(){println!("{}",added::S);}"#.into(),
+            "include" => app = r#"fn main(){println!("{}",include_str!("data"));}"#.into(),
+            "library" => {
+                let leaf = p.root.join("leaf/src/lib.rs");
+                write(&leaf, r#"pub fn value()->&'static str{"library"}"#);
+                make_old(&leaf);
+                app = r#"fn main(){let s=leaf::value();println!("{}",s);}"#.into();
+            }
+            "manifest" => {
+                let file = p.root.join("Cargo.toml");
+                write(
+                    &file,
+                    &fs::read_to_string(&file).unwrap().replace("0.1.0", "0.2.0"),
+                );
+                app=r#"fn main(){assert_eq!(env!("CARGO_PKG_VERSION"),"0.2.0");println!("manifest");}"#.into();
+            }
+            _ => (),
+        }
+        write(&source, &app);
+        let (out, log) = if kind == "flags" {
+            let path = p.temp.path().join("flags.log");
+            let out = success(
+                p.command()
+                    .env("JATO_LOG", &path)
+                    .env("RUSTFLAGS", "-C debuginfo=0")
+                    .args(EDIT_RUN),
+            );
+            (out, fs::read_to_string(path).unwrap())
+        } else {
+            edited_run(&p, EDIT_RUN)
+        };
+        assert!(
+            out.status.success() && !log.contains(DIRECT_EDIT),
+            "{kind}: {out:?} {log}"
+        );
+        assert_eq!(out.stdout, format!("{kind}\n").as_bytes(), "{log}");
+        if matches!(kind, "module" | "include") {
+            let path = if kind == "module" {
+                write(&module, "pub const S:&str=\"changed\";");
+                module
+            } else {
+                write(&data, "changed");
+                data
+            };
+            make_old(&path);
+            assert_eq!(p.run(EDIT_RUN).stdout, b"changed\n");
+        }
+    }
+}
+
+#[test]
+fn direct_run_interoperates_with_build_test_check_and_diag() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("tests/app.rs"),
+        r#"#[test] fn app() {
+        let out=std::process::Command::new(env!("CARGO_BIN_EXE_app")).output().unwrap();
+        assert_eq!(out.stdout,b"edited\n");
+    }"#,
+    );
+    p.run(EDIT_RUN);
+    let source = p.root.join("src/main.rs");
+    write(&source, r#"fn main(){println!("edited");}"#);
+    let (_, log) = edited_run(&p, EDIT_RUN);
+    assert!(log.contains(DIRECT_EDIT), "{log}");
+    p.run(&["test", "-q", "--test", "app"]);
+    p.run(&["build", "-q", "-p", "app"]);
+    assert_eq!(
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+        b"edited\n"
+    );
+    p.run(&["check", "-q", "-p", "app"]);
+    let r = p.run(&["diag", "--json", "-p", "app"]);
+    let report: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(
+        report["diagnostics"].as_array().unwrap().len(),
+        0,
+        "{report}"
+    );
+    write(&source, r#"fn main(){println!("after");}"#);
+    make_old(&source);
+    assert_eq!(p.run(EDIT_RUN).stdout, b"after\n");
 }
 
 #[test]

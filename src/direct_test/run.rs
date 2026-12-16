@@ -1,0 +1,684 @@
+//! One native leaf edit. The last Cargo build remains the sole authority
+//! for selection, inputs and libraries. An edited executable can only be
+//! launched by the process that just compiled it.
+use super::*;
+use crate::command::{self, LookupCache};
+use crate::direct_exec::{self, ResolvedBinary};
+use crate::manifest::{Encoding, Manifest};
+use crate::target_cleanup::Target;
+use crate::target_lock::{CargoLocks, Profiles};
+use anyhow::{bail, ensure};
+use std::os::unix::fs::OpenOptionsExt;
+
+const HINT: &str = ".jato-run-v1";
+const PROFILE: &str = "debug";
+const DIAGNOSTICS: &[&str] = &[
+    "--error-format=json",
+    "--json=diagnostic-rendered-ansi,artifacts",
+];
+
+/// Stored both in the launch sealed against the whole build and in the
+/// linked plan. A newer plan under the same stem may use different flags.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Binding {
+    plan: [u8; 16],
+    unit: Digest,
+    invocation: Digest,
+    incremental: bool,
+}
+
+fn invocation(work: &Path, target: &Path) -> Digest {
+    let mut h = blake3::Hasher::new_derive_key("jato local run v1");
+    h.update(&crate::overlay::location(work, target));
+    command::hash_cargo_build_env(&mut h);
+    if let Some(value) = env::var_os("CARGO_INCREMENTAL") {
+        h.update(value.as_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+impl Binding {
+    pub(crate) fn capture(t: &ExecTarget, job: &Job) -> Option<Self> {
+        if t.kind != "bin"
+            || job.facts.unpacked_debug
+            || job.facts.parallel_linker != ParallelLinker::None
+        {
+            return None;
+        }
+        let id = target_id_hash(
+            false,
+            &t.pkg_name,
+            &t.crate_name,
+            "bin",
+            &t.manifest_dir_rel.join(t.source_rel.as_ref()?),
+        );
+        Some(Self {
+            plan: plan_key_hash(id, t.exe_rel.file_stem()?.to_str()?),
+            unit: job.recipe(),
+            invocation: invocation(job.roots.path(roots::WORK)?, job.roots.path(roots::TARGET)?),
+            incremental: job.facts.incremental.is_some(),
+        })
+    }
+}
+
+pub(crate) fn eligible(args: &[OsString], at: usize) -> bool {
+    let mut quiet = false;
+    let mut value = false;
+    for (i, arg) in args.iter().enumerate() {
+        if i == at {
+            continue;
+        }
+        if value {
+            value = false;
+            continue;
+        }
+        match arg.to_str() {
+            Some("--") => break,
+            Some("-q" | "--quiet") => quiet = true,
+            Some("-p" | "--package" | "--bin" | "--color") => value = true,
+            Some(s)
+                if s.starts_with("--bin=")
+                    || s.starts_with("--package=")
+                    || s.starts_with("--color=") => {}
+            _ => return false,
+        }
+    }
+    quiet
+        && !value
+        && env::var_os("JATO_RECIPES").is_none()
+        && !["JATO_NEAR", "JATO_RECORD_EDITS"]
+            .iter()
+            .any(|k| env::var_os(k).is_some_and(|v| v == "0"))
+        && direct_exec::can_run_binary(args, at).unwrap_or(false)
+}
+
+fn standard_compiler(cwd: &Path, plan: &BuildPlan) -> Result<()> {
+    for (k, v) in env::vars_os() {
+        let k = k.as_bytes();
+        if !v.is_empty()
+            && (matches!(
+                k,
+                b"RUSTFLAGS"
+                    | b"CARGO_ENCODED_RUSTFLAGS"
+                    | b"CARGO_BUILD_RUSTFLAGS"
+                    | b"RUSTC"
+                    | b"RUSTC_WRAPPER"
+                    | b"RUSTC_WORKSPACE_WRAPPER"
+                    | b"CARGO_BUILD_RUSTC"
+                    | b"CARGO_BUILD_BUILD_DIR"
+            ) || k.starts_with(b"CARGO_PROFILE_")
+                || (k.starts_with(b"CARGO_TARGET_")
+                    && (k.ends_with(b"_RUSTFLAGS") || k.ends_with(b"_LINKER"))))
+        {
+            bail!("custom compiler settings");
+        }
+    }
+    for dir in crate::cargo_config_dirs(cwd) {
+        if let Some((_, text)) = crate::read_cargo_config(&dir)? {
+            let config = text.parse::<toml::Table>()?;
+            ensure!(
+                !["build", "target", "profile", "unstable", "include"]
+                    .iter()
+                    .any(|k| config.contains_key(*k)),
+                "custom Cargo settings"
+            );
+        }
+    }
+    ensure!(
+        plan.program.file_name() == Some(OsStr::new("rustc"))
+            && matches!(plan.emit_arg.as_str(), "dep-info,link" | "link,dep-info")
+            && !plan.args.iter().any(|a| a.starts_with(b"--target")
+                || a.starts_with(b"-Z")
+                || a.starts_with(b"-l")
+                || a.starts_with(b"--sysroot")
+                || a.starts_with(b"--remap-path-prefix")
+                || (a.starts_with(b"--json=") && a != b"--json=unused-externs-silent")
+                || [
+                    b"linker=".as_slice(),
+                    b"link-arg",
+                    b"split-debuginfo=",
+                    b"prefer-dynamic",
+                    b"save-temps",
+                    b"rpath",
+                    b"opt-level="
+                ]
+                .iter()
+                .any(|prefix| a.strip_prefix(b"-C").unwrap_or(a).starts_with(prefix))),
+        "unsupported link or output options"
+    );
+    Ok(())
+}
+
+fn load_plan(store: &Store, work: &Path, target: &Path, t: &ExecTarget) -> Result<BuildPlan> {
+    let binding = t.run_unit.as_ref().context("no local compiler binding")?;
+    ensure!(
+        binding.invocation == invocation(work, target),
+        "different invocation"
+    );
+    let key = build_ws_key(work, &binding.plan);
+    let plan = store
+        .get_check_plan(&key)
+        .and_then(|bytes| BuildPlan::decode_indexed(&bytes, &key, work))
+        .context("missing linked plan")?;
+    ensure!(
+        plan.exec_target.as_ref().and_then(|p| p.run_unit.as_ref()) == Some(binding)
+            && plan.target_kind == "bin"
+            && !plan.test_harness
+            && plan.out_dir_rel.is_none()
+            && plan.package_name == t.pkg_name
+            && plan.crate_name == t.crate_name
+            && plan.package_manifest == t.manifest_dir_rel.join("Cargo.toml")
+            && plan.crate_root == t.manifest_dir_rel.join("src/main.rs")
+            && plan.cwd.as_os_str().is_empty()
+            && plan.captured_target_dir == target
+            && plan
+                .externs
+                .iter()
+                .all(|ext| ext.target_rel.extension() == Some(OsStr::new("rlib")))
+            && !plan.compiler_messages
+            && !plan.script_warnings
+            && now_secs().saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS,
+        "linked plan changed"
+    );
+    standard_compiler(work, &plan)?;
+    ensure!(
+        check_plan_guards(&plan, work, store.stamps(), false, &mut Default::default()).is_ok(),
+        "compiler guard changed"
+    );
+    Ok(plan)
+}
+
+struct Files {
+    raw: usize,
+    public: usize,
+    dep: usize,
+    marker: usize,
+    libs: Vec<usize>,
+}
+
+fn output(m: &Manifest, path: &Path) -> Result<usize> {
+    m.outputs
+        .binary_search_by(|o| (o.root, o.path.as_path()).cmp(&(roots::TARGET, path)))
+        .ok()
+        .with_context(|| format!("missing output {}", path.display()))
+}
+
+/// Restrict the compiler search path to library files proved by this
+/// workspace build. Even a newly used extern must have a local producer.
+fn files(m: &Manifest, part: usize, plan: &BuildPlan, t: &ExecTarget) -> Result<Files> {
+    let profile = Path::new(PROFILE);
+    let raw = output(m, &plan.primary_artifact_rel)?;
+    let public = output(m, &profile.join(&t.target_name))?;
+    let dep = output(m, &plan.primary_artifact_rel.with_extension("d"))?;
+    let public_dep = output(m, &profile.join(format!("{}.d", t.target_name)))?;
+    let own = |i: usize| m.ours.contains(&(i as u32));
+    let primary = &m.outputs[raw];
+    ensure!(
+        t.exe_rel == m.outputs[public].path
+            && raw != public
+            && own(public)
+            && own(public_dep)
+            && primary.encoding == Encoding::Raw
+            && primary.mode & 0o111 != 0
+            && Some(primary.digest) == plan.primary_artifact_digest
+            && primary.size == plan.primary_artifact_size
+            && m.outputs[public].digest == primary.digest
+            && m.outputs[public].mode == primary.mode
+            && m.parts[part].outputs.len() == 2
+            && [raw, dep]
+                .iter()
+                .all(|i| m.parts[part].outputs.contains(&(*i as u32))),
+        "ambiguous binary outputs"
+    );
+    let name = format!("dep-bin-{}", t.target_name);
+    let mut markers = m.ours.iter().filter_map(|&i| {
+        let o = &m.outputs[i as usize];
+        if o.root != roots::TARGET || o.path.file_name()? != OsStr::new(&name) {
+            return None;
+        }
+        let (p, h) = command::cargo_dep_unit(&o.path)?;
+        if p != profile {
+            return None;
+        }
+        let h = std::str::from_utf8(h).ok()?;
+        let legacy = profile
+            .join(".fingerprint")
+            .join(format!("{}-{h}", t.pkg_name));
+        let modern = profile.join("build").join(&t.pkg_name).join(h);
+        let paired = (o.path == legacy.join(&name)
+            && primary.path == profile.join("deps").join(format!("{}-{h}", t.crate_name)))
+            || (o.path == modern.join("fingerprint").join(&name)
+                && primary.path.parent() == Some(modern.join("out").as_path()));
+        paired.then_some(i as usize)
+    });
+    let marker = markers.next().context("missing Cargo binary marker")?;
+    ensure!(markers.next().is_none(), "ambiguous Cargo binary marker");
+    let mut libs = Vec::new();
+    for (n, lib) in m.parts.iter().enumerate() {
+        if n == part {
+            continue;
+        }
+        ensure!(
+            lib.inputs.iter().any(|&i| {
+                let input = &m.inputs[i as usize];
+                input.root == roots::WORK
+                    && input.state.is_file()
+                    && input.path.extension() == Some(OsStr::new("rs"))
+                    && input
+                        .path
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+            }),
+            "non-local library"
+        );
+        let mut rlibs = 0;
+        for &index in &lib.outputs {
+            let o = &m.outputs[index as usize];
+            ensure!(
+                o.root == roots::TARGET && o.path.starts_with(profile),
+                "other profile"
+            );
+            match o.path.extension().and_then(OsStr::to_str) {
+                Some("d") => continue,
+                Some("rlib") => rlibs += 1,
+                Some("rmeta") => (),
+                _ => bail!("non-library dependency"),
+            }
+            libs.push(index as usize);
+        }
+        ensure!(rlibs == 1, "ambiguous library producer");
+    }
+    for path in plan
+        .externs
+        .iter()
+        .map(|e| &e.target_rel)
+        .chain(plan.target_deps.iter().map(|d| &d.rel_path))
+    {
+        ensure!(
+            libs.contains(&output(m, path)?),
+            "unproved dependency {}",
+            path.display()
+        );
+    }
+    Ok(Files {
+        raw,
+        public,
+        dep,
+        marker,
+        libs,
+    })
+}
+
+fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "not a regular file");
+    let mut buf = Vec::new();
+    file.take(limit + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() as u64 <= limit, "oversized dep-info or hint");
+    Ok(buf)
+}
+
+/// Strip the output names (the temporary directory differs) and compare
+/// everything else, including environment dependencies. This is only a
+/// veto on publication. It can never prove a reusable compiler result.
+fn deps(path: &Path, work: &Path, source: &Path) -> Result<Vec<u8>> {
+    let bytes = bounded_read(path, 64 * 1024)?;
+    let deps = parse_depfile_sources(path, work)?;
+    ensure!(
+        deps.files.len() == 1
+            && deps.files.contains(source)
+            && CompilerInputs::default()
+                .guard_sources(&deps, work)
+                .is_some(),
+        "changed source set"
+    );
+    let mut normalized = Vec::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        let rest = if line.starts_with(b"#") {
+            line
+        } else {
+            memchr::memmem::find(line, b": ").map_or(line, |i| &line[i..])
+        };
+        normalized.extend_from_slice(rest);
+        normalized.push(b'\n');
+    }
+    Ok(normalized)
+}
+
+/// No positive freshness information lives in this file. While Cargo's
+/// marker is missing we may replace these two names again, but we must
+/// relink even if the executable is byte-identical. An unchanged source
+/// goes back to observed Cargo to warm the ordinary whole-build record.
+fn hint(build: &Digest, source: &Digest, binary: &Digest) -> Vec<u8> {
+    [b"JAR1".as_slice(), build, source, binary].concat()
+}
+
+impl Files {
+    fn verify(&self, job: &Job, store: &mut Store, m: &Manifest, source: &Digest) -> Result<bool> {
+        let target = job.roots.path(roots::TARGET).unwrap();
+        ensure!(
+            m.target_outputs_avoid_symlinks(target) && m.removals_hold(&job.roots),
+            "target changed"
+        );
+        let path = |i: usize| target.join(&m.outputs[i].path);
+        let marker = path(self.marker);
+        let first = match marker.symlink_metadata() {
+            Ok(info) => {
+                ensure!(
+                    info.is_file() && info.nlink() == 1 && command::profile_marker(&marker, target),
+                    "unsafe marker"
+                );
+                true
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        let mut skip = vec![false; m.outputs.len()];
+        let previous = match bounded_read(&target.join(HINT), 100) {
+            Ok(bytes) => {
+                ensure!(
+                    bytes.len() == 100 && bytes.starts_with(b"JAR1"),
+                    "unrecognized hint"
+                );
+                Some(bytes)
+            }
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        if !first {
+            let previous = previous.context("missing edit hint")?;
+            let key = m.verified_key.context("unverified build")?;
+            ensure!(
+                previous[4..36] == key && previous[36..68] != *source,
+                "different build or no further edit"
+            );
+            let (a, b) = (
+                path(self.raw).symlink_metadata()?,
+                path(self.public).symlink_metadata()?,
+            );
+            ensure!(
+                a.is_file()
+                    && b.is_file()
+                    && (a.dev(), a.ino(), a.nlink()) == (b.dev(), b.ino(), 2)
+                    && a.mode() & 0o7777 == m.outputs[self.raw].mode & 0o7777
+                    && digest_file_fast(&path(self.raw), store.stamps())
+                        .is_some_and(|d| previous[68..] == d),
+                "edited output replaced"
+            );
+            for i in [self.marker, self.raw, self.public] {
+                skip[i] = true;
+            }
+        }
+        ensure!(
+            m.check_target(&job.roots, store, Some(&skip), true).is_ok(),
+            "target inputs changed"
+        );
+        let (failure, _) = store.holds_all_parallel(&m.outputs, &skip, &job.roots);
+        if let Some(f) = failure {
+            bail!(
+                "retained output changed: {:?}",
+                f.index.map(|i| &m.outputs[i].path)
+            );
+        }
+        Ok(first)
+    }
+
+    fn publish(
+        &self,
+        target: &Path,
+        m: &Manifest,
+        staged: &Path,
+        source: &Digest,
+        first: bool,
+    ) -> Result<()> {
+        let raw = &m.outputs[self.raw];
+        let path = |i: usize| target.join(&m.outputs[i].path);
+        let root = Target::open(target)?;
+        let raw_dir = root.directory(path(self.raw).parent().unwrap())?;
+        let public_dir = root.directory(&target.join(PROFILE))?;
+        let hint_dir = root.directory(target)?;
+        let file = staged.join(raw.path.file_name().unwrap());
+        let meta = file.symlink_metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o7777 == raw.mode & 0o7777,
+            "unexpected compiler output"
+        );
+        let digest = scan::digest_file(&file, &[])?.0;
+        let data = hint(
+            &m.verified_key.context("unverified build")?,
+            source,
+            &digest,
+        );
+        let hint_file = staged.join(".hint");
+        File::create_new(&hint_file)?.write_all(&data)?;
+        let uplift = staged.join(".uplift");
+        fs::hard_link(&file, &uplift)?;
+        // No public operation before this point. A partial publication
+        // must always leave Cargo needing to remake this particular unit.
+        if first {
+            command::invalidate_marker(&root, &path(self.marker))?;
+        }
+        fs::rename(
+            &file,
+            raw_dir.anchored().join(raw.path.file_name().unwrap()),
+        )?;
+        fs::rename(hint_file, hint_dir.anchored().join(HINT))?;
+        fs::rename(
+            uplift,
+            public_dir
+                .anchored()
+                .join(m.outputs[self.public].path.file_name().unwrap()),
+        )?;
+        Ok(())
+    }
+}
+
+fn compile(
+    plan: &BuildPlan,
+    job: &Job,
+    cache: &Path,
+    staged: &Path,
+    search: &Path,
+    incremental: bool,
+) -> Result<(bool, CompilerText)> {
+    let roots = &job.roots;
+    let work = roots.path(roots::WORK).unwrap();
+    let mut cmd = Command::new(&plan.program);
+    cmd.env_clear().current_dir(work).stdin(Stdio::null());
+    crate::overlay::compiler_env(&mut cmd, &plan.env, &plan.env_defaults, roots);
+    let mut args = plan.args.iter();
+    let mut externs = 0;
+    while let Some(raw) = args.next() {
+        if raw == b"-L" {
+            let v = args.next().context("missing library path")?;
+            ensure!(v.starts_with(b"dependency="), "custom search path");
+            continue;
+        }
+        ensure!(!raw.starts_with(b"-L"), "custom search path");
+        if raw == b"--extern" || raw.starts_with(b"--extern=") {
+            externs += 1;
+        }
+        cmd.arg(OsString::from_vec(
+            roots
+                .unmark(raw)
+                .context("unknown compiler root")?
+                .into_owned(),
+        ));
+    }
+    ensure!(externs == plan.externs.len(), "unresolved extern");
+    let mut dep = OsString::from("dependency=");
+    dep.push(search);
+    cmd.arg("-L")
+        .arg(dep)
+        .arg(format!("--emit={}", plan.emit_arg))
+        .arg("--out-dir")
+        .arg(staged)
+        .args(DIAGNOSTICS);
+    // Rustc alone owns these sessions. No transplant to or from Cargo's
+    // incremental directory, no direct unit cache and no observation.
+    if incremental {
+        let mut inc = OsString::from("incremental=");
+        inc.push(search.parent().unwrap().join("inc"));
+        cmd.arg("-C").arg(inc);
+    }
+    let place = crate::jobs::take_with_priority(cache, crate::jobs::Priority::Normal)?;
+    crate::jobs::Place::attach(Some(&place), &mut cmd);
+    let output = cmd.output()?;
+    drop(place);
+    ensure!(
+        output.stdout.is_empty() && output.status.code().is_some(),
+        "unexpected compiler exit"
+    );
+    let messages = read_compiler_text(&output.stderr[..], work, |_| {})?;
+    Ok((output.status.success(), messages))
+}
+
+pub(crate) fn edit(
+    args: &[OsString],
+    at: usize,
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    lookup: &mut LookupCache,
+) -> Result<Option<(ResolvedBinary, CargoLocks)>> {
+    let work = job.roots.path(roots::WORK).context("no workspace")?;
+    let target = job.roots.path(roots::TARGET).context("no target")?;
+    ensure!(
+        env::current_dir()? == work && target.canonicalize()? == target,
+        "non-local run"
+    );
+    let (m, ready) = command::run_base(job, store, recipe, lookup).context("no local launch")?;
+    ensure!(
+        m.scripts.is_empty()
+            && m.theirs.is_empty()
+            && m.parts.len() <= 128
+            && m.placed(&job.roots).is_ok()
+            && ready.same_settings()
+            && ready.targets.len() == 1
+            && ready.diagnostics.is_empty(),
+        "not a clean single-target build"
+    );
+    let binary = direct_exec::resolve_binary(args, at, &ready)?.context("ambiguous run")?;
+    let t = &binary.target;
+    ensure!(
+        binary.quiet
+            && t.kind == "bin"
+            && t.source_rel.as_deref() == Some(Path::new("src/main.rs")),
+        "not a native main"
+    );
+    let display =
+        crate::session::direct_display(work, args, true).context("unsupported display")?;
+    let plan = load_plan(store, work, target, t)?;
+    let profiles = Profiles::manifest(&m).lock_existing(target)?;
+    let part = command::edited_part(job, store, &m, &plan.crate_root)
+        .context("not a sole main.rs edit")?;
+    let files = files(&m, part, &plan, t)?;
+    let source = work.join(&plan.crate_root);
+    ensure!(
+        source.canonicalize()? == source && source.symlink_metadata()?.is_file(),
+        "unsafe source"
+    );
+    let digest = digest_file_fast(&source, store.stamps()).context("missing source")?;
+    ensure!(
+        plan.sources.iter().any(|s| s.rel_path == plan.crate_root
+            && s.digest != digest
+            && m.parts[part].inputs.iter().any(|&i| {
+                let input = &m.inputs[i as usize];
+                input.root == roots::WORK
+                    && input.path == s.rel_path
+                    && matches!(input.state, State::File(original,_,_) if original==s.digest)
+            })),
+        "no source edit"
+    );
+    let first = files.verify(job, store, &m, &digest)?;
+    let recorded = deps(&target.join(&m.outputs[files.dep].path), work, &source)?;
+
+    let name = blake3::derive_key(
+        "jato direct run incremental v1",
+        &crate::overlay::location(work, target),
+    );
+    let overlay = overlays().acquire(&store.dir, &blake3::Hash::from(name).to_hex()[..16])?;
+    let search = overlay.dir.join("deps");
+    for &i in &files.libs {
+        let rel = &m.outputs[i].path;
+        std::os::unix::fs::symlink(target.join(rel), search.join(rel.file_name().unwrap()))?;
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".jato-run-")
+        .tempdir_in(target.join(PROFILE))?;
+    let (success, mut text) = compile(
+        &plan,
+        job,
+        &store.dir,
+        stage.path(),
+        &search,
+        t.run_unit.as_ref().unwrap().incremental,
+    )?;
+    ensure!(
+        digest_file_fast(&source, store.stamps()) == Some(digest),
+        "source changed during compile"
+    );
+    if !success {
+        ensure!(
+            classify_rustc_failure(&text.rendered) == BuildRustcFallback::None,
+            "compiler needs Cargo"
+        );
+        ensure!(text.reason.is_some(), "unrecognized compiler failure");
+        text.finish_failure(&plan, None, display.colour)?;
+        log("direct-run", "compiler error, retained previous binary");
+        io::stderr().write_all(&display.render(&text.rendered))?;
+        return Ok(None);
+    }
+    let dep = stage
+        .path()
+        .join(m.outputs[files.dep].path.file_name().unwrap());
+    ensure!(
+        deps(&dep, work, &source)? == recorded && fs::read_dir(stage.path())?.count() == 2,
+        "compiler outputs or dependencies changed"
+    );
+    ensure!(
+        command::edited_part(job, store, &m, &plan.crate_root) == Some(part)
+            && files.verify(job, store, &m, &digest)? == first,
+        "build changed during compile"
+    );
+    files.publish(target, &m, stage.path(), &digest, first)?;
+    log("direct-run", "compiled and published a private binary edit");
+    crate::why::build_event(
+        "cargo",
+        "compiled the edited binary directly, left Cargo's unit stale",
+    );
+    io::stderr().write_all(&display.render(&text.rendered))?;
+    Ok(Some((binary, profiles)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_source_dep_info_ignores_output_paths_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let source = root.join("main.rs");
+        let path = root.join("unit.d");
+        fs::write(&source, "").unwrap();
+        fs::write(root.join("more"), "").unwrap();
+        let check = |out: &str, extra: &str| {
+            fs::write(&path, format!("{out}: main.rs\n\nmain.rs:\n{extra}")).unwrap();
+            deps(&path, &root, &source)
+        };
+        let old = check("a/app", "").unwrap();
+        assert_eq!(old, check("b/app", "").unwrap());
+        assert_ne!(old, check("b/app", "# env-dep:NEW=1\n").unwrap());
+        assert!(check("b/app", "more:\n").is_err());
+        assert!(check("b/app", "missing:\n").is_err());
+    }
+}

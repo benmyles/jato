@@ -3091,8 +3091,8 @@ pub fn try_run_fresh(
 }
 
 /// Get the build done that a command needs before it runs what was built:
-pub enum Dispatch {
-    Run,
+pub enum Dispatch<'a> {
+    Run { args: &'a [OsString], at: usize },
     Test { verify_fallback: bool },
     Bench,
 }
@@ -3105,7 +3105,7 @@ pub enum Dispatch {
 pub fn ready(
     cmd: Command,
     index: &mut crate::cas::CommandIndex,
-    dispatch: Dispatch,
+    dispatch: Dispatch<'_>,
 ) -> Result<ReadyOutcome> {
     let name = "cargo";
     let verify_fallback = matches!(
@@ -3122,7 +3122,7 @@ pub fn ready(
         }
         return Ok(ReadyOutcome::Ready(None));
     };
-    prepared.for_run = matches!(dispatch, Dispatch::Run);
+    prepared.for_run = matches!(dispatch, Dispatch::Run { .. });
     if !disabled {
         index.retain(&prepared.store);
     }
@@ -3165,6 +3165,25 @@ pub fn ready(
         }
         Ok(None) => (),
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
+    }
+    if let Dispatch::Run { args, at } = dispatch
+        && target_lock.as_ref().is_some_and(|t| t.owner.is_none())
+        && !job.verify_target_units()
+        && crate::direct_test::run::eligible(args, at)
+    {
+        match crate::direct_test::run::edit(args, at, job, store, recipe, &mut cache) {
+            Ok(Some((binary, _profiles))) => {
+                // Keep both the target and Cargo profile locks until exec.
+                // Their descriptors close before the program starts.
+                store.count("direct_exec", 1);
+                drop(prepared);
+                index.release();
+                crate::direct_exec::exec_resolved_binary(&binary, false)?;
+                unreachable!("exec either replaces this process or fails")
+            }
+            Ok(None) => return Ok(ReadyOutcome::Exit(101)),
+            Err(reason) => log("direct-run", format_args!("deferring to Cargo: {reason:#}")),
+        }
     }
     let start = if !job.verify_target_units()
         && command::mostly_built_cached(job, store, recipe, Some(&mut cache))

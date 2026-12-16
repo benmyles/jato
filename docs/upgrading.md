@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Quiet runs after an edit in 0.22.227
+
+Keep your cache and targets. Older launch records still work for unchanged binaries. Cargo supplies the additional compiler information for direct edits as you build. After a direct edit, Jato replaces the executable and removes only that binary’s `dep-bin-…` fingerprint file. Cargo will rebuild the binary on its next build and can keep unchanged libraries fresh. Jato never caches the unobserved compilation.
+
 ## Shared index writes in 0.22.226
 
 Keep your cache and targets. On Linux, a small publication can join a plan or script update already waiting for the same index. `jato stats` counts this combined write under `publish`. The cache format and sync schedule are unchanged.

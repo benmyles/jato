@@ -38,6 +38,8 @@
 //!   transparently to Cargo (which refreshes `BuildPlan` and
 //!   `DirectTestBinding`).
 
+pub(crate) mod run;
+
 use crate::cas::Store;
 use crate::command::{Job, Scope, is_clippy_program, log};
 use crate::diag::{
@@ -338,6 +340,33 @@ fn plan_version(args: &[Vec<u8>], overrides: &[Vec<u8>]) -> u32 {
     }
 }
 
+fn target_id_hash(
+    test_harness: bool,
+    package_name: &str,
+    crate_name: &str,
+    target_kind: &str,
+    crate_root: &Path,
+) -> [u8; 16] {
+    let mut h = blake3::Hasher::new_derive_key("jato build_plan target v1");
+    h.update(&[u8::from(test_harness)]);
+    h.update(package_name.as_bytes());
+    h.update(&[0]);
+    h.update(crate_name.as_bytes());
+    h.update(&[0]);
+    h.update(target_kind.as_bytes());
+    h.update(&[0]);
+    h.update(crate_root.as_os_str().as_bytes());
+    h.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
+fn plan_key_hash(id: [u8; 16], produced_stem: &str) -> [u8; 16] {
+    let mut h = blake3::Hasher::new_derive_key("jato build_plan key v1");
+    h.update(&id);
+    h.update(&[0]);
+    h.update(produced_stem.as_bytes());
+    h.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
 impl BuildPlan {
     fn library(&self) -> bool {
         !self.test_harness && matches!(self.target_kind.as_str(), "lib" | "proc-macro")
@@ -365,24 +394,17 @@ impl BuildPlan {
     }
 
     fn target_id_hash(&self) -> [u8; 16] {
-        let mut h = blake3::Hasher::new_derive_key("jato build_plan target v1");
-        h.update(&[u8::from(self.test_harness)]);
-        h.update(self.package_name.as_bytes());
-        h.update(&[0]);
-        h.update(self.crate_name.as_bytes());
-        h.update(&[0]);
-        h.update(self.target_kind.as_bytes());
-        h.update(&[0]);
-        h.update(self.crate_root.as_os_str().as_bytes());
-        h.finalize().as_bytes()[..16].try_into().unwrap()
+        target_id_hash(
+            self.test_harness,
+            &self.package_name,
+            &self.crate_name,
+            &self.target_kind,
+            &self.crate_root,
+        )
     }
 
     fn plan_key_hash(&self) -> [u8; 16] {
-        let mut h = blake3::Hasher::new_derive_key("jato build_plan key v1");
-        h.update(&self.target_id_hash());
-        h.update(&[0]);
-        h.update(self.produced_stem.as_bytes());
-        h.finalize().as_bytes()[..16].try_into().unwrap()
+        plan_key_hash(self.target_id_hash(), &self.produced_stem)
     }
 
     fn lock_hash(&self) -> [u8; 8] {
@@ -2181,6 +2203,7 @@ pub fn prepare_binding_from_observed(
 
     let target = ExecTarget {
         kind: "test".to_owned(),
+        run_unit: None,
         target_name,
         crate_name,
         pkg_name,
@@ -3883,6 +3906,26 @@ fn rewrite_build_extern_arg(
 struct CompilerText {
     rendered: Vec<u8>,
     reason: Option<String>,
+}
+
+impl CompilerText {
+    fn finish_failure(
+        &mut self,
+        plan: &BuildPlan,
+        selector: Option<&TestSelector>,
+        colour: bool,
+    ) -> io::Result<()> {
+        if let Some(reason) = self.reason.take() {
+            let label = failed_unit_label(plan, selector);
+            let error = if colour {
+                "\x1b[1m\x1b[91merror\x1b[0m:"
+            } else {
+                "error:"
+            };
+            writeln!(self.rendered, "{error} {label} due to {reason}")?;
+        }
+        Ok(())
+    }
 }
 
 fn read_compiler_text(
@@ -5762,15 +5805,9 @@ pub fn try_run_direct_test(
                         classify_rustc_failure(&stderr.rendered)
                     };
                 }
-                if !success && let Some(reason) = stderr.reason {
+                if !success {
                     let selector = (idx == target_idx).then_some(&parsed.selector);
-                    let label = failed_unit_label(plan, selector);
-                    let error = if display.colour {
-                        "\x1b[1m\x1b[91merror\x1b[0m:"
-                    } else {
-                        "error:"
-                    };
-                    writeln!(stderr.rendered, "{error} {label} due to {reason}")?;
+                    stderr.finish_failure(plan, selector, display.colour)?;
                 }
                 let stderr = stderr.rendered;
                 drop(permit);
@@ -7021,6 +7058,7 @@ mod tests {
             binaries: Vec::new(),
             exec_target: ExecTarget {
                 kind: "test".into(),
+                run_unit: None,
                 target_name: "suite".into(),
                 crate_name: "suite".into(),
                 pkg_name: "app".into(),
