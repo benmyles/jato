@@ -1957,7 +1957,7 @@ impl CompilerInputs {
         )
     }
 
-    fn holds_with_sources(
+    pub(crate) fn holds_with_sources(
         &self,
         work: &Path,
         target: &Path,
@@ -4970,11 +4970,74 @@ struct FingerprintedFile {
 }
 
 #[derive(Default)]
-struct FingerprintedSources<'a> {
+pub(crate) struct FingerprintedSources<'a> {
     files: HashMap<&'a OsStr, FingerprintedFile>,
 }
 
 impl<'a> FingerprintedSources<'a> {
+    pub(crate) fn digest(&self, rel: &Path) -> Option<Digest> {
+        self.files.get(rel.as_os_str()).map(|f| f.digest)
+    }
+
+    // The two fingerprints feed the same ordered names and file bytes.
+    // Only regular files can supply an earlier stamp for this lookup.
+    // Hash editor buffers, cold files and links through the full check.
+    pub(crate) fn feed(
+        &mut self,
+        h: &mut blake3::Hasher,
+        sources: &'a [SourceEntry],
+        work: &Path,
+        stamps: &crate::stamps::StampCache,
+        editor: &BTreeMap<PathBuf, String>,
+    ) -> Option<()> {
+        h.update(&(sources.len() as u64).to_le_bytes());
+        for chunk in sources.chunks(PLAN_BATCH) {
+            let mut reads = read_plan_batch(
+                chunk,
+                |_| true,
+                |src| {
+                    let path = work.join(&src.rel_path);
+                    if editor.contains_key(&path) {
+                        return None;
+                    }
+                    let meta = fs::symlink_metadata(&path).ok()?;
+                    if !meta.is_file() {
+                        return None;
+                    }
+                    let digest = stamps.get(&Stamp::of(&meta))?;
+                    Some(FingerprintedFile {
+                        digest,
+                        mode: crate::observe::file_mode(&meta),
+                        links: meta.nlink(),
+                    })
+                },
+            )
+            .into_iter()
+            .peekable();
+            for (i, src) in chunk.iter().enumerate() {
+                let name = src.rel_path.as_os_str();
+                h.update(&(name.len() as u64).to_le_bytes());
+                h.update(name.as_bytes());
+                let digest =
+                    if let Some(file) = reads.next_if(|(at, _)| *at == i).and_then(|(_, v)| v) {
+                        self.remember(name, file)
+                    } else {
+                        self.inspect(work, &src.rel_path, stamps, editor)?
+                    };
+                h.update(&digest);
+            }
+        }
+        Some(())
+    }
+
+    fn remember(&mut self, name: &'a OsStr, file: FingerprintedFile) -> Digest {
+        let digest = file.digest;
+        if self.files.len() < SourceDigests::MAX_SOURCES {
+            self.files.insert(name, file);
+        }
+        digest
+    }
+
     fn inspect(
         &mut self,
         work: &Path,
@@ -4993,17 +5056,14 @@ impl<'a> FingerprintedSources<'a> {
             return meta.is_symlink().then(|| digest_file_fast(&path, stamps))?;
         }
         let digest = digest_stamped_file(&path, Stamp::of(&meta), stamps)?;
-        if self.files.len() < SourceDigests::MAX_SOURCES {
-            self.files.insert(
-                rel.as_os_str(),
-                FingerprintedFile {
-                    digest,
-                    mode: crate::observe::file_mode(&meta),
-                    links: meta.nlink(),
-                },
-            );
-        }
-        Some(digest)
+        Some(self.remember(
+            rel.as_os_str(),
+            FingerprintedFile {
+                digest,
+                mode: crate::observe::file_mode(&meta),
+                links: meta.nlink(),
+            },
+        ))
     }
 
     fn matches_guard(&self, guard: &GuardFile) -> Option<bool> {
@@ -5089,12 +5149,13 @@ fn diag_unit_fingerprint<'a>(
             }
         }
     }
-    h.update(&(plan.sources.len() as u64).to_le_bytes());
-    for src in &plan.sources {
-        feed(&mut h, src.rel_path.as_os_str().as_bytes());
-        let d = sources.inspect(workspace_root, &src.rel_path, stamps, editor_buffers)?;
-        h.update(&d);
-    }
+    sources.feed(
+        &mut h,
+        &plan.sources,
+        workspace_root,
+        stamps,
+        editor_buffers,
+    )?;
     h.update(&(plan.externs.len() as u64).to_le_bytes());
     let mut extern_rels: HashSet<&Path> = HashSet::new();
     for ext in &plan.externs {
@@ -5412,9 +5473,7 @@ fn try_reuse_cached_verdict(
     let mut covered = Vec::with_capacity(verdict.dep_sources.len());
     for (rel, expected_d) in &verdict.dep_sources {
         let digest = sources
-            .files
-            .get(rel.as_os_str())
-            .map(|file| file.digest)
+            .digest(rel)
             .or_else(|| live_file_digest(workspace_root, rel, stamps, editor_buffers));
         if digest != Some(*expected_d) {
             return None;
@@ -13255,6 +13314,56 @@ mod tests {
         assert_eq!(
             restored_plans_to_adopt(&store, ws, &git, location, now, [x], |_| true).len(),
             1
+        );
+    }
+
+    #[test]
+    fn batched_fingerprints_keep_the_original_byte_order_and_skip_link_stamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = Store::at(root.join("cache")).unwrap();
+        let stamps = store.stamps();
+        for name in ["normal", "edited", "unlinked"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        std::os::unix::fs::symlink("normal", root.join("through-link")).unwrap();
+        crate::stamps::wait_for_stable_stamp(&root.join("normal"));
+        let editor = BTreeMap::from([(root.join("edited"), "buffer".to_owned())]);
+        let mut sources = Vec::new();
+        let mut expected = blake3::Hasher::new();
+        let count = PLAN_BATCH + 7;
+        expected.update(&(count as u64).to_le_bytes());
+        for i in 0..count {
+            let (name, value) = [
+                ("normal", "normal"),
+                ("through-link", "normal"),
+                ("edited", "buffer"),
+                ("unlinked", "unlinked"),
+            ][i % 4];
+            sources.push(SourceEntry {
+                rel_path: name.into(),
+                digest: [0; 32],
+            });
+            expected.update(&(name.len() as u64).to_le_bytes());
+            expected.update(name.as_bytes());
+            expected.update(blake3::hash(value.as_bytes()).as_bytes());
+        }
+        let mut info = FingerprintedSources::default();
+        let mut hash = blake3::Hasher::new();
+        info.feed(&mut hash, &sources, root, stamps, &editor)
+            .unwrap();
+        assert_eq!(hash.finalize(), expected.finalize());
+        assert_eq!(
+            info.digest(Path::new("normal")),
+            Some(*blake3::hash(b"normal").as_bytes())
+        );
+        assert_eq!(info.digest(Path::new("through-link")), None);
+        assert_eq!(info.digest(Path::new("edited")), None);
+        fs::remove_file(root.join("unlinked")).unwrap();
+        assert!(
+            FingerprintedSources::default()
+                .feed(&mut hash, &sources, root, stamps, &editor)
+                .is_none()
         );
     }
 

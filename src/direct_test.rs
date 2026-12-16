@@ -41,11 +41,12 @@
 use crate::cas::Store;
 use crate::command::{Job, Scope, is_clippy_program, log};
 use crate::diag::{
-    CompilerInputs, GuardCheck, GuardFile, SourceDigests, SourceEntry, artifact_crate_name,
-    capture_unit_inc_mark, digest_file_fast, digest_stamped_file, discover_local_repo_crates,
-    extract_target_rel_from_search_arg, finalize_staged_inc_session, newest_completed_session,
-    now_secs, observed_plan_guards, parse_build_script_output, parse_depfile_sources,
-    profile_dir_of, program_stamp, resolve_program_path, resolve_target_dir, write_atomic_bytes,
+    CompilerInputs, FingerprintedSources, GuardCheck, GuardFile, SourceDigests, SourceEntry,
+    artifact_crate_name, capture_unit_inc_mark, digest_file_fast, digest_stamped_file,
+    discover_local_repo_crates, extract_target_rel_from_search_arg, finalize_staged_inc_session,
+    newest_completed_session, now_secs, observed_plan_guards, parse_build_script_output,
+    parse_depfile_sources, profile_dir_of, program_stamp, resolve_program_path, resolve_target_dir,
+    write_atomic_bytes,
 };
 use crate::direct_exec::{ExecTarget, ReadyExec, TestSelector};
 use crate::discovery::WorkspaceDiscovery;
@@ -3025,8 +3026,9 @@ fn seed_inc_for_crate(
 // ---- content-addressed unit fingerprint & shared cache ---------------------
 
 #[allow(clippy::too_many_arguments)]
-fn build_unit_fingerprint(
-    plan: &BuildPlan,
+fn build_unit_fingerprint<'a>(
+    plan: &'a BuildPlan,
+    sources: &mut FingerprintedSources<'a>,
     workspace_root: &Path,
     effective_target: &Path,
     stamps: &crate::stamps::StampCache,
@@ -3118,12 +3120,13 @@ fn build_unit_fingerprint(
     }
 
     // Hash all current workspace source files known to `plan`.
-    h.update(&(plan.sources.len() as u64).to_le_bytes());
-    for src in &plan.sources {
-        let d = digest_file_fast(&workspace_root.join(&src.rel_path), stamps)?;
-        feed(&mut h, src.rel_path.as_os_str().as_bytes());
-        h.update(&d);
-    }
+    sources.feed(
+        &mut h,
+        &plan.sources,
+        workspace_root,
+        stamps,
+        &BTreeMap::new(),
+    )?;
 
     // Hash every extern by its live/rebuilt content digest.
     h.update(&(plan.externs.len() as u64).to_le_bytes());
@@ -3266,6 +3269,7 @@ fn try_reuse_cached_unit(
     effective_target: &Path,
     plan: &BuildPlan,
     store: &Store,
+    sources: &FingerprintedSources<'_>,
 ) -> Option<ReusedUnit> {
     let stamps = store.stamps();
     let record = unit_dir.join("unit.meta");
@@ -3275,15 +3279,23 @@ fn try_reuse_cached_unit(
         || meta
             .location
             .is_some_and(|loc| loc != crate::overlay::location(workspace_root, effective_target))
-        || !meta
-            .observed
-            .holds(workspace_root, effective_target, stamps, None)
+        || !meta.observed.holds_with_sources(
+            workspace_root,
+            effective_target,
+            stamps,
+            None,
+            sources,
+        )
     {
         return None;
     }
     // Verify every `.d` depfile workspace input (including newly added modules!).
     for (rel, exp_d) in &meta.dep_inputs {
-        if digest_file_fast(&workspace_root.join(rel), stamps) != Some(*exp_d) {
+        if sources
+            .digest(rel)
+            .or_else(|| digest_file_fast(&workspace_root.join(rel), stamps))
+            != Some(*exp_d)
+        {
             return None;
         }
     }
@@ -5277,9 +5289,11 @@ pub fn try_run_direct_test(
             let bin_ov = bin_overrides_for(idx, &snap_artifacts, &snap_digests);
 
             // Synchronous unit-cache lookup whenever all direct upstreams have finished.
+            let mut sources = FingerprintedSources::default();
             let pre_fp = if all_up_done {
                 build_unit_fingerprint(
                     plan,
+                    &mut sources,
                     &workspace_root,
                     &effective_target,
                     &stamps,
@@ -5308,6 +5322,7 @@ pub fn try_run_direct_test(
                     &effective_target,
                     plan,
                     &store,
+                    &sources,
                 )
                 .or_else(|| {
                     (!plan.pinned).then(|| {
@@ -5320,6 +5335,7 @@ pub fn try_run_direct_test(
                             &effective_target,
                             plan,
                             &store,
+                            &sources,
                         )
                     })?
                 });
@@ -5865,6 +5881,7 @@ pub fn try_run_direct_test(
             let bin_ov = bin_overrides_for(idx, &produced_artifacts, &produced_digests);
             build_unit_fingerprint(
                 plan,
+                &mut FingerprintedSources::default(),
                 &workspace_root,
                 &effective_target,
                 &stamps,
@@ -6435,7 +6452,17 @@ mod tests {
                 DirectRecord::TestUnit.encode(record, b"warning").unwrap(),
             )
             .unwrap();
-            try_reuse_cached_unit(None, &unit, [33; 32], &out, &work, &target, &plan, &store)
+            try_reuse_cached_unit(
+                None,
+                &unit,
+                [33; 32],
+                &out,
+                &work,
+                &target,
+                &plan,
+                &store,
+                &FingerprintedSources::default(),
+            )
         };
         fs::write(unit.join(prim), b"primary").unwrap();
         fs::write(unit.join(other), b"mismatch").unwrap();
@@ -6480,6 +6507,7 @@ mod tests {
                 &target,
                 &plan,
                 &store,
+                &FingerprintedSources::default(),
             )
         };
         let inode = |p: &Path| fs::metadata(p).unwrap().ino();

@@ -40890,3 +40890,75 @@ fn many_observed_sources_keep_backdated_edits_in_tests_and_diagnostics() {
     assert!(diag().status.success());
     assert!(run().status.success());
 }
+
+#[test]
+fn linked_harness_rechecks_file_attributes_and_new_includes_after_an_edit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let src = p.root.join("src");
+    let mut code = String::from("fn main(){} #[test] fn inputs(){ let bytes = [");
+    for i in 0..640 {
+        write(src.join(format!("values/{i:04}")), "a");
+        code.push_str(&format!(r#"include_bytes!("values/{i:04}")[0],"#));
+    }
+    code.push_str("]; assert!(bytes.iter().all(|&b| b==b'a'));");
+    let file = src.join("main.rs");
+    let additional = src.join("new.in");
+    write(&file, &format!("{code}}}"));
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env("CARGO_INCREMENTAL", "0")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("JATO_DIRECT_TEST", "1")
+            .env("JATO_DIRECT_EXEC", "1")
+            .args([
+                "test", "-p", "app", "--bin", "app", "inputs", "--", "--exact",
+            ]);
+        cmd
+    };
+    success(&mut run());
+    write(&additional, "true");
+    code.push_str(r#"assert!(include!("new.in")); }"#);
+    write(&file, &code);
+    success(&mut run());
+    let hits = || p.count("direct_test_unit_hit");
+    let start = hits();
+    success(&mut run());
+    assert_eq!(hits(), start + 1);
+    let failure = || {
+        let output = output_retry_etxtbsy(&mut run());
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("inputs ... FAILED"),
+            "{output:?}"
+        );
+    };
+
+    // This source was added after the Cargo plan was learned. Its
+    // guards belong to the linked unit, not the original plan.
+    fs::hard_link(&additional, src.join("also.in")).unwrap();
+    success(&mut run());
+    assert_eq!(hits(), start + 1);
+    success(&mut run());
+    assert_eq!(hits(), start + 2);
+    write(&additional, "false");
+    make_old(&additional);
+    failure();
+    write(&additional, "true");
+    success(&mut run());
+    // Changing the link count on an original source also invalidates
+    // the BuildPlan. Cargo can bind the harness again.
+    let last = src.join("values/0639");
+    let alias = src.join("alias");
+    let before = hits();
+    fs::hard_link(&last, &alias).unwrap();
+    success(&mut run());
+    assert_eq!(hits(), before);
+    write(&alias, "b");
+    make_old(&alias);
+    failure();
+    write(&alias, "a");
+    success(&mut run());
+}

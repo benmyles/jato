@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.210
+
+Check a linked test’s compiler inputs and depfile with the verified regular files already in its fingerprint. Keep the full ordered digest stream and separate checks for editor buffers, links and files added by the edit. A 640-file binary caught backdated changes through a second name and in an include first seen by the linked test. Ten Cargo cases passed in each configuration.
+
+For a binary including 4,096 files, median wall time on a repeated edited test fell from 59.9 to 34.3 ms. A clean diagnostic fell from 58.0 to 43.4 ms and a repeated type error from 65.0 to 51.2 ms. Child CPU time changed from 83.7 to 66.5 ms, 74.8 to 75.3 ms and 82.1 to 85.0 ms respectively. Used 12 alternating pairs per case in separate Git projects with one local dependency, Rust 1.100.1 dev, two jobs, test result caching off, optimized Jato, Linux 7.3.4 on a 64-thread x86-64 EPYC 9354, Btrfs and load 4–5.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 484 unit tests, 566 Cargo tests and 40 fresh mount checks. Two parallel Rust 1.89 tests first declined a build on conflicting observations of compiler temporary directories. Both passed on the full repeat. The cause remains under investigation. All four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.209
 
 Check file attributes and source stamps in batches of up to 4,096. Read uncached contents in order and ignore speculative results past the first change. Share one bounded table of exact source names per pass with the same checks for tests and diagnostics. A 640-file library exercised a backdated edit, failed test, type error and repair. Nine Cargo cases passed in each configuration.

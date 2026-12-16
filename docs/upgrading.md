@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Checking linked tests and diagnostic results in 0.22.210
+
+Jato reads source metadata in batches when constructing a fingerprint. The order of the names and digests in the fingerprint is unchanged. A later lookup checks the files again. Existing test and diagnostic records remain usable.
+
 ## Checking crates with many source files in 0.22.209
 
 Diagnostics and focused tests can use up to six readers to check file metadata. They still report the first mismatched input in the original order. Existing plans and cache entries remain usable.

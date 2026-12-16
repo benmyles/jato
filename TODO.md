@@ -2,8 +2,11 @@
 
 ## Unreleased
 
+- [x] Confirm the ordered fingerprint for a large crate and recheck original and newly included files after a link count change. Cover an unsaved buffer and a symlink.
+- [ ] Measure repeat diagnostics on a large crate with several test targets that share the same source files.
+
 - [x] Keep source spelling, unsaved changes and the first failing attribute check across parallel readers. Test a file included by a library after restoring its timestamp.
-- [ ] Compare clean and edited diagnostic verdict checks when the selected crate itself includes thousands of files.
+- [x] Compare clean and edited diagnostic verdict checks when the selected crate itself includes thousands of files.
 
 - [x] Scan large outputs for embedded paths using the same bytes as the digest. Place a checkout path across a split, repeat the original build and verify two copies, including an escaped path.
 - [ ] Compare the CPU cost and time to return with several simultaneous large links. Measure when competing reads are better left serial.
