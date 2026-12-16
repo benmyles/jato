@@ -138,6 +138,8 @@ If you add a target runner in a new `.cargo/config.toml`, Cargo selects and runs
 
 When a workspace compiler wrapper rejects a version or target query, `jato run` reports the exit status that Cargo uses for that query. A failed compilation still reports a build failure, even if the compiler prints a message that looks like a query error.
 
+Jato leaves repeated quiet flags and conflicts between quiet and verbose flags to Cargo before reusing a build or launching a program. Arguments after `--` still belong to the program or test.
+
 During a diagnostic check, Jato groups each crate’s inputs by producer. When crates share a dependency, it checks the live file once per producer and compares it with each crate’s recorded input.
 If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use. For a crate with hundreds of source files, diagnostics and focused tests check file attributes and cached content digests in parallel. An unsaved edit still takes precedence over the file on disk. Within a single lookup, Jato can use the same regular file's digest, mode and link count to verify a linked test or a saved diagnostic. Files first included by an edit get their own checks.
 A burst of hits on direct diagnostics and test compilations can share a last-use timestamp for up to ten seconds. That timestamp only affects cleanup.

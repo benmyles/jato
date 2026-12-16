@@ -5612,6 +5612,67 @@ fn a_live_script_still_checks_each_header_beside_a_verified_one() {
 }
 
 #[test]
+fn invalid_verbosity_cannot_launch_a_warm_program_or_test() {
+    let p = Project::whole();
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){
+        println!("ran {:?}",std::env::args().skip(1).collect::<Vec<_>>());
+    }
+    #[test]fn launched(){println!("ran test");}"#,
+    );
+    for command in [
+        &["run"][..],
+        &["build"],
+        &["check"],
+        &["test", "--bin", "app"],
+    ] {
+        let invoke = |program: &Path, flags: &[&str]| {
+            let mut cmd = p.command_with(program, &p.root);
+            cmd.env("JATO_CACHE_TESTS", "0")
+                .env("JATO_DIRECT_EXEC", "1")
+                .env("JATO_DIRECT_TEST", "1")
+                .args(command)
+                .args(flags);
+            output_retry_etxtbsy(&mut cmd)
+        };
+        let wrapped = Path::new(env!("CARGO_BIN_EXE_jato"));
+        for flags in [&["-q"][..], &["--quiet"], &["-v"]] {
+            let warm = invoke(wrapped, flags);
+            assert!(warm.status.success(), "{command:?} {flags:?}: {warm:?}");
+        }
+        for flags in [
+            ["-q", "-q"],
+            ["-q", "--quiet"],
+            ["--quiet", "-q"],
+            ["-v", "-q"],
+            ["-qj1", "-q"],
+            ["-q", "--verbose"],
+        ] {
+            let plain = invoke(Path::new(env!("CARGO")), &flags);
+            let out = invoke(wrapped, &flags);
+            assert!(!plain.status.success(), "{plain:?}");
+            assert_eq!(
+                out.status.code(),
+                plain.status.code(),
+                "{command:?} {flags:?}: {out:?}"
+            );
+            assert_eq!(out.stdout, plain.stdout, "{command:?} {flags:?}");
+            assert_eq!(out.stderr, plain.stderr, "{command:?} {flags:?}");
+        }
+    }
+    for args in [
+        &["run", "-q", "--", "-q", "-v"][..],
+        &["-q", "run", "--quiet"],
+        &["run", "-q", "arg", "-q", "-v"],
+    ] {
+        let plain = success(p.command_with(env!("CARGO").as_ref(), &p.root).args(args));
+        let out = success(p.command().arg("cargo").args(args));
+        assert_eq!(out.stdout, plain.stdout);
+    }
+}
+
+#[test]
 fn run_leaves_a_rejected_workspace_probe_to_cargo_run() {
     use std::os::unix::fs::PermissionsExt;
     for setting in [

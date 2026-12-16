@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Let Cargo reject invalid verbosity on a warm build, run or test. Exercise combined options, global flags and forwarded arguments.
+- [ ] Check diagnostic and execution paths for other repeated single-use options after a successful run.
+
 - [x] Distinguish a rejected compiler query from a compilation failure in `jato run`. Check a cached rejection, a signal and a real exit of 143.
 - [ ] Compare direct test harness arguments and launch announcements with Cargo when the caller selects quiet output in configuration or on the command line.
 

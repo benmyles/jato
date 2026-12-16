@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Quiet and verbose options in 0.22.213
+
+Previously, `jato run -q -q` could start a program after `jato run -q` had succeeded. Cargo now handles that invalid command directly. Global and subcommand options remain separate, so `jato cargo -q run -q` still works.
+
 ## Rejected compiler queries in 0.22.212
 
 Earlier versions could return the status from `cargo build` when a workspace compiler wrapper rejected a query for `cargo run`. Jato checks the initial Cargo error before any compiler selects a crate. It also handles a query failure Cargo remembers in a populated target. No failed query is stored by Jato.

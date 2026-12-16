@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.213
+
+A second quiet flag could reach the launch path without Cargo validating it. Pass conflicting invocations to Cargo before choosing a stored result. Keep valid repeated verbose flags, option values and arguments after `--` intact.
+
+Compared exits on Rust 1.89 and stable with 180 verbosity cases and 15 global option cases on each. Verified that invalid options never ran the warmed program or test.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 484 unit tests, 573 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.212
 
 A rejected compiler version query returned 101 through `jato run -q` where Cargo returned 42 and printed nothing. Pass missed queries from a workspace driver through the observed build, keeping the process status Cargo sees. Recognize only the initial process diagnostic for this wrapper, before any compilation or script. A warmed target can supply the same error without invoking the driver again.

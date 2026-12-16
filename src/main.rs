@@ -957,6 +957,55 @@ const ALONE: &[&str] = &[
     "--quiet",
 ];
 
+/// A single quiet flag can share a build with the regular display.
+/// Cargo diagnoses a repeated flag on the same side of the subcommand
+/// and incompatible verbosity on either side. Give Cargo the original
+/// command before a lookup, a prebuild, or a direct launch can hide it.
+fn conflicting_verbosity(args: &[OsString], at: usize, run: bool) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut quiet = [false; 2];
+    let mut verbose = false;
+    let mut args = args.iter().enumerate();
+    while let Some((index, arg)) = args.next() {
+        if index == at {
+            continue;
+        }
+        let bytes = arg.as_bytes();
+        if bytes == b"--" || (run && index > at && (!bytes.starts_with(b"-") || bytes == b"-")) {
+            break;
+        }
+        if arg
+            .to_str()
+            .is_some_and(|s| VALUED.contains(&s) || s == "-C")
+        {
+            args.next();
+            continue;
+        }
+        let flags = match bytes {
+            b"--quiet" => b"q".as_slice(),
+            b"--verbose" => b"v".as_slice(),
+            _ => match bytes.strip_prefix(b"-") {
+                Some(flags) => flags,
+                None => continue,
+            },
+        };
+        for flag in flags {
+            match flag {
+                b'q' => {
+                    if std::mem::replace(&mut quiet[usize::from(index > at)], true) {
+                        return true;
+                    }
+                }
+                b'v' => verbose = true,
+                b'r' => (),
+                // The remainder can be a value, e.g. -Fverbose.
+                _ => break,
+            }
+        }
+    }
+    verbose && quiet.contains(&true)
+}
+
 /// The build a `test`, `bench` or `run` command makes before it runs
 /// anything, as a command of its own. `at` is where the subcommand stands.
 /// A name to filter tests by and the arguments of the program to run do not
@@ -1043,6 +1092,11 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
         return command::passthrough(native_cargo(args, options)?);
     }
     let cmd = cargo_command(args, options)?;
+    if let Some((at, name)) = sub
+        && conflicting_verbosity(args, at, matches!(name, "run" | "r"))
+    {
+        return command::passthrough(cmd);
+    }
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let flag = |name: &str| args[..end].iter().any(|a| a == name);
     match sub {
