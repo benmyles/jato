@@ -611,6 +611,10 @@ pub fn record(
     }
     let mut writers: HashMap<Place, Writers<'_>> = HashMap::new();
     let mut previous = HashMap::new();
+    // A failed tool's readlink on a regular file can be checked by
+    // the first writer's original file input. Discharge every such
+    // probe below, after mapping the compiler inputs to these roots.
+    let mut link_probes = HashMap::new();
     let mut prior_files = HashSet::new();
     for (index, (child_manifest, child_roots, window)) in children.parts.iter().enumerate() {
         for out in &child_manifest.outputs {
@@ -672,6 +676,12 @@ pub fn record(
                     && window.repopulates(access, parent)
                 {
                     repopulated.insert(place.clone(), out);
+                } else if r == roots::TARGET
+                    && in_out_dir(&abs)
+                    && out.root == roots::TARGET
+                    && writers[&place].first.earlier_link_probe(access)
+                {
+                    link_probes.insert(place.clone(), access.mode);
                 } else if !supplied_link && window.prior_absence(access, &abs, &req.binary)? {
                     prior_absence.insert(place.clone());
                 } else if access.removed
@@ -801,6 +811,11 @@ pub fn record(
                     && Manifest::is_build_script_out_path(&place.1)
                     && output_set.contains(&place)
                 {
+                    if let State::File(_, mode, 1) = input.state
+                        && link_probes.get(&place) == Some(&mode)
+                    {
+                        link_probes.remove(&place);
+                    }
                     prior_files.insert(place.clone());
                 } else {
                     return Err(format!(
@@ -834,6 +849,12 @@ pub fn record(
         }
     }
 
+    if let Some((_, path)) = link_probes.keys().next() {
+        return Err(format!(
+            "a compiler replaced {} without checking the file probed earlier",
+            path.display()
+        ));
+    }
     let mut listings: HashMap<Place, Vec<observe::ListedEntry>> = HashMap::new();
     let mut recreated_dirs = Vec::new();
     let homes: Vec<PathBuf> = [roots::WORK, roots::TARGET]

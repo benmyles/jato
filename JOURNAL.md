@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.188
+
+An unsupported C++ flag caused a failed probe to check an existing object with `readlink`. The next compiler checked the same regular file and replaced it. Both the build script and the enclosing build declined to record the result. Require one ordered probe and keep the first writer’s original file check. A second writer alone cannot establish it. Exercise script caching on and off, two replacements with the same bytes, a missing file and an edit of equal size.
+
+A private project using unrar_sys 0.5.8 and cc 1.2.67 reproduced the refusal on every build after switching to an empty cache with a populated target. The new build recorded the first compiler’s check. The first unchanged repeat took 20 ms, a Rust edit 410 ms, the following repeat 10 ms and undo 20 ms. With kernel observation and script caching off, those steps took 20, 210, 10 and 20 ms. Each configuration ran once in its own Git clone and checked the resulting program at each step. Linux 7.3.4, Btrfs, EPYC 9354, 64 logical CPUs, load 7–14, nightly-2026-11-14, two jobs, dev profile with debug level 1 and incremental off.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 470 unit tests, 537 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.187
 
 `jato run` could search the same history three times after an edit. The ordinary and quiet forms share a recipe and now use one lookup before locking. The locked lookup remembered only the first changed file, and the earlier check for a current program tried every build. Both now track up to four different source files that failed a full input check. The four pairs of digests take 256 bytes and use the existing stamp table. An observed mismatch can exclude a candidate from exact reuse. It cannot accept a candidate or remove it from consideration as a starting point.

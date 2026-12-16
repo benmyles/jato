@@ -330,6 +330,32 @@ impl ToolWindow {
             && self.before <= self.after
     }
 
+    /// A failed flag probe can ask readlink about a regular file.
+    /// One such call before the first compiler has the same answer
+    /// whenever that compiler's original file condition holds. The
+    /// caller must retain that condition on the enclosing record.
+    pub fn earlier_link_probe(self, a: &Access) -> bool {
+        a.first != 0
+            && a.first < self.before
+            && self.before <= self.after
+            && a.kind == Kind::File
+            && a.links == 1
+            && a.link.is_none()
+            && a.origin.is_none()
+            && a.probed
+            && a.link_only
+            && !a.repeated
+            && !a.read
+            && !a.written
+            && !a.executed
+            && !a.removed
+            && !a.tried_removal
+            && !a.exclusive_create
+            && !a.appeared
+            && !a.updated
+            && !a.nested_cargo
+    }
+
     /// A nested tool can overwrite a name that its parent had already
     /// examined. Only a use strictly after the reply can be attributed
     /// to this output. A prior creation by the parent has its own guard.
@@ -4734,6 +4760,65 @@ mod tests {
             made: at,
             ..seen(first, there)
         }
+    }
+
+    #[test]
+    fn an_earlier_link_probe_requires_one_ordered_check_of_a_regular_file() {
+        let writer = ToolWindow {
+            before: 5,
+            after: 9,
+        };
+        let probe = Access {
+            probed: true,
+            link_only: true,
+            ..seen(4, true)
+        };
+        assert!(writer.earlier_link_probe(&probe));
+        for denied in [
+            Access {
+                first: 0,
+                ..probe.clone()
+            },
+            Access {
+                first: 5,
+                ..probe.clone()
+            },
+            Access {
+                repeated: true,
+                ..probe.clone()
+            },
+            Access {
+                link_only: false,
+                ..probe.clone()
+            },
+            Access {
+                kind: Kind::Absent,
+                ..probe.clone()
+            },
+            Access {
+                kind: Kind::Dir,
+                ..probe.clone()
+            },
+            Access {
+                links: 2,
+                ..probe.clone()
+            },
+            Access {
+                read: true,
+                ..probe.clone()
+            },
+            Access {
+                tried_removal: true,
+                ..probe.clone()
+            },
+            Access {
+                written: true,
+                ..probe.clone()
+            },
+        ] {
+            assert!(!writer.earlier_link_probe(&denied), "{denied:?}");
+        }
+        assert!(!ToolWindow { after: 0, ..writer }.earlier_link_probe(&probe));
     }
 
     #[test]

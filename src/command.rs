@@ -8547,6 +8547,31 @@ fn record(
             });
             continue;
         }
+        // The first nested writer can cover a readlink from an earlier
+        // unsuccessful probe. Its exact original file remains in
+        // conditional_outputs and is merged into the script's inputs below.
+        if root == roots::TARGET
+            && !access.stray
+            && !access.own_read
+            && !access.own_wrote
+            && let Some(child) = tool
+            && child.under != 0
+            && access.by.as_slice() == [child.under]
+            && child.window.earlier_link_probe(access)
+            && let Some(parts) = parts
+            && let place = (root, rel.to_owned())
+            && conditional_outputs.contains(&place)
+            && !parts.differing.contains(&place)
+            && !parts.removed.contains(&place)
+            && let Some((None, State::File(_, mode, 1))) = parts.inputs.get(&place)
+            && *mode == access.mode
+            && let Some((read, script)) = parts.script_reads.get(&place)
+            && *script == child.under
+            && read.before == child.window.before
+            && read.after == child.window.after
+        {
+            continue;
+        }
         let mut prior_absence = match tool {
             Some(child) => child
                 .window

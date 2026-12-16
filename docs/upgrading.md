@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Native compiler flag checks in 0.22.188
+
+A build script can reuse a compiler flag check on a populated target after an earlier failed tool asked whether its output was a link. The first successful writer must have checked the original regular file. Both the script and the whole build retain that file’s digest, permissions and link count. Existing records remain eligible.
+
 ## Alternating source edits in 0.22.187
 
 `jato run` can rule out earlier builds faster after alternating edits to a program and its libraries. The `[run] live lookup` line in `JATO_LOG` counts records checked and skipped when an edit prevented a direct launch. Existing builds and compiler results remain eligible.

@@ -10821,6 +10821,117 @@ fn main() {
 }
 
 #[test]
+fn a_script_link_probe_can_use_its_compilers_first_file_check() {
+    if !observes() {
+        return;
+    }
+    for (scripts, checked) in [("0", true), ("1", true), ("0", false), ("1", false)] {
+        let p = Project::whole();
+        let tools = p.temp.path().join("tools");
+        let assembler = tools.join("nasm");
+        // In the negative case only the second writer examines the
+        // file. That check is too late to say anything about the original.
+        let first = if checked { "false" } else { r#"[ "$2" = 0 ]"# };
+        write(
+            &assembler,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+if {first} || [ -f "$1" ]; then printf old; else printf new; fi
+printf same > "$1"
+"#
+            ),
+        );
+        fs::set_permissions(
+            &assembler,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let search =
+            std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path)))
+                .unwrap();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main() {
+    let obj=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("flag_check");
+    let prior=match fs::read_link(&obj).unwrap_err().kind(){
+        std::io::ErrorKind::NotFound=>"missing",
+        std::io::ErrorKind::InvalidInput=>"regular",
+        e=>panic!("{e:?}"),
+    };
+    let mut result=prior.to_string();
+    for n in 0..2 {
+        let reply=Command::new("nasm").arg(&obj).arg(n.to_string()).output().unwrap();
+        assert!(reply.status.success());
+        result.push_str(&String::from_utf8(reply.stdout).unwrap());
+    }
+    println!("cargo:rustc-env=SEEN={result}");
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}|{}",env!("OUT_DIR"),env!("SEEN"));}"#,
+        );
+        let run = |cold: bool, expected: &str| {
+            let mut cmd = p.command();
+            if cold {
+                cmd.env("JATO_CACHE_DIR", p.temp.path().join("initial"));
+            }
+            success(
+                cmd.env("PATH", &search)
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_NEAR", "0")
+                    .args(["build", "-q"]),
+            );
+            let out = success(&mut Command::new(p.root.join("target/debug/app")));
+            let (dir, actual) = std::str::from_utf8(&out.stdout)
+                .unwrap()
+                .trim()
+                .split_once('|')
+                .unwrap();
+            assert_eq!(actual, expected);
+            PathBuf::from(dir).join("flag_check")
+        };
+        let object = run(
+            true,
+            if checked {
+                "missingnewold"
+            } else {
+                "missingoldold"
+            },
+        );
+        run(false, "regularoldold");
+        let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+        if !checked {
+            assert_eq!(p.count("build_stored"), 0, "{}", why());
+            assert_eq!(p.count("script_stored"), 0, "{}", why());
+            p.clean();
+            run(false, "missingoldold");
+            continue;
+        }
+        assert_eq!(p.count("build_stored"), 1, "scripts {scripts}: {}", why());
+        if scripts == "1" {
+            assert_eq!(p.count("script_stored"), 1, "{}", p.stats());
+        }
+        run(false, "regularoldold");
+        assert_eq!(p.count("build_hit"), 1, "{}", why());
+        // The first writer's check of the original object must survive
+        // both replacements, even though both wrote identical bytes.
+        let hits = p.count("script_hit");
+        p.clean();
+        write(&object, "edit");
+        run(false, "regularoldold");
+        assert_eq!(p.count("build_hit"), 1, "{}", why());
+        assert_eq!(p.count("script_hit"), hits, "{}", why());
+        p.clean();
+        run(false, "missingnewold");
+    }
+}
+
+#[test]
 fn a_child_compiler_cannot_hide_an_earlier_probe_of_its_output() {
     if !observes() {
         return;

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Verify an earlier flag probe’s `readlink` on a regular output through the first compiler that replaced the file. Reject a check by a later writer alone.
+- [ ] Count repeated or overlapping flag probes in native dependencies and measure how often the first writer lacks a verified file condition.
+
 - [x] Carry several workspace input mismatches through the live binary check and the ordinary build lookup. Verify an undo and a previously unseen combination of inputs.
 - [ ] Compare lookup time with compilation and linking after a change to a shared library used by several executables. Include a branch switch that changes more than four inputs.
 
