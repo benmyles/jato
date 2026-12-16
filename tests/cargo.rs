@@ -18693,6 +18693,148 @@ fn diag_follows_a_replanned_lockfile_only_for_verified_test_units() {
 }
 
 #[test]
+fn concurrent_compilers_try_the_same_scratch_directory() {
+    if !observes() {
+        return;
+    }
+    for inspect in [false, true] {
+        competing_compilers(inspect);
+    }
+}
+
+fn competing_compilers(inspect: bool) {
+    let p = Project::whole();
+    add_macros(&p.root);
+    write(
+        p.root.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+use std::{env,fs};
+#[proc_macro]
+pub fn attempt(input:TokenStream)->TokenStream {
+    let owner = input.to_string()=="left";
+    let wait = |name| fs::File::open(env::var_os(name).unwrap()).unwrap().lock_shared().unwrap();
+    if !owner { wait("START_RIGHT"); }
+    let dir = env::var_os("COMPILER_SCRATCH").unwrap();
+    let won = match fs::create_dir(&dir) {
+      Ok(()) => true,
+      Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => false,
+      Err(e)=>panic!("{e}"),
+    };
+    if !won && env::var_os("INSPECT_SCRATCH").as_deref()==Some(std::ffi::OsStr::new("yes")) {
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),0);
+    }
+    if owner {wait("FINISH_LEFT");}
+    if won {fs::remove_dir(&dir).unwrap();}
+    won.to_string().parse().unwrap()
+}"#,
+    );
+    for name in ["left", "right"] {
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={{path='../macros'}}\n"
+            ),
+        );
+        write(
+            p.root.join(name).join("src/lib.rs"),
+            &format!("pub const WON:bool = macros::attempt!({name});"),
+        );
+    }
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleft={path='left'}\nright={path='right'}\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}:{}",left::WON,right::WON)}"#,
+    );
+    let scratch = p.temp.path().join("shared scratch");
+    let start = p.temp.path().join("start");
+    let finish = p.temp.path().join("finish");
+    let gate = |path: &Path| {
+        let f = fs::File::create(path).unwrap();
+        f.lock().unwrap();
+        f
+    };
+    let start_lock = gate(&start);
+    let finish_lock = gate(&finish);
+    let build = || {
+        let mut c = p.command();
+        c.env("JATO_JOBS", "0")
+            .env("JATO_SEED", "0")
+            .env("JATO_ASYNC_RECORD", "0")
+            .env("START_RIGHT", &start)
+            .env("FINISH_LEFT", &finish)
+            .env("INSPECT_SCRATCH", if inspect { "yes" } else { "no" })
+            .env("COMPILER_SCRATCH", &scratch)
+            .args(["build", "-j2"]);
+        c
+    };
+    let child = spawn_retry_etxtbsy(
+        build()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    );
+    // Release right only while left owns the directory. Keep the owner
+    // blocked until the other compiler has written its library.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !scratch.is_dir() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(start_lock);
+    let linked = || {
+        ignore::WalkBuilder::new(p.root.join("target/debug"))
+            .standard_filters(false)
+            .build()
+            .flatten()
+            .any(|f| {
+                let path = f.path();
+                path.extension().is_some_and(|x| x == "rlib")
+                    && f.file_name().to_string_lossy().starts_with("libright-")
+            })
+    };
+    while !linked() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let ready = linked();
+    drop(finish_lock);
+    let result = child.wait_with_output().unwrap();
+    assert!(ready && result.status.success(), "{result:?}");
+    let output = || success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+    assert_eq!(output(), b"true:false");
+    assert!(!scratch.exists());
+    let why =
+        || String::from_utf8_lossy(&p.run(&["why", "--target-dir", "target"]).stdout).into_owned();
+    if inspect {
+        // Matching the inode only explains a mkdir collision. A listing
+        // while the creator owned that name has no such proof.
+        assert_eq!(p.count("build_stored"), 0, "{}", why());
+        return;
+    }
+    assert_eq!(p.count("build_stored"), 1, "{}", why());
+    p.clean();
+    success(&mut build());
+    assert_eq!(p.count("build_hit"), 1, "{}", why());
+    assert_eq!(output(), b"true:false");
+    p.clean();
+    // Once the creator no longer tries the name, the previous loser
+    // needs to try again, even though its own source hasn't changed.
+    let left = p.root.join("left/src/lib.rs");
+    let original = fs::read_to_string(&left).unwrap();
+    write(&left, "pub const WON:bool = false;");
+    success(&mut build());
+    assert_eq!(output(), b"false:true", "{}", why());
+    assert!(!scratch.exists());
+    p.clean();
+    write(&left, &original);
+    fs::create_dir(&scratch).unwrap();
+    success(&mut build());
+    assert_eq!(p.count("build_hit"), 1, "{}", why());
+    assert_eq!(output(), b"false:false");
+    assert!(scratch.is_dir());
+}
+
+#[test]
 fn a_change_between_compilers_identifies_the_two_readers() {
     if !observes() {
         return;

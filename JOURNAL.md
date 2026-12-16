@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.219
+
+Two unrelated compilers sometimes chose the same scratch name on Rust 1.89. One saw a directory and the other required absence. Keep live evidence from the same build, check event order and directory identity, and link the losing compiler to the creator for invalidation. Each standalone compiler keeps its original conditions. Bumped the whole-build epoch to v49. A pair of procedural macros forces the overlap and checks that editing the creator reruns the other compiler. A directory listing or an existing directory cannot use this proof.
+
+Alternated a direct rustc invocation with each wrapper on the same 150-function library and 24 included files, with matching path remaps, debug off and no incremental state. The emitted metadata matched on all 20 edits after warmup. With file notes, median wall time was 83.5 ms for rustc, 106.6 ms before and 103.2 ms after. Kernel-only medians were 82.5, 105.9 and 104.2 ms. The small differences between wrappers do not establish a speedup. Rust 1.100.1 on Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs, load 21.5–22.3, release wrappers without LTO.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 485 unit tests, 581 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.218
 
 After an integration test went from failing to passing, the direct compiler printed an extra unused dependency warning. Cargo had requested silent reporting. Share mode extraction with diagnostic plans and keep it in linked plans. A separate linked plan version retires older entries that kept only the forced lint.

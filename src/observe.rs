@@ -667,8 +667,35 @@ impl Report {
     }
 }
 
+/// Only live compiler reports share the event counter. Never import a
+/// directory lifetime from a wrapper, a different build or a cache hit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DirectoryAttempt {
+    Creating,
+    Occupied {
+        at: u64,
+        id: (u64, u64),
+    },
+    Removing {
+        start: u64,
+        end: u64,
+        id: (u64, u64),
+    },
+}
+
+impl DirectoryAttempt {
+    pub(crate) fn supplied(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Removing { start, end, id }, Self::Occupied { at, id: seen })
+                if start != 0 && start < at && at < end && id == seen
+        )
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Report {
+    pub(crate) directories: HashMap<PathBuf, DirectoryAttempt>,
     pub paths: HashMap<PathBuf, Access>,
     /// The stamp cache retains only the latest digest for an inode. Keep
     /// the earlier digest here until the whole build is recorded. Only
@@ -2329,6 +2356,11 @@ mod imp {
             let mut need_listing = false;
             if let Some(access) = self.report.paths.get_mut(path) {
                 access.repeated = true;
+                if !self.report.directories.is_empty()
+                    && (access.removed || matches!(how, Use::Write { .. }))
+                {
+                    self.report.directories.remove(path);
+                }
                 if !access.created || matches!(how, Use::Write { .. } | Use::Remove { .. }) {
                     access.nested_cargo &= self.script_cargo;
                 }
@@ -2763,6 +2795,59 @@ mod imp {
             }
         }
 
+        // Two compilers can try to create the same temporary directory.
+        // Only consider the first mkdir on a name outside both roots.
+        // At removal, identify the directory while it still exists.
+        fn mkdir(&mut self, tid: u32, fd: i32, name: u64, how: Use) {
+            let Some(path) = self.at_path(tid, fd, name, how, false) else {
+                return;
+            };
+            if self.report.directories.len() < 64
+                && self.config.programs_in.is_none()
+                && self.config.test_event_limit.is_none()
+                && let Some(a) = self.report.paths.get(&path)
+                && a.first == self.now
+                && !a.repeated
+                && a.link.is_none()
+                && self.config.roots.split(&path).0 == crate::roots::ABSOLUTE
+            {
+                let event = match a.kind {
+                    Kind::Absent if a.exclusive_create => DirectoryAttempt::Creating,
+                    Kind::Dir if a.probed => {
+                        let Some(stamp) = a.stamp else { return };
+                        DirectoryAttempt::Occupied {
+                            at: a.first,
+                            id: (stamp.dev, stamp.ino),
+                        }
+                    }
+                    _ => return,
+                };
+                self.report.directories.insert(path, event);
+            }
+        }
+
+        fn rmdir(&mut self, tid: u32, fd: i32, name: u64, how: Use) {
+            let Some(path) = self.at_path(tid, fd, name, how, false) else {
+                return;
+            };
+            if let Some(DirectoryAttempt::Creating) = self.report.directories.remove(&path)
+                && let Some(a) = self.report.paths.get(&path)
+                && a.first == a.made
+                && a.removed
+                && let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.is_dir()
+            {
+                self.report.directories.insert(
+                    path,
+                    DirectoryAttempt::Removing {
+                        start: a.made,
+                        end: self.now,
+                        id: (meta.dev(), meta.ino()),
+                    },
+                );
+            }
+        }
+
         fn linked(&mut self, tid: u32, src: (i32, u64), dst: (i32, u64), cargo: bool) {
             let source = self.at_path(tid, src.0, src.1, Use::Read, cargo);
             let destination = self.at_path(
@@ -2924,8 +3009,8 @@ mod imp {
                 nr::LINKAT => self.linked(tid, (a[0] as i32, a[1]), (a[2] as i32, a[3]), cargo),
                 nr::SYMLINK => self.at(tid, CWD, a[1], new),
                 nr::SYMLINKAT => self.at(tid, a[1] as i32, a[2], new),
-                nr::MKDIR => self.at(tid, CWD, a[0], new),
-                nr::MKDIRAT => self.at(tid, a[0] as i32, a[1], new),
+                nr::MKDIR => self.mkdir(tid, CWD, a[0], new),
+                nr::MKDIRAT => self.mkdir(tid, a[0] as i32, a[1], new),
                 nr::MKNOD => self.at(tid, CWD, a[0], new),
                 nr::MKNODAT => self.at(tid, a[0] as i32, a[1], new),
                 nr::TRUNCATE => self.at(
@@ -2937,7 +3022,11 @@ mod imp {
                         read: false,
                     },
                 ),
-                nr::UNLINK | nr::RMDIR => self.at(tid, CWD, a[0], remove),
+                nr::UNLINK => self.at(tid, CWD, a[0], remove),
+                nr::RMDIR => self.rmdir(tid, CWD, a[0], remove),
+                nr::UNLINKAT if a[2] as i32 & libc::AT_REMOVEDIR != 0 => {
+                    self.rmdir(tid, a[0] as i32, a[1], remove)
+                }
                 nr::UNLINKAT => self.at(tid, a[0] as i32, a[1], remove),
                 // Datagram senders can address a peer with sendto,
                 // sendmsg or sendmmsg without bind or connect, even from
@@ -5098,6 +5187,27 @@ mod tests {
         rep.paths.get_mut(&loaded).unwrap().first = 3;
         rep.paths.get_mut(dir).unwrap().repeated = true;
         assert!(!rep.driver_search_only(dir));
+    }
+
+    #[test]
+    fn a_competing_mkdir_needs_the_same_live_directory() {
+        use DirectoryAttempt::*;
+        let owner = Removing {
+            start: 2,
+            end: 5,
+            id: (3, 7),
+        };
+        let saw = |at| Occupied { at, id: (3, 7) };
+        assert!(owner.supplied(saw(4)));
+        for at in [1, 2, 5, 6] {
+            assert!(!owner.supplied(saw(at)));
+        }
+        for id in [(3, 9), (1, 7)] {
+            assert!(!owner.supplied(Occupied { at: 4, id }));
+        }
+        assert!(!Creating.supplied(saw(3)));
+        assert!(!saw(3).supplied(owner));
+        assert!(!owner.supplied(owner));
     }
 
     #[test]

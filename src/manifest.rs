@@ -440,7 +440,8 @@ pub struct Part {
     /// it without changing its fingerprint or compiler arguments.
     pub selection: bool,
     pub inputs: Vec<u32>,
-    /// Files produced inside the whole build that this compiler examined.
+    /// Outputs the compiler depended on. When a directory was supplied
+    /// only while its creator ran, a surviving output names that creator.
     pub reads: Vec<u32>,
     pub outputs: Vec<u32>,
 }

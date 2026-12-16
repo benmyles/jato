@@ -64,11 +64,11 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// A script-created directory outside the target now has an explicit
-/// condition for retaining the same live run.
+/// A compiler that lost a scratch directory race depends on the
+/// compiler that created and removed it in the same build.
 macro_rules! whole_build_version {
     () => {
-        "v48"
+        "v49"
     };
 }
 
@@ -2885,6 +2885,8 @@ pub struct Parts {
     /// Places two commands found in different states. That is expected of
     /// what the build itself wrote in between, and nothing else.
     differing: BTreeMap<Place, Disagreement>,
+    /// Live Cargo compilers only. Indexed by the build input number.
+    directories: HashMap<u32, Vec<(usize, observe::DirectoryAttempt)>>,
     /// Input numbers are assigned consecutively. Keep one boundary
     /// per command instead of a second path table or a name per read.
     contributors: Vec<(usize, Box<str>)>,
@@ -3115,6 +3117,80 @@ impl Parts {
                 .map(|o| o.digest)
                 .take(MAX - self.script_objects.len()),
         );
+    }
+
+    /// Immediately after adding a successful live compiler. A cached
+    /// compilation supplies no evidence about temporary directories.
+    pub(crate) fn compiler_directories(&mut self, report: &Report) {
+        use observe::DirectoryAttempt::*;
+        let Some(unit) = self.units.len().checked_sub(1) else {
+            return;
+        };
+        for (path, &attempt) in &report.directories {
+            let Some(a) = report.paths.get(path) else {
+                continue;
+            };
+            if a.link.is_some() || a.origin.is_some() || a.appeared || a.read || a.updated {
+                continue;
+            }
+            match attempt {
+                Occupied { .. } if a.kind == Kind::Dir && !a.repeated && a.probed => {}
+                Removing { .. } if a.kind == Kind::Absent && a.exclusive_create && a.removed => {}
+                _ => continue,
+            }
+            let Some(&at) = self.numbers.get(&(roots::ABSOLUTE, path.clone())) else {
+                continue;
+            };
+            if !self.units[unit].examined.contains(&at) {
+                continue;
+            }
+            let seen = self.directories.entry(at).or_default();
+            if seen.len() < 3 {
+                seen.push((unit, attempt));
+            }
+        }
+    }
+
+    // A second mkdir can lose to another compiler whose directory was
+    // absent on entry and is gone on exit. Its individual command still
+    // needs the positive probe. The whole build needs the initial miss.
+    fn temporary_supplier(&self, place: &Place, report: &Report) -> Option<(u32, (usize, usize))> {
+        let at = *self.numbers.get(place)?;
+        let &[(left, a), (right, b)] = self.directories.get(&at)?.as_slice() else {
+            return None;
+        };
+        // Recorders can finish in either order.
+        let pair = if a.supplied(b) {
+            (left, right)
+        } else if b.supplied(a) {
+            (right, left)
+        } else {
+            return None;
+        };
+        let path = &place.1;
+        if left == right
+            || place.0 != roots::ABSOLUTE
+            || !path.is_absolute()
+            || self.loose.contains(&at)
+            || self.removed.contains(place)
+            || self.outputs.contains_key(place)
+            || report.paths.contains_key(path)
+            || self
+                .units
+                .iter()
+                .filter(|u| u.examined.contains(&at))
+                .count()
+                != 2
+            || !matches!(
+                self.inputs.get(place),
+                Some((None, State::RequiresAbsence | State::Dir(None, _)))
+            )
+            || path.parent()?.canonicalize().ok()? != path.parent()?
+            || fs::symlink_metadata(path).err()?.kind() != io::ErrorKind::NotFound
+        {
+            return None;
+        }
+        Some((at, pair))
     }
 
     fn disagreement(&self, place: &Place, conflict: &Disagreement, path: &Path) -> String {
@@ -8495,19 +8571,27 @@ fn record(
     if let Some(why) = parts.and_then(|p| p.unusable.as_ref()) {
         return Err(why.clone());
     }
-    if let Some(parts) = parts
-        && let Some((place, disagreement)) = parts.differing.iter().find(|(place, _)| {
-            let made_by_build = parts.outputs.contains_key(*place)
+    let mut temporary = HashMap::new();
+    if let Some(parts) = parts {
+        for (place, disagreement) in &parts.differing {
+            let made_by_build = parts.outputs.contains_key(place)
                 || job.roots.join(place.0, &place.1).is_some_and(|path| {
                     report.paths.get(&path).is_some_and(|access| {
                         access.written && (access.created || place.0 == roots::TARGET)
                     })
                 });
-            !made_by_build
-        })
-    {
-        let path = job.roots.join(place.0, &place.1).unwrap_or_default();
-        return Err(parts.disagreement(place, disagreement, &path));
+            if made_by_build {
+                continue;
+            }
+            if temporary.len() < 16
+                && let Some((at, pair)) = parts.temporary_supplier(place, report)
+            {
+                temporary.insert(at, pair);
+                continue;
+            }
+            let path = job.roots.join(place.0, &place.1).unwrap_or_default();
+            return Err(parts.disagreement(place, disagreement, &path));
+        }
     }
     if report.network {
         return Err("it used the network".into());
@@ -10085,7 +10169,13 @@ fn record(
                         root: place.0,
                         path: place.1.clone(),
                         link: link.clone(),
-                        state: if prior_absence {
+                        state: if prior_absence
+                            || (!temporary.is_empty()
+                                && parts
+                                    .numbers
+                                    .get(place)
+                                    .is_some_and(|n| temporary.contains_key(n)))
+                        {
                             State::RequiresAbsence
                         } else {
                             state.clone()
@@ -10946,6 +11036,22 @@ fn record(
                 output_index.get(&roots.split(&path)).copied()
             });
         }
+        // The directory has no surviving output index. Use a surviving
+        // output of its creator as the invalidation edge instead. Keep
+        // both compilers bound to the external absence condition.
+        let mut scratch_dependencies = Vec::with_capacity(temporary.len());
+        for (at, (writer, reader)) in temporary {
+            let slot = at as usize;
+            if position[slot].is_empty() || produced[slot].is_some() {
+                return Err("a compiler scratch directory lost its absence check".into());
+            }
+            let output = parts.units[writer]
+                .wrote
+                .iter()
+                .find_map(output_at)
+                .ok_or("a compiler scratch directory lost its producer")?;
+            scratch_dependencies.push((reader, output));
+        }
         let mut apart: Vec<Part> = Vec::with_capacity(parts.units.len() + kept.len());
         let mut theirs: Vec<u32> = parts
             .loose
@@ -10954,12 +11060,15 @@ fn record(
             .collect();
         let mut pinned: Vec<u32> = Vec::new();
         unplaced |= parts.unplaced;
-        for RecordedCompiler {
-            examined,
-            wrote,
-            names,
-            selection,
-        } in &parts.units
+        for (
+            index,
+            RecordedCompiler {
+                examined,
+                wrote,
+                names,
+                selection,
+            },
+        ) in parts.units.iter().enumerate()
         {
             let inputs = examined
                 .iter()
@@ -10975,12 +11084,16 @@ fn record(
                 if *names {
                     pinned.push(apart.len() as u32);
                 }
-                let reads = ordered(
-                    examined
-                        .iter()
-                        .filter_map(|n| produced[*n as usize])
-                        .collect(),
-                );
+                let reads =
+                    ordered(
+                        examined
+                            .iter()
+                            .filter_map(|n| produced[*n as usize])
+                            .chain(scratch_dependencies.iter().filter_map(|&(reader, output)| {
+                                (reader == index).then_some(output)
+                            }))
+                            .collect(),
+                    );
                 apart.push(Part {
                     selection: *selection,
                     inputs,

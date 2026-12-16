@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Temporary directory collisions in 0.22.219
+
+The first command for each selection rebuilds its whole-build record. Individual compiler entries remain available. When two compilers try to create the same temporary directory, Jato can now keep the build if both attempts and the removal establish which compiler supplied the directory. A listing, a different inode or an ambiguous order still prevents this optimization. Keep your targets and cache in place.
+
 ## Dependency warnings after editing a test in 0.22.218
 
 An edited binary or integration test could print an unused dependency warning that Cargo had suppressed. Jato now retains the compiler option Cargo supplied. Affected direct test plans need one fresh recording. Ordinary compiler results stay available.

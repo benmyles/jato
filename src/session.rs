@@ -394,6 +394,13 @@ fn start_link_writeback(file: std::fs::File, len: i64) {
     }
 }
 
+struct UnitRun {
+    cargo: bool,
+    under: u16,
+    script: Option<(u32, u16)>,
+    before: u64,
+}
+
 enum Mode {
     Watched {
         scopes: Scopes,
@@ -505,10 +512,15 @@ impl Server {
         from: &Roots,
         manifest: &crate::manifest::Manifest,
         part: command::Contributor<'_>,
+        observed: Option<&Report>,
     ) {
         if let Mode::Watched { parts, .. } = &self.mode {
             let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
+            let unit = part.cargo && part.under == 0 && !manifest.outputs.is_empty();
             parts.add(manifest, from, &self.roots, part);
+            if unit && let Some(report) = observed {
+                parts.compiler_directories(report);
+            }
         }
     }
 
@@ -529,11 +541,15 @@ impl Server {
         &self,
         job: &Job,
         manifest: &crate::manifest::Manifest,
-        cargo: bool,
-        under: u16,
-        script: Option<(u32, u16)>,
-        before: u64,
+        run: UnitRun,
+        observed: Option<&Report>,
     ) {
+        let UnitRun {
+            cargo,
+            under,
+            script,
+            before,
+        } = run;
         let window = match &self.mode {
             Mode::Watched { scopes, .. } if before != 0 => observe::ToolWindow {
                 before,
@@ -561,6 +577,7 @@ impl Server {
                 under,
                 window,
             },
+            observed,
         );
         self.note_exec_target(job, manifest, cargo);
     }
@@ -710,6 +727,7 @@ impl Server {
                             after: scopes.events(),
                         },
                     },
+                    None,
                 );
                 scopes.finish_script_process(pid);
             }
@@ -966,8 +984,14 @@ impl Server {
         if found.is_none() {
             (lock, found) = command::before_running(&job, &mut store, &recipe, pending);
         }
+        let run = UnitRun {
+            cargo,
+            under,
+            script: enclosing_script,
+            before,
+        };
         if let Some((outcome, manifest)) = found {
-            self.used_unit(&job, &manifest, cargo, under, enclosing_script, before);
+            self.used_unit(&job, &manifest, run, None);
             self.return_store(store);
             return reply(stream, &outcome).map_err(Into::into);
         }
@@ -1105,7 +1129,7 @@ impl Server {
                     });
                     let recorded = match result {
                         Ok(manifest) => {
-                            self.used_unit(&job, &manifest, cargo, under, enclosing_script, before);
+                            self.used_unit(&job, &manifest, run, Some(&report));
                             Some((report, manifest))
                         }
                         Err(why) => {
@@ -1128,7 +1152,7 @@ impl Server {
                         command::Recording::Unit(&mut lock),
                     ) {
                         Ok(manifest) => {
-                            self.used_unit(&job, &manifest, cargo, under, enclosing_script, before);
+                            self.used_unit(&job, &manifest, run, Some(&report));
                             Some((report, manifest))
                         }
                         // A build goes on after a command that failed where

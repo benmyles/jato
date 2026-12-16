@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Keep a build across a proven temporary directory collision. Test a creator edit, a directory listing and a pre-existing directory.
+- [ ] Measure how often temporary directory conflicts still cause a miss in large parallel builds.
+
 - [x] Preserve the compiler’s unused dependency mode for linked tests and their option probes. Keep source warnings, deny settings and pipelined metadata delivery.
 - [ ] Compare complete error and warning summaries after direct edits with Cargo, including several error codes.
 
@@ -61,7 +64,6 @@
 - [x] Keep the active Cargo compiler cache on a compiler-only edit between a Clippy check and a regular build. Verify retained outputs and reject an unrelated cache edit.
 - [ ] Measure how many unchanged dependency fingerprints still need checking after a target switch with a changed build script.
 
-- [ ] Prove when a compiler saw a temporary directory made and removed by a concurrent compiler. Keep the pre-build absence condition and refuse unproven conflicts.
 - [x] Keep changed Cargo probes in both serial and parallel comparisons, including the final candidate. Exercise a test-only include and a library edit with old timestamps.
 - [ ] Measure the cost of selecting an earlier build with many concurrent edits across separate worktrees.
 
