@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Repeated file checks after linking tests in 0.22.198
+
+Direct diagnostic results are checked afresh once. Existing compiler plans, build records and test binaries stay usable. Jato keeps ordinary files separate from upstream crates even when both share a filename stem.
+
 ## Compact sources in test plans in 0.22.197
 
 Jato reads previous linked compiler plans and writes source paths with binary digests in new plans. Older versions can ask Cargo to learn an unfamiliar plan again. No target or cache reset is needed.

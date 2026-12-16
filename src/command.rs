@@ -118,9 +118,9 @@ pub(crate) const DIAG_EXTERN_EPOCH: u32 = 77;
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
-/// Retire results made before linked externs were verified against the
-/// producer's archive as well as its separate metadata.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 17;
+/// Keep ordinary files with a matching crate stem separate from the
+/// compiler metadata substituted for an upstream dependency.
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 18;
 /// Raw and session-independent archive digests identify the same bytes.
 pub(crate) const DIRECT_UNIT_EPOCH: u32 = 17;
 /// Observed Cargo membership and targets for direct diagnostics.

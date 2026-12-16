@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.198
+
+A test link observed the old executable at its output path. The next file check looked for metadata from that same test, so even an unchanged repeat ran rustc. Use the same artifact checks for staging, hashing and building the compiler graph. Verify reuse after two links and change a test-only include without increasing its length or time.
+
+Alternated two optimized Jato builds over 18 edits each in the 12-library loop project. Each edit ran check, test with `--no-run`, the test executable and two file checks. On a 64-thread x86-64 EPYC 9354, Linux 7.3.4, Btrfs, Rust 1.100.1, dev, two jobs, load 26.7 to 27.7, the median repeated file check fell from 52.6 to 12.6 ms. The first check took 59.5 and 62.2 ms respectively.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 475 unit tests, 555 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.197
 
 A fresh linked compilation decoded the old workspace plan even though it only uses that copy on a cache hit. Remove this read and the extra plan clone. Put source paths and digests in the compact body with the other input lists. Verify both older layouts, truncated inputs, conflicting lists and a backdated edit of one of 256 included files after restoring the target.

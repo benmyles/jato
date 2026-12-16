@@ -39945,6 +39945,65 @@ fn direct_test_rechecks_external_and_redirected_includes_added_by_edits() {
 }
 
 #[test]
+fn file_diagnostics_reuse_a_relinked_test_verdict() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='relinked'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let src = p.root.join("src/main.rs");
+    let expected = p.root.join("src/expected.in");
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_DIRECT_TEST", "0")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("CARGO_INCREMENTAL", "0");
+        cmd
+    };
+    let diag =
+        || output_retry_etxtbsy(run().args(["diag", "--json", "--no-fallback", "src/main.rs"]));
+    for n in [1, 2] {
+        write(
+            &src,
+            &format!(
+                r#"fn main() {{}} #[test] fn answer() {{ let v:i32=include!("expected.in"); assert_eq!({n},v); }}"#
+            ),
+        );
+        write(&expected, &format!("{n}i32"));
+        success(run().arg("build"));
+        success(run().args(["test", "--no-run", "--message-format=json"]));
+        let first = diag();
+        assert!(first.status.success(), "{first:?}");
+        let before = p.count("diag_verdict_hit");
+        let second = diag();
+        assert!(second.status.success(), "{second:?}");
+        assert_eq!(
+            p.count("diag_verdict_hit") - before,
+            2,
+            "pass {n}, {second:?}"
+        );
+    }
+    // The include is read only under cfg(test). A same-size edit
+    // with an old timestamp must invalidate that harness verdict.
+    write(&expected, "true");
+    make_old(&expected);
+    let bad = diag();
+    assert_eq!(bad.status.code(), Some(1), "{bad:?}");
+    let report: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(report["compiler_check"], "failed", "{report}");
+    assert!(
+        report["other_files_failed"] == true || report["errors"].as_u64().is_some_and(|n| n > 0),
+        "{report}"
+    );
+    write(&expected, "0i32");
+    make_old(&expected);
+    assert!(diag().status.success());
+}
+
+#[test]
 fn file_diagnostics_keep_binary_verdicts_without_empty_metadata() {
     if !observes() {
         return;

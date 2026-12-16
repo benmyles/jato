@@ -5117,8 +5117,10 @@ fn diag_unit_fingerprint<'a>(
     h.update(&(non_extern_deps.len() as u64).to_le_bytes());
     for dep in non_extern_deps {
         feed(&mut h, dep.rel_path.as_os_str().as_bytes());
-        let stem = dep.rel_path.file_stem().and_then(OsStr::to_str);
-        let d = if let Some(st) = stem
+        // Only substitute artifacts represented by an edge in the
+        // compiler graph. A linked test can observe the old executable
+        // with its very own stem. That is a file, not upstream metadata.
+        let d = if let Some((st, _)) = artifact_crate_name(&dep.rel_path)
             && rebuilt_stems.contains(st)
         {
             *produced_rmeta_digests.get(st)?
@@ -9055,7 +9057,7 @@ fn try_direct_diag(
         let plan = plans[idx];
         for dep in &plan.target_deps {
             // Skip deps that will be freshly produced by an upstream crate in `to_run`.
-            if let Some(stem) = dep.rel_path.file_stem().and_then(OsStr::to_str)
+            if let Some((stem, _)) = artifact_crate_name(&dep.rel_path)
                 && rebuilt_stems.contains(stem)
             {
                 continue;

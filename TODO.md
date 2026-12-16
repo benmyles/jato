@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Reuse a verified binary and test verdict after relinking. Check the observed executable separately and catch a backdated edit in a test-only include.
+- [ ] Measure file diagnostics in a worktree without a previous test executable and with a large number of related local crates.
+
 - [x] Record source paths with binary digests in linked plans. Skip the redundant workspace plan read on a fresh compilation and preserve enrichment on a hit.
 - [ ] Measure the cost of checking thousands of local source files on a clean focused test repeat.
 
