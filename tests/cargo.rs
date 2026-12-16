@@ -6101,17 +6101,25 @@ fn retry_cleanup_never_follows_a_build_script_outside_the_target() {
 
 #[test]
 fn sibling_scripts_share_the_final_check_for_each_unchanged_tool_index() {
+    shared_update_indexes(96);
+}
+
+#[test]
+fn sibling_scripts_share_the_first_read_of_a_settled_tool_index() {
+    // Five reads of 7 MiB would exceed the 32 MiB limit. Both scripts
+    // verify the index after use and the build checks it once more.
+    shared_update_indexes(112);
+}
+
+fn shared_update_indexes(files: usize) {
     if !observes() {
         return;
     }
     let p = Project::whole();
     let indexes = p.temp.path().join("shared");
-    // Both scripts open 6 MiB worth of common indexes. The initial
-    // snapshots and each script's checks use 24 MiB. The whole build
-    // checks one file per path (6 MiB), once both scripts have finished.
     let mut data = vec![b'A'; 64 * 1024];
     fs::create_dir_all(&indexes).unwrap();
-    for i in 0..96 {
+    for i in 0..files {
         fs::write(indexes.join(i.to_string()), &data).unwrap();
     }
     write(
@@ -6134,19 +6142,19 @@ fn sibling_scripts_share_the_final_check_for_each_unchanged_tool_index() {
         );
         write(
             dir.join("build.rs"),
-            r#"use std::{env,fs,io::Read,path::PathBuf};
+            &r#"use std::{env,fs,io::Read,path::PathBuf};
 fn main(){
     let dir=PathBuf::from(env::var_os("INDEX_ROOT").unwrap());
     println!("cargo:rerun-if-changed={}",dir.display());
     let mut count=0;
-    for i in 0..96 {
+    for i in 0..COUNT {
         let mut f=fs::OpenOptions::new().read(true).write(true).open(dir.join(i.to_string())).unwrap();
         let mut byte=[0];
         f.read_exact(&mut byte).unwrap();
         count+=u32::from(byte[0]);
     }
     println!("cargo:rustc-env=TOTAL={count}");
-}"#,
+}"#.replace("COUNT",&files.to_string()),
         );
     }
     let run = |expected| {
@@ -6161,7 +6169,7 @@ fn main(){
         let out = success(&mut Command::new(p.root.join("target/debug/app")));
         assert_eq!(out.stdout, format!("{expected}:{expected}").as_bytes());
     };
-    let base = 96 * 65;
+    let base = files * 65;
     run(base);
     assert_eq!(p.count("script_stored"), 2, "{}", p.stats());
     assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
@@ -6170,7 +6178,7 @@ fn main(){
     assert_eq!(p.count("build_hit"), 1);
     p.clean();
     data[0] = b'B';
-    let last = indexes.join("95");
+    let last = indexes.join((files - 1).to_string());
     fs::write(&last, &data).unwrap();
     make_old(&last);
     run(base + 1);

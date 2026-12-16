@@ -3905,6 +3905,9 @@ struct OutputSnapshots {
 /// be recorded may never need its own check.
 #[derive(Debug)]
 pub(crate) struct UpdateBudget {
+    #[cfg(target_os = "linux")]
+    first: Mutex<HashMap<Stamp, Digest>>,
+    shared: std::sync::atomic::AtomicUsize,
     remaining: std::sync::atomic::AtomicUsize,
     declined: std::sync::atomic::AtomicUsize,
 }
@@ -3925,6 +3928,10 @@ impl UpdateBudget {
             .ok()?
             .checked_mul(reads)?
             .max(4096);
+        self.reserve(charge)
+    }
+
+    fn reserve(&self, charge: usize) -> Option<()> {
         if reserve_snapshot(&self.remaining, charge).is_none() {
             self.declined
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3947,8 +3954,9 @@ impl UpdateBudget {
         use std::sync::atomic::Ordering::Relaxed;
         let reserved = Self::LIMIT - self.remaining.load(Relaxed);
         let declined = self.declined.load(Relaxed);
+        let shared = self.shared.load(Relaxed);
         (reserved != 0 || declined != 0).then(|| format!(
-            "update checks reserved_bytes={reserved} limit_bytes={} declined_for_budget={declined}",Self::LIMIT
+            "update checks reserved_bytes={reserved} limit_bytes={} declined_for_budget={declined} shared_initial={shared}",Self::LIMIT
         ))
     }
 }
@@ -3987,6 +3995,9 @@ impl Predecessors {
             #[cfg(target_os = "linux")]
             started: SystemTime::now(),
             updates: Arc::new(UpdateBudget {
+                #[cfg(target_os = "linux")]
+                first: Mutex::default(),
+                shared: std::sync::atomic::AtomicUsize::new(0),
                 remaining: std::sync::atomic::AtomicUsize::new(UpdateBudget::LIMIT),
                 declined: std::sync::atomic::AtomicUsize::new(0),
             }),
@@ -4146,8 +4157,35 @@ impl Predecessors {
         {
             return None;
         }
+        // Sibling scripts can open the same settled index. Reopen it
+        // without following links and check the exact inode and times.
+        // Share only an initial read in this build. Every comparison
+        // after a possible write still reads the bytes from the file.
+        let share = stamp.size > UpdateBudget::PREPAID
+            && crate::stamps::stamp_at_rest_by(stamp, self.started);
+        let first = if share {
+            self.updates.first.lock().ok()?.get(&stamp).copied()
+        } else {
+            None
+        };
+        if let Some(digest) = first {
+            // Keep the bound on stopped opens even without a byte read.
+            self.updates.reserve(4096)?;
+            let meta = open_for_snapshot(path)?.metadata().ok()?;
+            if !meta.is_file() || Stamp::of(&meta) != stamp {
+                return None;
+            }
+            self.updates
+                .shared
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(digest);
+        }
         self.updates.claim(stamp, true)?;
-        hash_snapshot(&self.stamps, open_for_snapshot(path)?, stamp)
+        let digest = hash_snapshot(&self.stamps, open_for_snapshot(path)?, stamp)?;
+        if share {
+            self.updates.first.lock().ok()?.insert(stamp, digest);
+        }
+        Some(digest)
     }
 
     #[cfg(target_os = "linux")]
@@ -8396,6 +8434,53 @@ mod tests {
                 .unwrap()
                 .contains("declined_for_budget=2")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_update_snapshots_reopen_the_index_and_check_its_identity() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::Ordering::Relaxed;
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("cache")).unwrap();
+        let roots = Roots {
+            work: None,
+            target: None,
+        };
+        let index = temp.path().join("index");
+        let other = temp.path().join("other");
+        let alias = temp.path().join("alias");
+        let data = vec![42; 8192];
+        fs::write(&index, &data).unwrap();
+        fs::write(&other, &data).unwrap();
+        symlink(&index, &alias).unwrap();
+        let stamp = Stamp::of(&fs::metadata(&index).unwrap());
+        crate::stamps::wait_for_stable_stamp(&index);
+        let probes = Predecessors::new(store.stamps());
+        let worker = probes.clone();
+        let digest = *blake3::hash(&data).as_bytes();
+        probes
+            .updates
+            .remaining
+            .store(8192 + 3 * 4096 + 8192, Relaxed);
+        assert_eq!(probes.capture_update(&roots, &index, stamp), Some(digest));
+        assert_eq!(worker.capture_update(&roots, &alias, stamp), None);
+        assert_eq!(worker.capture_update(&roots, &other, stamp), None);
+        assert_eq!(worker.capture_update(&roots, &index, stamp), Some(digest));
+        assert!(
+            probes
+                .updates
+                .metrics()
+                .unwrap()
+                .contains("shared_initial=1")
+        );
+        assert_eq!(worker.updates.remaining.load(Relaxed), 8192);
+        assert!(worker.updates.verify(store.stamps(), &index, stamp, digest));
+        assert_eq!(worker.updates.remaining.load(Relaxed), 0);
+        assert_eq!(worker.capture_update(&roots, &index, stamp), None);
+        let fresh = Predecessors::new(store.stamps());
+        fresh.updates.remaining.store(4096, Relaxed);
+        assert_eq!(fresh.capture_update(&roots, &index, stamp), None);
     }
 
     #[cfg(target_os = "linux")]

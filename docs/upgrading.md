@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Repeated native index opens in 0.22.201
+
+Build scripts opening a common index for update can share its first digest within one build. Each open still costs at least 4 KiB against the 32 MiB allowance. The index must retain the same device, inode, length and settled modification and change times. Any required completion check still hashes the actual bytes. Earlier records stay usable.
+
 ## Edits between Clippy and regular builds in 0.22.200
 
 Jato can continue in place when only compiler inputs changed and another recorded Cargo command left its compiler cache in the target. An unrelated change to that file still blocks this path. No cache or target reset is needed.

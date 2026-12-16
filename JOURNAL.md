@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.201
+
+Five build scripts opened 775 distinct files for update. They requested 28,709,125 bytes of initial reads. The page minimum alone raised that to 32,615,860 bytes before final checks. Share only an initial digest from this build. Charge a page to reopen each file, check its identity and reject links. Read the bytes again at completion. The new run saved 1,960 initial reads, reserved 25,106,541 bytes and declined zero checks. A test with two scripts updating 7 MiB of common indexes now stores the build and catches a backdated change.
+
+One private Git clone and cache per version. Primed Zig 0.16.0 with Cargo, then ran test with `--lib --no-run` in an empty target, followed by the selected test. Each script built aws-lc-sys 0.46.0 for x86_64 and aarch64 musl. Linux 7.3.4, Btrfs, 64-thread x86-64 EPYC 9354, load 10 to 39, nightly-2026-11-14, ten Cargo jobs, dev with debug information, nested release at opt-level 1, no incremental or direct test execution. The earlier build took 67.50 s and reran the scripts in 61.93 s, changing both reported directory probes. The new build took 68.94 s and both repeats matched Cargo, in 461 and 143 ms. Unwrapped Cargo took 19.08 s, 28 and 29 ms. The initial builds ran under different loads.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 477 unit tests, 558 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.200
 
 Cargo asks rustc different questions for Clippy. When an edit followed a switch, the new compiler cache could send every library back through fingerprint checks. Recognize the exact file from the last recorded selection, verify both ownership records and all retained outputs under the profile locks, then leave it in place for Cargo. Discard the old direct launch authorization. A manual cache change or a script that reads the file remains a reason to decline.

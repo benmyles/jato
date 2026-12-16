@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Check the same settled index across sibling scripts without a second initial read. Verify a changed index, rejected link, another inode, separate builds and exhausted budgets.
+- [ ] Compare script path selection, directory checks and output verification on a repeat with thousands of generated headers.
+
 - [x] Keep the active Cargo compiler cache on a compiler-only edit between a Clippy check and a regular build. Verify retained outputs and reject an unrelated cache edit.
 - [ ] Measure how many unchanged dependency fingerprints still need checking after a target switch with a changed build script.
 
@@ -32,7 +35,7 @@
 - [ ] Measure how often switching between check, build and Clippy changes each kind of recorded script output in one target.
 
 - [x] Measure the shared read budget on three nested Zig builds. Charge each large index check separately and test a same-size edit with an old timestamp.
-- [ ] Measure repeated small index checks on larger native builds. Separate the page minimum from bytes actually hashed before changing the limit.
+- [x] Measure repeated small index checks on larger native builds. Separate the page minimum from bytes actually hashed before changing the limit.
 
 - [x] Retain unit-test diagnostic plans when the explicit test and dev debug levels match. Check unequal settings and an error confined to a unit test.
 - [ ] Measure how often other test overrides are identical to their inherited values. Verify package-specific settings before accepting any additional cases.
