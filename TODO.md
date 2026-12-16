@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [x] Verify Cargo’s binary selection across dependency features and environment changes, and avoid decoding unrelated binaries when selecting focused tests.
+- [x] Check direct execution after Cargo switches between two versions of the same program. Retain binary plans with distinct executable digests through ranking.
+- [ ] Compare first-repeat validation time after a feature switch with the cost of rechecking changed compiler environment variables.
+- [x] Compare cloning, buffered copies and early writeback for a newly linked executable. Count writes on the edit and the revert. Keep cloning and overlap writeback with verification.
+- [ ] Check the writeback overlap on larger programs and simultaneous test links, including a saturated disk. Keep a bound on how many dirty bytes a recorder can request at once.
+
 - [x] Keep the first native tool’s check on an output and verify ordered replacements inside a script. Exercise a compiler running in the script’s output directory and in the package.
 - [ ] Measure how often repeated native writes still need Cargo on populated cross-compilation targets.
 - [x] Index direct test inputs by producer once per consumer. Preserve alias paths, companion files and conflicting observations.

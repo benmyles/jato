@@ -91,8 +91,8 @@ const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v15";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
-// Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v19";
+// Bind the selected package layout, upstream manifests, workspace\n// discovery and the binary files that Cargo selected for this test.
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v20";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
 pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v10";

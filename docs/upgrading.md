@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Integration test executables and linked programs in 0.22.180
+
+A focused integration test could run a different binary after changing dependency features or an environment variable. The name in `CARGO_BIN_EXE_*` can stay the same across those builds. Repeat affected tests after upgrading. Cargo supplies the selection again on the first focused test. Jato then checks the recorded executable digest, package and features before starting a direct test. If the match is missing or ambiguous, Cargo chooses again.
+
+Existing targets, compiler records and build plans remain usable. There is no new setting. The recorder can request earlier writeback of a linked program on a filesystem that supports cloning. If the request fails, the usual checks and file copy still apply.
+
 ## Native tools and focused tests in 0.22.179
 
 A compiler or assembler that checked its destination before overwriting it could get the answer from its first run again, even after the file appeared. A build script could then use the wrong answer. Repeat affected builds with this release. Jato relearns native tool results, script results, whole builds and direct plans. Keep the target and Rust compiler cache in place. Ordinary Rust compilations remain eligible for reuse.

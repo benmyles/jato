@@ -349,6 +349,51 @@ fn continue_compiler(mut stream: &UnixStream, job: &Job, argv: &[OsString]) -> i
 
 // ---- the supervisor's side ------------------------------------------------
 
+/// Cloning a newly linked program can wait for dirty pages. Find at most
+/// one small executable among the compiler's surviving writes. Skip the
+/// usual library outputs before opening any file or starting a thread.
+fn linked_program<'a>(
+    target: &Path,
+    written: impl Iterator<Item = &'a Path>,
+) -> Option<(std::fs::File, i64)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut files = written
+        .filter(|path| {
+            !matches!(
+                path.extension().map(OsStr::as_bytes),
+                Some(b"d" | b"o" | b"dwo" | b"rmeta" | b"rlib")
+            ) && path.strip_prefix(target).is_ok_and(|rel| {
+                !rel.components()
+                    .any(|part| part.as_os_str() == "incremental")
+            })
+        })
+        .take(8)
+        .peekable();
+    files.peek()?;
+    let root = crate::target_cleanup::Target::open(target).ok()?;
+    files.find_map(|path| {
+        let file = root.open_predecessor(path).ok()?;
+        let meta = file.metadata().ok()?;
+        (meta.is_file()
+            && meta.permissions().mode() & 0o111 != 0
+            && ((1 << 20)..=(16 << 20)).contains(&meta.len()))
+        .then_some((file, meta.len() as i64))
+    })
+}
+
+/// This hint can itself block. Overlap it with input checks after Cargo
+/// gets its reply. Staging still verifies the bytes independently.
+fn start_link_writeback(file: std::fs::File, len: i64) {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: the file stays open throughout this bounded request. No
+    // correctness or durability decision relies on the hint succeeding.
+    unsafe {
+        libc::sync_file_range(file.as_raw_fd(), 0, len, libc::SYNC_FILE_RANGE_WRITE);
+    }
+}
+
 enum Mode {
     Watched {
         scopes: Scopes,
@@ -997,14 +1042,28 @@ impl Server {
                     let _ = wire::send(&mut stream, &[0]);
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     let _slot = self.acquire_recorder();
-                    let recorded = match command::finish(
-                        &job,
-                        &mut store,
-                        &recipe,
-                        &ran,
-                        &report,
-                        command::Recording::Unit(&mut lock),
-                    ) {
+                    let result = std::thread::scope(|scope| {
+                        if store.supports_clones()
+                            && let Some(target) = job.roots.path(crate::roots::TARGET)
+                        {
+                            let written = report.paths.iter().filter_map(|(path, access)| {
+                                (access.written && !access.removed).then_some(path.as_path())
+                            });
+                            if let Some((file, len)) = linked_program(target, written) {
+                                let _ = std::thread::Builder::new()
+                                    .spawn_scoped(scope, move || start_link_writeback(file, len));
+                            }
+                        }
+                        command::finish(
+                            &job,
+                            &mut store,
+                            &recipe,
+                            &ran,
+                            &report,
+                            command::Recording::Unit(&mut lock),
+                        )
+                    });
+                    let recorded = match result {
                         Ok(manifest) => {
                             self.used_unit(&job, &manifest, cargo, under, enclosing_script, before);
                             Some((report, manifest))
@@ -3212,6 +3271,46 @@ fn supervise_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_program_writeback_is_bounded_and_never_follows_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let deps = target.join("debug/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let candidate = |path: &Path| linked_program(&target, std::iter::once(path));
+        let path = deps.join("app");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(1 << 20).unwrap();
+        assert!(candidate(&path).is_none());
+        file.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert_eq!(candidate(&path).unwrap().1, 1 << 20);
+        let (fd, len) = candidate(&path).unwrap();
+        start_link_writeback(fd, len);
+        let private = target.join("debug/incremental");
+        std::fs::create_dir_all(&private).unwrap();
+        for skip in [
+            private.join("app"),
+            deps.join("libapp.rlib"),
+            dir.path().join("sibling"),
+        ] {
+            std::fs::hard_link(&path, &skip).unwrap();
+            assert!(candidate(&skip).is_none());
+        }
+        assert_eq!(file.metadata().unwrap().len(), 1 << 20);
+        symlink(&deps, target.join("alias")).unwrap();
+        symlink(&path, deps.join("link")).unwrap();
+        assert!(candidate(&deps.join("link")).is_none());
+        assert!(candidate(&target.join("alias/app")).is_none());
+        assert!(candidate(&deps).is_none());
+        for size in [(1 << 20) - 1, (16 << 20) + 1] {
+            file.set_len(size).unwrap();
+            assert!(candidate(&path).is_none());
+        }
+    }
 
     #[test]
     fn a_restored_build_reads_like_one_with_nothing_to_do() {

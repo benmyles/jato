@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.180
+
+Switched an integration test from the default selection to a dependency feature and back. The test expected the default program, but the alternate still occupied the public path and ran instead. Changing an environment variable used only by the default program also left the alternate as the sole candidate. Reproduced both failures with whole builds on and off. Bind each test selection to the executables Cargo supplied. Recheck the digest, package and features before choosing a plan.
+
+Cargo 1.89 supplies these paths only when compiling the test. The first attempt lost three passing test cache hits. Match the launched harness to its locally observed compiler plan and record the executables without adding to the runtime environment. Keep separate executable digests through plan ranking.
+
+A focused test also decoded binaries from other packages and walked their libraries. Keep the aliases from every summary, then expand only binaries from possible owners of the selected test. Alternated optimized builds for 32 rounds on a private Git workspace with 72 binary packages, each with a separate library. Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs, Rust 1.100.1, dev profile, incremental and debug info off, four jobs, load 33–37. Checked each test marker and the invoked binary. The selection change alone reduced median unchanged time from 64 to 31 ms and test edits from 232 to 200 ms. Repeated all 32 pairs with the final binary checks, a separate clone, target and cache for each build, and load 22–23. Median unchanged time fell from 55 to 25 ms, and editing the test and running it from 196 to 163 ms. Every measured test used direct execution. In the dependency-only reproducer, switching back now uses the original program directly. Changing a compiler environment variable used by the program still sends the test back to Cargo.
+
+A clone of a just-linked program could wait for dirty pages. In 16 alternating edit pairs, copying a 4.5 MB program from memory cut median staging from 12.5 to 3 ms but raised writes from 84 to 156 MB in total. Asking for writeback on the recorder thread moved much of the wait earlier. Start the hint alongside input checks, after returning to Cargo. Bound it to one observed executable of 1–16 MiB per active recorder, skip ordinary library files and avoid following links. The clone and its checks stay the same.
+
+Used optimized builds on Fedora, Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs and Rust 1.100.1. Each private Git workspace had 12 libraries, two jobs and a warm dev build with incremental compilation. The copy trial used a 512 MiB memory budget and load around 71. With the default cache and load 11–13, ran 36 alternating pairs of program edits and reversions, checking every result. Median wall time for editing and running went from 208 to 203 ms, time after Cargo from 22 to 18 ms and staging from 10 to 6 ms. Edits wrote 187.6 and 188.1 MB respectively by child process block accounting. Reversions took 43 and 42 ms.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 459 unit tests, 529 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.179
 
 Reproduced a build script calling the same native tool three times. It checked for a file and wrote identical bytes on every call. Cargo reported no, yes, yes. The old cache reported no three times. After the fix, both working directories and both settings for script caching agreed with Cargo. Reused a target and cache from 0.22.176, then tested a fresh target with just that output present. The tool reported yes three times in each case. A separate aws-lc-sys 0.47.0 build recorded the script even when the assemblers replaced the same output.

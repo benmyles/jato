@@ -34059,6 +34059,75 @@ fn empty_target_seeds_from_fresher_cross_command_build_over_stale_near() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn direct_test_keeps_cargos_binary_across_feature_and_environment_switches() {
+    if !observes() {
+        return;
+    }
+    for whole in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n[features]\nother=[]\n",
+        );
+        write(
+            p.root.join("leaf/Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[features]\nalt=[]\n",
+        );
+        write(
+            p.root.join("leaf/src/lib.rs"),
+            r#"pub fn value() -> &'static str { if cfg!(feature="alt") {"alt"} else {"base"} }"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() {
+    #[cfg(feature="other")] println!("other");
+    #[cfg(not(feature="other"))] println!("{} {}", leaf::value(), env!("BINARY_SETTING"));
+}"#,
+        );
+        write(
+            p.root.join("tests/selection.rs"),
+            r#"#[test] fn check() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_app")).output().unwrap();
+    assert!(out.status.success());
+    let want = if cfg!(feature="other") {
+        "other".to_owned()
+    } else {
+        format!("{} {}", leaf::value(), std::env::var("BINARY_SETTING").unwrap())
+    };
+    assert_eq!(std::str::from_utf8(&out.stdout).unwrap().trim(), want);
+}"#,
+        );
+        git(&p.root, &["init", "-q"]);
+        let run = |features: Option<&str>, setting: &str| {
+            let mut cmd = p.command();
+            cmd.env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_DIRECT_EXEC", "1")
+                .env("JATO_DIRECT_TEST", "1")
+                .env("JATO_CACHE_TESTS", "0")
+                .env("BINARY_SETTING", setting)
+                .args(["test", "-p", "app", "--test", "selection"]);
+            if let Some(f) = features {
+                cmd.args(["--features", f]);
+            }
+            let out = success(&mut cmd);
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        };
+        run(None, "one");
+        run(None, "one");
+        // Neither the package features nor the public executable name
+        // distinguish these builds. Cargo selected a different library.
+        run(Some("leaf/alt"), "one");
+        run(None, "one");
+        // Only the binary with "other" enabled ignores this variable.
+        // Its plan can be the sole surviving candidate for the name.
+        run(Some("other"), "one");
+        run(None, "two");
+        run(None, "two");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     if !observes() {
         return;

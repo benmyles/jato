@@ -26,7 +26,7 @@ A cached script at the same location can supply generated source to a later comp
 
 If a build script runs Cargo in a second target directory, Jato can reuse a warm build even when the inner Cargo rewrites a fingerprint with identical contents. This also works for a build script executable recreated by Cargo and an object a native linker reads and replaces. Jato checks the original file, including permissions and link count, and keeps it as an input. An edit to the calling application can leave the script and its embedded program in place. If the script created the inner target, Jato checks its directories under the inner profile locks and asks Cargo to confirm the first repeat. It can then reuse that build in place while the observed inputs and outputs match.
 
-On Btrfs and XFS, Jato shares large files with the cache when the filesystem supports it. It can save small new compiler outputs directly from memory to avoid waiting for disk writes.
+On Btrfs and XFS, Jato shares large files with the cache when the filesystem supports it. It can save small new compiler outputs directly from memory to avoid waiting for disk writes. For a newly linked program between 1 and 16 MiB, Jato can ask Linux to start writing the file while it checks inputs. Jato still verifies the program when it saves it.
 
 | Task | How Jato helps |
 | --- | --- |
@@ -81,6 +81,8 @@ If a build script starts another Cargo, its compilers can still hit the cache. J
 A procedural macro can turn the compiler's working directory or a Cargo path into a value without opening a file or embedding the path. When the compiler reads a shared library from the build, Jato keeps that result at its original checkout and target. This also covers macros re-exported through another library. Repeats at the original locations still reuse results.
 
 `CARGO_PRIMARY_PACKAGE` can change when a crate becomes a dependency or gets selected explicitly. On a change of command or a new package plan, Jato asks Cargo to revisit compilations that read the marker or load a local shared library. Those compilations may hit once Cargo supplies the new environment.
+
+For an integration test that starts a program through `CARGO_BIN_EXE_*`, Jato checks which executable Cargo supplied for that selection. Switching dependency features can change the program at the same path. If the matching binary plan is missing, Cargo runs again.
 
 When you repeat a focused test, Jato groups the files each crate read by the library that produced them. It checks both the Rust archive and its metadata when the compiler used both. New plans keep long argument and dependency lists in a compact binary format.
 

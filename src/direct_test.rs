@@ -546,6 +546,10 @@ struct DirectTestBinding {
     discovery: WorkspaceDiscovery,
     configuration: Digest,
     dependencies: BTreeMap<PathBuf, Digest>,
+    // Cargo can replace target/debug/<name> with a different selection
+    // while leaving this test and all its original dependencies in place.
+    #[serde(default)]
+    binaries: Vec<(Vec<u8>, Digest)>,
     exec_target: ExecTarget,
 }
 
@@ -716,6 +720,7 @@ fn dependency_manifests(
     work: &Path,
     store: &Store,
     discovery: &WorkspaceDiscovery,
+    mut inspect_test: impl FnMut(PlanRecord<'_>) -> Option<()>,
 ) -> Option<BTreeMap<PathBuf, Digest>> {
     // A sibling worktree can reuse an upstream compilation without
     // ever seeing its compiler locally. Cargo's discovery still read
@@ -729,8 +734,12 @@ fn dependency_manifests(
         let Some(record) = header.indexed(work, store) else {
             continue;
         };
+        if record.summary.test_harness {
+            inspect_test(record)?;
+            continue;
+        }
         let plan = record.summary;
-        if plan.test_harness || manifests.contains_key(&plan.package_manifest) {
+        if manifests.contains_key(&plan.package_manifest) {
             continue;
         }
         let Some(digest) = plan.package_digest else {
@@ -1909,7 +1918,14 @@ pub fn record_binding_from_ready(args: &[OsString], at: usize, dev: bool, ready:
         return;
     };
     if let Ok(store) = Store::open()
-        && let Some(write) = prepare_binding(&store, &parsed, &canon_work, stem, target.clone())
+        && let Some(write) = prepare_binding(
+            &store,
+            &parsed,
+            &canon_work,
+            &ready.roots,
+            stem,
+            target.clone(),
+        )
     {
         store.put_unit_plans(&[write]);
     }
@@ -1919,18 +1935,63 @@ fn prepare_binding(
     store: &Store,
     parsed: &DirectTestArgs,
     work: &Path,
+    roots: &Roots,
     stem: &str,
     target: ExecTarget,
 ) -> Option<crate::cas::PlanWrite> {
     let config = crate::overlay::direct_config(&env::current_dir().ok()?)?;
     let selection = parsed.binding_sig(&target.pkg_name, &config);
     let discovery = WorkspaceDiscovery::capture(work, parsed, &config, store)?;
+    // Remember the bytes of the executables selected by this Cargo
+    // invocation, before another selection can replace the public paths.
+    let mut binaries = Vec::new();
+    let mut capture = |env: &[(Vec<u8>, Vec<u8>)]| {
+        for (key, value) in env {
+            if key.starts_with(b"CARGO_BIN_EXE_") {
+                let path = roots.unmark(value)?;
+                let path = Path::new(OsStr::from_bytes(&path));
+                if path.starts_with(roots.path(roots::TARGET)?) {
+                    binaries.push((key.clone(), digest_file_fast(path, store.stamps())?));
+                }
+            }
+        }
+        Some(())
+    };
+    capture(&target.extra_env)?;
+    // Older Cargo (including 1.89) passes these paths only to the
+    // compiler. Recover them from the exact harness that ran without
+    // adding variables to its runtime environment.
+    let compiler_only = matches!(parsed.selector, TestSelector::Integration(_))
+        && !target
+            .extra_env
+            .iter()
+            .any(|(key, _)| key.starts_with(b"CARGO_BIN_EXE_"));
+    let dependencies = dependency_manifests(work, store, &discovery, |record| {
+        if compiler_only
+            && record.summary.produced_stem == stem
+            && record.summary.package_name == target.pkg_name
+            && record.summary.package_manifest == target.manifest_dir_rel.join("Cargo.toml")
+        {
+            let plan = record.into_plan()?;
+            if plan.primary_artifact_rel == target.exe_rel
+                && plan.primary_artifact_digest?
+                    == digest_file_fast(
+                        &roots.path(roots::TARGET)?.join(&target.exe_rel),
+                        store.stamps(),
+                    )?
+            {
+                capture(&plan.env)?;
+            }
+        }
+        Some(())
+    })?;
     let binding = DirectTestBinding {
+        binaries,
         version: DirectTestBinding::version_for(&target),
         recorded_at_secs: now_secs(),
         target_stem: stem.to_owned(),
         selection,
-        dependencies: dependency_manifests(work, store, &discovery)?,
+        dependencies,
         discovery,
         layout: target_layout(&work.join(&target.manifest_dir_rel))?,
         configuration: capture_configuration(work, &target.manifest_dir_rel, store)?,
@@ -2070,7 +2131,14 @@ pub fn prepare_binding_from_observed(
         lib_dirs,
         proxy_lib,
     };
-    prepare_binding(&Store::open().ok()?, &parsed, &canon_work, stem, target)
+    prepare_binding(
+        &Store::open().ok()?,
+        &parsed,
+        &canon_work,
+        &reloc_roots,
+        stem,
+        target,
+    )
 }
 
 // ---- guard validation & loading --------------------------------------------
@@ -2219,6 +2287,8 @@ fn load_workspace_build_plans(
     };
     let mut local_records = HashSet::new();
     let mut libraries = HashMap::<String, Vec<_>>::new();
+    let mut launchers = Vec::new();
+    let mut requested_packages = HashSet::new();
     for (relocated, root, records) in [
         (false, workspace_root, &local),
         (true, git_dir.as_deref().unwrap_or(workspace_root), &repo),
@@ -2255,12 +2325,26 @@ fn load_workspace_build_plans(
                     .or_default()
                     .push((relocated, record));
             } else {
-                let Some(plan) = record.into_plan() else {
-                    return Vec::new();
-                };
-                candidates.push((relocated, plan));
+                if info.produced_stem == requested {
+                    requested_packages.insert(info.package_name.clone());
+                }
+                launchers.push((relocated, record));
             }
         }
+    }
+    // CARGO_BIN_EXE is resolved by the selected package's name. Keep
+    // every possible owner of the requested stem, including variants
+    // from another checkout. Unrelated binaries still supplied aliases
+    // above, but neither they nor their private dependencies can be
+    // launched by this test through that lookup.
+    for (relocated, record) in launchers {
+        if !requested_packages.contains(&record.summary.package_name) {
+            continue;
+        }
+        let Some(plan) = record.into_plan() else {
+            return Vec::new();
+        };
+        candidates.push((relocated, plan));
     }
     // Start with every candidate for the requested harness and every
     // potential CARGO_BIN_EXE. Follow both kinds of dependency evidence
@@ -2299,7 +2383,7 @@ fn load_workspace_build_plans(
             .or_insert(false);
     }
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
-    let mut best: HashMap<([u8; 16], String), LoadedBuildPlan> = HashMap::new();
+    let mut best: HashMap<_, LoadedBuildPlan> = HashMap::new();
     let mut shared = crate::diag::SharedGuards::default();
     let location = PlanLocation::new(workspace_root, Root::target(effective_target).as_ref());
     for (relocated, plan) in candidates {
@@ -2333,7 +2417,12 @@ fn load_workspace_build_plans(
         };
         let sources_match = rank_files
             && !plan_sources_changed_cached(&plan, workspace_root, stamps, &mut live_src_cache);
-        let key = (plan.target_id_hash(), plan.produced_stem.clone());
+        // Cargo can replace the same public program with another
+        // selection. Keep each digest until the test binding picks one.
+        let binary = (!plan.test_harness && plan.target_kind == "bin")
+            .then_some(plan.primary_artifact_digest)
+            .flatten();
+        let key = (plan.target_id_hash(), plan.produced_stem.clone(), binary);
         let rank = (
             mismatch.is_none(),
             live_artifact_matches,
@@ -4137,39 +4226,27 @@ pub fn try_run_direct_test(
                         bin_name.replace('-', "_"),
                     ))
                 });
-            let target_feats = plan_feature_cfgs(&plans[target_idx]);
+            // A changed environment can invalidate exactly the plan
+            // Cargo used. Even the only surviving plan, or one whose
+            // bytes match the current live file, can belong to another
+            // feature selection. Only the original binding can tell.
             let chosen = cands.and_then(|c| {
-                if c.len() == 1 {
-                    return Some(c[0]);
-                }
-                let by_feat: Vec<usize> = c
-                    .iter()
-                    .copied()
-                    .filter(|&i| plan_feature_cfgs(&plans[i]) == target_feats)
-                    .collect();
-                if by_feat.len() == 1 {
-                    return Some(by_feat[0]);
-                }
-                let live_d = reloc_roots
-                    .unmark(v)
-                    .and_then(|u| digest_file_fast(Path::new(OsStr::from_bytes(&u)), &stamps));
-                if let Some(ld) = live_d {
-                    let by_live: Vec<usize> = c
-                        .iter()
-                        .copied()
-                        .filter(|&i| plans[i].primary_artifact_digest == Some(ld))
-                        .collect();
-                    if by_live.len() == 1 {
-                        return Some(by_live[0]);
-                    }
-                }
-                None
+                let (_, expected) = bind.binaries.iter().find(|(name, _)| name == k)?;
+                let features = plan_feature_cfgs(&plans[target_idx]);
+                let mut matching = c.iter().copied().filter(|&i| {
+                    let plan = &plans[i];
+                    plan.package_manifest == primary_manifest
+                        && plan.primary_artifact_digest == Some(*expected)
+                        && plan_feature_cfgs(plan) == features
+                });
+                let first = matching.next()?;
+                matching.next().is_none().then_some(first)
             });
             let Some(bidx) = chosen else {
                 fallback_log(
                     &mut store,
                     "dt_fb_upstream_plan",
-                    "missing BuildPlan for CARGO_BIN_EXE dependency",
+                    "missing matching BuildPlan for CARGO_BIN_EXE dependency",
                 );
                 return Ok(None);
             };
@@ -6455,6 +6532,59 @@ mod tests {
     }
 
     #[test]
+    fn focused_test_loads_only_its_packages_binaries_and_their_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        let store = Store::open_at(dir.path().join("cache")).unwrap();
+        let mut plan = sample_build_plan();
+        plan.recorded_at_secs = now_secs();
+        fs::create_dir_all(root.join("up/src")).unwrap();
+        fs::write(root.join(&plan.package_manifest), "").unwrap();
+        fs::write(root.join(&plan.crate_root), "").unwrap();
+        let record = |name: &str, mut p: BuildPlan| {
+            p.produced_stem = name.into();
+            p.crate_name = name.into();
+            let key = build_ws_key(&root, &p.plan_key_hash());
+            store.put_check_plans(&[(&key, &p.encode().unwrap())]);
+        };
+        for (package, bin, library) in [
+            ("selected", "wanted", "helper"),
+            ("other-package", "unrelated", "other_helper"),
+        ] {
+            let mut executable = plan.clone();
+            executable.package_name = package.into();
+            executable.target_kind = "bin".into();
+            executable.externs.push(PlanExtern {
+                name: library.into(),
+                stem: library.into(),
+                target_rel: format!("debug/deps/{library}.rlib").into(),
+            });
+            record(bin, executable);
+            record(library, plan.clone());
+        }
+        plan.package_name = "selected".into();
+        plan.test_harness = true;
+        record("scenario", plan);
+        let mut aliases = HashSet::new();
+        let loaded = load_workspace_build_plans(
+            &store,
+            &root,
+            &root.join("target"),
+            "scenario",
+            &mut aliases,
+        );
+        let mut stems = loaded
+            .iter()
+            .map(|l| l.plan.produced_stem.as_str())
+            .collect::<Vec<_>>();
+        stems.sort_unstable();
+        assert_eq!(stems, ["helper", "scenario", "wanted"]);
+        for alias in ["other_package", "unrelated", "other_helper"] {
+            assert!(aliases.contains(alias), "{alias}");
+        }
+    }
+
+    #[test]
     fn focused_test_refuses_a_different_plan_after_selecting_its_summary() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("work");
@@ -6610,6 +6740,7 @@ mod tests {
             layout: [2; 32],
             configuration: [8; 32],
             dependencies: BTreeMap::new(),
+            binaries: Vec::new(),
             exec_target: ExecTarget {
                 kind: "test".into(),
                 target_name: "suite".into(),
