@@ -14,6 +14,8 @@ Alternated optimized builds in six rounds, reversing the order each round, on a 
 
 Repeated the same experiment without logging at load 52–65. For the twelve unchanged requests per mode and version, median wall time fell from 138 to 55 ms for checks and from 146 to 53 ms for Clippy. Across the eighteen edits per mode and version, medians fell from 254 to 200 ms for checks and 267 to 181 ms for Clippy. All 120 requests again stayed direct and gave the expected verdict.
 
+Both CI toolchains also observed the archive by its absolute name. Reproduced the extra guard with target mounts off. Recheck only an explicitly linked compiler input, validate all the other guards and compile the consumer again under observation. Run the stale and missing archive test with both mount settings.
+
 Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 454 unit tests, 522 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
 
 ## 2026-12-16 · Jato 0.22.176

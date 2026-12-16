@@ -6826,10 +6826,10 @@ fn can_seed_without_original_target(plan: &CheckPlan, target: &Path) -> bool {
 }
 
 // A compiler can canonicalize --extern to an absolute name. After
-// another Cargo selection replaces that metadata the old observation
+// another Cargo selection replaces that metadata or archive, the old observation
 // no longer proves anything. A direct compiler can take a new one,
 // but only for its own reads, never those of a build script.
-fn recheck_metadata_guard(
+fn recheck_extern_guard(
     item: &mut LoadedPlan,
     work: &Path,
     stamps: &crate::stamps::StampCache,
@@ -6838,16 +6838,19 @@ fn recheck_metadata_guard(
         return false;
     };
     let plan = &item.plan;
-    let metadata = |guard: &GuardFile| {
+    let compiler_extern = |guard: &GuardFile| {
         guard.check == GuardCheck::ObservedFile
             && guard.rel_path.is_absolute()
-            && guard.rel_path.extension() == Some(OsStr::new("rmeta"))
+            && matches!(
+                guard.rel_path.extension().and_then(OsStr::to_str),
+                Some("rmeta" | "rlib")
+            )
             && guard
                 .rel_path
                 .strip_prefix(&plan.captured_target_dir)
                 .is_ok_and(|rel| plan.externs.iter().any(|ext| ext.target_rel == rel))
     };
-    if plan.out_dir_rel.is_some() || !metadata(&plan.guard_files[index]) {
+    if plan.out_dir_rel.is_some() || !compiler_extern(&plan.guard_files[index]) {
         return false;
     }
     // Keep the original plan intact. Even the temporary copy must still
@@ -6855,7 +6858,7 @@ fn recheck_metadata_guard(
     let mut fresh = plan.clone();
     let mut changed = false;
     for guard in &mut fresh.guard_files {
-        if !metadata(guard) {
+        if !compiler_extern(guard) {
             continue;
         }
         let Ok(now) = guard.current(&guard.rel_path, stamps) else {
@@ -8206,7 +8209,7 @@ fn try_direct_diag(
     let mut reobserve = BTreeSet::new();
     let mut fresh_incremental = BTreeSet::new();
     for (idx, item) in loaded.iter_mut().enumerate() {
-        if recheck_metadata_guard(item, workspace_root, store.stamps()) {
+        if recheck_extern_guard(item, workspace_root, store.stamps()) {
             reobserve.insert(idx);
             if !can_seed_without_original_target(&item.plan, &effective_target) {
                 fresh_incremental.insert(idx);

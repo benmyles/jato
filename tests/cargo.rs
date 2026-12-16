@@ -30696,70 +30696,79 @@ fn diag_rejects_a_stale_linked_archive_beside_current_metadata() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
-    let lib = p.root.join("leaf/src/lib.rs");
-    let app = p.root.join("src/main.rs");
-    let target = p.root.join("target");
-    write(
-        p.root.join("Cargo.toml"),
-        "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n[profile.dev]\ndebug=0\nincremental=false\n",
-    );
-    write(&lib, "pub fn previous() {}");
-    write(&app, "fn main() {}");
-    p.run(&["build", "-p", "app"]);
-    let archive = files_of(&target)
-        .into_iter()
-        .find(|file| {
-            file.file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|f| f.starts_with("libleaf-") && f.ends_with(".rlib"))
-        })
-        .unwrap();
-    let archive = target.join(archive);
-    let metadata = archive.with_extension("rmeta");
-    let previous = fs::read(&archive).unwrap();
-    let previous_meta = fs::read(&metadata).unwrap();
-    write(&lib, "pub fn current() {}");
-    p.run(&["build", "-p", "app"]);
-    let current_meta = fs::read(&metadata).unwrap();
-    assert_ne!(previous_meta, current_meta);
-    assert_ne!(previous, fs::read(&archive).unwrap());
+    // Without the mount the compiler can also read its --extern
+    // by its absolute path. That observation needs a fresh check.
+    for mount in ["0", "1"] {
+        let p = Project::whole();
+        let command = || {
+            let mut cmd = p.command();
+            cmd.env("JATO_MOUNT", mount);
+            cmd
+        };
+        let lib = p.root.join("leaf/src/lib.rs");
+        let app = p.root.join("src/main.rs");
+        let target = p.root.join("target");
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n[profile.dev]\ndebug=0\nincremental=false\n",
+        );
+        write(&lib, "pub fn previous() {}");
+        write(&app, "fn main() {}");
+        success(command().args(["build", "-p", "app"]));
+        let archive = files_of(&target)
+            .into_iter()
+            .find(|file| {
+                file.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|f| f.starts_with("libleaf-") && f.ends_with(".rlib"))
+            })
+            .unwrap();
+        let archive = target.join(archive);
+        let metadata = archive.with_extension("rmeta");
+        let previous = fs::read(&archive).unwrap();
+        let previous_meta = fs::read(&metadata).unwrap();
+        write(&lib, "pub fn current() {}");
+        success(command().args(["build", "-p", "app"]));
+        let current_meta = fs::read(&metadata).unwrap();
+        assert_ne!(previous_meta, current_meta);
+        assert_ne!(previous, fs::read(&archive).unwrap());
 
-    // Simulate restoring just the old archive. A linked --extern names
-    // this file even when its metadata sibling is perfectly current.
-    fs::remove_file(&archive).unwrap();
-    fs::write(&archive, &previous).unwrap();
-    let diag = |function: &str, status| {
-        write(&app, &format!("fn main() {{ leaf::{function}(); }}"));
-        let out = output_retry_etxtbsy(p.command().args([
-            "diag",
-            "--no-fallback",
-            "--json",
-            "-p",
-            "app",
-        ]));
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(v["source"], "rustc-direct", "{v}");
-        assert_eq!(out.status.code(), Some(status), "{v}");
-        if status != 0 {
-            assert!(
-                v["diagnostics"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|d| d["code"] == "E0425"),
-                "{v}"
-            );
-        }
-    };
-    diag("previous", 1);
-    diag("current", 0);
-    assert_eq!(fs::read(&archive).unwrap(), previous);
-    assert_eq!(fs::read(&metadata).unwrap(), current_meta);
-    fs::remove_file(&archive).unwrap();
-    diag("current", 0);
-    diag("previous", 1);
-    assert!(!archive.exists());
+        // Simulate restoring just the old archive. A linked --extern names
+        // this file even when its metadata sibling is perfectly current.
+        fs::remove_file(&archive).unwrap();
+        fs::write(&archive, &previous).unwrap();
+        let diag = |function: &str, status| {
+            write(&app, &format!("fn main() {{ leaf::{function}(); }}"));
+            let out = output_retry_etxtbsy(command().args([
+                "diag",
+                "--no-fallback",
+                "--json",
+                "-p",
+                "app",
+            ]));
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["source"], "rustc-direct", "{v}");
+            assert_eq!(out.status.code(), Some(status), "{v}");
+            if status != 0 {
+                assert!(
+                    v["diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|d| d["code"] == "E0425"),
+                    "{v}"
+                );
+            }
+        };
+        diag("previous", 1);
+        diag("current", 0);
+        assert_eq!(fs::read(&archive).unwrap(), previous);
+        assert_eq!(fs::read(&metadata).unwrap(), current_meta);
+        fs::remove_file(&archive).unwrap();
+        diag("current", 0);
+        diag("previous", 1);
+        assert!(!archive.exists());
+    }
 }
 
 #[cfg(target_os = "linux")]
