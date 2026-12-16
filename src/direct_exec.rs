@@ -1404,14 +1404,17 @@ pub(crate) fn resolve_binary(
     let Some(runtime_env) = build_runtime_env(target, &ready.roots) else {
         return Ok(None);
     };
-    let Some(quiet) = crate::session::direct_quiet(&cwd, parsed.quiet) else {
+    let Some(display) = crate::session::direct_display(&cwd, args, parsed.quiet) else {
         return Ok(None);
     };
     Ok(Some(ResolvedBinary {
         target: target.clone(),
         exe_path,
-        quiet,
-        diagnostics: ready.diagnostics.clone(),
+        quiet: display.quiet,
+        diagnostics: match display.render(&ready.diagnostics) {
+            std::borrow::Cow::Borrowed(_) => ready.diagnostics.clone(),
+            std::borrow::Cow::Owned(plain) => plain.into(),
+        },
         program_args: parsed.program_args.to_vec(),
         cwd,
         work_dir: work_dir.to_path_buf(),
@@ -1696,9 +1699,10 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
         return Ok(None);
     }
 
-    let Some(quiet) = crate::session::direct_quiet(&caller_cwd, quiet) else {
+    let Some(display) = crate::session::direct_display(&caller_cwd, args, quiet) else {
         return Ok(None);
     };
+    let quiet = display.quiet;
     let Some(test_args) = harness_args(test_filter, args.iter().skip(end + 1).cloned(), quiet)
     else {
         return Ok(None);
@@ -1729,7 +1733,7 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
         test_args,
         runtime_env,
         crate::tests_cache::LaunchOutput {
-            diagnostics: &ready.diagnostics,
+            diagnostics: &display.render(&ready.diagnostics),
             header: header.as_deref(),
         },
     )

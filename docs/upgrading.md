@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Compiler messages after test edits in 0.22.221
+
+An edited test could lose a dependency warning when compilation failed, print an extra warning count or replay a warning in the colours of an earlier terminal. Jato now keeps the warning with the successful compilation and applies the current colour setting when it prints the message. The failure summary identifies the package and target.
+
+Keep your cache and targets. Jato refreshes individual compilations saved for direct test edits as needed. Existing whole builds and ordinary compiler results remain usable.
+
 ## Shared-account upgrades in 0.22.220
 
 On Linux, `./scripts/install-bin` and `just install` build the release in `CARGO_TARGET_DIR` or a private temporary directory before taking the install lock. Cargo publishes the executable and updates `cargo install --list`. A gate that needs one version across multiple commands can hold a shared POSIX record lock on `~/.local/state/jato/install.lock` until the last command finishes.

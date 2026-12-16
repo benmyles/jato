@@ -3854,8 +3854,17 @@ fn prune_diag_shared(shared_root: &Path, now: SystemTime, max_age: Duration) {
 
 /// Extract the Cargo profile prefix (e.g. `debug`, `release`,
 /// `x86_64-unknown-linux-gnu/debug`) from `profile_deps_rel` (such as
-/// `debug/deps` or `debug/build/<pkg>/<hash>/out`).
+/// `debug/deps`, `debug/examples` or `debug/build/<pkg>/<hash>/out`).
 pub(crate) fn profile_dir_of(profile_deps_rel: &Path) -> PathBuf {
+    // In the earlier layout the output directory of an example
+    // harness is a sibling of deps. Strip only the last component
+    // so a prefix with the same name remains intact.
+    if profile_deps_rel.ends_with("examples")
+        && let Some(profile) = profile_deps_rel.parent()
+        && !profile.as_os_str().is_empty()
+    {
+        return profile.to_owned();
+    }
     let mut out = PathBuf::new();
     for comp in profile_deps_rel.components() {
         let s = comp.as_os_str();
@@ -12899,6 +12908,22 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_output_directories_keep_their_cargo_profile() {
+        for (dir, expected) in [
+            ("debug/examples", "debug"),
+            (
+                "x86_64-unknown-linux-gnu/release/examples",
+                "x86_64-unknown-linux-gnu/release",
+            ),
+            ("debug/build/examples/ab12/out", "debug"),
+            ("examples/deps", "examples"),
+            ("examples/examples", "examples"),
+        ] {
+            assert_eq!(profile_dir_of(Path::new(dir)), Path::new(expected), "{dir}");
+        }
+    }
 
     #[test]
     fn dependency_reads_keep_companions_aliases_and_unobserved_externs() {

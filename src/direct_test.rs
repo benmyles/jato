@@ -62,7 +62,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -3636,7 +3636,8 @@ fn is_unverified_workspace_dep(
 }
 
 fn classify_rustc_failure(stderr: &[u8]) -> BuildRustcFallback {
-    let text = String::from_utf8_lossy(stderr);
+    let plain = crate::session::unstyled(stderr);
+    let text = String::from_utf8_lossy(&plain);
     if text.contains("missing optimized MIR")
         || text.contains("incremental compilation error")
         || text.contains("could not find file for work product")
@@ -3723,17 +3724,72 @@ fn can_emit_pipelined_rmeta(plan: &BuildPlan) -> bool {
 enum RustcJsonLine {
     MetadataArtifact(PathBuf),
     RenderedDiagnostic(String),
+    Aborted(String),
     Ignore,
-    Raw(String),
+    Raw,
+}
+
+/// Cargo suppresses rustc's final count on success and reports it
+/// after the explanations on failure. A source diagnostic can have the
+/// same text. Require rustc's summary shape and exact count syntax.
+fn compiler_summary(msg: &serde_json::Value) -> Option<RustcJsonLine> {
+    if !msg.get("code")?.is_null()
+        || !msg.get("spans")?.as_array()?.is_empty()
+        || !msg.get("children")?.as_array()?.is_empty()
+    {
+        return None;
+    }
+    fn counted(text: &str, one: &str, many: &str) -> bool {
+        text.split_once(' ')
+            .is_some_and(|(count, noun)| match count.parse::<usize>() {
+                Ok(1) => noun == one,
+                Ok(n) if n > 1 => noun == many,
+                _ => false,
+            })
+    }
+    let warnings = |s: &str| counted(s, "warning emitted", "warnings emitted");
+    let text = msg.get("message")?.as_str()?;
+    match msg.get("level")?.as_str()? {
+        "warning" if warnings(text) => Some(RustcJsonLine::Ignore),
+        "error" => {
+            let reason = text.strip_prefix("aborting due to ")?;
+            let (errors, extra) = reason
+                .split_once("; ")
+                .map_or((reason, None), |(a, b)| (a, Some(b)));
+            (counted(errors, "previous error", "previous errors") && extra.is_none_or(warnings))
+                .then(|| RustcJsonLine::Aborted(reason.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn failed_unit_label(plan: &BuildPlan, selected: Option<&TestSelector>) -> String {
+    let package = &plan.package_name;
+    let test = if plan.test_harness { " test" } else { "" };
+    let kind = match selected {
+        Some(TestSelector::Integration(name)) => format!("test \"{name}\""),
+        Some(TestSelector::Bin(name)) => format!("bin \"{name}\"{test}"),
+        Some(TestSelector::Example(name)) => format!("example \"{name}\"{test}"),
+        Some(TestSelector::Lib) => format!("lib{test}"),
+        None if plan.target_kind == "bin" => {
+            let name = plan
+                .exec_target
+                .as_ref()
+                .map_or(&plan.crate_name, |exec| &exec.target_name);
+            format!("bin \"{name}\"")
+        }
+        None => "lib".to_owned(),
+    };
+    format!("could not compile `{package}` ({kind})")
 }
 
 fn parse_rustc_json_line(line: &str) -> RustcJsonLine {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     if !trimmed.starts_with('{') {
-        return RustcJsonLine::Raw(trimmed.to_owned());
+        return RustcJsonLine::Raw;
     }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return RustcJsonLine::Raw(trimmed.to_owned());
+        return RustcJsonLine::Raw;
     };
     match val.get("$message_type").and_then(|v| v.as_str()) {
         Some("artifact") => {
@@ -3749,11 +3805,12 @@ fn parse_rustc_json_line(line: &str) -> RustcJsonLine {
             }
         }
         Some("diagnostic") => match val.get("rendered").and_then(|v| v.as_str()) {
-            Some(rendered) => RustcJsonLine::RenderedDiagnostic(rendered.to_owned()),
+            Some(rendered) => compiler_summary(&val)
+                .unwrap_or_else(|| RustcJsonLine::RenderedDiagnostic(rendered.to_owned())),
             None => RustcJsonLine::Ignore,
         },
         Some("future_incompat" | "unused_extern") => RustcJsonLine::Ignore,
-        _ => RustcJsonLine::Raw(trimmed.to_owned()),
+        _ => RustcJsonLine::Raw,
     }
 }
 
@@ -3823,48 +3880,20 @@ fn rewrite_build_extern_arg(
     unm
 }
 
-fn capture_rustc(
-    mut cmd: Command,
-    cwd: &Path,
-    compiler: &mut crate::overlay::CompilerReads<'_>,
-) -> Result<(i32, bool, Vec<u8>)> {
-    let mut stderr = tempfile::tempfile()?;
-    cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr.try_clone()?);
-    let status = compiler
-        .spawn(&mut cmd)
-        .context(crate::overlay::CompilerStart("starting direct rustc"))?
-        .wait()?;
-    stderr.rewind()?;
-    let mut err_bytes = Vec::new();
-    stderr.read_to_end(&mut err_bytes)?;
-    Ok((
-        crate::command::exit_code(status),
-        status.success(),
-        err_bytes,
-    ))
+struct CompilerText {
+    rendered: Vec<u8>,
+    reason: Option<String>,
 }
 
-fn capture_rustc_pipelined(
-    mut cmd: Command,
+fn read_compiler_text(
+    stderr: impl Read,
     cwd: &Path,
-    compiler: &mut crate::overlay::CompilerReads<'_>,
     mut on_metadata: impl FnMut(&Path),
-) -> Result<(i32, bool, Vec<u8>)> {
-    cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = compiler
-        .spawn(&mut cmd)
-        .context(crate::overlay::CompilerStart(
-            "starting pipelined direct rustc",
-        ))?;
+) -> io::Result<CompilerText> {
     let mut err_bytes = Vec::new();
     let mut notified = false;
-    if let Some(stderr) = child.stderr.take() {
+    let mut reason = None;
+    {
         let mut reader = BufReader::new(stderr);
         let mut buf = Vec::new();
         loop {
@@ -3894,20 +3923,56 @@ fn capture_rustc_pipelined(
                         err_bytes.push(b'\n');
                     }
                 }
+                RustcJsonLine::Aborted(summary) => reason = Some(summary),
                 RustcJsonLine::Ignore => {}
-                RustcJsonLine::Raw(raw) => {
-                    err_bytes.extend_from_slice(raw.as_bytes());
-                    err_bytes.push(b'\n');
-                }
+                RustcJsonLine::Raw => err_bytes.extend_from_slice(&buf),
             }
         }
     }
+    Ok(CompilerText {
+        rendered: err_bytes,
+        reason,
+    })
+}
+
+fn capture_rustc(
+    mut cmd: Command,
+    cwd: &Path,
+    compiler: &mut crate::overlay::CompilerReads<'_>,
+) -> Result<(i32, bool, CompilerText)> {
+    let mut stderr = tempfile::tempfile()?;
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr.try_clone()?);
+    let status = compiler
+        .spawn(&mut cmd)
+        .context(crate::overlay::CompilerStart("starting direct rustc"))?
+        .wait()?;
+    stderr.rewind()?;
+    let text = read_compiler_text(stderr, cwd, |_| {})?;
+    Ok((crate::command::exit_code(status), status.success(), text))
+}
+
+fn capture_rustc_pipelined(
+    mut cmd: Command,
+    cwd: &Path,
+    compiler: &mut crate::overlay::CompilerReads<'_>,
+    on_metadata: impl FnMut(&Path),
+) -> Result<(i32, bool, CompilerText)> {
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = compiler
+        .spawn(&mut cmd)
+        .context(crate::overlay::CompilerStart(
+            "starting pipelined direct rustc",
+        ))?;
+    let stderr = child.stderr.take().expect("piped compiler stderr");
+    let text = read_compiler_text(stderr, cwd, on_metadata)?;
     let status = child.wait().context("waiting for pipelined direct rustc")?;
-    Ok((
-        crate::command::exit_code(status),
-        status.success(),
-        err_bytes,
-    ))
+    Ok((crate::command::exit_code(status), status.success(), text))
 }
 
 fn is_target_bin_exe_val(v: &[u8], reloc_roots: &Roots, effective_target: &Path) -> bool {
@@ -4033,10 +4098,10 @@ pub fn try_run_direct_test(
         return Ok(None);
     };
     let cwd = env::current_dir()?;
-    let Some(quiet) = crate::session::direct_quiet(&cwd, parsed.quiet) else {
+    let Some(display) = crate::session::direct_display(&cwd, args, parsed.quiet) else {
         return Ok(None);
     };
-    parsed.quiet = quiet;
+    parsed.quiet = display.quiet;
     let Some(resolved_pkg) = parsed.package(&cwd) else {
         return Ok(None);
     };
@@ -5227,7 +5292,6 @@ pub fn try_run_direct_test(
     struct CompileResult {
         unverified: Option<String>,
         observed: Option<CompilerInputs>,
-        idx: usize,
         code: i32,
         success: bool,
         stderr: Vec<u8>,
@@ -5249,6 +5313,7 @@ pub fn try_run_direct_test(
         produced_rmeta: HashMap<String, PathBuf>,
         produced_digests: HashMap<String, Digest>,
         compile_results: HashMap<usize, CompileResult>,
+        reused_warnings: HashMap<usize, Vec<u8>>,
         unit_hits: u64,
         pipelined_starts: u64,
         stop_launching: bool,
@@ -5271,6 +5336,7 @@ pub fn try_run_direct_test(
         produced_rmeta: HashMap::new(),
         produced_digests: HashMap::new(),
         compile_results: HashMap::new(),
+        reused_warnings: HashMap::new(),
         unit_hits: 0,
         pipelined_starts: 0,
         stop_launching: false,
@@ -5278,7 +5344,6 @@ pub fn try_run_direct_test(
     });
     let sched_cv = Condvar::new();
 
-    let color_tty = io::stderr().is_terminal();
     let cache_dir_ref = store.dir.clone();
     let store_clones = store.supports_clones();
     let max_threads = thread::available_parallelism().map_or(8, |n| n.get());
@@ -5399,9 +5464,6 @@ pub fn try_run_direct_test(
                     })?
                 });
                 if let Some(hit) = reused {
-                    if !hit.stderr.is_empty() {
-                        let _ = io::stderr().write_all(&hit.stderr);
-                    }
                     // A cache hit has both final artifacts. Only the
                     // early rustc notification needs a separate metadata
                     // link while the library is still being compiled.
@@ -5415,6 +5477,10 @@ pub fn try_run_direct_test(
                         .insert(plan.produced_stem.clone(), hit.content_digest);
                     st.completed_idx.insert(idx);
                     st.rmeta_signaled.insert(idx);
+                    // Wait until we know Cargo is not going to replay these.
+                    if !hit.stderr.is_empty() {
+                        st.reused_warnings.insert(idx, hit.stderr);
+                    }
                     st.unit_hits += 1;
                     for dep_list in [pipelined_dependents.get(&idx), full_dependents.get(&idx)]
                         .into_iter()
@@ -5438,17 +5504,13 @@ pub fn try_run_direct_test(
             let pipeline = pipelined_dependents
                 .get(&idx)
                 .is_some_and(|v| !v.is_empty());
-            let want_pipe_json = pipeline || plan.args.iter().any(|a| extern_json(a));
 
-            let diagnostics: &[&str] = match (want_pipe_json, color_tty) {
-                (true, true) => &[
-                    "--error-format=json",
-                    "--json=diagnostic-rendered-ansi,artifacts",
-                ],
-                (true, false) => &["--error-format=json", "--json=artifacts"],
-                (false, true) => &["--color=always"],
-                (false, false) => &["--color=never"],
-            };
+            // Like Cargo, keep the rendered diagnostics. The next
+            // launch may request a different colour setting.
+            let diagnostics: &[&str] = &[
+                "--error-format=json",
+                "--json=diagnostic-rendered-ansi,artifacts",
+            ];
 
             let run_one = || -> Result<CompileResult> {
                 let stem_out = overlay_deps.join(&plan.produced_stem);
@@ -5501,7 +5563,7 @@ pub fn try_run_direct_test(
                 );
 
                 if !parsed.quiet {
-                    if color_tty {
+                    if display.colour {
                         let _ = writeln!(
                             io::stderr(),
                             "\x1b[1m\x1b[92m   Compiling\x1b[0m {} ({})",
@@ -5632,9 +5694,6 @@ pub fn try_run_direct_test(
 
                 let signaled_rmeta = AtomicBool::new(false);
                 let notify_metadata = |rmeta_src: &Path| {
-                    if !pipeline {
-                        return;
-                    }
                     let Some(pub_meta) =
                         publish_pipelined_rmeta(rmeta_src, &overlay_meta.join(&plan.produced_stem))
                     else {
@@ -5661,7 +5720,7 @@ pub fn try_run_direct_test(
                 };
 
                 let mut compiler = crate::overlay::CompilerReads::new(&cache_dir_ref);
-                let (mut code, mut success, mut stderr) = if want_pipe_json {
+                let (mut code, mut success, mut stderr) = if pipeline {
                     capture_rustc_pipelined(
                         build_cmd(true)?,
                         &run_cwd,
@@ -5675,14 +5734,14 @@ pub fn try_run_direct_test(
                 let mut fb = if success {
                     BuildRustcFallback::None
                 } else {
-                    classify_rustc_failure(&stderr)
+                    classify_rustc_failure(&stderr.rendered)
                 };
                 if fb == BuildRustcFallback::Incremental && !signaled_rmeta.load(Ordering::Relaxed)
                 {
                     if let Some(ref dname) = inc_dir_name {
                         let _ = fs::remove_dir_all(overlay_inc.join(dname));
                     }
-                    let retry = if want_pipe_json {
+                    let retry = if pipeline {
                         capture_rustc_pipelined(
                             build_cmd(false)?,
                             &run_cwd,
@@ -5699,9 +5758,20 @@ pub fn try_run_direct_test(
                     fb = if success {
                         BuildRustcFallback::None
                     } else {
-                        classify_rustc_failure(&stderr)
+                        classify_rustc_failure(&stderr.rendered)
                     };
                 }
+                if !success && let Some(reason) = stderr.reason {
+                    let selector = (idx == target_idx).then_some(&parsed.selector);
+                    let label = failed_unit_label(plan, selector);
+                    let error = if display.colour {
+                        "\x1b[1m\x1b[91merror\x1b[0m:"
+                    } else {
+                        "error:"
+                    };
+                    writeln!(stderr.rendered, "{error} {label} due to {reason}")?;
+                }
+                let stderr = stderr.rendered;
                 drop(permit);
 
                 let primary_name = plan
@@ -5749,7 +5819,6 @@ pub fn try_run_direct_test(
                 Ok(CompileResult {
                     unverified,
                     observed,
-                    idx,
                     code,
                     success,
                     stderr,
@@ -5887,27 +5956,7 @@ pub fn try_run_direct_test(
             continue;
         };
         if !item.success {
-            log(
-                "direct-test",
-                format_args!(
-                    "direct rustc failed for {} (code={}, stderr={}B)",
-                    plans[item.idx].crate_name,
-                    item.code,
-                    item.stderr.len()
-                ),
-            );
-            let _ = io::stderr().write_all(&item.stderr);
-            store.count("direct_test_direct", 1);
-            if unit_hits > 0 {
-                store.count("direct_test_unit_hit", unit_hits);
-            }
-            if pipelined_starts > 0 {
-                store.count("direct_test_pipelined", pipelined_starts);
-            }
-            store.settle();
-            // This is a compilation failure, so return Cargo’s status even
-            // when the compiler itself uses a different exit code.
-            return Ok(Some(101));
+            continue;
         }
         if !item.primary_path.is_file() {
             fallback_log(
@@ -5927,15 +5976,46 @@ pub fn try_run_direct_test(
         }
     }
 
-    // Emit warnings and publish freshly compiled units (including pipelined
-    // libraries now that every upstream digest is finalized) into the local and
-    // cross-worktree shared unit caches.
+    // Do not interleave a cache hit with an unrelated compiler, or lose
+    // warnings from a successful dependency when the test fails. Print
+    // the diagnostics before waiting for publication.
+    let mut failed = false;
+    for &idx in &topo_order {
+        if let Some(messages) = st.reused_warnings.remove(&idx) {
+            let _ = io::stderr().write_all(&display.render(&messages));
+        }
+        if let Some(item) = st.compile_results.get(&idx) {
+            if !item.success {
+                failed = true;
+                log(
+                    "direct-test",
+                    format_args!(
+                        "direct rustc failed for {} (code={}, stderr={}B)",
+                        plans[idx].crate_name,
+                        item.code,
+                        item.stderr.len()
+                    ),
+                );
+            }
+            if !item.stderr.is_empty() {
+                let _ = io::stderr().write_all(&display.render(&item.stderr));
+            }
+        }
+    }
+    // A failed test still leaves useful dependencies for the next
+    // edit. A pipelined child can finish before an upstream failure,
+    // so require every producer to have finished successfully too.
     for &idx in &topo_order {
         let Some(item) = st.compile_results.remove(&idx) else {
             continue;
         };
-        if !item.stderr.is_empty() {
-            let _ = io::stderr().write_all(&item.stderr);
+        if !item.success
+            || (failed
+                && !plan_up_indices[&idx]
+                    .iter()
+                    .all(|up| st.completed_idx.contains(up)))
+        {
+            continue;
         }
         let plan = &plans[idx];
         let has_out_dir_mat = redirected.contains_key(&idx);
@@ -5973,6 +6053,20 @@ pub fn try_run_direct_test(
                 &stamps,
             );
         }
+    }
+
+    if failed {
+        store.count("direct_test_direct", 1);
+        if unit_hits > 0 {
+            store.count("direct_test_unit_hit", unit_hits);
+        }
+        if pipelined_starts > 0 {
+            store.count("direct_test_pipelined", pipelined_starts);
+        }
+        store.settle();
+        // This is a compilation failure, so return Cargo’s status even
+        // when the compiler itself uses a different exit code.
+        return Ok(Some(101));
     }
 
     // 8. Locate final test binary (rebuilt in overlay, materialized, or live)
@@ -7052,6 +7146,11 @@ mod tests {
         plan.emit_arg = "dep-info,link".into();
         assert!(!can_emit_pipelined_rmeta(&plan));
 
+        let raw = b"\nld: \xff no final newline";
+        let text = read_compiler_text(&raw[..], Path::new("."), |_| panic!()).unwrap();
+        assert_eq!(text.rendered, raw);
+        assert!(text.reason.is_none());
+
         // JSON line parser: metadata artifact, non-metadata artifact, diagnostic, raw.
         assert_eq!(
             parse_rustc_json_line(
@@ -7073,7 +7172,7 @@ mod tests {
         );
         assert_eq!(
             parse_rustc_json_line("ld: error: undefined symbol"),
-            RustcJsonLine::Raw("ld: error: undefined symbol".into())
+            RustcJsonLine::Raw
         );
 
         // `rewrite_build_extern_arg` uses pipelined `.rmeta` while upstream `.rlib` is in flight.
@@ -7147,6 +7246,6 @@ mod tests {
         assert_eq!(code, 0);
         assert!(ok, "child should see gate file created during callback");
         assert_eq!(callback_seen.as_deref(), Some(rmeta.as_path()));
-        assert_eq!(String::from_utf8_lossy(&stderr), "warning: demo\n");
+        assert_eq!(String::from_utf8_lossy(&stderr.rendered), "warning: demo\n");
     }
 }

@@ -10360,6 +10360,154 @@ fn on_terminal(cmd: &mut Command, columns: u16) -> (bool, Vec<u8>) {
 }
 
 #[test]
+fn diagnostics_keep_cargos_color_choice_on_hits_and_direct_edits() {
+    if !observes() {
+        return;
+    }
+    for (action, flags, setting, config, expected) in [
+        ("check", &["--color", "always"][..], "never", "never", true),
+        ("build", &[], "always", "never", true),
+        ("run", &[], "", "always", true),
+        (
+            "test",
+            &["--bin", "app", "--color=always"],
+            "never",
+            "never",
+            true,
+        ),
+        ("test", &["--bin", "app"], "always", "never", true),
+        ("test", &["--bin", "app"], "", "always", true),
+        (
+            "test",
+            &["--bin", "app", "--color=never"],
+            "always",
+            "always",
+            false,
+        ),
+    ] {
+        let p = Project::whole();
+        let path = p.root.join("src/main.rs");
+        write(
+            p.root.join(".cargo/config.toml"),
+            &format!("[term]\ncolor='{config}'\n"),
+        );
+        let command = || {
+            let mut cmd = p.command();
+            cmd.env("JATO_DIRECT_TEST", "1")
+                .env("JATO_DIRECT_EXEC", "1")
+                .env("JATO_CACHE_TESTS", "0")
+                .env_remove("CARGO_TERM_COLOR");
+            if !setting.is_empty() {
+                cmd.env("CARGO_TERM_COLOR", setting);
+            }
+            cmd.args([action, "-q"]).args(flags);
+            cmd
+        };
+        let src = |body: &str| {
+            write(
+                &path,
+                &format!("fn main(){{let _=leaf::value(); {body}}}\n#[test]fn run(){{main()}}"),
+            )
+        };
+        src("");
+        success(&mut command());
+        let before = p.count("direct_test_direct");
+        for body in ["let unused_here = 3;", "missing();", "let unused_here = 3;"] {
+            src(body);
+            let failed = body.starts_with("missing");
+            for _ in 0..2 {
+                let out = output_retry_etxtbsy(&mut command());
+                let text = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.success(), !failed, "{out:?}");
+                assert!(
+                    text.contains(if failed { "missing" } else { "unused_here" }),
+                    "{out:?}"
+                );
+                assert_eq!(
+                    text.contains("\x1b["),
+                    expected,
+                    "{action} {flags:?} {setting} {config} {out:?}"
+                );
+            }
+        }
+        if action == "test" {
+            assert!(
+                p.count("direct_test_direct") > before,
+                "{action} {flags:?} {}",
+                p.stats()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_saved_test_warning_follows_the_next_destination() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let command = || {
+        let mut cmd = p.command();
+        // Keep the compiler environment identical across the pipe
+        // and pty helpers. Only the destination changes.
+        cmd.env("PWD", &p.root)
+            .env_remove("OLDPWD")
+            .env("JATO_DIRECT_TEST", "1")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("CARGO_TERM_COLOR", "auto")
+            .args(["test", "-q", "--bin", "app"]);
+        cmd
+    };
+    success(&mut command());
+    write(
+        p.root.join("src/main.rs"),
+        "fn main(){let unused_here = leaf::value();} #[test] fn run(){main();}",
+    );
+    let out = success(&mut command());
+    let plain = |stderr: &[u8]| {
+        let text = String::from_utf8_lossy(stderr);
+        assert!(
+            text.contains("warning: unused variable: `unused_here`") && !text.contains("\x1b["),
+            "{text:?}"
+        );
+    };
+    plain(&out.stderr);
+    let hits = p.count("direct_test_unit_hit");
+    let (ok, shown) = on_terminal(&mut command(), 96);
+    let text = String::from_utf8_lossy(&shown);
+    assert!(
+        ok && text.contains("mwarning") && text.contains("unused_here"),
+        "{text:?}"
+    );
+    assert!(p.count("direct_test_unit_hit") > hits, "{}", p.stats());
+    let hits = p.count("direct_test_unit_hit");
+    plain(&success(&mut command()).stderr);
+    assert!(p.count("direct_test_unit_hit") > hits, "{}", p.stats());
+}
+
+#[test]
+fn a_terminal_cannot_restore_color_when_disabled_by_the_user() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("src/main.rs"),
+        "fn main(){let warning_here = leaf::value();}",
+    );
+    for _ in 0..2 {
+        let (ok, bytes) = on_terminal(p.command().args(["build", "--color=never"]), 98);
+        assert!(ok);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("warning_here") && text.contains("Finished") && !text.contains("\x1b["),
+            "{text:?}"
+        );
+    }
+    assert!(p.count("build_hit") > 0, "{}", p.stats());
+}
+
+#[test]
 fn a_build_is_the_same_build_on_any_terminal_and_on_none() {
     if !observes() {
         return;
@@ -10421,7 +10569,17 @@ fn a_build_is_the_same_build_on_any_terminal_and_on_none() {
     assert!(within(&out.stderr, b"warning: unused variable: `idle`"));
     p.clean();
     let (worked, shown) = on_terminal(p.command().args(["build"]), 100);
-    assert!(worked && within(&shown, b"unused variable: `idle`") && within(&shown, FINISHED));
+    // Cargo redraws the plain warning on a terminal and prints its own
+    // completion line. Cargo 1.89 uses green, newer versions bright green.
+    const GREEN_FINISHED: &[u8] = b"\x1b[1m\x1b[32m    Finished\x1b[0m";
+    assert!(
+        worked
+            && within(&shown, b"unused variable: `idle`")
+            && within(&shown, b"mwarning")
+            && (within(&shown, FINISHED) || within(&shown, GREEN_FINISHED)),
+        "{:?}",
+        String::from_utf8_lossy(&shown)
+    );
     assert_eq!(p.count("build_hit"), 5, "{}", p.stats());
 }
 
@@ -25940,6 +26098,165 @@ fn direct_test_keeps_warnings_from_an_intervening_no_run() {
 #[test]
 fn direct_run_replays_warnings_on_build_hit_and_edit() {
     direct_launch_warnings(&[&["run"], &["run", "-q"], &["run"]]);
+}
+
+#[test]
+fn a_failed_direct_test_keeps_the_warning_and_result_of_its_successful_dependency() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    let leaf = p.root.join("leaf/src/lib.rs");
+    let main = p.root.join("src/main.rs");
+    let edit = |value: u32, warning: &str| {
+        write(&leaf, &format!("pub fn answer()->u32 {{{warning}{value}}}"));
+        make_old(&leaf);
+    };
+    let test = |check: &str| {
+        write(
+            &main,
+            &format!("fn main(){{}}\n#[test]fn verify(){{let value=leaf::answer(); {check}}}"),
+        );
+        make_old(&main);
+    };
+    let run = |cargo: bool| {
+        if cargo {
+            let mut cmd = p.command_with(env!("CARGO").as_ref(), &p.root);
+            let dir = scratch();
+            cmd.env("CARGO_TARGET_DIR", dir.path());
+            return output_retry_etxtbsy(cmd.args(["test", "-q", "--bin", "app"]));
+        }
+        let mut cmd = p.command();
+        cmd.env("JATO_DIRECT_TEST", "1")
+            .env("JATO_CACHE_TESTS", "0");
+        output_retry_etxtbsy(cmd.args(["test", "-q", "--bin", "app"]))
+    };
+    edit(1, "");
+    test("assert_eq!(value,1);");
+    let warm = run(false);
+    assert!(warm.status.success(), "{warm:?}");
+    edit(2, "let upstream_warning=2;");
+    let check = |code: i32, count: usize| {
+        let direct = p.count("direct_test_direct");
+        let reference = run(true);
+        let out = run(false);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(reference.status.code(), Some(code), "{reference:?}");
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(
+            text.matches("warning: unused variable").count(),
+            count,
+            "{text}"
+        );
+        assert_eq!(text, String::from_utf8_lossy(&reference.stderr));
+        assert!(p.count("direct_test_direct") > direct, "{}", p.stats());
+    };
+    test("missing(value);");
+    check(101, 1);
+    let hits = p.count("direct_test_unit_hit");
+    test("other(value);");
+    check(101, 1);
+    assert!(p.count("direct_test_unit_hit") > hits, "{}", p.stats());
+    test("assert_eq!(value,2);");
+    check(0, 1);
+    edit(3, "let changed_warning=3;");
+    test("assert_eq!(value,3);");
+    check(0, 1);
+    edit(4, "");
+    test("assert_eq!(value,4);");
+    check(0, 0);
+}
+
+#[test]
+fn edited_test_compiler_summaries_match_cargo_without_masking_a_source_message() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='foo-app'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    let run = |tool: &str, selector: &[&str]| {
+        let mut cmd = if tool == "cargo" {
+            let mut c = p.command_with(env!("CARGO").as_ref(), &p.root);
+            c.env("CARGO_TARGET_DIR", p.temp.path().join("reference"));
+            c
+        } else {
+            let mut c = p.command();
+            c.env("JATO_DIRECT_TEST", "1").env("JATO_CACHE_TESTS", "0");
+            c
+        };
+        cmd.args(["test", "-q"]).args(selector);
+        output_retry_etxtbsy(&mut cmd)
+    };
+    for (path, selector) in [
+        ("src/lib.rs", &["--lib"][..]),
+        ("src/main.rs", &["--bin", "foo-app"]),
+        ("tests/my-case.rs", &["--test", "my-case"]),
+        ("examples/named.rs", &["--example", "named"]),
+    ] {
+        let src = if path == "src/lib.rs" {
+            ""
+        } else {
+            "use foo_app as _;"
+        };
+        let edit = |msg: &str| {
+            write(
+                p.root.join(path),
+                &format!("{src}\npub fn main(){{}}\n#[test]fn it_works(){{}}\n{msg}\n"),
+            )
+        };
+        edit("");
+        let warm = run("jato", selector);
+        assert!(warm.status.success(), "{path}: {warm:?}");
+        for intent in [
+            "pub fn warn(){let unused_name=1;}",
+            "pub fn wrong(){let _:u8=\"\"; missing();}",
+            "pub fn wrong(){let real_warning=1;missing();}",
+            "compile_error!(\"aborting due to 1 previous error\");",
+            "",
+        ] {
+            edit(intent);
+            let cargo = run("cargo", selector);
+            let used = p.count("direct_test_direct");
+            let result = run("jato", selector);
+            assert_eq!(
+                p.count("direct_test_direct"),
+                used + 1,
+                "{path} {intent}: {}",
+                p.stats()
+            );
+            assert_eq!(
+                result.status.code(),
+                cargo.status.code(),
+                "{path}: {result:?}"
+            );
+            // Cargo itself can mistake this source error for rustc's
+            // summary and print only the invocation. A direct compiler
+            // sees its span, so the original error must remain visible.
+            if intent.contains("aborting due") {
+                let text = String::from_utf8_lossy(&result.stderr);
+                assert_eq!(result.status.code(), Some(101));
+                assert!(
+                    text.contains(intent)
+                        && text.contains(&format!("--> {path}:4:1"))
+                        && text.contains("could not compile"),
+                    "{text}"
+                );
+                continue;
+            }
+            assert_eq!(
+                String::from_utf8_lossy(&result.stderr),
+                String::from_utf8_lossy(&cargo.stderr),
+                "{path} {intent}"
+            );
+        }
+    }
 }
 
 #[test]

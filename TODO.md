@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Keep dependency warnings and verified compilations when an edited test fails. Check the next failure and the repair against Cargo.
+- [x] Honour Cargo’s colour settings on build hits and direct launches. Replay a saved test warning through a pipe, on a terminal and through a pipe again.
+- [ ] Compare warning order with Cargo when two independent dependencies report diagnostics and a third fails to compile.
+
 - [x] Publish upgrades while running Linux builds and native tests keep their executable. Cover compiler and script helpers, tracked Cargo publication after a gate, cross-filesystem copies, failed installs and cleanup of unleased images.
 - [x] Preserve the absolute and workspace-relative absence checks when compilers collide in a temporary directory above the workspace.
 
@@ -9,7 +13,7 @@
 - [ ] Measure how often temporary directory conflicts still cause a miss in large parallel builds.
 
 - [x] Preserve the compiler’s unused dependency mode for linked tests and their option probes. Keep source warnings, deny settings and pipelined metadata delivery.
-- [ ] Compare complete error and warning summaries after direct edits with Cargo, including several error codes.
+- [x] Compare complete error and warning summaries after direct edits with Cargo, including several error codes and a source message that resembles a compiler summary.
 
 - [x] Report explicit test selectors and abnormal exits on the direct and parallel paths without relaunching a failed test.
 - [ ] Compare Cargo’s extra capture advice after a non-quiet harness exits abnormally. Keep custom test programs separate.

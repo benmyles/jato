@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.221
+
+Direct test edits could drop a dependency warning on failure or print rustc’s trailing count alongside Cargo’s summary. Read rendered JSON diagnostics from both compiler paths, preserve source messages with spans and identify the failed target, including example harnesses. Emit diagnostics in dependency order after ruling out a Cargo fallback. Keep successful compilations only when their producers succeeded.
+
+Store styled warnings in direct test units and apply Cargo’s colour choice at display time. Ask Cargo to render a plain build warning when the next destination needs colour. Raised the direct test unit epoch once, from 18 to 19.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 487 unit tests, 586 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.220
 
 Build the release before taking the install lock. Cargo still publishes the binary and tracks the package. Each Linux command takes a lease on its executable and releases the install lock at startup. Compilers, build scripts, tests, watchers and the analyzer can keep using the same image after publication. A shared gate can still defer publication across several commands.

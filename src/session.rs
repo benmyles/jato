@@ -1555,7 +1555,7 @@ enum Line {
 
 /// Text without what sets its colour and weight on a terminal, and
 /// without what makes part of it a link there.
-fn unstyled(text: &[u8]) -> Cow<'_, [u8]> {
+pub(crate) fn unstyled(text: &[u8]) -> Cow<'_, [u8]> {
     if memchr::memchr(0x1b, text).is_none() {
         return Cow::Borrowed(text);
     }
@@ -1741,33 +1741,41 @@ fn rewrite_executable_line(
 /// that even a quiet build must print. Keep the files on a hit, but ask
 /// Cargo to supply the transcript if it cannot be replayed in this mode.
 pub(crate) fn can_replay(job: &Job, stderr: &[u8]) -> bool {
-    replay_verbosity(job, stderr).is_some()
+    replay_display(job, stderr).is_some()
 }
 
-fn replay_verbosity(job: &Job, stderr: &[u8]) -> Option<bool> {
-    let quiet = cargo_quiet(job)?;
+fn replay_display(job: &Job, stderr: &[u8]) -> Option<CargoDisplay> {
+    let display = cargo_display(job)?;
+    // A pipe may have received a plain warning which the next terminal
+    // expects in colour. The spans cannot be styled from the printed
+    // text alone. Reuse the files and let Cargo show the diagnostic.
+    if display.colour
+        && stderr
+            .split(|b| *b == b'\n')
+            .any(|line| line.starts_with(b"warning:"))
+    {
+        return None;
+    }
     // The completion line distinguishes a regular successful Cargo
     // transcript. A quiet one may be empty even with script warnings.
     let regular = stderr.rsplit(|b| *b == b'\n').any(|line| {
         memchr::memmem::find(line, b"Finished").is_some() && shown(line).1 == Line::Finished
     });
-    if !quiet {
-        return regular.then_some(false);
+    if !display.quiet {
+        return regular.then_some(display);
     }
     (!regular
         || stderr
             .split_inclusive(|b| *b == b'\n')
             .all(|line| shown(line).1 != Line::Other))
-    .then_some(true)
+    .then_some(display)
 }
 
 /// What Cargo would print for a build in which nothing had to be done,
 /// taken from what it printed when everything was. Lines that report
 /// progress go; diagnostics and the summary stay, with the time it took
-/// this time. With `colour` unset, as it is where no terminal shows them,
-/// they are printed without colours, as Cargo prints there. The summary
-/// is in Cargo's colours on a terminal even if the build was recorded
-/// without one. When `target_ctx` is provided, Cargo `Executable ... (<path>)`
+/// this time. Apply the caller's colour setting to the summary even
+/// where the build was recorded without a terminal. When `target_ctx` is provided, Cargo `Executable ... (<path>)`
 /// lines are rewritten to the restoring run's target directory and `cwd`.
 #[cfg(test)]
 fn replayed(recorded: &[u8], elapsed: f64, quiet: bool, colour: bool) -> Vec<u8> {
@@ -1829,7 +1837,6 @@ pub(crate) fn launch_diagnostics(stderr: &[u8]) -> Vec<u8> {
     if stderr.is_empty() {
         return out;
     }
-    let colour = io::stderr().is_terminal();
     for line in stderr.split_inclusive(|b| *b == b'\n') {
         let (shown, kind) = shown(line);
         if kind != Line::Other {
@@ -1844,7 +1851,8 @@ pub(crate) fn launch_diagnostics(stderr: &[u8]) -> Vec<u8> {
         {
             continue;
         }
-        out.extend_from_slice(if colour { shown } else { &plain });
+        // Keep Cargo's rendered text until the launch destination is known.
+        out.extend_from_slice(shown);
     }
     out
 }
@@ -1920,14 +1928,91 @@ fn run_query_exit(
     (code != 0).then_some((i32::from(code), offset))
 }
 
-fn cargo_quiet(job: &Job) -> Option<bool> {
-    let mut cli = None;
+#[derive(Clone, Copy)]
+pub(crate) struct CargoDisplay {
+    pub(crate) quiet: bool,
+    pub(crate) colour: bool,
+}
+
+impl CargoDisplay {
+    pub(crate) fn render(self, text: &[u8]) -> Cow<'_, [u8]> {
+        if self.colour {
+            Cow::Borrowed(text)
+        } else {
+            unstyled(text)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Colour {
+    Always,
+    Never,
+    Auto,
+}
+
+impl Colour {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    fn enabled(self, env: impl Fn(&str) -> Option<OsString>) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => {
+                let set = |name| env(name).is_some_and(|v| !v.is_empty());
+                if set("NO_COLOR") {
+                    return false;
+                }
+                if set("CLICOLOR_FORCE") {
+                    return true;
+                }
+                if !io::stderr().is_terminal() {
+                    return false;
+                }
+                match env("CLICOLOR") {
+                    Some(v) if v == "0" => false,
+                    Some(v) if !v.is_empty() => true,
+                    _ => env("TERM").is_some_and(|term| term != "dumb") || env("CI").is_some(),
+                }
+            }
+        }
+    }
+}
+
+fn cargo_display(job: &Job) -> Option<CargoDisplay> {
+    requested_display(&job.request.cwd, &job.request.args, None, |name| {
+        job.request.env.get(OsStr::new(name)).cloned()
+    })
+}
+
+fn requested_display(
+    cwd: &Path,
+    args: &[OsString],
+    mut cli: Option<bool>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Option<CargoDisplay> {
+    let mut colour = None;
     let mut settings = Terminal::default();
-    let mut args = job.request.args.iter();
+    let mut args = args.iter();
     while let Some(arg) = args.next() {
         let bytes = arg.as_bytes();
         if bytes == b"--" {
             break;
+        }
+        if bytes == b"--color" {
+            colour = Some(Colour::parse(args.next()?.to_str()?)?);
+            continue;
+        }
+        if let Some(value) = bytes.strip_prefix(b"--color=") {
+            colour = Some(Colour::parse(std::str::from_utf8(value).ok()?)?);
+            continue;
         }
         let setting = if bytes == b"--config" {
             args.next().and_then(|v| v.to_str())
@@ -1960,18 +2045,16 @@ fn cargo_quiet(job: &Job) -> Option<bool> {
             args.next();
         }
     }
-    settings.resolve(&job.request.cwd, cli, |name| {
-        job.request.env.get(OsStr::new(name)).cloned()
-    })
+    settings.resolve(cwd, cli, colour, env)
 }
 
-/// The two terminal settings have independent precedence. An explicit
-/// flag wins over both. Leave verbose output and conflicting defaults
-/// to Cargo, which can report a command or reject it before launch.
+/// Terminal settings have independent precedence. Leave verbose output
+/// and conflicting defaults to Cargo, which may reject a launch.
 #[derive(Default)]
 struct Terminal {
     quiet: Option<bool>,
     verbose: Option<bool>,
+    colour: Option<Colour>,
 }
 
 impl Terminal {
@@ -1987,6 +2070,10 @@ impl Terminal {
         Some(Self {
             quiet: flag("quiet")?,
             verbose: flag("verbose")?,
+            colour: match term.get("color") {
+                Some(v) => Some(Colour::parse(v.as_str()?)?),
+                None => None,
+            },
         })
     }
 
@@ -1994,6 +2081,7 @@ impl Terminal {
         Self {
             quiet: self.quiet.or(other.quiet),
             verbose: self.verbose.or(other.verbose),
+            colour: self.colour.or(other.colour),
         }
     }
 
@@ -2001,8 +2089,9 @@ impl Terminal {
         self,
         cwd: &Path,
         cli: Option<bool>,
+        colour: Option<Colour>,
         env: impl Fn(&str) -> Option<OsString>,
-    ) -> Option<bool> {
+    ) -> Option<CargoDisplay> {
         let flag = |name| match env(name) {
             Some(v) => v.to_str()?.parse::<bool>().ok().map(Some),
             None => Some(None),
@@ -2010,12 +2099,19 @@ impl Terminal {
         let mut settings = self.or(Self {
             quiet: flag("CARGO_TERM_QUIET")?,
             verbose: flag("CARGO_TERM_VERBOSE")?,
+            colour: match (colour, env("CARGO_TERM_COLOR")) {
+                (None, Some(v)) => Some(Colour::parse(v.to_str()?)?),
+                _ => None,
+            },
         });
-        if let Some(quiet) = cli {
-            return quiet.then_some(true);
+        if cli == Some(false) {
+            return None;
         }
+        settings.colour = colour.or(settings.colour);
         for dir in crate::cargo_config_dirs(cwd) {
-            if settings.quiet.is_some() && settings.verbose.is_some() {
+            if settings.colour.is_some()
+                && (cli.is_some() || (settings.quiet.is_some() && settings.verbose.is_some()))
+            {
                 break;
             }
             if let Some((_, text)) = crate::read_cargo_config(&dir).ok()? {
@@ -2023,13 +2119,21 @@ impl Terminal {
                 settings = settings.or(Self::from_table(&table)?);
             }
         }
-        (!settings.verbose.unwrap_or(false)).then_some(settings.quiet.unwrap_or(false))
+        if cli.is_none() && settings.verbose.unwrap_or(false) {
+            return None;
+        }
+        Some(CargoDisplay {
+            quiet: cli.or(settings.quiet).unwrap_or(false),
+            colour: settings.colour.unwrap_or(Colour::Auto).enabled(env),
+        })
     }
 }
 
-/// The direct parsers rule out explicit verbosity and --config.
-pub(crate) fn direct_quiet(cwd: &Path, quiet: bool) -> Option<bool> {
-    Terminal::default().resolve(cwd, quiet.then_some(true), |name| std::env::var_os(name))
+/// The direct parsers also recognize quiet flags in the prefix.
+pub(crate) fn direct_display(cwd: &Path, args: &[OsString], quiet: bool) -> Option<CargoDisplay> {
+    requested_display(cwd, args, quiet.then_some(true), |name| {
+        std::env::var_os(name)
+    })
 }
 
 /// During a prebuild show progress immediately. Keep everything else
@@ -2497,8 +2601,8 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     match command::reuse_cached(job, store, recipe, true, Some(&mut cache)) {
         Ok(Some((outcome, manifest))) => {
             let lookup_done = Instant::now();
-            let Some(quiet) = replay_verbosity(job, &outcome.stderr) else {
-                crate::why::build_event(name, "leaving changed diagnostic verbosity to Cargo");
+            let Some(display) = replay_display(job, &outcome.stderr) else {
+                crate::why::build_event(name, "leaving changed diagnostic presentation to Cargo");
                 return supervise_unwatched(
                     cmd,
                     prepared.job,
@@ -2512,7 +2616,6 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                 .replace("\"fresh\":false", "\"fresh\":true");
             io::stdout().write_all(fresh.as_bytes())?;
             let elapsed = begun.elapsed().as_secs_f64();
-            let colour = io::stderr().is_terminal();
             let target_ctx = job
                 .roots
                 .path(crate::roots::TARGET)
@@ -2520,8 +2623,8 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             io::stderr().write_all(&replayed_for(
                 &outcome.stderr,
                 elapsed,
-                quiet,
-                colour,
+                display.quiet,
+                display.colour,
                 target_ctx,
             ))?;
             finish_hit(job, store, target_lock.as_ref(), begun, lookup_done);
@@ -3614,7 +3717,7 @@ fn supervise_once(
     if !whole && !ran.success {
         diagnostics.rewind()?;
         if let Some((_, offset)) = run_exit {
-            if cargo_quiet(&job) != Some(true) {
+            if !cargo_display(&job).is_some_and(|d| d.quiet) {
                 let stderr = ran.stderr.as_deref().expect("recognized query error");
                 let mut dest = io::stderr().lock();
                 dest.write_all(&stderr[..offset])?;

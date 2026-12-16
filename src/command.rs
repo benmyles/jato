@@ -122,7 +122,8 @@ pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
 /// compiler metadata substituted for an upstream dependency.
 pub(crate) const DIAG_RESULT_EPOCH: u32 = 18;
 /// Substitute only upstream crate artifacts in a direct test fingerprint.
-pub(crate) const DIRECT_UNIT_EPOCH: u32 = 18;
+/// Store rendered warnings with ANSI styling, without rustc’s trailing count.
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 19;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v9";
 /// A plan can only answer diagnostics in the same Cargo feature context.
