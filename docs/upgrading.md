@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Profile selection for deep outputs in 0.22.202
+
+Jato spends less time collecting the profile directories that Cargo locks. Cross builds still lock each separate target and profile. No cache changes are needed.
+
 ## Repeated native index opens in 0.22.201
 
 Build scripts opening a common index for update can share its first digest within one build. Each open still costs at least 4 KiB against the 32 MiB allowance. The index must retain the same device, inode, length and settled modification and change times. Any required completion check still hashes the actual bytes. Earlier records stay usable.

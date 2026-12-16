@@ -20,10 +20,10 @@ pub fn cargo_lock(path: &Path) -> bool {
 // profile by observed target paths, including target/<triple>/<profile>/.
 pub(crate) fn profile(path: &Path) -> Option<&Path> {
     let mut parts = path.components();
-    if !matches!(parts.next(), Some(Component::Normal(_))) {
+    let Component::Normal(first) = parts.next()? else {
         return None;
-    }
-    for _ in 0..2 {
+    };
+    for depth in 0..2 {
         let rest = parts.as_path();
         let Some(Component::Normal(name)) = parts.next() else {
             return None;
@@ -41,6 +41,11 @@ pub(crate) fn profile(path: &Path) -> Option<&Path> {
                     | "examples"
             )
         ) {
+            // Cargo's ordinary <profile>/build/... tree can be very
+            // deep. We already have the entire prefix in hand.
+            if depth == 0 {
+                return Some(Path::new(first));
+            }
             return path.ancestors().nth(rest.components().count());
         }
     }
@@ -205,7 +210,15 @@ impl Profiles {
     }
 
     pub fn new<'a>(paths: impl Iterator<Item = &'a Path>) -> Self {
-        Self(paths.filter_map(profile).map(Path::to_owned).collect())
+        // A single script can write thousands of files under the
+        // same profile. Only allocate a name for a distinct lock.
+        let mut profiles = BTreeSet::new();
+        for name in paths.filter_map(profile) {
+            if !profiles.contains(name) {
+                profiles.insert(name.to_owned());
+            }
+        }
+        Self(profiles)
     }
 
     pub fn manifest(manifest: &Manifest) -> Self {
@@ -277,6 +290,53 @@ impl Profiles {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn deep_script_outputs_keep_the_exact_cargo_profile() {
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"dev\xff"));
+        let mut files = Vec::new();
+        for base in [
+            Path::new("dev"),
+            Path::new("aarch64-unknown-linux-musl//./release"),
+            non_utf8,
+        ] {
+            for member in [
+                "build",
+                ".fingerprint",
+                "deps",
+                "examples",
+                "incremental",
+                ".cargo-lock",
+                ".cargo-build-lock",
+                ".cargo-artifact-lock",
+            ] {
+                let file = base
+                    .join("./")
+                    .join(member)
+                    .join("pkg/deep/out/include/openssl/a/header.h");
+                assert_eq!(
+                    profile(&file).unwrap().as_os_str(),
+                    base.as_os_str(),
+                    "{file:?}"
+                );
+                files.push(file);
+            }
+        }
+        for file in [
+            "/dev/build/lib",
+            "./dev/deps/lib",
+            "../dev/build/lib",
+            "dev/../build/lib",
+            "dev/inner/other/deps/lib",
+            "dev",
+        ] {
+            assert_eq!(profile(Path::new(file)), None, "{file}");
+        }
+        let paths = files.iter().map(PathBuf::as_path);
+        let profiles = Profiles::new(paths.clone().chain(paths));
+        assert_eq!(profiles.0.len(), 3);
+    }
 
     #[test]
     fn nested_profiles_only_lock_existing_regular_files() {

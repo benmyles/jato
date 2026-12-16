@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.202
+
+The same profile appeared thousands of times in the paths of generated headers. Borrow the ordinary profile name from the first component and collect only distinct lock names. Test deep and non-UTF-8 paths, cross profiles, rejected parents and all three lock names.
+
+Alternated optimized builds over the same test after Cargo accepted its generated headers, twelve repeats per version with direct launch enabled and test caching off. At 2,048 headers the median fell from 35.0 to 32.3 ms and at 8,192 from 102.2 to 89.7 ms. Checked the test result and build hit on every repeat. Linux 7.3.4, Btrfs, x86-64 EPYC 9354, 64 logical CPUs, load 19 to 20, Rust 1.100.1, dev with two jobs.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 478 unit tests, 558 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.201
 
 Five build scripts opened 775 distinct files for update. They requested 28,709,125 bytes of initial reads. The page minimum alone raised that to 32,615,860 bytes before final checks. Share only an initial digest from this build. Charge a page to reopen each file, check its identity and reject links. Read the bytes again at completion. The new run saved 1,960 initial reads, reserved 25,106,541 bytes and declined zero checks. A test with two scripts updating 7 MiB of common indexes now stores the build and catches a backdated change.

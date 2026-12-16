@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Compare repeated test dispatch in a target with thousands of generated files. Avoid walking the full output path to identify its ordinary profile.
+- [ ] Measure reuse of a verified script marker across consecutive files in a generated directory. Exercise a symlink replacing the second file.
+
 - [x] Check the same settled index across sibling scripts without a second initial read. Verify a changed index, rejected link, another inode, separate builds and exhausted budgets.
 - [ ] Compare script path selection, directory checks and output verification on a repeat with thousands of generated headers.
 
