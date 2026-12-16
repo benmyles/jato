@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.206
+
+An input conflict used to name only the file. Hold a build script on a file lock between a dependency and the final binary, then change a shared `include_str!` input. The binary prints the new text. The build stays out of the cache and the reason now names `leaf` and `app` with `file -> file`. Nine focused tests passed in each observation and storage configuration. Command names are kept once per contributor, using the existing consecutive input numbers. This changes only the explanation. Forty-eight earlier repetitions did not reproduce the intermittent Rust 1.89 scratch directory conflict, which remains open.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 478 unit tests, 563 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.205
 
 The linker can see its previous executable. Substituting the future test digest for that file left no usable key until after the link. Separate files from upstream library artifacts for both materialization and hashing. Also leave workspace compiler wrappers to Cargo. In a real project, a wrapper that forwarded the compiler and arguments received a leading flag on an edited test. Covered both environment settings, a configured wrapper, a rejecting driver and ordinary Clippy. A repeat now reuses the linked unit and a backdated test-only include still changes the outcome.

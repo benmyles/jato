@@ -143,6 +143,8 @@ When several builds share the cache, `jato stats` shows how often diagnostic upd
 
 A first miss such as `now exists` can describe a generated directory that Jato then verifies. If Jato still needs Cargo, look for `live script validation failed` in `jato why`. Its `stage` tells you which check failed. The line can include the number of differences, the input category and its recorded state. `generated output snapshots` counts reads and declines when tools replace files in a build script’s output directory. `unsettled` counts attempts on recent files. `verified_bytes` counts successful snapshots and `elapsed_us` sums time spent on all attempts.
 
+If two commands in one build see conflicting inputs, `jato why` names the path, the first command recorded for it and the command that reported the conflict. The two states describe how Jato saw the path. For example, `file -> file` can mean that the contents changed. Commands can finish recording in a different order from when they ran.
+
 If a build takes a long time to return after Cargo finishes, check `jato why` for time waiting to retire old objects and time spent removing files after releasing the index lock. Concurrent operations can overlap, so the totals can exceed wall time.
 
 For a busy cache, compare `churn` in two readings of `jato stats --json`. `recipe_misses_1h` counts empty local lookups within an hour of a recorded eviction for that command. `reasked_1h` counts exact results recorded again within an hour. Both use bounded histories.

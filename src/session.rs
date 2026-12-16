@@ -501,13 +501,11 @@ impl Server {
         &self,
         from: &Roots,
         manifest: &crate::manifest::Manifest,
-        cargo: bool,
-        under: u16,
-        window: observe::ToolWindow,
+        part: command::Contributor<'_>,
     ) {
         if let Mode::Watched { parts, .. } = &self.mode {
             let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
-            parts.add(manifest, from, &self.roots, cargo, under, window);
+            parts.add(manifest, from, &self.roots, part);
         }
     }
 
@@ -551,7 +549,16 @@ impl Server {
                     .push((manifest.clone(), job.roots.clone(), window));
             }
         }
-        self.used(&job.roots, manifest, cargo, under, window);
+        self.used(
+            &job.roots,
+            manifest,
+            command::Contributor {
+                name: job.name(),
+                cargo,
+                under,
+                window,
+            },
+        );
         self.note_exec_target(job, manifest, cargo);
     }
 
@@ -691,11 +698,14 @@ impl Server {
                 self.used(
                     &script_roots,
                     &manifest,
-                    false,
-                    under,
-                    observe::ToolWindow {
-                        before,
-                        after: scopes.events(),
+                    command::Contributor {
+                        name: &crate::scripts_cache::script_label(&req),
+                        cargo: false,
+                        under,
+                        window: observe::ToolWindow {
+                            before,
+                            after: scopes.events(),
+                        },
                     },
                 );
                 scopes.finish_script_process(pid);

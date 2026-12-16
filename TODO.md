@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Report the first command recorded for a path and the conflicting contributor. Change an included file between two real compilations and check the reason and refusal together.
+- [ ] Use these reports to identify both contributors if the intermittent compiler scratch directory conflict recurs on Rust 1.89.
+
 - [x] Keep the original compiler argument of a workspace wrapper on direct test edits. Verify that its failures reach the caller.
 - [x] Reuse a directly compiled test even after Cargo saw an executable with the same name. Keep its exact observed inputs and exercise a backdated failing edit.
 - [ ] Measure the cost of restoring several portable direct test units in a new worktree after a change to an upstream crate.

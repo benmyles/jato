@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Conflicting input reports in 0.22.206
+
+The `changed while the build ran` message now includes two command names and the observed states. Jato continues to decline the whole build. Existing records and compiler results remain usable.
+
 ## Direct test links and workspace wrappers in 0.22.205
 
 A direct test could invoke the linker again on every repeat after Cargo had replaced its executable. Jato now distinguishes the previous executable from a library dependency. The first direct edit can rebuild the affected units once. Existing Cargo builds and compiler results remain usable.

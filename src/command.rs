@@ -2818,6 +2818,36 @@ struct Scripted {
     window: observe::ToolWindow,
 }
 
+pub struct Contributor<'a> {
+    pub name: &'a str,
+    pub cargo: bool,
+    pub under: u16,
+    pub window: observe::ToolWindow,
+}
+
+/// Index into the names of recorded commands. A conflict refers to
+/// recorder order, which can differ from execution order.
+struct Disagreement {
+    contributor: usize,
+    before: &'static str,
+    after: &'static str,
+}
+
+fn state_label(state: &State) -> &'static str {
+    match state {
+        State::RequiresAbsence => "required_absence",
+        State::Absent => "absent",
+        State::Dir(Some(_), _) => "listing",
+        State::Dir(None, _) => "directory",
+        State::Program(..) => "program",
+        State::Update(..) => "update",
+        State::File(..) => "file",
+        State::Failed(_) => "lookup",
+        State::Replaced => "replaced",
+        State::CreatedDirectory(_) => "created_directory",
+    }
+}
+
 /// What the compiler commands inside a build relied on and wrote, gathered
 /// from their own records as each one finishes.
 #[derive(Default)]
@@ -2847,7 +2877,10 @@ pub struct Parts {
     compiler_reads: HashMap<u32, u64>,
     /// Places two commands found in different states. That is expected of
     /// what the build itself wrote in between, and nothing else.
-    differing: BTreeSet<Place>,
+    differing: BTreeMap<Place, Disagreement>,
+    /// Input numbers are assigned consecutively. Keep one boundary
+    /// per command instead of a second path table or a name per read.
+    contributors: Vec<(usize, Box<str>)>,
     /// Why the build as a whole cannot be recorded, if it cannot.
     pub unusable: Option<String>,
     /// A number for each place a command examined.
@@ -3077,17 +3110,38 @@ impl Parts {
         );
     }
 
+    fn disagreement(&self, place: &Place, conflict: &Disagreement, path: &Path) -> String {
+        let first = self
+            .numbers
+            .get(place)
+            .and_then(|&number| {
+                let end = self
+                    .contributors
+                    .partition_point(|(start, _)| *start <= number as usize);
+                self.contributors[..end].last()
+            })
+            .map_or("unknown", |(_, name)| name.as_ref());
+        format!(
+            "{} changed while the build ran (first recorded by {:?}, conflict from {:?}, {} -> {})",
+            path.display(),
+            first,
+            self.contributors[conflict.contributor].1,
+            conflict.before,
+            conflict.after
+        )
+    }
+
     fn script_listing_holds(&self, place: &Place, names: &HashSet<&OsStr>) -> bool {
         let Some(Some(guarded)) = self.script_listings.get(place) else {
             return false;
         };
         guarded.len() == names.len()
             && !names.is_empty()
-            && !self.differing.contains(place)
+            && !self.differing.contains_key(place)
             && names.iter().all(|name| {
                 let child = (place.0, place.1.join(name));
                 guarded.contains(*name)
-                    && !self.differing.contains(&child)
+                    && !self.differing.contains_key(&child)
                     && !self.removed.contains(&child)
                     && matches!(self.inputs.get(&child), Some((None, State::File(_, _, 1))))
             })
@@ -3098,15 +3152,15 @@ impl Parts {
     /// says whether Cargo started the command itself.
     /// `under` is the number of the build script the command was started
     /// in the doing of, where it was one's.
-    pub fn add(
-        &mut self,
-        manifest: &Manifest,
-        from: &Roots,
-        to: &Roots,
-        cargo: bool,
-        under: u16,
-        window: observe::ToolWindow,
-    ) {
+    pub fn add(&mut self, manifest: &Manifest, from: &Roots, to: &Roots, part: Contributor<'_>) {
+        let Contributor {
+            name,
+            cargo,
+            under,
+            window,
+        } = part;
+        let contributor = self.contributors.len();
+        self.contributors.push((self.numbers.len(), name.into()));
         let place = |root: u8, path: &Path| -> Option<Place> {
             let absolute = from.join(root, path)?;
             let (root, rest) = to.split(&absolute);
@@ -3288,7 +3342,11 @@ impl Parts {
                 None => drop(self.inputs.insert(at, value)),
                 Some(earlier) => {
                     if earlier.0 != value.0 || !earlier.1.merge(&value.1) {
-                        self.differing.insert(at);
+                        self.differing.entry(at).or_insert_with(|| Disagreement {
+                            contributor,
+                            before: state_label(&earlier.1),
+                            after: state_label(&value.1),
+                        });
                     }
                 }
             }
@@ -3361,7 +3419,11 @@ impl Parts {
                     {
                         let place = (old.root, old.path);
                         if self.restored_probes.remove(&place).is_some() {
-                            self.differing.insert(place);
+                            self.differing.entry(place).or_insert(Disagreement {
+                                contributor,
+                                before: "restored",
+                                after: "replaced",
+                            });
                         }
                     }
                 }
@@ -3394,7 +3456,11 @@ impl Parts {
             match place(*root, path) {
                 Some(at) => {
                     if self.restored_probes.remove(&at).is_some() {
-                        self.differing.insert(at.clone());
+                        self.differing.entry(at.clone()).or_insert(Disagreement {
+                            contributor,
+                            before: "restored",
+                            after: "removed",
+                        });
                     }
                     self.removed.insert(at);
                 }
@@ -5724,18 +5790,7 @@ fn live_script_mismatch(
     if let Some(input) = input {
         let root = crate::manifest::root_name(input.root);
         let kind = crate::manifest::path_kind(&input.path);
-        let state = match input.state {
-            State::RequiresAbsence => "required_absence",
-            State::Absent => "absent",
-            State::Dir(Some(_), _) => "listing",
-            State::Dir(None, _) => "directory",
-            State::Program(..) => "program",
-            State::Update(..) => "update",
-            State::File(..) => "file",
-            State::Failed(_) => "lookup",
-            State::Replaced => "replaced",
-            State::CreatedDirectory(_) => "created_directory",
-        };
+        let state = state_label(&input.state);
         let _ = write!(
             line,
             " input_root={root} input_kind={kind} recorded={state}"
@@ -8083,8 +8138,8 @@ fn record(
         return Err(why.clone());
     }
     if let Some(parts) = parts
-        && let Some(place) = parts.differing.iter().find(|place| {
-            let made_by_build = parts.outputs.contains_key(place)
+        && let Some((place, disagreement)) = parts.differing.iter().find(|(place, _)| {
+            let made_by_build = parts.outputs.contains_key(*place)
                 || job.roots.join(place.0, &place.1).is_some_and(|path| {
                     report.paths.get(&path).is_some_and(|access| {
                         access.written && (access.created || place.0 == roots::TARGET)
@@ -8093,13 +8148,8 @@ fn record(
             !made_by_build
         })
     {
-        return Err(format!(
-            "{} changed while the build ran",
-            job.roots
-                .join(place.0, &place.1)
-                .unwrap_or_default()
-                .display()
-        ));
+        let path = job.roots.join(place.0, &place.1).unwrap_or_default();
+        return Err(parts.disagreement(place, disagreement, &path));
     }
     if report.network {
         return Err("it used the network".into());
@@ -8713,7 +8763,7 @@ fn record(
             && let place = (root, rel.to_owned())
             && let Some(out) = parts.outputs.get(&place)
             && out.encoding == Encoding::Raw
-            && !parts.differing.contains(&place)
+            && !parts.differing.contains_key(&place)
             && !parts.removed.contains(&place)
             && now
                 .as_ref()
@@ -8747,7 +8797,7 @@ fn record(
             && let Some(parts) = parts
             && let place = (root, rel.to_owned())
             && conditional_outputs.contains(&place)
-            && !parts.differing.contains(&place)
+            && !parts.differing.contains_key(&place)
             && !parts.removed.contains(&place)
             && let Some((None, State::File(_, mode, 1))) = parts.inputs.get(&place)
             && *mode == access.mode
@@ -9615,9 +9665,11 @@ fn record(
                 && let Some((read, script)) = parts.script_reads.get(place)
                 && !read.after_tool(writer.window)
             {
-                if state.absent() && link.is_none() && !parts.differing.contains(place) {
+                if state.absent() && link.is_none() && !parts.differing.contains_key(place) {
                     prior_absence = true;
-                } else if !conditional_outputs.contains(place) || parts.differing.contains(place) {
+                } else if !conditional_outputs.contains(place)
+                    || parts.differing.contains_key(place)
+                {
                     return Err(format!(
                         "`{}` replaced a nested compiler input at {}",
                         program(*script).display(),
@@ -9641,7 +9693,7 @@ fn record(
                 && let Some(&number) = parts.numbers.get(place)
                 && let Some(&before) = parts.compiler_reads.get(&number)
                 && !parts.loose.contains(&number)
-                && !parts.differing.contains(place)
+                && !parts.differing.contains_key(place)
                 && !parts.outputs.contains_key(place)
                 && !parts.removed.contains(place)
                 && let Some(path) = roots.join(place.0, &place.1)
@@ -13150,11 +13202,14 @@ mod tests {
                 script,
                 &roots,
                 &roots,
-                false,
-                1,
-                ToolWindow {
-                    before: 1,
-                    after: 4,
+                Contributor {
+                    name: "script",
+                    cargo: false,
+                    under: 1,
+                    window: ToolWindow {
+                        before: 1,
+                        after: 4,
+                    },
                 },
             );
             let mut unit = Manifest::default();
@@ -13167,9 +13222,12 @@ mod tests {
                 &unit,
                 &roots,
                 &roots,
-                true,
-                0,
-                ToolWindow { before, after: 0 },
+                Contributor {
+                    name: "rustc",
+                    cargo: true,
+                    under: 0,
+                    window: ToolWindow { before, after: 0 },
+                },
             );
             parts
         };
@@ -13191,9 +13249,12 @@ mod tests {
                 &earlier,
                 &roots,
                 &roots,
-                true,
-                0,
-                ToolWindow { before, after: 0 },
+                Contributor {
+                    name: "rustc",
+                    cargo: true,
+                    under: 0,
+                    window: ToolWindow { before, after: 0 },
+                },
             );
             assert_eq!(
                 supplied.compiler_reads[&supplied.numbers[&at]],
@@ -13211,20 +13272,23 @@ mod tests {
             joined(&hit, 5, exact.clone(), Some(b"alias".to_vec())),
             joined(&tool, 5, exact, None),
         ] {
-            assert!(mismatch.differing.contains(&at));
+            assert!(mismatch.differing.contains_key(&at));
         }
         supplied.add(
             &hit,
             &roots,
             &roots,
-            false,
-            2,
-            ToolWindow {
-                before: 8,
-                after: 9,
+            Contributor {
+                name: "script",
+                cargo: false,
+                under: 2,
+                window: ToolWindow {
+                    before: 8,
+                    after: 9,
+                },
             },
         );
-        assert!(supplied.differing.contains(&at));
+        assert!(supplied.differing.contains_key(&at));
     }
 
     #[test]
@@ -13265,11 +13329,14 @@ mod tests {
                 &record,
                 &roots,
                 &roots,
-                false,
-                1,
-                ToolWindow {
-                    before: 1,
-                    after: 4,
+                Contributor {
+                    name: "script",
+                    cargo: false,
+                    under: 1,
+                    window: ToolWindow {
+                        before: 1,
+                        after: 4,
+                    },
                 },
             );
             record.inputs = vec![input(state, link)];
@@ -13278,9 +13345,12 @@ mod tests {
                 &record,
                 &roots,
                 &roots,
-                false,
-                second,
-                ToolWindow { before, after: 8 },
+                Contributor {
+                    name: "script",
+                    cargo: false,
+                    under: second,
+                    window: ToolWindow { before, after: 8 },
+                },
             );
             parts
         };

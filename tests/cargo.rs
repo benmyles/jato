@@ -17692,6 +17692,77 @@ fn diag_follows_a_replanned_lockfile_only_for_verified_test_units() {
 }
 
 #[test]
+fn a_change_between_compilers_identifies_the_two_readers() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[build-dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+        assert_eq!(leaf::value(),"one");
+        std::fs::write(std::env::var_os("READY_FILE").unwrap(),"ready").unwrap();
+        let gate=std::path::PathBuf::from(std::env::var_os("GO_FILE").unwrap());
+        std::fs::File::open(gate).unwrap().lock_shared().unwrap();
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}",include_str!(env!("SHARED_FILE")));}"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub fn value()->&'static str { include_str!(env!("SHARED_FILE")) }"#,
+    );
+    let ready = p.temp.path().join("ready");
+    let go = p.temp.path().join("go");
+    let lock = fs::File::create(&go).unwrap();
+    lock.lock().unwrap();
+    // Change one input only after the first compiler has returned its
+    // observations. The build itself never writes that file.
+    let child = spawn_retry_etxtbsy(
+        p.command()
+            .env("JATO_CACHE_SCRIPTS", "0")
+            .env("JATO_ASYNC_RECORD", "0")
+            .env("READY_FILE", &ready)
+            .env("SHARED_FILE", p.root.join("leaf/src/text file"))
+            .env("GO_FILE", &go)
+            .arg("build")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    );
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready.exists() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    write(p.root.join("leaf/src/text file"), "two");
+    drop(lock);
+    let built = child.wait_with_output().unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let why = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    let reason = why
+        .lines()
+        .find(|l| l.contains("changed while the build ran"))
+        .unwrap_or_else(|| panic!("{why}"));
+    assert!(
+        reason.contains(r#"text file changed while the build ran (first recorded by "leaf", conflict from "app", file -> file)"#),
+        "{reason}"
+    );
+    assert_eq!(p.count("build_stored"), 0);
+    assert_eq!(
+        Command::new(p.root.join("target/debug/app"))
+            .output()
+            .unwrap()
+            .stdout,
+        b"two\n"
+    );
+}
+
+#[test]
 fn repeated_test_selection_keeps_real_compiler_probes_fresh() {
     check_compiler_probes(true);
 }
