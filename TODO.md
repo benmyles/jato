@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Recheck directories that a script made outside the target. Confirm the same target with Cargo and carry the original condition for every script that used the directory.
+- [ ] Compare the time to verify generated files and directory entries in a shared tool cache across more than two nested builds. Keep directory and name limits explicit.
+
 - [x] Keep each file condition on a directory of generated headers, including script hits. Require the compiler to finish before an archiver reads a replacement object.
 - [ ] Measure native directories with mixed file and subdirectory entries. Keep their old listing and all file conditions until each path can be checked.
 

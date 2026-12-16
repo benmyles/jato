@@ -58,6 +58,9 @@ pub enum State {
     /// A build script examined a file before replacing it. A later build
     /// can keep the rest of the record if it makes Cargo run that script.
     Replaced,
+    /// A script created this external directory. Only a verified Cargo
+    /// run in the original target may leave that creation in place.
+    CreatedDirectory(Digest),
 }
 
 impl State {
@@ -84,6 +87,7 @@ impl State {
             3 => State::File(r.digest()?, u16::MAX, 0),
             4 => State::Replaced,
             7 => State::RequiresAbsence,
+            15 => State::CreatedDirectory(r.digest()?),
             tag @ (5 | 6 | 8 | 9 | 10) => {
                 let mode = u16::try_from(r.number()?)?;
                 ensure!(mode <= 0o7777, "invalid input permissions");
@@ -346,10 +350,12 @@ impl Input {
     /// Putting generated files back also creates their parents. That
     /// cannot discharge a condition on the parent before a script ran.
     pub fn script_condition(&self) -> bool {
-        self.state == State::RequiresAbsence
-            || (matches!(self.state, State::Dir(..))
-                && self.root == crate::roots::TARGET
-                && Manifest::is_build_script_out_path(&self.path))
+        matches!(
+            self.state,
+            State::RequiresAbsence | State::CreatedDirectory(_)
+        ) || (matches!(self.state, State::Dir(..))
+            && self.root == crate::roots::TARGET
+            && Manifest::is_build_script_out_path(&self.path))
     }
 
     /// Canonicalization of a named tool directory also probes each
@@ -541,6 +547,12 @@ impl InputMismatch {
     }
 
     pub(crate) fn script_probe(self, manifest: &Manifest) -> bool {
+        if self.root == crate::roots::ABSOLUTE {
+            return manifest
+                .inputs
+                .get(self.position)
+                .is_some_and(|i| matches!(i.state, State::CreatedDirectory(_)));
+        }
         self.root == crate::roots::TARGET
             && manifest.inputs.get(self.position).is_some_and(|i| {
                 (matches!(i.state, State::RequiresAbsence | State::File(_, _, 1))
@@ -967,6 +979,10 @@ impl Manifest {
                 }
                 State::Replaced => w.0.push(4),
                 State::RequiresAbsence => w.0.push(7),
+                State::CreatedDirectory(witness) => {
+                    w.0.push(15);
+                    w.0.extend_from_slice(witness);
+                }
                 State::File(digest, mode, links)
                 | State::Program(digest, mode, links)
                 | State::Update(digest, mode, links) => {
@@ -2678,7 +2694,7 @@ impl Manifest {
         }
         let changed = || format!("{} changed", path.display());
         match (&input.state, seen.kind) {
-            (State::Replaced, _) => {
+            (State::Replaced | State::CreatedDirectory(_), _) => {
                 push_seen(seen);
                 other(format!(
                     "{} needs its build script to run again",
@@ -3503,7 +3519,7 @@ impl Manifest {
         }
         let changed = || format!("{} changed", path.display());
         match (&input.state, seen.kind) {
-            (State::Replaced, _) => other(format!(
+            (State::Replaced | State::CreatedDirectory(_), _) => other(format!(
                 "{} needs its build script to run again",
                 path.display()
             )),

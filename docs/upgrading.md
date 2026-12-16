@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Script-created directories in 0.22.186
+
+A nested build can now keep directories its tools created in a separate cache, including directories that several scripts tried to create. Jato first asks Cargo to confirm that the script is current. A changed directory or a separate missing file probe can still force a rerun. Previous whole builds retire on demand. The compiler cache stays eligible.
+
 ## Native output directories in 0.22.185
 
 A script that rebuilds a directory of headers or objects under `OUT_DIR` can now record its work on a populated target. The original directory and files are still inputs. Jato runs the script again when the names or bytes change. A script that reads a file and changes its contents still runs without a reusable record. The existing cache format is unchanged.

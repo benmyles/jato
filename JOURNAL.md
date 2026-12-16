@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.186
+
+A parallel cross-build for two musl targets reran after Cargo had built all the test programs. A native tool had created hundreds of directories in its own cache. Their absence before the first build prevented Jato from keeping the current target. In a second reproduction two scripts tried to create a directory. Only one of them succeeded. On an unchanged repeat both reported failure because the first result had been lost.
+
+Check a directory only after observing its creation. Admit up to 8,192 directories and 65,536 direct entries per verification. Check that the path has no links and that the directory retains its identity, permissions, names and types. Leave the original condition in the record, including on every script that tried to create a shared directory. Check generated files and all other inputs separately. Let Cargo confirm the live target before any replay. Exercise new names, missing and moved directories, permission changes, script edits, symlinks, a changed output, a second file probe and an empty target.
+
+In three runs per version with fresh Git clones and private caches, two scripts each built aws-lc-sys 0.46.0 for x86_64 and aarch64 musl in parallel with Zig 0.16.0. After `test --lib --no-run`, the previous build reran both scripts on both repeats and printed different answers from Cargo about whether the directories had existed. This change matched Cargo on both repeats, an edit, a repeat and an undo. Median first and second repeat times went from 33.70 and 32.75 s to 301 and 113 ms. Plain Cargo took 23 and 21 ms. The initial build took 78.82, 69.58 and 53.10 s respectively. These are separate timings under differing load. Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs, load 20–52, nightly-2026-11-14, three Cargo jobs, dev without debug information, nested release at opt-level 1, no incremental or direct test execution.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 469 unit tests, 535 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.185
 
 Reproduced a refusal to record a warm build of mlua 0.10.5 with mlua-sys 0.6.8 and vendored Lua 5.4. The script removed both header and object directories. The archiver read the new objects after the compilers returned. Track replacement order only for paths that need it. Require every old regular file and the same set of output names. Compare the staged object with the compiler result and the observations after unlink. Retain the original directory condition if an enclosing build starts with a script hit.

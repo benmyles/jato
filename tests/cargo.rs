@@ -39145,3 +39145,189 @@ fn diag_rechecks_a_redirected_include_added_by_an_edit() {
     assert_eq!(changed.status.code(), Some(1), "{text}");
     assert!(text.contains("E0080"), "{text}");
 }
+
+#[test]
+fn cargo_can_keep_the_external_directories_its_script_created() {
+    if !observes() {
+        return;
+    }
+    for disturbance in [
+        "entry", "contents", "missing", "redirect", "target", "probe", "script", "mode", "new-dir",
+    ] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+    use std::{env, fs, path::PathBuf};
+    let dir = PathBuf::from(env::var_os("SCRATCH_DIR").unwrap());
+    let existed = dir.exists();
+    for name in ["objects", "tmp/empty"] {
+        fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let file = dir.join("objects/value");
+    if env::var_os("PROBE_FILE").is_none() || !file.exists() {
+        fs::write(&file, "first").unwrap();
+    }
+    println!("cargo:rustc-env=BEFORE={existed}");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=SCRATCH_DIR");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}",env!("BEFORE"));}"#,
+        );
+        let dir = p.temp.path().join("native-tools");
+        let log = p.temp.path().join("runs.log");
+        let target = p.root.join("target");
+        let run = || {
+            let mut command = p.command();
+            if disturbance == "probe" {
+                command.env("PROBE_FILE", "1");
+            } else {
+                command.env_remove("PROBE_FILE");
+            }
+            success(
+                command
+                    .env("SCRATCH_DIR", &dir)
+                    .env("JATO_LOG", &log)
+                    .arg("build"),
+            );
+            success(&mut Command::new(target.join("debug/app"))).stdout
+        };
+        assert_eq!(run(), b"false\n");
+        let hits = p.count("build_hit");
+        if disturbance == "probe" {
+            // An explicit probe of a separate file outside TARGET is
+            // still a script input, even under a directory it created.
+            assert_eq!(run(), b"true\n");
+            assert_eq!(p.count("build_hit"), hits);
+            continue;
+        }
+        // Cargo gets to decide whether the script is still fresh.
+        assert_eq!(run(), b"false\n", "{}", fs::read_to_string(&log).unwrap());
+        assert_eq!(p.count("build_hit"), hits);
+        assert_eq!(run(), b"false\n");
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "{disturbance}: {}",
+            fs::read_to_string(&log).unwrap()
+        );
+        let empty = dir.join("tmp/empty");
+        match disturbance {
+            "entry" => write(empty.join("new"), "present"),
+            "contents" => write(dir.join("objects/value"), "other"),
+            "missing" => fs::remove_dir(&empty).unwrap(),
+            "redirect" => {
+                let moved = p.temp.path().join("other");
+                fs::rename(&empty, &moved).unwrap();
+                std::os::unix::fs::symlink(moved, &empty).unwrap();
+            }
+            "script" => {
+                let path = p.root.join("build.rs");
+                let source = fs::read_to_string(&path).unwrap();
+                write(path, &(source + "\n// edited\n"));
+            }
+            "mode" => {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&empty).unwrap().permissions().mode();
+                fs::set_permissions(&empty, fs::Permissions::from_mode(mode ^ 0o020)).unwrap();
+            }
+            "new-dir" => {
+                fs::rename(&empty, p.temp.path().join("old")).unwrap();
+                fs::create_dir(&empty).unwrap();
+            }
+            "target" => fs::rename(&target, p.temp.path().join("prior")).unwrap(),
+            _ => unreachable!(),
+        }
+        let result = run();
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "{disturbance}: {}",
+            fs::read_to_string(&log).unwrap()
+        );
+        assert_eq!(
+            result,
+            b"true\n",
+            "{disturbance}: {}",
+            fs::read_to_string(&log).unwrap()
+        );
+    }
+}
+
+#[test]
+fn every_script_that_probed_a_shared_directory_keeps_its_condition() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleft={path='left'}\nright={path='right'}\n",
+    );
+    for library in ["left", "right"] {
+        let root = p.root.join(library);
+        write(
+            root.join("Cargo.toml"),
+            &format!("[package]\nname='{library}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(
+            root.join("src/lib.rs"),
+            r#"pub fn created()->bool { env!("CREATED")=="true" }"#,
+        );
+        write(
+            root.join("build.rs"),
+            r#"
+fn main() {
+    use std::{env,fs,io::ErrorKind};
+    let shared = env::var_os("SHARED_TOOLS").unwrap();
+    let created = match fs::create_dir(shared) {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+        Err(e) => panic!("{e}"),
+    };
+    println!("cargo:rustc-env=CREATED={created}");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=SHARED_TOOLS");
+}"#,
+        );
+    }
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{} {}",left::created(), right::created());}"#,
+    );
+    let dir = p.temp.path().join("tools");
+    let log = p.temp.path().join("story");
+    let run = || {
+        success(
+            p.command()
+                .env("SHARED_TOOLS", &dir)
+                .env("JATO_LOG", &log)
+                .args(["build", "-j2"]),
+        );
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout
+    };
+    let first = run();
+    assert!(first == b"true false\n" || first == b"false true\n");
+    let hits = p.count("build_hit");
+    assert_eq!(run(), first, "{}", fs::read_to_string(&log).unwrap());
+    assert_eq!(run(), first);
+    assert_eq!(
+        p.count("build_hit"),
+        hits + 1,
+        "{}",
+        fs::read_to_string(&log).unwrap()
+    );
+    fs::rename(&dir, p.temp.path().join("old")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    assert_eq!(
+        run(),
+        b"false false\n",
+        "{}",
+        fs::read_to_string(&log).unwrap()
+    );
+    let lines = fs::read_to_string(&log).unwrap();
+    assert!(lines.contains("scripts_with_changed_inputs=2"), "{lines}");
+}

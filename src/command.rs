@@ -64,11 +64,11 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// Earlier records could include a native tool that inspected an
-/// output before overwriting it but replayed its first answer.
+/// A script-created directory outside the target now has an explicit
+/// condition for retaining the same live run.
 macro_rules! whole_build_version {
     () => {
-        "v47"
+        "v48"
     };
 }
 
@@ -5101,22 +5101,148 @@ fn existing_nested_roots(
     }
 }
 
+/// Only the current Cargo run can confirm a directory that its script
+/// created outside the target. Never recreate it on that basis. Include
+/// the directory itself and all direct names, even those of outputs.
+/// Files written there must also pass the normal checks on every output.
+struct DirectoryChecks {
+    directories: usize,
+    entries: usize,
+}
+
+impl DirectoryChecks {
+    fn new() -> Self {
+        Self {
+            directories: 8192,
+            entries: 65536,
+        }
+    }
+
+    fn witness(&mut self, path: &Path) -> Option<(Digest, u16)> {
+        use std::os::unix::fs::MetadataExt;
+        self.directories = self.directories.checked_sub(1)?;
+        let before = crate::target_cleanup::link_free_metadata(path)?;
+        if !before.is_dir() {
+            return None;
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(path).ok()? {
+            self.entries = self.entries.checked_sub(1)?;
+            let entry = entry.ok()?;
+            let name = observe::ListedEntry::read(&entry, entry.file_name()).ok()?;
+            if !matches!(name.kind, libc::DT_REG | libc::DT_DIR) {
+                return None;
+            }
+            names.push(name);
+        }
+        let after = crate::target_cleanup::link_free_metadata(path)?;
+        if observe::Stamp::of(&before) != observe::Stamp::of(&after) {
+            return None;
+        }
+        let mut h = blake3::Hasher::new_derive_key("jato script directory v1");
+        h.update(&before.dev().to_le_bytes());
+        h.update(&before.ino().to_le_bytes());
+        h.update(&before.mode().to_le_bytes());
+        h.update(&observe::listing_digest(names));
+        Some((*h.finalize().as_bytes(), observe::file_mode(&before)))
+    }
+}
+
+fn created_directory_inputs(manifest: &Manifest) -> impl Iterator<Item = usize> + '_ {
+    let mut readers = None;
+    manifest
+        .inputs
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, input)| {
+            let index = i as u32;
+            (input.root == roots::ABSOLUTE
+                && input.link.is_none()
+                && matches!(
+                    input.state,
+                    State::RequiresAbsence | State::CreatedDirectory(_)
+                )
+                && manifest.read.binary_search(&index).is_err()
+                && manifest.cargos.binary_search(&index).is_err()
+                && manifest.strays.binary_search(&index).is_err()
+                && readers.get_or_insert_with(|| script_readers(manifest))[i] > 0)
+                .then_some(i)
+        })
+}
+
+/// Convert only a creation actually observed under a script. A failed
+/// lookup followed by a directory from another process proves nothing.
+fn record_created_directories(manifest: &mut Manifest, report: &Report) {
+    let mut checks = DirectoryChecks::new();
+    let mut found = Vec::new();
+    for i in created_directory_inputs(manifest) {
+        let input = &manifest.inputs[i];
+        if input.state == State::RequiresAbsence
+            && let Some(a) = report.paths.get(&input.path)
+            && a.kind == Kind::Absent
+            && a.wrote != 0
+            && a.by.contains(&a.wrote)
+            && a.created
+            && a.written
+            && a.exclusive_create
+            && !a.appeared
+            && !a.removed
+            && !a.tried_removal
+            && !a.stray
+            && !a.own_read
+            && !a.own_wrote
+            && !a.executed
+            && !a.read
+            && !a.updated
+            && a.link.is_none()
+            && a.origin.is_none()
+            && let Some((witness, _)) = checks.witness(&input.path)
+        {
+            found.push((i, witness));
+        }
+    }
+    for (i, witness) in found {
+        manifest.inputs[i].state = State::CreatedDirectory(witness);
+    }
+}
+
+fn existing_created_directories(manifest: &mut Manifest, existing: &mut Vec<(usize, State)>) {
+    let mut checks = DirectoryChecks::new();
+    let mut verified = Vec::new();
+    for i in created_directory_inputs(manifest) {
+        let input = &manifest.inputs[i];
+        if let State::CreatedDirectory(expected) = input.state
+            && let Some((actual, mode)) = checks.witness(&input.path)
+            && expected == actual
+        {
+            verified.push((i, mode));
+        }
+    }
+    for (i, mode) in verified {
+        let state = &mut manifest.inputs[i].state;
+        existing.push((i, std::mem::replace(state, State::directory(None, mode))));
+    }
+}
+
 fn has_live_script_inputs(manifest: &Manifest) -> bool {
     manifest.inputs.iter().any(|i| {
-        i.root == roots::TARGET
-            && (i.state == State::RequiresAbsence
-                || (matches!(i.state, State::File(_, _, 1))
-                    && Manifest::is_build_script_out_path(&i.path)))
+        matches!(i.state, State::CreatedDirectory(_))
+            || i.root == roots::TARGET
+                && (i.state == State::RequiresAbsence
+                    || (matches!(i.state, State::File(_, _, 1))
+                        && Manifest::is_build_script_out_path(&i.path)))
     })
 }
 
-/// Mark an input only when exactly one script examined it and no
-/// compiler or Cargo did. The caller checks reads and strays separately.
-fn private_script_inputs(manifest: &Manifest) -> Vec<bool> {
-    let mut unique = vec![false; manifest.inputs.len()];
-    let mut seen = vec![false; manifest.inputs.len()];
+/// Leave out compiler inputs and questions Cargo asked. The caller
+/// checks reads and strays separately. A replacement requires one
+/// reader. Several scripts can try to create the same directory and
+/// each must keep that condition.
+fn script_readers(manifest: &Manifest) -> Vec<u8> {
+    let mut readers = vec![0u8; manifest.inputs.len()];
     for &i in manifest.scripts.iter().flat_map(|s| &s.inputs) {
-        unique[i as usize] = !std::mem::replace(&mut seen[i as usize], true);
+        let n = &mut readers[i as usize];
+        *n = n.saturating_add(1);
     }
     for &i in manifest
         .parts
@@ -5124,9 +5250,9 @@ fn private_script_inputs(manifest: &Manifest) -> Vec<bool> {
         .flat_map(|p| &p.inputs)
         .chain(&manifest.asked)
     {
-        unique[i as usize] = false;
+        readers[i as usize] = 0;
     }
-    unique
+    readers
 }
 
 /// Cargo can keep a script's previous run in this target. Its generated
@@ -5149,7 +5275,7 @@ fn existing_script_paths(
     };
     let mut checked = HashMap::new();
     let mut markers = None;
-    let mut private = None;
+    let mut readers = None;
     for script in &manifest.scripts {
         let mut generated = None;
         let mut checked_parent = PathBuf::new();
@@ -5245,8 +5371,7 @@ fn existing_script_paths(
                 && (inner
                     || !meta.is_file()
                     || meta.nlink() != 1
-                    || !private.get_or_insert_with(|| private_script_inputs(manifest))
-                        [index as usize]
+                    || readers.get_or_insert_with(|| script_readers(manifest))[index as usize] != 1
                     || !file.is_some_and(|o| store.holds(o, &path, &job.roots)))
             {
                 continue;
@@ -5313,6 +5438,19 @@ fn live_script_paths(
     reuse: Reuse,
 ) -> Vec<(usize, State)> {
     let mut existing = existing_script_paths(job, store, manifest, nested);
+    if reuse != Reuse::Other
+        && manifest
+            .inputs
+            .iter()
+            .any(|i| matches!(i.state, State::CreatedDirectory(_)))
+        && (reuse == Reuse::LiveScript
+            || (!inherited_fingerprints(manifest)
+                && manifest
+                    .verified_key
+                    .is_some_and(|key| current_script_candidate(job, &job.recipe(), &key))))
+    {
+        existing_created_directories(manifest, &mut existing);
+    }
     if reuse == Reuse::LiveScript
         && let Some(profiles) = nested
     {
@@ -5425,6 +5563,7 @@ fn live_script_mismatch(
             State::File(..) => "file",
             State::Failed(_) => "lookup",
             State::Replaced => "replaced",
+            State::CreatedDirectory(_) => "created_directory",
         };
         let _ = write!(
             line,
@@ -5722,7 +5861,7 @@ fn continue_checked(
     for (i, original) in existing {
         let input = &mut manifest.inputs[*i];
         input.state = original.clone();
-        if !rerun.is_empty() {
+        if !rerun.is_empty() && input.root == roots::TARGET {
             probed.insert(target.join(&input.path));
         }
     }
@@ -8546,7 +8685,25 @@ fn record(
                 }
                 conditional_outputs.insert(place.clone());
                 own.insert(place.clone());
-                if let Some(did) = scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1)) {
+                if root == roots::ABSOLUTE
+                    && state == State::RequiresAbsence
+                    && access.kind == Kind::Absent
+                    && access.exclusive_create
+                    && now.as_ref().is_ok_and(|m| m.is_dir())
+                {
+                    // Each mkdir can have observed a different outcome.
+                    // Invalidate every caller if the directory changes.
+                    for &number in &access.by {
+                        if let Some(did) = scripts_did.get_mut(usize::from(number).wrapping_sub(1))
+                        {
+                            did.0.push(place.clone());
+                        } else {
+                            strayed.insert(place.clone());
+                        }
+                    }
+                } else if let Some(did) =
+                    scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1))
+                {
                     did.0.push(place);
                 }
                 manifest.inputs.push(Input {
@@ -10488,6 +10645,9 @@ fn record(
                 ));
             }
         }
+    }
+    if !manifest.scripts.is_empty() {
+        record_created_directories(&mut manifest, report);
     }
     let carried_cost = start.map_or(0, |start| {
         if start.prune_unused {
@@ -13271,9 +13431,9 @@ mod tests {
             }],
             ..Manifest::default()
         };
-        assert!(private_script_inputs(&m)[0]);
+        assert_eq!(script_readers(&m)[0], 1);
         m.asked.push(0);
-        assert!(!private_script_inputs(&m)[0]);
+        assert_eq!(script_readers(&m)[0], 0);
         m.asked.clear();
         m.parts.push(Part {
             selection: false,
@@ -13281,14 +13441,48 @@ mod tests {
             reads: vec![],
             outputs: vec![],
         });
-        assert!(!private_script_inputs(&m)[0]);
+        assert_eq!(script_readers(&m)[0], 0);
         m.parts.clear();
         m.scripts.push(Script {
             program: 1,
             inputs: vec![0],
             outputs: vec![],
         });
-        assert!(!private_script_inputs(&m)[0]);
+        assert_eq!(script_readers(&m)[0], 2);
+    }
+
+    #[test]
+    fn script_directory_checks_are_bounded_and_reject_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let name = path.join("one");
+        fs::write(&name, "1").unwrap();
+        let mut checks = DirectoryChecks {
+            directories: 2,
+            entries: 1,
+        };
+        let (expected, _) = checks.witness(&path).unwrap();
+        assert!(checks.witness(&path).is_none());
+        assert_eq!((checks.directories, checks.entries), (0, 0));
+        assert!(checks.witness(&path).is_none());
+        let m = Manifest {
+            inputs: vec![Input {
+                root: roots::ABSOLUTE,
+                path: path.clone(),
+                link: None,
+                state: State::CreatedDirectory(expected),
+            }],
+            ..Manifest::default()
+        };
+        let decoded = Manifest::decode(&m.encode().unwrap()).unwrap();
+        assert_eq!(decoded.inputs, m.inputs);
+        let other = path.join("two");
+        fs::rename(&name, &other).unwrap();
+        let mut checks = DirectoryChecks::new();
+        assert_ne!(checks.witness(&path).unwrap().0, expected);
+        std::os::unix::fs::symlink(&other, &name).unwrap();
+        assert!(checks.witness(&path).is_none());
+        assert!(checks.witness(&name).is_none());
     }
 
     #[test]
