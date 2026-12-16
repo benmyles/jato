@@ -102,7 +102,7 @@ If successive edits still need Cargo, look for `skipped diagnostic plans` in `ja
 
 After a small edit, Jato can carry a shared input into the new build record once. Every crate that read the file keeps its dependency on it, even if Cargo only rebuilt the final program.
 
-When you keep editing one file, `skipped_edits` in `jato why` counts older builds ruled out by the file’s contents. They can still supply unaffected parts of the next build. A match on the edited file still requires checking the rest of the build.
+When you alternate between files, `skipped_edits` in `jato why` counts older builds ruled out by a change in their contents. Jato uses up to four files per lookup. The same check runs before `jato run` launches an existing binary. Older builds can still supply unaffected parts of the next build. A match on the edited files still requires checking the rest of the build.
 
 On a build after an edit, `plans_ms` in `jato why` measures the time spent bringing diagnostic plans into the workspace. Jato skips identical copies and verifies inputs when you run diagnostics.
 

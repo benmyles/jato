@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Alternating source edits in 0.22.187
+
+`jato run` can rule out earlier builds faster after alternating edits to a program and its libraries. The `[run] live lookup` line in `JATO_LOG` counts records checked and skipped when an edit prevented a direct launch. Existing builds and compiler results remain eligible.
+
 ## Script-created directories in 0.22.186
 
 A nested build can now keep directories its tools created in a separate cache, including directories that several scripts tried to create. Jato first asks Cargo to confirm that the script is current. A changed directory or a separate missing file probe can still force a rerun. Previous whole builds retire on demand. The compiler cache stays eligible.

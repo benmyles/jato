@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.187
+
+`jato run` could search the same history three times after an edit. The ordinary and quiet forms share a recipe and now use one lookup before locking. The locked lookup remembered only the first changed file, and the earlier check for a current program tried every build. Both now track up to four different source files that failed a full input check. The four pairs of digests take 256 bytes and use the existing stamp table. An observed mismatch can exclude a candidate from exact reuse. It cannot accept a candidate or remove it from consideration as a starting point.
+
+In two sessions with 24 alternating edits apiece, the median time from start to a reported application miss fell from 31.1 to 6.4 ms. The median `run` time fell from 235 to 219 ms, faster in 35 of 48 pairs. The median paired saving was 23.3 ms. Library `build` time barely moved (247 to 246 ms). Both binaries used release settings with LTO off. The fixture used a program and 12 local libraries from `bench/loop.py`, two jobs, Rust 1.100.1, dev profile and separate Git repositories, caches and targets. The two binaries alternated first place. Each step checked the program’s output. Linux 7.3.4 on Btrfs, EPYC 9354, 64 logical CPUs, load 19–48.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 469 unit tests, 536 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.186
 
 A parallel cross-build for two musl targets reran after Cargo had built all the test programs. A native tool had created hundreds of directories in its own cache. Their absence before the first build prevented Jato from keeping the current target. In a second reproduction two scripts tried to create a directory. Only one of them succeeded. On an unchanged repeat both reported failure because the first result had been lost.

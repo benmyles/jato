@@ -1893,7 +1893,7 @@ fn search(
     };
     let mut skipped_pins = 0;
     let mut skipped_edits = 0;
-    let mut edit: Option<crate::manifest::WorkspaceEdit> = None;
+    let mut edits = crate::manifest::WorkspaceEdits::default();
     let mut retry: Option<(usize, PathBuf)> = None;
     let mut attempts = candidates.iter().enumerate();
     loop {
@@ -1928,14 +1928,9 @@ fn search(
             skipped_pins += 1;
             continue;
         }
-        // During successive edits of one file, older builds usually
-        // require older contents of that same file. Skip decoding only
-        // when the observed digest contradicts a known requirement.
+        // Skip decoding only on a contradiction with observed contents.
         // Partial restores can still use every candidate.
-        if edit
-            .as_ref()
-            .is_some_and(|e| e.rules_out(store, &candidate.key))
-        {
+        if edits.rules_out(store, &candidate.key) {
             skipped_edits += 1;
             continue;
         }
@@ -1986,11 +1981,8 @@ fn search(
         let asked = Instant::now();
         let matched = manifest.holds_detailed(&mut here, store);
         let held = asked.elapsed();
-        if tree
-            && let Err((_, Some(change))) = &matched
-            && let Some(file) = change.remember_edit(store, &candidate.key, &manifest)
-        {
-            edit.get_or_insert(file);
+        if tree && let Err((_, Some(change))) = &matched {
+            edits.learn(store, &candidate.key, &manifest, *change);
         }
         let mut live = None;
         let mut defer = false;
@@ -2164,7 +2156,6 @@ pub fn verify_live_run<T>(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    seen: &mut crate::manifest::SeenCache,
     mut select: impl FnMut(&crate::direct_exec::ReadyExec) -> Option<(PathBuf, T)>,
 ) -> Result<Option<(T, u64)>> {
     let mut candidates = store.candidates(recipe)?;
@@ -2172,18 +2163,25 @@ pub fn verify_live_run<T>(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let mut here = Here::with_seen(
+    let mut here = Here::new(
         &job.roots,
         &job.request.env,
         &job.path,
         job.facts.width,
         job.facts.ansi,
-        std::mem::take(seen),
     );
+    let mut edits = crate::manifest::WorkspaceEdits::default();
+    let mut checked = 0;
+    let mut skipped_edits = 0;
     for candidate in &candidates {
         if store.built_elsewhere(&candidate.key, &job.roots) {
             continue;
         }
+        if edits.rules_out(store, &candidate.key) {
+            skipped_edits += 1;
+            continue;
+        }
+        checked += 1;
         let Some(stored) = store.record(candidate) else {
             continue;
         };
@@ -2192,7 +2190,11 @@ pub fn verify_live_run<T>(
         else {
             continue;
         };
-        let needs_paths = manifest.holds(&mut here, store).is_err();
+        let matched = manifest.holds_detailed(&mut here, store);
+        if let Err((_, Some(change))) = &matched {
+            edits.learn(store, &candidate.key, &manifest, *change);
+        }
+        let needs_paths = matched.is_err();
         if needs_paths && !has_live_script_inputs(&manifest) {
             continue;
         }
@@ -2244,11 +2246,15 @@ pub fn verify_live_run<T>(
         if verify_live_outputs(job, store, &manifest, None).is_none() {
             continue;
         }
-        *seen = here.into_seen();
         job.explain("verified live binary without target lock");
         return Ok(Some((picked, cost_ms)));
     }
-    *seen = here.into_seen();
+    if skipped_edits > 0 {
+        log(
+            "run",
+            format_args!("live lookup candidates_checked={checked} skipped_edits={skipped_edits}"),
+        );
+    }
     Ok(None)
 }
 

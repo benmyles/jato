@@ -1024,62 +1024,6 @@ fn build_only(args: &[OsString], at: usize) -> Option<Vec<OsString>> {
     Some(build)
 }
 
-/// Equivalent build-only argument lists for `jato run` / `jato r`: the exact
-/// `build_only()` command plus its `-q`/`--quiet`-stripped and `-q`-added
-/// counterparts (since `-q` never changes Cargo's build graph or produced
-/// binary), enabling lock-free fresh `jato run` reuse across `jato build`,
-/// `jato run`, and `jato run -q`.
-fn build_only_run_variants(args: &[OsString], at: usize) -> Vec<Vec<OsString>> {
-    let Some(exact) = build_only(args, at) else {
-        return Vec::new();
-    };
-    let mut out = vec![exact.clone()];
-    // Strip `-q` / `--quiet` before and after the `"build"` subcommand while
-    // preserving values of valued options.
-    let mut plain: Vec<OsString> = Vec::with_capacity(exact.len());
-    let mut build_at = 0usize;
-    let mut i = 0;
-    while i < exact.len() {
-        let s = exact[i].to_str();
-        if i < at {
-            if !matches!(s, Some("-q" | "--quiet")) {
-                plain.push(exact[i].clone());
-            }
-            i += 1;
-            continue;
-        }
-        if i == at {
-            build_at = plain.len();
-            plain.push(exact[i].clone());
-            i += 1;
-            continue;
-        }
-        if matches!(s, Some("-q" | "--quiet")) {
-            i += 1;
-            continue;
-        }
-        plain.push(exact[i].clone());
-        if let Some(text) = s
-            && VALUED.contains(&text)
-            && i + 1 < exact.len()
-        {
-            plain.push(exact[i + 1].clone());
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    if !out.contains(&plain) {
-        out.push(plain.clone());
-    }
-    let mut quiet = plain;
-    quiet.insert(build_at + 1, "-q".into());
-    if !out.contains(&quiet) {
-        out.push(quiet);
-    }
-    out
-}
-
 /// Run Cargo with Jato as its compiler wrapper. A command that only builds
 /// is looked up as a whole first, and recorded as a whole if it runs. One
 /// that goes on to run what it built has its build filled in or made first,
@@ -1140,19 +1084,15 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
         }
         Some((at, "run" | "r")) => {
             let mut index = cas::CommandIndex::default();
-            let variants = build_only_run_variants(args, at);
-            if !variants.is_empty() {
-                let mut build_cmds = Vec::with_capacity(variants.len());
-                for v in &variants {
-                    build_cmds.push(cargo_command(v, options)?);
-                }
-                if let Some(code) = session::try_run_fresh(args, at, &build_cmds, &mut index)? {
+            let mut ready_exec = None;
+            if let Some(build) = build_only(args, at) {
+                // Session preparation already leaves Cargo's quiet flags out
+                // of the recipe. Check the same build only once before locking.
+                let build = cargo_command(&build, options)?;
+                if let Some(code) = session::try_run_fresh(args, at, &build, &mut index)? {
                     return Ok(code);
                 }
-            }
-            let mut ready_exec = None;
-            if let Some(build) = variants.into_iter().next() {
-                match session::ready(cargo_command(&build, options)?, "cargo", &mut index, false)? {
+                match session::ready(build, "cargo", &mut index, false)? {
                     session::ReadyOutcome::Exit(code) => return Ok(code),
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
                 }
@@ -2454,29 +2394,26 @@ mod tests {
     }
 
     #[test]
-    fn build_only_run_variants_pairs_quiet_and_plain_recipes() {
+    fn build_only_preserves_the_requested_quiet_flags() {
         let os = |list: &[&str]| -> Vec<OsString> { list.iter().map(OsString::from).collect() };
-        assert_eq!(
-            build_only_run_variants(&os(&["run", "-q", "-p", "srv", "--", "migrate"]), 0),
-            vec![
+        for (args, at, expected) in [
+            (
+                os(&["run", "-q", "-p", "srv", "--", "migrate"]),
+                0,
                 os(&["build", "-q", "-p", "srv"]),
+            ),
+            (
+                os(&["run", "-p", "srv", "--", "serve"]),
+                0,
                 os(&["build", "-p", "srv"]),
-            ]
-        );
-        assert_eq!(
-            build_only_run_variants(&os(&["run", "-p", "srv", "--", "serve"]), 0),
-            vec![
-                os(&["build", "-p", "srv"]),
-                os(&["build", "-q", "-p", "srv"]),
-            ]
-        );
-        assert_eq!(
-            build_only_run_variants(&os(&["-q", "run", "-p", "srv", "--", "migrate"]), 1),
-            vec![
-                os(&["-q", "build", "-p", "srv"]),
-                os(&["build", "-p", "srv"]),
-                os(&["build", "-q", "-p", "srv"]),
-            ]
-        );
+            ),
+            (
+                os(&["--quiet", "r", "-p", "srv", "--", "migrate"]),
+                1,
+                os(&["--quiet", "build", "-p", "srv"]),
+            ),
+        ] {
+            assert_eq!(build_only(&args, at), Some(expected));
+        }
     }
 }

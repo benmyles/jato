@@ -2563,7 +2563,7 @@ pub enum ReadyOutcome {
 }
 
 /// Lock-free fast path for `jato run` / `jato r`: when a recorded successful
-/// build for any equivalent build command (exact or `-q`/`--quiet` variant)
+/// build for this recipe (shared with `-q` and `--quiet`)
 /// still holds for every observed input right now AND the resolved executable
 /// (plus any shared libraries / non-TARGET outputs) already matches on disk,
 /// launch it immediately via `direct_exec` without acquiring `locks/targets.lock`
@@ -2573,7 +2573,7 @@ pub enum ReadyOutcome {
 pub fn try_run_fresh(
     args: &[OsString],
     at: usize,
-    build_cmds: &[Command],
+    cmd: &Command,
     index: &mut crate::cas::CommandIndex,
 ) -> Result<Option<i32>> {
     if std::env::var_os("JATO_RECIPES").is_some() || !crate::direct_exec::can_run_binary(args, at)?
@@ -2581,52 +2581,50 @@ pub fn try_run_fresh(
         return Ok(None);
     }
     let begun = Instant::now();
-    let mut seen = crate::manifest::SeenCache::default();
-    for cmd in build_cmds {
-        let Some(Prepared {
-            job,
-            mut store,
-            recipe,
-            ..
-        }) = prepare(cmd, "cargo")?
-        else {
-            return Ok(None);
-        };
-        if job.roots.path(crate::roots::TARGET).is_none_or(|target| {
-            WorkspaceUse::probe(
-                job.roots.path(crate::roots::WORK),
-                &canonical_target(target),
-            ) == WorkspaceUse::Mixed
-        }) {
-            return Ok(None);
-        }
-        let found = command::verify_live_run(&job, &mut store, &recipe, &mut seen, |ready| {
-            let resolved = crate::direct_exec::resolve_binary(args, at, ready).ok()??;
-            Some((resolved.target.exe_rel.clone(), resolved))
-        })?;
-        if let Some((resolved, cost_ms)) = found {
-            log(
-                "run",
-                format_args!(
-                    "verified live binary {} without target lock in {} ms",
-                    resolved.exe_path.display(),
-                    begun.elapsed().as_millis()
-                ),
-            );
-            store.count("build_hit", 1);
-            store.count("saved_ms", cost_ms);
-            store.count("direct_exec", 1);
-            drop(store);
-            index.release();
-            if let Some(code) = crate::direct_exec::exec_resolved_binary(&resolved, true)? {
-                return Ok(Some(code));
-            }
-            // Transient ETXTBSY / ENOENT during concurrent replacement: fall
-            // back to the locked `session::ready()` path.
-            return Ok(None);
-        }
-        index.retain(&store);
+
+    let Some(Prepared {
+        job,
+        mut store,
+        recipe,
+        ..
+    }) = prepare(cmd, "cargo")?
+    else {
+        return Ok(None);
+    };
+    if job.roots.path(crate::roots::TARGET).is_none_or(|target| {
+        WorkspaceUse::probe(
+            job.roots.path(crate::roots::WORK),
+            &canonical_target(target),
+        ) == WorkspaceUse::Mixed
+    }) {
+        return Ok(None);
     }
+    let found = command::verify_live_run(&job, &mut store, &recipe, |ready| {
+        let resolved = crate::direct_exec::resolve_binary(args, at, ready).ok()??;
+        Some((resolved.target.exe_rel.clone(), resolved))
+    })?;
+    if let Some((resolved, cost_ms)) = found {
+        log(
+            "run",
+            format_args!(
+                "verified live binary {} without target lock in {} ms",
+                resolved.exe_path.display(),
+                begun.elapsed().as_millis()
+            ),
+        );
+        store.count("build_hit", 1);
+        store.count("saved_ms", cost_ms);
+        store.count("direct_exec", 1);
+        drop(store);
+        index.release();
+        if let Some(code) = crate::direct_exec::exec_resolved_binary(&resolved, true)? {
+            return Ok(Some(code));
+        }
+        // Transient ETXTBSY / ENOENT during concurrent replacement: fall
+        // back to the locked `session::ready()` path.
+        return Ok(None);
+    }
+    index.retain(&store);
     Ok(None)
 }
 

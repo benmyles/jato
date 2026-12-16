@@ -2851,6 +2851,61 @@ fn repeated_edits_rule_out_only_builds_that_require_different_bytes() {
 }
 
 #[test]
+fn alternating_edits_rule_out_builds_by_either_input() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let log = p.temp.path().join("alternating.log");
+    let build = |app: u32, lib: u32| {
+        write(
+            p.root.join("src/main.rs"),
+            &format!(r#"fn main() {{ println!("{app}:{{}}", leaf::value()); }}"#),
+        );
+        write(p.root.join("leaf/src/text file"), &lib.to_string());
+        fs::write(&log, "").unwrap();
+        let out = success(
+            p.command()
+                .env("JATO_SEED", "0")
+                .env("JATO_LOG", &log)
+                .args(["run", "-q"]),
+        );
+        assert_eq!(out.stdout, format!("{app}:{lib}:none\n").as_bytes());
+        String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap()
+    };
+    build(0, 0);
+    for edit in 1..=3 {
+        build(edit, edit - 1);
+        build(edit, edit);
+    }
+    let report = build(4, 3);
+    assert!(
+        report.contains("candidates_checked=2, skipped_edits=5"),
+        "{report}"
+    );
+    let trace = fs::read_to_string(&log).unwrap();
+    assert!(
+        trace.contains("[run] live lookup candidates_checked=2 skipped_edits=5"),
+        "{trace}"
+    );
+    // Quiet and plain builds have the same recipe.
+    assert_eq!(trace.matches("[run] live lookup").count(), 1, "{trace}");
+    // An older pair of contents can still match. A different combination
+    // of the same two inputs has to compile.
+    p.clean();
+    let report = build(1, 1);
+    assert!(report.contains("restored the complete build"), "{report}");
+    build(1, 1);
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("verified live binary")
+    );
+    let report = build(1, 2);
+    assert!(!report.contains("restored the complete build"), "{report}");
+}
+
+#[test]
 fn a_cleaned_target_prefers_its_checkout_for_a_partial_restore() {
     if !observes() {
         return;
@@ -35719,7 +35774,7 @@ fn verified_fresh_run_skips_target_lock_while_concurrent_build_runs_and_falls_ba
     }
 
     // 3. While `blocker` holds `targets.lock`, BOTH `jato run -q -p app`
-    //    (matching the non-`-q` build via quiet-counterpart lookup) AND
+    //    (matching the non-`-q` build under the same recipe) AND
     //    `jato run -p app` must execute immediately without waiting.
     let hit_before = p.count("build_hit");
     let direct_before = p.count("direct_exec");

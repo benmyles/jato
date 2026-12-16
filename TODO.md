@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Carry several workspace input mismatches through the live binary check and the ordinary build lookup. Verify an undo and a previously unseen combination of inputs.
+- [ ] Compare lookup time with compilation and linking after a change to a shared library used by several executables. Include a branch switch that changes more than four inputs.
+
 - [x] Recheck directories that a script made outside the target. Confirm the same target with Cargo and carry the original condition for every script that used the directory.
 - [ ] Compare the time to verify generated files and directory entries in a shared tool cache across more than two nested builds. Keep directory and name limits explicit.
 
@@ -53,7 +56,7 @@
 - [ ] Measure time spent checking external script inputs near a deep checkout with many environment paths.
 
 - [x] Skip decoding an older whole build after verifying a conflicting workspace digest. Exercise a revert and a change to another input.
-- [ ] Measure lookups when edits alternate between several packages. Compare the cost of remembering more than the first mismatch with the space needed for file stamps.
+- [x] Measure lookups when edits alternate between packages. Keep up to four pairs of digests in memory per lookup and reuse the existing file stamp table.
 
 - [x] Check a large set of unchanged indexes across concurrent native cross-builds and still reject a changed file or one above the per-file limit.
 - [x] Recheck native links and build script executables after a header edit. Verify the old and new bytes before accepting a replacement.

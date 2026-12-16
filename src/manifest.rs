@@ -503,15 +503,42 @@ pub(crate) fn root_name(root: u8) -> &'static str {
     }
 }
 
+/// Several files can take turns ruling out older builds. Keep only a
+/// few in each lookup to bound the work after a large branch switch.
+#[derive(Default)]
+pub(crate) struct WorkspaceEdits(Vec<WorkspaceEdit>);
+
+impl WorkspaceEdits {
+    pub(crate) fn learn(
+        &mut self,
+        store: &Store,
+        key: &Digest,
+        manifest: &Manifest,
+        change: InputMismatch,
+    ) {
+        // Even when full, record this requirement for later lookups.
+        if let Some(edit) = change.remember_edit(store, key, manifest)
+            && self.0.len() < 4
+            && !self.0.iter().any(|e| e.path == edit.path)
+        {
+            self.0.push(edit);
+        }
+    }
+
+    pub(crate) fn rules_out(&self, store: &Store, key: &Digest) -> bool {
+        self.0.iter().any(|edit| edit.rules_out(store, key))
+    }
+}
+
 /// One file that failed a full check in this lookup. The stamp table
 /// only remembers constraints from earlier manifests, never a verdict.
-pub(crate) struct WorkspaceEdit {
+struct WorkspaceEdit {
     path: Digest,
     current: Digest,
 }
 
 impl WorkspaceEdit {
-    pub(crate) fn rules_out(&self, store: &Store, key: &Digest) -> bool {
+    fn rules_out(&self, store: &Store, key: &Digest) -> bool {
         let stamp = crate::stamps::build_input_key(key, &self.path);
         store
             .stamps()
@@ -521,7 +548,7 @@ impl WorkspaceEdit {
 }
 
 impl InputMismatch {
-    pub(crate) fn remember_edit(
+    fn remember_edit(
         self,
         store: &Store,
         key: &Digest,
