@@ -42,6 +42,8 @@ If a build script runs Cargo in a second target directory, Jato can reuse a warm
 
 On Btrfs and XFS, Jato shares large files with the cache when the filesystem supports it. It can save small new compiler outputs directly from memory to avoid waiting for disk writes. For a newly linked program between 1 and 16 MiB, Jato can ask Linux to start writing the file while it checks inputs. Jato still verifies the program when it saves it.
 
+The first check in a new cache can use up to four readers for large inputs such as the compiler’s shared libraries. They share a file descriptor. Only one file per process uses extra readers at a time.
+
 | Task | How Jato helps |
 | --- | --- |
 | Check an edit | `jato diag` can run rustc or Clippy directly in a separate directory while a build uses `target/`. Focused checks can skip unrelated crates while verifying the full dependency chain. When Cargo has to check a package, Jato can learn missing local patches, path dependencies and workspace libraries with build scripts in the same pass. A bindings generator can watch Cargo’s target triple without requiring the caller to set `TARGET`. |

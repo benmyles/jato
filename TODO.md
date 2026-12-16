@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Measure the first rustc probe in a new cache and compare bounded parallel input reads against the serial digest at chunk and block boundaries.
+- [ ] Measure scans of large outputs for embedded paths, including a path that crosses the boundary between two readers.
+
 - [x] Report the first command recorded for a path and the conflicting contributor. Change an included file between two real compilations and check the reason and refusal together.
 - [ ] Use these reports to identify both contributors if the intermittent compiler scratch directory conflict recurs on Rust 1.89.
 

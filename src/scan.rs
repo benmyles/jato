@@ -111,6 +111,79 @@ pub(crate) fn digest_and_copy(
     Ok((*hasher.finalize().as_bytes(), length, found))
 }
 
+/// Use BLAKE3's own tree boundaries for large, plain input files. Only
+/// the root merge produces the file digest. Every leaf starts on a
+/// chunk boundary and sees the original file offset, including the
+/// possibly short final chunk. All workers share the open descriptor.
+fn digest_range(
+    file: &File,
+    start: u64,
+    len: u64,
+    workers: usize,
+    root: bool,
+) -> io::Result<Digest> {
+    use blake3::hazmat::{self, HasherExt, Mode};
+    use std::os::unix::fs::FileExt;
+    if workers > 1 && len > blake3::CHUNK_LEN as u64 {
+        let left = hazmat::left_subtree_len(len);
+        let half = workers / 2;
+        let (a, b) = std::thread::scope(|s| -> io::Result<_> {
+            let child = std::thread::Builder::new()
+                .spawn_scoped(s, || digest_range(file, start, left, workers - half, false));
+            let b = digest_range(file, start + left, len - left, half, false);
+            let a = match child {
+                Ok(thread) => thread
+                    .join()
+                    .map_err(|_| io::Error::other("hash worker panicked"))??,
+                Err(_) => digest_range(file, start, left, 1, false)?,
+            };
+            Ok((a, b?))
+        })?;
+        return Ok(if root {
+            *hazmat::merge_subtrees_root(&a, &b, Mode::Hash).as_bytes()
+        } else {
+            hazmat::merge_subtrees_non_root(&a, &b, Mode::Hash)
+        });
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.set_input_offset(start);
+    let mut buf = vec![0; BLOCK];
+    let mut pos = 0;
+    while pos < len {
+        let take = (len - pos).min(BLOCK as u64) as usize;
+        file.read_exact_at(&mut buf[..take], start + pos)?;
+        hasher.update(&buf[..take]);
+        pos += take as u64;
+    }
+    Ok(if root {
+        *hasher.finalize().as_bytes()
+    } else {
+        hasher.finalize_non_root()
+    })
+}
+
+const PARALLEL_INPUT: u64 = 32 << 20;
+
+fn large_input(file: &File, len: u64) -> Option<io::Result<(Digest, u64, Vec<bool>)>> {
+    use std::os::unix::fs::FileExt;
+    // Parallel manifest checks already have workers. Let only one file
+    // at a time enlist extra workers and join them before returning.
+    static ACTIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ACTIVE.try_lock().ok()?;
+    let workers = std::thread::available_parallelism().ok()?.get().min(4);
+    if workers == 1 {
+        return None;
+    }
+    Some(
+        digest_range(file, 0, len, workers, true).and_then(|digest| {
+            if file.read_at(&mut [0], len)? != 0 {
+                return Err(io::Error::other("file changed while it was read"));
+            }
+            Ok((digest, len, Vec::new()))
+        }),
+    )
+}
+
 /// The digest of a regular file, with the stamp that identifies the state
 /// that was read.
 pub fn digest_file(path: &Path, needles: &[&[u8]]) -> io::Result<(Digest, Stamp, Vec<bool>)> {
@@ -119,7 +192,14 @@ pub fn digest_file(path: &Path, needles: &[&[u8]]) -> io::Result<(Digest, Stamp,
     if !before.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
-    let (digest, length, found) = digest_open(&mut file, needles)?;
+    let (digest, length, found) = if needles.is_empty()
+        && before.len() >= PARALLEL_INPUT
+        && let Some(result) = large_input(&file, before.len())
+    {
+        result?
+    } else {
+        digest_open(&mut file, needles)?
+    };
     let stamp = Stamp::of(&file.metadata()?);
     if !Stamp::of(&before).same_contents(&stamp) || length != stamp.size {
         return Err(io::Error::other("file changed while it was read"));
@@ -501,6 +581,65 @@ mod tests {
         assert!(!names_path(b"/a/src-old/lib.rs", b"/a/src"));
         assert!(!names_path(b"/a/src2", b"/a/src"));
         assert!(names_path(b"/a/src2 /a/src/x", b"/a/src"));
+    }
+
+    #[test]
+    fn parallel_file_reads_produce_the_serial_digest_for_every_tree_shape() {
+        let mut file = tempfile::tempfile().unwrap();
+        let bytes: Vec<_> = (0..(4 * BLOCK + 13))
+            .map(|i| ((i * 17) ^ (i >> 11) ^ (i >> 16)) as u8)
+            .collect();
+        file.write_all(&bytes).unwrap();
+        for length in [
+            0,
+            1,
+            1023,
+            1024,
+            1025,
+            2048,
+            2049,
+            3072,
+            8191,
+            16384,
+            BLOCK - 1,
+            BLOCK,
+            BLOCK + 1,
+            2 * BLOCK + 21,
+            3 * BLOCK,
+            4 * BLOCK,
+            bytes.len(),
+        ] {
+            let expected = *blake3::hash(&bytes[..length]).as_bytes();
+            for workers in 2..=4 {
+                assert_eq!(
+                    digest_range(&file, 0, length as u64, workers, true).unwrap(),
+                    expected,
+                    "bytes={length} workers={workers}"
+                );
+            }
+        }
+        assert_eq!(file.stream_position().unwrap(), bytes.len() as u64);
+        assert!(digest_range(&file, 0, bytes.len() as u64 + 1, 4, true).is_err());
+    }
+
+    #[test]
+    fn large_input_still_verifies_the_tail_and_scans_for_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library");
+        let mut file = File::create(&path).unwrap();
+        file.seek(SeekFrom::Start(PARALLEL_INPUT - 3)).unwrap();
+        file.write_all(b"/root/child").unwrap();
+        drop(file);
+        let (digest, stamp, found) = digest_file(&path, &[]).unwrap();
+        assert!(found.is_empty());
+        assert_eq!(stamp.size, PARALLEL_INPUT + 8);
+        let (serial, _, found) = digest_file(&path, &[b"/root", b"/missing"]).unwrap();
+        assert_eq!(digest, serial);
+        assert_eq!(found, [true, false]);
+        let mut file = File::options().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(b"s").unwrap();
+        assert_ne!(digest, digest_file(&path, &[]).unwrap().0);
     }
 
     #[test]

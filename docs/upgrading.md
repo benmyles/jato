@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Large compiler inputs in 0.22.207
+
+Jato can hash ordinary inputs of 32 MiB or more in parallel. It keeps the same BLAKE3 digest and file identity checks. No cache migration is needed.
+
 ## Conflicting input reports in 0.22.206
 
 The `changed while the build ran` message now includes two command names and the observed states. Jato continues to decline the whole build. Existing records and compiler results remain usable.

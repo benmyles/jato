@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.207
+
+In a cold 12-library check, reading LLVM and rustc_driver took 106 ms. Divide a large input at BLAKE3 subtree boundaries and read exact ranges on the same open file. One file per process can enlist up to three extra readers. Preserve the checks for a changed file or a wrong length. Verified short reads, an edited tail, the file position and serial BLAKE3 parity across uneven subtrees. Eight focused Cargo tests passed in each configuration.
+
+Alternated optimized builds before and after this change, 12 trials of each for one and 12 libraries from bench/loop.py. Each trial used an empty private cache and target, checked twice, built, and verified both the binary and the run output. Rust 1.100.1, dev, two jobs, 64-thread x86-64 EPYC 9354, Linux 7.3.4, Btrfs, load 23.1 to 24.0. Median first check fell from 410 to 326 ms for one library and 717 to 634 ms for 12. Child CPU rose from 412 to 420 ms and 900 to 904 ms. Repeat checks held at 5.8 and 8.1 ms.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 480 unit tests, 563 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.206
 
 An input conflict used to name only the file. Hold a build script on a file lock between a dependency and the final binary, then change a shared `include_str!` input. The binary prints the new text. The build stays out of the cache and the reason now names `leaf` and `app` with `file -> file`. Nine focused tests passed in each observation and storage configuration. Command names are kept once per contributor, using the existing consecutive input numbers. This changes only the explanation. Forty-eight earlier repetitions did not reproduce the intermittent Rust 1.89 scratch directory conflict, which remains open.
