@@ -5488,6 +5488,28 @@ fn continue_live_edit(
     result
 }
 
+/// Cargo keeps a build script's transcript beside OUT_DIR. These
+/// names are diagnostic labels only, never evidence of ownership.
+fn script_transcript(path: &Path) -> Option<&'static str> {
+    let dir = path.parent()?;
+    let modern = dir.ends_with("run");
+    if modern {
+        let unit = dir.parent()?;
+        if !is_hex16(unit.file_name()?.to_str()?) || !unit.parent()?.parent()?.ends_with("build") {
+            return None;
+        }
+    } else if !dir.parent()?.ends_with("build") || !strip_cargo_hash(dir.file_name()?.to_str()?).1 {
+        return None;
+    }
+    match (modern, path.file_name()?.to_str()?) {
+        (true, "stdout") | (false, "output") => Some("script_stdout"),
+        (_, "stderr") => Some("script_stderr"),
+        (_, "root-output") => Some("script_root"),
+        (_, "invoked.timestamp") => Some("script_timestamp"),
+        _ => None,
+    }
+}
+
 /// Only fixed labels are safe to keep in aggregate traces. Attribute the
 /// actual failed check, even when another build replaces the file later.
 fn output_mismatch_fields(manifest: &Manifest, failure: crate::cas::OutputMismatch) -> String {
@@ -5501,6 +5523,11 @@ fn output_mismatch_fields(manifest: &Manifest, failure: crate::cas::OutputMismat
         "rustc_info"
     } else if cargo_dep_marker(&out.path) {
         "dep_marker"
+    } else if out.root == roots::TARGET
+        && manifest.ours.contains(&(index as u32))
+        && let Some(kind) = script_transcript(&out.path)
+    {
+        kind
     } else if out.path.parent().is_some_and(|dir| {
         dir.ends_with("fingerprint")
             || dir
@@ -12725,6 +12752,33 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_transcripts_use_cargo_layouts_only() {
+        for (base, stdout) in [
+            ("debug/build/my-pkg-0123abcd4567ef89", "output"),
+            (
+                "child/triple/release/build/my-pkg/0123abcd4567ef89/run",
+                "stdout",
+            ),
+        ] {
+            let kind = |name| script_transcript(&Path::new(base).join(name));
+            assert_eq!(kind(stdout), Some("script_stdout"));
+            assert_eq!(kind("root-output"), Some("script_root"));
+            assert_eq!(kind("stderr"), Some("script_stderr"));
+            assert_eq!(kind("invoked.timestamp"), Some("script_timestamp"));
+            assert_eq!(kind("custom"), None);
+        }
+        for path in [
+            "debug/build/my-pkg/0123abcd4567ef89/out/stdout",
+            "debug/build/my-pkg-0123abcd4567ef89/out/output",
+            "debug/build/other/output",
+            "debug/build/my-pkg/invalid/run/stdout",
+            "debug/other/my-pkg/0123abcd4567ef89/run/stdout",
+        ] {
+            assert_eq!(script_transcript(Path::new(path)), None, "{path}");
+        }
+    }
 
     #[test]
     fn short_search_levels_keep_every_name_visible_from_above() {

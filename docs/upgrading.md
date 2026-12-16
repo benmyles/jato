@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Checking saved build-script output in 0.22.191
+
+Some `output_change=marked_unverified` events now report `marked_contents`, `marked_format`, `marked_unreadable` or `marked_too_large`. `marked_unverified` still covers incomplete reads and files that changed during a read. The labels in this event contain no filenames, script text or environment values. Existing records remain usable.
+
 ## Shared native compiler indexes in 0.22.190
 
 Several nested builds can read the same compiler indexes. Jato now sets aside space for the final comparison of a larger index only when that check starts. The 32 MiB limit still covers the entire build. A changed file or an incomplete check still prevents reuse. Existing records remain usable.

@@ -4269,33 +4269,46 @@ fn holds_marked(
     stamp: Stamp,
     roots: &Roots,
     stamps: &StampCache,
-) -> (bool, u64) {
+) -> (Result<(), &'static str>, u64) {
     if stamp.size > TEXT_LIMIT * 4 {
-        return (false, 0);
+        return (Err("marked_too_large"), 0);
     }
+    let matches = |digest: Digest| {
+        (digest == output.digest)
+            .then_some(())
+            .ok_or("marked_contents")
+    };
     let key = crate::stamps::marked_output_key(stamp, roots, output.encoding);
     if let Some(digest) = key.and_then(|k| stamps.get(&k)) {
-        return (digest == output.digest, 0);
+        return (matches(digest), 0);
     }
     let Ok(file) = File::open(dest) else {
-        return (false, 0);
+        return (Err("marked_unreadable"), 0);
     };
     let Ok(bytes) = read_stamped_bytes(&file, stamp) else {
-        return (false, 0);
+        return (Err("marked_unverified"), 0);
     };
-    let matches = match output.encoding {
+    let digest = match output.encoding {
         Encoding::Text => {
-            memchr::memchr(0, &bytes).is_none()
-                && blake3::hash(&roots.mark(&bytes)).as_bytes() == &output.digest
+            if memchr::memchr(0, &bytes).is_some() {
+                return (Err("marked_format"), stamp.size);
+            }
+            *blake3::hash(&roots.mark(&bytes)).as_bytes()
         }
-        Encoding::CargoDep => crate::roots::mark_cargo_dep(&bytes, roots)
-            .is_some_and(|marked| blake3::hash(&marked).as_bytes() == &output.digest),
+        Encoding::CargoDep => {
+            let Some(marked) = crate::roots::mark_cargo_dep(&bytes, roots) else {
+                return (Err("marked_format"), stamp.size);
+            };
+            *blake3::hash(&marked).as_bytes()
+        }
         Encoding::Raw => unreachable!(),
     };
-    if matches && let Some(key) = key {
-        stamps.put(&key, output.digest);
+    // Another candidate, or the partial restore after this comparison,
+    // can check the same file. Remember what we read even on a mismatch.
+    if let Some(key) = key {
+        stamps.put(&key, digest);
     }
-    (matches, stamp.size)
+    (matches(digest), stamp.size)
 }
 
 pub(crate) fn unreadable_digest(stamp: Stamp) -> Digest {
@@ -5854,11 +5867,12 @@ impl Store {
             return false;
         }
         if output.encoding.is_marked() {
-            let (ok, hashed) = holds_marked(output, dest, Stamp::of(&meta), roots, &self.stamps);
+            let (result, hashed) =
+                holds_marked(output, dest, Stamp::of(&meta), roots, &self.stamps);
             if hashed != 0 {
                 self.count("hashed_bytes", hashed);
             }
-            return ok;
+            return result.is_ok();
         }
         meta.len() == output.size
             && self
@@ -7593,8 +7607,7 @@ pub(crate) fn holds_readonly(
         return (Err("hard_links"), 0);
     }
     if output.encoding.is_marked() {
-        let (ok, hashed) = holds_marked(output, dest, Stamp::of(meta), roots, stamps);
-        return (ok.then_some(()).ok_or("marked_unverified"), hashed);
+        return holds_marked(output, dest, Stamp::of(meta), roots, stamps);
     }
     if meta.len() != output.size {
         return (Err("size"), 0);
@@ -12570,7 +12583,19 @@ mod tests {
         out.digest[0] ^= 1;
         assert!(!store.holds(&out, &path, &roots));
         out.digest[0] ^= 1;
-        fs::write(&path, text.replace("/test", "/edit")).unwrap();
+        let edited = text.replace("/test", "/edit");
+        fs::write(&path, &edited).unwrap();
+        crate::stamps::wait_for_stable_stamp(&path);
+        let compare = |output: &crate::manifest::Output| {
+            holds_readonly(output, &path, None, &roots, store.stamps(), None)
+        };
+        assert_eq!(compare(&out), (Err("marked_contents"), edited.len() as u64));
+        assert_eq!(compare(&out), (Err("marked_contents"), 0));
+        let mut next = out.clone();
+        next.digest = *blake3::hash(&roots.mark(edited.as_bytes())).as_bytes();
+        assert_eq!(compare(&next), (Ok(()), 0));
+        next.encoding = Encoding::CargoDep;
+        assert_eq!(compare(&next).0, Err("marked_format"));
         assert!(!store.holds(&out, &path, &roots));
         assert!(!check(&out, &roots, store.stamps()).0);
     }

@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.191
+
+A one-line edit to Cargo’s saved build-script output reproduced `other` and `marked_unverified` on the next Rust edit. Identify the four files in both Cargo layouts. Report whether path substitution gave different contents or the comparison failed. An unreadable, oversize or malformed file still rules out reuse.
+
+Retain the actual digest of a settled file after a mismatch. A second comparison with the same stamp, roots and encoding now reads zero bytes, including when the next record matches. Exercise a backdated transcript in a real build and recheck the label without logging the private text.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 472 unit tests, 540 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.190
 
 Three parallel build scripts opened the same Zig indexes for update. Jato reserved three reads per open even when the whole build needed only one final check of each path. Reserve each attempted read separately for files larger than 4 KiB. Include failed attempts and keep the minimum charge on the initial check. Every result still requires the original digest and a new comparison.

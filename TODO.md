@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Distinguish changed build-script output from failed reads in existing-target checks. Share the actual digest of a stable file between candidates, including after a mismatch.
+- [ ] Measure how often switching between check, build and Clippy changes each kind of recorded script output in one target.
+
 - [x] Measure the shared read budget on three nested Zig builds. Charge each large index check separately and test a same-size edit with an old timestamp.
 - [ ] Measure repeated small index checks on larger native builds. Separate the page minimum from bytes actually hashed before changing the limit.
 

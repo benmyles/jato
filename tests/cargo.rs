@@ -7240,6 +7240,63 @@ fn main() {
 }
 
 #[test]
+fn a_changed_cargo_script_transcript_is_identified_without_its_path() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+        println!("cargo:rerun-if-changed={}/build.rs",env!("CARGO_MANIFEST_DIR"));
+        println!("private transcript abc");
+    }"#,
+    );
+    let check = || {
+        p.run(&["check", "-q"]);
+    };
+    check();
+    let target = p.root.join("target");
+    let output = files_of(&target)
+        .into_iter()
+        .find(|f| {
+            (f.ends_with("run/stdout") || f.ends_with("output"))
+                && fs::read_to_string(target.join(f))
+                    .is_ok_and(|s| s.contains("private transcript abc"))
+        })
+        .unwrap();
+    let output = target.join(output);
+    let previous = fs::read_to_string(&output).unwrap();
+    assert!(previous.contains(p.root.to_str().unwrap()), "{previous}");
+    write(
+        &output,
+        &previous.replace("transcript abc", "transcript xyz"),
+    );
+    make_old(&output);
+    write(
+        p.root.join("src/main.rs"),
+        "fn main(){println!(\"edited {}\",leaf::value());}",
+    );
+    check();
+    let report = p.run(&["why", "--target-dir", "target"]);
+    let why = String::from_utf8_lossy(&report.stdout);
+    let line = why
+        .lines()
+        .find(|s| s.contains("in-place validation failed"))
+        .unwrap_or_else(|| panic!("{why}"));
+    assert!(
+        line.contains(
+            "output_kind=script_stdout output_change=marked_contents output_producer=cargo"
+        ),
+        "{why}"
+    );
+    assert!(
+        !line.contains("transcript") && !line.contains(p.root.to_str().unwrap()),
+        "{line}"
+    );
+}
+
+#[test]
 fn a_file_a_build_script_writes_that_names_its_checkout_is_the_same_file_in_another() {
     if !observes() {
         return;

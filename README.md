@@ -14,6 +14,8 @@ If you’ve edited a crate, Jato can restore the parts that still match and let 
 
 If an object is missing before that restore starts, Jato checks for another usable build of the same command.
 
+When a check of the existing target fails, `jato why` identifies Cargo’s saved build-script output as `script_stdout`, `script_stderr`, `script_root` or `script_timestamp`. `output_change=marked_contents` means the file still differed after substituting paths for the current checkout.
+
 For builds that read thousands of files, Jato classifies each observed path once. It reuses that classification when checking inputs in parallel and when writing the final record.
 
 Jato can verify up to 32 MiB of reads per build for small files opened for update, such as Zig’s native compiler indexes. Each file must be at most 128 KiB and stay unchanged. Build scripts share the allowance. For files larger than 4 KiB, Jato charges for each read it attempts, including the final comparison. `jato why` reports the reserved bytes and any checks declined for lack of room.
