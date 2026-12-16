@@ -8,6 +8,8 @@ Repeated a library test in a Git workspace with 138 chained libraries and one cl
 
 On Linux 7.3.4, Btrfs, EPYC 9354, 64 logical CPUs, stable Rust 1.100.1, load 35–37, dev profile without debuginfo or incremental compilation, ran the optimized binaries in rotating order with private caches, warm targets, four jobs and a fixed log path per checkout. Each of 40 measured runs per variant checked the exact command and a passing test. Medians were 153 ms before, 84 ms with lookup changes and 56 ms with compact plans too. The respective 90th percentiles were 176, 96 and 64 ms. A separate run during cache cleanup had a 1.34 s outlier, so keep the host load and cleanup state with these numbers.
 
+Both CI compilers produced the right three answers but declined to cache the two replacements on a coarse clock. Disabling multigrain timestamps reproduced both declines locally. Keep the immediate rewrite check and let the first file settle in the separate cases that require two verified tool records. All cases passed with coarse timestamps.
+
 Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 457 unit tests, 528 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
 
 ## 2026-12-16 · Jato 0.22.178

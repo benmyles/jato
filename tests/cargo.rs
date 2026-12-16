@@ -10860,7 +10860,7 @@ fn a_native_tool_must_check_an_output_before_reusing_its_first_answer() {
         return;
     }
     for scripts in ["0", "1"] {
-        for inside in [false, true] {
+        for (inside, settle) in [(false, true), (true, true), (true, false)] {
             let p = Project::whole();
             let tools = p.temp.path().join("tools");
             let assembler = tools.join("nasm");
@@ -10881,14 +10881,15 @@ printf ok > "$1"
             let search =
                 std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&search)))
                     .unwrap();
-            write(
-                p.root.join("build.rs"),
-                r#"use std::{env,path::PathBuf,process::Command};
+            let script = r#"use std::{env,path::PathBuf,process::Command};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut labels = Vec::new();
     for attempt in 0..3 {
         if attempt == 1 {
+            // Give the first output a stable stamp on coarse clocks
+            // when the test also checks the number of stored records.
+            if SETTLE { std::thread::sleep(std::time::Duration::from_millis(60)); }
             let error = std::fs::read_link(out.join("flag_check")).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         }
@@ -10900,7 +10901,10 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=LABELS={}", labels.join("/"));
-}"#,
+}"#;
+            write(
+                p.root.join("build.rs"),
+                &script.replace("SETTLE", if settle { "true" } else { "false" }),
             );
             write(
                 p.root.join("src/main.rs"),
@@ -10926,8 +10930,13 @@ fn main() {
             assert_eq!(
                 build(),
                 b"no/yes/yes\n",
-                "inside={inside}, scripts={scripts}"
+                "inside={inside}, scripts={scripts}, settle={settle}"
             );
+            // With an immediate second call a coarse clock can force
+            // both replacements to run. The answers must still agree.
+            if !settle {
+                continue;
+            }
             assert_eq!(p.count("tool_stored"), 2, "{}", p.stats());
             assert_eq!(p.count("tool_hit"), 1, "{}", p.stats());
             assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
