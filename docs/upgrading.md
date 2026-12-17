@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Shared rust-analyzer in 0.22.243
+
+Keep your cache and targets. The fix for editors with different unsaved copies takes effect when the shared daemon next starts. To switch sooner, wait until everyone has disconnected, run `jato rust-analyzer stop`, then reconnect. This command stops all backends on that daemon.
+
 ## Target history in 0.22.242
 
 Keep your cache and targets. When you switch commands, an eviction can leave a gap in the target’s build history. Jato now checks earlier entries for that command until it finds a record. If verification fails, Jato stops looking for older results of that command.

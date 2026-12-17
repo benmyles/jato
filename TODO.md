@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Keep shared rust-analyzer queries on each editor’s own text. Discard stale reads across buffer switches and retry only safe reads whose positions still apply.
+
 - [x] Recover an earlier result of another Cargo command after eviction. Stop at the first available record for each command and verify it before reuse.
 
 - [x] Let focused tests record passing results even when the whole binary runs unobserved. Show which backoff applied and why an observation was incomplete.

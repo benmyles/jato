@@ -2350,6 +2350,7 @@ struct ClientDoc {
     disk_stamp: Option<crate::observe::Stamp>,
     language_id: String,
     text: Arc<String>,
+    digest: [u8; 32],
     dirty: bool,
 }
 
@@ -2549,6 +2550,8 @@ struct SyntaxCacheKey {
 struct RequestWaiter {
     buffers: view::Buffers,
     char_col: Option<u32>,
+    // Only editors with their own copy supplied positions in that text.
+    editor_open: bool,
     client_id: ClientId,
     client_req_id: Value,
     cancelled: bool,
@@ -2560,6 +2563,9 @@ struct InFlightRequest {
     retries_left: u8,
     generation: u64,
     analysis_generation: u64,
+    target_uri: Option<String>,
+    target_doc_rev: u64,
+    target_open_digest: Option<[u8; 32]>,
     coalesce_key: Option<CoalesceKey>,
     syntax_key: Option<SyntaxCacheKey>,
     waiters: Vec<RequestWaiter>,
@@ -2605,6 +2611,8 @@ struct BackendState {
     pending_added_folders: Vec<(PathBuf, String)>,
     folder_flush_scheduled: bool,
     open_docs: HashMap<String, BackendDoc>,
+    // Retain the last change through close and reopen, even for identical text.
+    doc_revisions: HashMap<String, u64>,
     next_req_id: u64,
     next_retry_token: u64,
     in_flight: HashMap<u64, InFlightRequest>,
@@ -2662,6 +2670,19 @@ impl FolderState {
 }
 
 impl BackendState {
+    fn doc_rev(&self, uri: &str) -> u64 {
+        self.doc_revisions.get(uri).copied().unwrap_or_default()
+    }
+
+    fn document_changed(&mut self, uri: &str) {
+        self.generation += 1;
+        if let Some(rev) = self.doc_revisions.get_mut(uri) {
+            *rev = self.generation;
+        } else {
+            self.doc_revisions.insert(uri.to_owned(), self.generation);
+        }
+    }
+
     fn mark_loading(&mut self) {
         if self.quiescent {
             self.analysis_generation += 1;
@@ -2722,7 +2743,12 @@ impl BackendState {
         })
     }
 
-    fn syntax_cache_key(&self, method: &str, msg: &Value) -> Option<SyntaxCacheKey> {
+    fn syntax_cache_key(
+        &self,
+        method: &str,
+        msg: &Value,
+        editor: Option<&ClientDoc>,
+    ) -> Option<SyntaxCacheKey> {
         if !matches!(
             method,
             "textDocument/documentSymbol"
@@ -2734,7 +2760,10 @@ impl BackendState {
         let uri = msg
             .pointer("/params/textDocument/uri")
             .and_then(Value::as_str)?;
-        let fingerprint = self.file_fingerprint(uri)?;
+        let fingerprint = match editor {
+            Some(doc) => FileFingerprint::Open(doc.digest),
+            None => self.file_fingerprint(uri)?,
+        };
         let params_json = serde_json::to_string(msg.get("params").unwrap_or(&Value::Null)).ok()?;
         Some(SyntaxCacheKey {
             method: method.to_owned(),
@@ -2794,6 +2823,22 @@ fn is_coalesceable_read_method(method: &str) -> bool {
                 | "textDocument/selectionRange"
                 | "textDocument/diagnostic"
         )
+}
+
+fn content_modified(id: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32801,"message":"document changed during the query"}})
+}
+
+// Even a retriggerable ServerCancelled cannot authorize replaying a write.
+fn retry_read(method: &str, retries_left: u8, reply: &Value) -> bool {
+    if retries_left == 0 || !is_coalesceable_read_method(method) {
+        return false;
+    }
+    match reply.pointer("/error/code").and_then(Value::as_i64) {
+        Some(-32801) => true,
+        Some(-32802) => reply.pointer("/error/data/retriggerRequest") == Some(&Value::Bool(true)),
+        _ => false,
+    }
 }
 
 enum DaemonEvent {
@@ -3540,6 +3585,7 @@ impl Daemon {
                             language_id,
                             dirty: !c.is_cli && disk_stamp.is_none(),
                             text: Arc::new(text.to_owned()),
+                            digest: *blake3::hash(text.as_bytes()).as_bytes(),
                         },
                     );
                 }
@@ -3553,6 +3599,7 @@ impl Daemon {
                 ) && let Some(doc) = c.open_docs.get_mut(uri)
                 {
                     apply_content_changes(Arc::make_mut(&mut doc.text), changes);
+                    doc.digest = *blake3::hash(doc.text.as_bytes()).as_bytes();
                     doc.disk_stamp = view::matching_stamp(uri, &doc.text);
                     doc.dirty = !c.is_cli && doc.disk_stamp.is_none();
                 }
@@ -3565,6 +3612,7 @@ impl Daemon {
                 {
                     if let Some(text) = msg.pointer("/params/text").and_then(Value::as_str) {
                         doc.text = Arc::new(text.to_owned());
+                        doc.digest = *blake3::hash(text.as_bytes()).as_bytes();
                     }
                     doc.disk_stamp = None;
                     doc.dirty = false;
@@ -4078,6 +4126,7 @@ impl Daemon {
             pending_added_folders: Vec::new(),
             folder_flush_scheduled: false,
             open_docs: HashMap::new(),
+            doc_revisions: HashMap::new(),
             next_req_id: 2,
             next_retry_token: 1,
             in_flight: HashMap::new(),
@@ -4155,6 +4204,7 @@ impl Daemon {
             own
         };
         let text = Arc::clone(&chosen.text);
+        let digest = chosen.digest;
         let language_id = chosen.language_id.clone();
         let Some(b) = self.backends.get_mut(&bid) else {
             return;
@@ -4164,8 +4214,7 @@ impl Daemon {
             if existing.text != text {
                 existing.version += 1;
                 existing.text = Arc::clone(&text);
-                existing.digest = *blake3::hash(text.as_bytes()).as_bytes();
-                b.generation += 1;
+                existing.digest = digest;
                 let change = json!({
                     "jsonrpc": "2.0",
                     "method": "textDocument/didChange",
@@ -4174,6 +4223,7 @@ impl Daemon {
                         "contentChanges": [{ "text": text.as_str() }]
                     }
                 });
+                b.document_changed(uri);
                 if b.ready {
                     b.send(&change);
                 } else {
@@ -4184,14 +4234,14 @@ impl Daemon {
         }
         let mut holders = HashSet::new();
         holders.insert(cid);
-        b.generation += 1;
+        b.document_changed(uri);
         b.open_docs.insert(
             uri.to_owned(),
             BackendDoc {
                 holders,
                 version: 1,
                 text: Arc::clone(&text),
-                digest: *blake3::hash(text.as_bytes()).as_bytes(),
+                digest,
             },
         );
         let open = json!({
@@ -4243,22 +4293,22 @@ impl Daemon {
                     .clients
                     .get(&cid)
                     .and_then(|c| c.open_docs.get(&uri))
-                    .map(|d| d.text.clone());
+                    .map(|d| (Arc::clone(&d.text), d.digest));
                 if let Some(b) = self.backends.get_mut(&bid)
                     && let Some(doc) = b.open_docs.get_mut(&uri)
                 {
                     doc.version += 1;
-                    b.generation += 1;
                     let shared = doc.holders.len() > 1;
-                    if let Some(full) = full_text {
+                    if let Some((full, digest)) = full_text {
                         doc.text = full;
+                        doc.digest = digest;
                     } else if let Some(changes) = msg
                         .pointer("/params/contentChanges")
                         .and_then(Value::as_array)
                     {
                         apply_content_changes(Arc::make_mut(&mut doc.text), changes);
+                        doc.digest = *blake3::hash(doc.text.as_bytes()).as_bytes();
                     }
-                    doc.digest = *blake3::hash(doc.text.as_bytes()).as_bytes();
                     let forward = if shared {
                         json!({
                             "jsonrpc": "2.0",
@@ -4274,6 +4324,7 @@ impl Daemon {
                         }
                         msg
                     };
+                    b.document_changed(&uri);
                     if b.ready {
                         b.send(&forward);
                     } else {
@@ -4416,12 +4467,14 @@ impl Daemon {
             if disk.is_none() && dirty.is_none() {
                 continue;
             }
+            let text = disk.unwrap_or_default();
             self.clients.get_mut(&cid).unwrap().open_docs.insert(
                 uri,
                 ClientDoc {
                     language_id: editor.language_id,
                     disk_stamp: None,
-                    text: Arc::new(disk.unwrap_or_default()),
+                    digest: *blake3::hash(text.as_bytes()).as_bytes(),
+                    text: Arc::new(text),
                     dirty: false,
                 },
             );
@@ -4506,19 +4559,6 @@ impl Daemon {
                 return;
             }
         }
-        if !is_cli
-            && let Some(uri) = msg
-                .pointer("/params/textDocument/uri")
-                .and_then(Value::as_str)
-            && self.backends[&bid].open_docs.get(uri).is_some_and(|d| {
-                d.holders
-                    .iter()
-                    .any(|h| self.clients.get(h).is_some_and(|c| c.is_cli))
-            })
-        {
-            self.sync_doc_open_to_backend(bid, cid, uri);
-        }
-
         let buffers = if is_cli && is_coalesceable_read_method(&method) {
             self.cli_buffers(bid, cid)
         } else {
@@ -4531,9 +4571,11 @@ impl Daemon {
             .and_then(|m| m.remove("jatoCharacterColumn"))
             .and_then(|n| n.as_u64())
             .and_then(|n| u32::try_from(n).ok());
-        let uri = msg
+        let target_uri = msg
             .pointer("/params/textDocument/uri")
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let uri = target_uri.as_deref();
         if is_cli
             && let Some(col) = char_col
             && let Some(doc) = uri.and_then(|u| self.backends[&bid].open_docs.get(u))
@@ -4545,12 +4587,12 @@ impl Daemon {
             let (_, utf16) = cli::char_pos_to_lsp(&doc.text, line.saturating_add(1), col);
             msg["params"]["position"]["character"] = json!(utf16);
         }
-        // Fast path 1: 100%-sound single-file syntax cache (keyed by content
-        // digest for open buffers or mtime/ctime/len/ino for on-disk files).
-        let syntax_key = self
-            .backends
-            .get(&bid)
-            .and_then(|b| b.syntax_cache_key(&method, &msg));
+        // A syntax hit needs only this editor's text. Leave the backend
+        // alone so another holder can finish a query on its own version.
+        let editor = uri
+            .filter(|_| !is_cli)
+            .and_then(|u| self.clients[&cid].open_docs.get(u));
+        let syntax_key = self.backends[&bid].syntax_cache_key(&method, &msg, editor);
         if let Some(ref sk) = syntax_key
             && let Some(cached) = self
                 .backends
@@ -4566,27 +4608,40 @@ impl Daemon {
             if let Some(c) = self.clients.get_mut(&cid) {
                 c.last_activity = now;
                 let mut reply = json!({"jsonrpc":"2.0","id":client_req_id,"result":cached});
-                view::annotate(
-                    &mut reply,
-                    msg.pointer("/params/textDocument/uri")
-                        .and_then(Value::as_str),
-                    &buffers,
-                    false,
-                );
+                view::annotate(&mut reply, uri, &buffers, false);
                 c.send(&reply);
             }
             return;
         }
 
-        // Fast path 2: Singleflight coalescing of concurrent identical
-        // read-only requests on the same backend generation and file fingerprint.
+        // A different editor may have selected its copy of the same URI.
+        // Restore ours before fingerprinting or joining any pending read.
+        let editor_open = editor.is_some();
+        if let (Some(uri), Some(own)) = (uri, editor)
+            && self.backends[&bid].open_docs.get(uri).is_none_or(|d| {
+                !d.holders.contains(&cid)
+                    || d.text != own.text
+                    || d.holders
+                        .iter()
+                        .any(|h| self.clients.get(h).is_some_and(|c| c.is_cli))
+            })
+        {
+            self.sync_doc_open_to_backend(bid, cid, uri);
+        }
+
+        let waiter = RequestWaiter {
+            buffers,
+            char_col,
+            editor_open,
+            client_id: cid,
+            client_req_id,
+            cancelled: false,
+        };
+        // Coalesce identical reads on the same backend generation and file fingerprint.
         let coalesce_key = is_coalesceable_read_method(&method).then(|| {
             let params_json = serde_json::to_string(msg.get("params").unwrap_or(&Value::Null))
                 .unwrap_or_default();
-            let target_fp = msg
-                .pointer("/params/textDocument/uri")
-                .and_then(Value::as_str)
-                .and_then(|u| self.backends.get(&bid).and_then(|b| b.file_fingerprint(u)));
+            let target_fp = uri.and_then(|u| self.backends[&bid].file_fingerprint(u));
             CoalesceKey {
                 workspace_root,
                 method: method.clone(),
@@ -4608,13 +4663,9 @@ impl Daemon {
                         && req.coalesce_key.as_ref() == Some(ck)
                 });
             if let Some(existing) = attached {
-                existing.waiters.push(RequestWaiter {
-                    buffers,
-                    char_col,
-                    client_id: cid,
-                    client_req_id,
-                    cancelled: false,
-                });
+                // Joining a newer request must not replenish a waiter's retry budget.
+                existing.retries_left = existing.retries_left.min(retries_left);
+                existing.waiters.push(waiter);
                 self.requests_coalesced += 1;
                 return;
             }
@@ -4636,15 +4687,12 @@ impl Daemon {
                 retries_left,
                 generation,
                 analysis_generation: b.analysis_generation,
+                target_doc_rev: uri.map_or(0, |u| b.doc_rev(u)),
+                target_open_digest: uri.and_then(|u| b.open_docs.get(u)).map(|d| d.digest),
+                target_uri,
                 coalesce_key,
                 syntax_key,
-                waiters: vec![RequestWaiter {
-                    buffers,
-                    char_col,
-                    client_id: cid,
-                    client_req_id,
-                    cancelled: false,
-                }],
+                waiters: vec![waiter],
             },
         );
         b.send(&msg);
@@ -4660,7 +4708,7 @@ impl Daemon {
                     doc.holders.remove(&cid);
                     if doc.holders.is_empty() {
                         b.open_docs.remove(uri);
-                        b.generation += 1;
+                        b.document_changed(uri);
                         let close = json!({
                             "jsonrpc": "2.0",
                             "method": "textDocument/didClose",
@@ -4797,6 +4845,15 @@ impl Daemon {
             if req.waiters.is_empty() {
                 return;
             }
+            // A digest alone misses A -> B -> A. The backend could have
+            // answered from B at any time while this read was outstanding.
+            let switched = req
+                .target_uri
+                .as_deref()
+                .is_some_and(|uri| self.backends[&bid].doc_rev(uri) != req.target_doc_rev);
+            if switched && msg.get("result").is_some() && is_coalesceable_read_method(&req.method) {
+                msg = content_modified(json!(backend_req_id));
+            }
             // A CLI reply must describe the same text used to translate its
             // positions, including when an editor changed while RA answered.
             if msg.get("result").is_some()
@@ -4811,11 +4868,7 @@ impl Daemon {
                     .coalesce_key
                     .as_ref()
                     .and_then(|k| k.target_fp.as_ref())
-                    .zip(
-                        req.original_msg
-                            .pointer("/params/textDocument/uri")
-                            .and_then(Value::as_str),
-                    )
+                    .zip(req.target_uri.as_deref())
                     .is_some_and(|(fp, u)| b.file_fingerprint(u).as_ref() != Some(fp));
                 let changed_buffer = req.waiters.iter().any(|w| {
                     w.buffers
@@ -4836,15 +4889,10 @@ impl Daemon {
                         || b.analysis_error.is_some());
                 if reloaded || changed_origin || changed_buffer || req.method == "workspace/symbol"
                 {
-                    msg = json!({"jsonrpc":"2.0","id":backend_req_id,"error":{"code":-32801,"message":"document changed during the query"}});
+                    msg = content_modified(json!(backend_req_id));
                 }
             }
-            // Retry transient `ContentModified` (-32801) or retriggerable LSP 3.17
-            // `ServerCancelled` (-32802 with `data.retriggerRequest == true`).
-            let err_code = msg.pointer("/error/code").and_then(Value::as_i64);
-            let retrigger = err_code == Some(-32802)
-                && msg.pointer("/error/data/retriggerRequest") == Some(&Value::Bool(true));
-            if (matches!(err_code, Some(-32801)) || retrigger) && req.retries_left > 0 {
+            if retry_read(&req.method, req.retries_left, &msg) {
                 req.retries_left -= 1;
                 if let Some(b) = self.backends.get_mut(&bid) {
                     let token = b.next_retry_token;
@@ -4860,7 +4908,8 @@ impl Daemon {
             }
             // Cache 100%-sound single-file syntax results when non-empty, no
             // error occurred, and the file fingerprint is unchanged.
-            if msg.get("error").is_none()
+            if !switched
+                && msg.get("error").is_none()
                 && let Some(ref sk) = req.syntax_key
                 && let Some(res) = msg.get("result")
                 && !res.is_null()
@@ -4887,9 +4936,7 @@ impl Daemon {
                 }
                 view::annotate(
                     &mut reply,
-                    req.original_msg
-                        .pointer("/params/textDocument/uri")
-                        .and_then(Value::as_str),
+                    req.target_uri.as_deref(),
                     &w.buffers,
                     req.method == "textDocument/diagnostic",
                 );
@@ -5134,6 +5181,20 @@ impl Daemon {
             return;
         }
         for waiter in req.waiters {
+            // A different holder can switch the backend while the caller's
+            // coordinates stay valid. Reject a caller's own edit or close.
+            let client = &self.clients[&waiter.client_id];
+            if waiter.editor_open
+                && req
+                    .target_uri
+                    .as_ref()
+                    .and_then(|uri| client.open_docs.get(uri))
+                    .map(|doc| doc.digest)
+                    != req.target_open_digest
+            {
+                client.send(&content_modified(waiter.client_req_id));
+                continue;
+            }
             let mut msg = req.original_msg.clone();
             msg["id"] = waiter.client_req_id;
             if let Some(col) = waiter.char_col {
@@ -5834,6 +5895,37 @@ mod tests {
     }
 
     #[test]
+    fn only_bounded_read_requests_can_retry_a_document_change() {
+        let modified = content_modified(json!(17));
+        let cancelled = json!({"error":{"code":-32802,"data":{"retriggerRequest":true}}});
+        for method in [
+            "textDocument/documentSymbol",
+            "textDocument/foldingRange",
+            "textDocument/selectionRange",
+            "textDocument/hover",
+            "textDocument/diagnostic",
+        ] {
+            assert!(retry_read(method, 1, &modified));
+            assert!(retry_read(method, 1, &cancelled));
+            assert!(!retry_read(method, 0, &modified));
+            assert!(!retry_read(method, 0, &cancelled));
+            assert!(!retry_read(method, 1, &json!({"error":{"code":-32802}})));
+        }
+        for method in [
+            "workspace/executeCommand",
+            "textDocument/rename",
+            "custom/request",
+        ] {
+            assert!(!retry_read(method, MAX_CONTENT_MODIFIED_RETRIES, &modified));
+            assert!(!retry_read(
+                method,
+                MAX_CONTENT_MODIFIED_RETRIES,
+                &cancelled
+            ));
+        }
+    }
+
+    #[test]
     fn applies_lsp_utf16_incremental_and_full_text_changes() {
         let mut text = String::from("fn main() {\n    let s = \"🦀\";\n}\n");
         // Replace "🦀" (UTF-16 length 2 at col 13..15) with "ok"
@@ -6233,6 +6325,7 @@ mod tests {
                     pending_added_folders: Vec::new(),
                     folder_flush_scheduled: false,
                     open_docs: HashMap::new(),
+                    doc_revisions: HashMap::new(),
                     next_req_id: 2,
                     next_retry_token: 1,
                     in_flight: HashMap::new(),

@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.243
+
+Look up syntax results using the requesting editor’s buffer. Track each document’s revision across switches, closes and reopens so a late reply cannot enter the cache even after the original text returns. Editors with identical text still share reads. Check each editor’s text separately before retrying and never replay writes.
+
+All 96 focused checks passed, with 17 unit and 7 Cargo tests each on default, `JATO_NOTES=0`, `JATO_STORAGE=packed` and Rust 1.89.0. The fake server held replies across editor switches, edits and closes. Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (524 unit, 632 Cargo, 40 fresh mount checks) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.242
 
 Look past missing entries when checking another command’s build in the same target. Search at most 16 history rows and verify at most one candidate for each of eight commands. A lookup error or a failed check ends the search for that command.

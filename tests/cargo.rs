@@ -22809,6 +22809,7 @@ docs = {}
 folders = set()
 counts = {"hover": 0, "documentSymbol": 0, "didChangeWorkspaceFolders": 0, "cancel": 0, "init": 0}
 fail_counts = {}
+held = {}
 next_delay = 0
 
 def log(ev):
@@ -22913,7 +22914,7 @@ def handle_request(msg):
         })
         return
 
-    if method == "textDocument/documentSymbol":
+    if method in ("textDocument/documentSymbol", "textDocument/foldingRange", "textDocument/selectionRange"):
         uri = (params.get("textDocument") or {}).get("uri", "")
         with state_lock:
             counts["documentSymbol"] += 1
@@ -22965,6 +22966,20 @@ while True:
     method = msg.get("method")
     params = msg.get("params") or {}
     if "id" in msg and method:
+        # Park a specific request on its first dispatch. The reader sees
+        # these in order, so a stats request can act as a barrier.
+        if method == "chaos/release":
+            request_id = held.pop(params["key"])
+            send({"jsonrpc": "2.0", "id": request_id, **params["reply"]})
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": True})
+            continue
+        if "hold" in params:
+            key = params["hold"]
+            with state_lock:
+                counts[key] = counts.get(key, 0) + 1
+                if counts[key] == 1:
+                    held[key] = msg["id"]
+                    continue
         threading.Thread(target=handle_request, args=(msg,), daemon=True).start()
         continue
     if method == "initialized":
@@ -23560,16 +23575,169 @@ fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
         st_div["result"]["docs"][&shared_uri],
         "pub fn diverged_b() {}\n"
     );
-    // When sf_clients[0] closes, backend MUST restore c1's `"pub fn open_a() {}\n"`!
-    sf_clients[0].send(&json!({
-        "jsonrpc": "2.0", "method": "textDocument/didClose",
-        "params": { "textDocument": { "uri": shared_uri } }
-    }));
-    let st_restored = sf_clients[0].req(json!(26), "chaos/stats", json!({}));
-    assert_eq!(
-        st_restored["result"]["docs"][&shared_uri], "pub fn open_a() {}\n",
-        "closing second holder must restore remaining holder's buffer"
-    );
+    {
+        let a = &mut c1;
+        let (b, rest) = sf_clients.split_first_mut().unwrap();
+        let symbols = "textDocument/documentSymbol";
+        let hover = "textDocument/hover";
+        let params = json!({"textDocument":{"uri":shared_uri}});
+        let text_a = "pub fn open_a() {}\n";
+        let text_b = "pub fn diverged_b() {}\n";
+        let stats = |c: &mut Client| c.req(json!(90), "chaos/stats", json!({}))["result"].clone();
+        let change = |c: &mut Client, version: i32, text: &str| {
+            c.send(&json!({
+                "jsonrpc":"2.0", "method":"textDocument/didChange",
+                "params":{"textDocument":{"uri":shared_uri,"version":version},
+                          "contentChanges":[{"text":text}]}
+            }));
+            assert_eq!(stats(c)["docs"][&shared_uri], text);
+        };
+        let hold = |c: &mut Client, method: &str, key: &str| {
+            let mut request = json!({"jsonrpc":"2.0","id":91,"method":method,"params":params});
+            request["params"]["hold"] = json!(key);
+            c.send(&request);
+            assert_eq!(stats(c)["counts"][key], 1);
+            request
+        };
+        // A third client releases the reply so no other RPC can consume it.
+        let mut release = |key: &str, reply: Value| {
+            let r = rest[0].req(json!(92), "chaos/release", json!({"key":key,"reply":reply}));
+            assert_eq!(r["result"], true, "{r}");
+        };
+        let check_hover = |c: &mut Client, text: &str| {
+            let r = c.req(json!(93), hover, params.clone());
+            assert!(
+                r["result"]["contents"].as_str().unwrap().ends_with(text),
+                "{r}"
+            );
+        };
+
+        for method in ["textDocument/foldingRange", "textDocument/selectionRange"] {
+            let left = a.req(json!(94), method, params.clone());
+            let right = b.req(json!(94), method, params.clone());
+            assert_eq!(left["result"][0]["name"], text_a.trim());
+            assert_eq!(right["result"][0]["name"], text_b.trim());
+            assert_eq!(
+                a.req(json!(95), method, params.clone())["result"],
+                left["result"]
+            );
+            assert_eq!(stats(a)["docs"][&shared_uri], text_b);
+        }
+
+        // Warming B must not hide A's cached symbols. Even a temporary
+        // switch to A here would force B's outstanding hover to retry.
+        let sym_b = b.req(json!(94), symbols, params.clone());
+        assert_eq!(sym_b["result"][0]["name"], text_b.trim());
+        hold(b, hover, "warm");
+        for (c, expected) in [(&mut *a, &sym4), (&mut *b, &sym_b)] {
+            let r = c.req(json!(95), symbols, params.clone());
+            assert_eq!(r["result"], expected["result"]);
+        }
+        assert_eq!(
+            a.req(json!(96), symbols, params.clone())["result"],
+            sym4["result"]
+        );
+        assert_eq!(stats(a)["docs"][&shared_uri], text_b);
+        release("warm", json!({"result":{"contents":text_b}}));
+        assert_eq!(b.wait_id(&json!(91))["result"]["contents"], text_b);
+        assert_eq!(stats(b)["counts"]["warm"], 1);
+        check_hover(a, text_a);
+        check_hover(b, text_b);
+        check_hover(a, text_a);
+
+        // Reject a stale result even when the backend has already
+        // returned to A. Only the fresh retry can warm the syntax cache.
+        for key in ["ab", "aba"] {
+            let request = hold(a, symbols, key);
+            check_hover(b, text_b);
+            if key == "aba" {
+                check_hover(a, text_a);
+            }
+            release(key, json!({"result":[{"name":"stale"}]}));
+            let fresh = a.wait_id(&json!(91));
+            assert_eq!(fresh["result"][0]["name"], text_a.trim(), "{fresh}");
+            let again = a.req(json!(97), symbols, request["params"].clone());
+            assert_eq!(again["result"], fresh["result"]);
+            assert_eq!(stats(a)["counts"][key], 2);
+        }
+
+        // A itself changed. Do not retry at the old coordinates, and
+        // do not cache the straddled reply under its original digest.
+        let request = hold(a, symbols, "edit");
+        change(a, 2, "pub fn edited() {}\n");
+        release("edit", json!({"result":[{"name":"stale"}]}));
+        assert_eq!(a.wait_id(&json!(91))["error"]["code"], -32801);
+        assert_eq!(stats(a)["counts"]["edit"], 1);
+        change(a, 3, text_a);
+        let fresh = a.req(json!(98), symbols, request["params"].clone());
+        assert_eq!(fresh["result"][0]["name"], text_a.trim());
+        assert_eq!(stats(a)["counts"]["edit"], 2);
+
+        // The same two holders can still join a single in-flight read.
+        change(b, 2, text_a);
+        let joined = ra_status(&cache)["requests_coalesced"].as_u64().unwrap();
+        let request = hold(a, hover, "equal");
+        b.send(&request);
+        assert_eq!(stats(b)["counts"]["equal"], 1);
+        assert_eq!(ra_status(&cache)["requests_coalesced"], joined + 1);
+        release("equal", json!({"result":{"contents":text_a}}));
+        for c in [&mut *a, &mut *b] {
+            assert_eq!(c.wait_id(&json!(91))["result"]["contents"], text_a);
+        }
+
+        // Coalesced waiters make separate retry decisions if only B edits.
+        let request = hold(a, hover, "split");
+        b.send(&request);
+        assert_eq!(stats(b)["counts"]["split"], 1);
+        change(b, 3, text_b);
+        release("split", json!({"result":{"contents":"stale"}}));
+        let retried = a.wait_id(&json!(91));
+        assert!(
+            retried["result"]["contents"]
+                .as_str()
+                .unwrap()
+                .ends_with(text_a)
+        );
+        assert_eq!(b.wait_id(&json!(91))["error"]["code"], -32801);
+        assert_eq!(stats(b)["counts"]["split"], 2);
+
+        // A write gets its actual reply once, even across a buffer switch.
+        hold(a, "workspace/executeCommand", "write");
+        check_hover(b, text_b);
+        release("write", json!({"result":"accepted"}));
+        assert_eq!(a.wait_id(&json!(91))["result"], "accepted");
+        assert_eq!(stats(a)["counts"]["write"], 1);
+        hold(b, "workspace/executeCommand", "write-error");
+        release(
+            "write-error",
+            json!({"error":{"code":-32801,"message":"changed"}}),
+        );
+        assert_eq!(b.wait_id(&json!(91))["error"]["code"], -32801);
+        assert_eq!(stats(b)["counts"]["write-error"], 1);
+
+        // Closing B restores A. B can no longer retry its old positions.
+        let close = json!({"jsonrpc":"2.0","method":"textDocument/didClose","params":params});
+        hold(b, hover, "close");
+        b.send(&close);
+        assert_eq!(stats(b)["docs"][&shared_uri], text_a);
+        release("close", json!({"result":{"contents":"stale"}}));
+        assert_eq!(b.wait_id(&json!(91))["error"]["code"], -32801);
+        assert_eq!(stats(b)["counts"]["close"], 1);
+
+        // Losing the last holder and reopening identical text must still
+        // invalidate the outstanding backend response.
+        hold(a, symbols, "reopen");
+        a.send(&close);
+        assert!(stats(a)["docs"].get(&shared_uri).is_none());
+        a.send(&json!({
+            "jsonrpc":"2.0", "method":"textDocument/didOpen",
+            "params":{"textDocument":{"uri":shared_uri,"languageId":"rust","version":1,"text":text_a}}
+        }));
+        assert_eq!(stats(a)["docs"][&shared_uri], text_a);
+        release("reopen", json!({"result":[{"name":"stale"}]}));
+        assert_eq!(a.wait_id(&json!(91))["result"][0]["name"], text_a.trim());
+        assert_eq!(stats(a)["counts"]["reopen"], 2);
+    }
 
     // 7. `-32801` AUTOMATIC RETRY + PARTIAL & FULL `$/cancelRequest` (in-flight and mid-retry).
     let retry_ok = c1.req(
