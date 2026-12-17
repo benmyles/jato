@@ -4882,13 +4882,28 @@ fn a_test_must_resend_datagrams_and_messages_to_a_jato_named_service() {
         }"#,
     );
     let suffix = p.temp.path().file_name().unwrap().to_string_lossy();
+    let trace = p.temp.path().join("trace");
     let send = |which: &str, name: &str| {
+        write(&trace, "");
         success(
             p.command()
                 .env("JATO_TEST_BACKOFF", "0")
+                .env("JATO_LOG", &trace)
                 .env("RECEIVER", name)
                 .args(["test", "--lib", which, "--", "--exact"]),
         );
+        if which != "stream" {
+            for text in test_reports(&p, &trace) {
+                assert!(
+                    text.lines().any(|line| {
+                        line.contains(
+                            "not stored: a Unix datagram socket could address an external peer",
+                        ) && line.ends_with(" class=unix_datagram")
+                    }),
+                    "{text}"
+                );
+            }
+        }
         assert_eq!(p.count("test_hit"), 0, "{which} {}", p.stats());
     };
     for which in ["datagram", "pair", "stream"] {
@@ -4915,6 +4930,8 @@ fn a_test_must_resend_datagrams_and_messages_to_a_jato_named_service() {
             }
         }
     }
+    assert_eq!(p.count("test_incomplete"), 4);
+    assert_eq!(p.count("test_socket"), 2);
 }
 
 #[test]
@@ -20713,8 +20730,18 @@ fn par_ok_{i}() {{
     success(p.command().args(["test", "--test", "net_test"]));
     assert_eq!(p.count("test_miss"), m1 + 1, "{}", p.stats());
 
-    // Side-effecting test: passes, marked uncacheable, misses again on second run.
-    success(p.command().args(["test", "--test", "side_effect"]));
+    // Disabling structural backoff leaves the exact side-effect hint intact.
+    let trace = p.temp.path().join("trace");
+    let side_effect = || {
+        write(&trace, "");
+        success(
+            p.command()
+                .env("JATO_LOG", &trace)
+                .env("JATO_TEST_BACKOFF", "0")
+                .args(["test", "--test", "side_effect"]),
+        );
+    };
+    side_effect();
     assert!(
         p.count("test_uncacheable") > u1,
         "side-effecting test must be uncacheable: {}",
@@ -20722,7 +20749,8 @@ fn par_ok_{i}() {{
     );
     assert!(artifact.is_file());
     let m2 = p.count("test_miss");
-    success(p.command().args(["test", "--test", "side_effect"]));
+    side_effect();
+    assert_test_backoff(&p, &trace, "exact", "it left");
     assert_eq!(p.count("test_miss"), m2 + 1, "{}", p.stats());
 
     assert_eq!(p.count("test_side_effect"), 1);
@@ -20746,6 +20774,115 @@ fn par_ok_{i}() {{
     }
     assert_eq!(p.count("test_miss"), misses_before, "{}", p.stats());
     assert_eq!(p.count("test_hit"), hits_before + 4, "{}", p.stats());
+}
+
+fn test_reports(p: &Project, trace: &Path) -> [String; 2] {
+    [
+        String::from_utf8(p.run(&["why"]).stdout).unwrap(),
+        fs::read_to_string(trace).unwrap(),
+    ]
+}
+
+fn assert_test_backoff(p: &Project, trace: &Path, scope: &str, reason: &str) {
+    for text in test_reports(p, trace) {
+        for phase in ["running unobserved", "ran unobserved"] {
+            let line = text
+                .lines()
+                .find(|line| line.contains("[test:") && line.contains(phase))
+                .unwrap_or_else(|| panic!("missing {phase}: {text}"));
+            assert!(
+                line.contains("recent uncacheable observation:") && line.contains(reason),
+                "{line}"
+            );
+            assert!(line.ends_with(&format!(" backoff={scope}")), "{line}");
+            assert!(!line.contains("private_proc_filter"), "{line}");
+        }
+    }
+}
+
+#[test]
+fn a_whole_test_backoff_leaves_positional_filters_independent() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let source = p.root.join("tests/mixed.rs");
+    let fixture = p.root.join("fixture");
+    let trace = p.temp.path().join("trace");
+    let tests = r#"#[test]
+fn private_proc_filter() {
+    assert!(std::fs::read_dir("/proc").unwrap().next().is_some());
+}
+#[test]
+fn pure() {
+    let value = std::fs::read_to_string("fixture").unwrap();
+    assert_ne!(value, "bad");
+    println!("first={value}");
+}
+"#;
+    write(&source, tests);
+    write(&fixture, "red");
+    let command = |args: &[&str]| {
+        write(&trace, "");
+        let mut cmd = p.command();
+        cmd.env("JATO_LOG", &trace)
+            .env("JATO_TEST_BACKOFF", "86400")
+            .args(["test", "--test", "mixed"])
+            .args(args);
+        cmd
+    };
+    let backed_off = |args: &[&str], scope: &str| {
+        let result = success(&mut command(args));
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(stdout.contains("private_proc_filter"), "{stdout}");
+        assert_test_backoff(&p, &trace, scope, "it examined the live process table");
+    };
+    success(&mut command(&[]));
+    assert_eq!(p.count("test_process_table"), 1);
+    backed_off(&[], "whole");
+    backed_off(&["--", "--nocapture"], "whole");
+    backed_off(&[""], "whole");
+    assert_eq!(p.count("test_unobserved"), 3);
+
+    let pure = ["pure", "--", "--nocapture"];
+    let learn = |expected: &str| {
+        let stored = p.count("test_stored");
+        let hits = p.count("test_hit");
+        for n in 0..2 {
+            let result = success(&mut command(&pure));
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(stdout.contains(expected), "{stdout}");
+            assert_eq!(p.count("test_stored"), stored + 1);
+            assert_eq!(p.count("test_hit"), hits + n);
+        }
+    };
+    learn("first=red");
+    write(&fixture, "blue");
+    make_old(&fixture);
+    learn("first=blue");
+
+    let offending = ["private_proc_filter", "--", "--exact"];
+    success(&mut command(&offending));
+    assert_eq!(p.count("test_process_table"), 2);
+    backed_off(&offending, "filter");
+    write(&source, &tests.replace("first=", "second="));
+    backed_off(&offending, "filter");
+    learn("second=blue");
+    assert_eq!(p.count("test_unobserved"), 5);
+
+    for n in 1..=2 {
+        success(command(&offending).env("JATO_TEST_BACKOFF", "0"));
+        assert_eq!(p.count("test_process_table"), 2 + n);
+    }
+    write(&fixture, "bad");
+    for n in 1..=2 {
+        let failed = output_retry_etxtbsy(&mut command(&pure));
+        assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+        assert_eq!(p.count("test_failed"), n);
+    }
+    assert_eq!(p.count("test_hit"), 3);
+    assert_eq!(p.count("test_stored"), 3);
+    assert_eq!(p.count("test_unobserved"), 5);
 }
 
 #[test]

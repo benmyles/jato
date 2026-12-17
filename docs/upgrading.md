@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Focused test observation in 0.22.241
+
+Keep your cache and targets. On a miss, a leading test filter can now get its own observation even if Jato recently skipped recording the whole binary. `jato why` and `JATO_LOG` show `backoff=whole`, `backoff=filter` or `backoff=exact` when a previous refusal led Jato to run a test unobserved. Incomplete observations include a `class` label.
+
 ## Native tool snapshots in 0.22.240
 
 Keep your cache and targets. Native tools can use an extra 16 MiB per build for settled files up to 2 MiB each when the shared 128 MiB snapshot budget runs short. The combined limit stays at 8,192 open attempts. In `jato why`, `charged_bytes` still measures the shared budget and `reserve_bytes` shows the extra usage.

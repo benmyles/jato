@@ -589,15 +589,12 @@ fn test_binary_stem(binary: &Path) -> String {
     name.to_owned()
 }
 
-/// Positional libtest filter, if the first argument is a non-flag test name
-/// (e.g. `cargo test --test prefix heavy`). Flag-driven invocations (`[]`,
-/// `["--nocapture"]`, `["--tags", "@visibility"]`) return `None`, keying the
-/// binary-level backoff so every run of an inherently-uncacheable integration
-/// or BDD binary skips seccomp/shim overhead without affecting pure positional
-/// unit tests inside a mixed binary.
+/// A nonempty leading libtest filter scopes the observation backoff.
+/// Empty filters match everything. Flag-led calls like `--nocapture`
+/// and `--tags @visibility` keep the whole binary's backoff.
 fn test_positional_filter(args: &[OsString]) -> Option<&OsStr> {
     let first = args.first()?;
-    if first.as_bytes().starts_with(b"-") {
+    if first.is_empty() || first.as_bytes().starts_with(b"-") {
         None
     } else {
         Some(first.as_os_str())
@@ -1339,33 +1336,25 @@ fn run_one(
     let structural_key = if backoff_secs > 0 {
         let stem = test_binary_stem(&req.binary);
         let scope = test_backoff_scope(req, &roots);
-        let whole = stem_backoff_key(&scope, &stem, None, limit);
-        if let Some((age, reason)) = store.last_reason(&whole)
+        // A full run may have reached a service or listed /proc in a
+        // different test. Consult only the key this run would write.
+        let filter = test_positional_filter(&req.args);
+        let key = stem_backoff_key(&scope, &stem, filter, limit);
+        if let Some((age, reason)) = store.last_reason(&key)
             && age < backoff_secs
         {
+            let backoff = if filter.is_some() { "filter" } else { "whole" };
             return run_direct(
                 req,
                 runner_var,
                 stream,
                 store,
-                &format!("ran unobserved ({stem}): recent uncacheable observation: {reason}"),
+                &format!(
+                    "ran unobserved ({stem}): recent uncacheable observation: {reason} backoff={backoff}"
+                ),
             );
         }
-        let filtered = test_positional_filter(&req.args)
-            .map(|filter| stem_backoff_key(&scope, &stem, Some(filter), limit));
-        if let Some(ref fkey) = filtered
-            && let Some((age, reason)) = store.last_reason(fkey)
-            && age < backoff_secs
-        {
-            return run_direct(
-                req,
-                runner_var,
-                stream,
-                store,
-                &format!("ran unobserved ({stem}): recent uncacheable observation: {reason}"),
-            );
-        }
-        Some(filtered.unwrap_or(whole))
+        Some(key)
     } else {
         None
     };
@@ -1383,7 +1372,7 @@ fn run_one(
             runner_var,
             stream,
             store,
-            &format!("ran unobserved (recent uncacheable observation: {reason})"),
+            &format!("ran unobserved (recent uncacheable observation: {reason}) backoff=exact"),
         );
     }
     let (mut ran, report) = execute(req, Some((&*store, limit)), runner_var, stream)?;
@@ -1440,6 +1429,7 @@ fn run_direct(
         .map(|rest| format!("running unobserved{rest}"))
         .unwrap_or_else(|| format!("running unobserved: {why}"));
     crate::why::event(&label, &starting);
+    log(&label, &starting);
     let (ran, _) = execute(req, None, runner_var, stream)?;
     Ok(finish_run(
         store,
@@ -1447,6 +1437,20 @@ fn run_direct(
         ran,
         Some(("test_unobserved", why.into())),
     ))
+}
+
+// Classify only for display. Keep the original observer reason for
+// recording decisions, listener retries and backoff across versions.
+fn test_incomplete_class(why: &str) -> &'static str {
+    match why {
+        observe::NEEDS_LISTENER => "listener",
+        s if s.starts_with("the memory of `") => "memory",
+        s if s.ends_with(", so its filesystem view could not be verified") => "filesystem_view",
+        s if s.starts_with("a Unix datagram socket could address an external peer, in `") => {
+            "unix_datagram"
+        }
+        _ => "other",
+    }
 }
 
 fn finish_run(
@@ -1475,6 +1479,11 @@ fn finish_run(
     }
     if let Some((counter, why)) = rejected {
         store.count(counter, 1);
+        let why = if counter == "test_incomplete" {
+            format!("{why} class={}", test_incomplete_class(&why))
+        } else {
+            why
+        };
         crate::why::event(label, &format!("not stored: {why}"));
         log(label, format_args!("not stored: {why}"));
     } else if ran.status.success() {
@@ -2765,14 +2774,53 @@ test-threads = 3
             "shiftup_bdd"
         );
         assert_eq!(test_binary_stem(Path::new("/t/debug/deps/plain")), "plain");
+    }
+
+    #[test]
+    fn positional_filters_use_one_independent_backoff_key() {
         assert_eq!(test_positional_filter(&[]), None);
+        assert_eq!(test_positional_filter(&[os(b"")]), None);
         assert_eq!(
             test_positional_filter(&[os(b"--tags"), os(b"@visibility")]),
             None
         );
-        assert_eq!(
-            test_positional_filter(&[os(b"heavy")]),
-            Some(OsStr::new("heavy"))
-        );
+        for args in [words("heavy"), words("heavy --exact")] {
+            assert_eq!(test_positional_filter(&args), Some(OsStr::new("heavy")));
+        }
+        let key = |args: &[OsString]| {
+            stem_backoff_key(
+                Path::new("/repo"),
+                "mixed",
+                test_positional_filter(args),
+                42,
+            )
+        };
+        assert_eq!(key(&[]), key(&[os(b"")]));
+        assert_eq!(key(&[]), key(&words("--nocapture")));
+        assert_ne!(key(&[]), key(&words("heavy")));
+        assert_ne!(key(&words("light")), key(&words("heavy")));
+        assert_eq!(key(&words("heavy")), key(&words("heavy --exact")));
+    }
+
+    #[test]
+    fn incomplete_test_classes_use_fixed_labels() {
+        for (why, class) in [
+            (observe::NEEDS_LISTENER, "listener"),
+            (
+                "the memory of `test private` could not be read: denied",
+                "memory",
+            ),
+            (
+                "/bin/tool called unshare, so its filesystem view could not be verified",
+                "filesystem_view",
+            ),
+            (
+                "a Unix datagram socket could address an external peer, in `test private`",
+                "unix_datagram",
+            ),
+            ("unknown observation failure in `test private`", "other"),
+        ] {
+            assert_eq!(test_incomplete_class(why), class);
+        }
     }
 }

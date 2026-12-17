@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Let focused tests record passing results even when the whole binary runs unobserved. Show which backoff applied and why an observation was incomplete.
+
 - [x] Reserve 16 MiB for small, settled native tool outputs after the shared snapshot budget runs short. Keep the combined open limit and report charges by caller.
 
 - [x] Explain why a read followed by a write in the target directory prevented recording. Distinguish a nested Cargo from a script that also read the file.

@@ -86,6 +86,8 @@ jato run
 
 `jato run` can launch an up-to-date binary directly. Your program runs every time. To run every test even if Jato has a saved result, use `JATO_CACHE_TESTS=0 jato test`.
 
+If one test uses the network, Jato may run the full test binary without observing it for 24 hours. A focused run such as `jato test --test mixed pure` can still record and reuse a passing result. Each nonempty leading test filter has its own backoff. Empty filters and calls that start with a test flag share the whole binary’s backoff.
+
 From the workspace root, `jato run` and `jato run -q` can recompile a binary directly after you edit its source, existing modules or files it includes with `include_str!` or `include_bytes!`. This works for `src/main.rs`, `src/bin/tool.rs`, `src/bin/tool/main.rs` and custom `[[bin]]` paths inside the package. In a package with several binaries, use `jato run -p app --bin tool` or set `default-run` in `Cargo.toml`.
 
 At normal verbosity, Jato shows `Compiling`, `Finished` and `Running` together once it has verified and published the edited program. Cargo takes over if the edit produces a diagnostic or Jato cannot reproduce Cargo’s display for the current terminal or pipe.
