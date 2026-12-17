@@ -707,6 +707,11 @@ pub struct Job {
     /// Whether the compiler is told to write the roots' aliases in place of
     /// their real locations.
     remap: bool,
+    /// Whether an argument of the compilation, or something in a directory
+    /// it searches or writes to, leads out of the target directory by a way
+    /// that a mount of the target would send somewhere else. Found once,
+    /// before anything is aliased.
+    escapes: bool,
     /// Whether the compiler can be given its target directory on a
     /// descriptor: the descriptor is free, and the program has been seen to
     /// keep one.
@@ -771,21 +776,24 @@ impl Job {
             .find_map(|name| request.env.get(OsStr::new(name)))
             .map(|path| request.cwd.join(path));
         let roots = Roots::detect(&request.cwd, hint.as_deref(), target.or(named.as_deref()));
-        let remap = facts.compiles()
+        let aliases = facts.compiles()
             && !facts.keeps_real_paths
             && cfg!(target_os = "linux")
             && env::var_os("JATO_REMAP").is_none_or(|v| v != "0")
-            && (roots.work.is_some() || roots.target.is_some())
-            // Decide before aliasing out-dir or choosing a saved-state recipe.
-            && !roots.path(roots::TARGET).is_some_and(|target| {
-                crate::mount::target_arg_has_parent_dir(&request.args, target)
-                    // A standalone wrapper can get a relative --out-dir.
-                    // aliased_out_dir sees that argument joined to cwd.
-                    || (facts.out_dir_at.is_some()
-                        && facts.hint.as_ref().is_some_and(|out| {
-                            crate::mount::target_suffix_has_parent_dir(out, target)
-                        }))
+            && (roots.work.is_some() || roots.target.is_some());
+        // Decide before aliasing out-dir or choosing a saved-state recipe,
+        // and once: this lists the directories the compiler searches and
+        // writes to. A standalone wrapper can get a relative --out-dir.
+        // aliased_out_dir sees that argument joined to cwd.
+        let escapes = aliases
+            && roots.path(roots::TARGET).is_some_and(|target| {
+                crate::mount::target_unit_escapes_target(
+                    &request.args,
+                    facts.out_dir_at.and(facts.hint.as_deref()),
+                    target,
+                )
             });
+        let remap = aliases && !escapes;
         let mut job = Self {
             path: path_dirs(&request.cwd, &request.env),
             request,
@@ -796,6 +804,7 @@ impl Job {
             selected_by_caller: false,
             record_check_plan: None,
             remap,
+            escapes,
             descriptor: true,
             mount: None,
             tool: false,
@@ -898,6 +907,7 @@ impl Job {
             selected_by_caller: false,
             record_check_plan: None,
             remap,
+            escapes: false,
             descriptor: false,
             mount: None,
             tool: true,
@@ -921,6 +931,7 @@ impl Job {
             selected_by_caller: false,
             record_check_plan: None,
             remap: false,
+            escapes: false,
             descriptor: false,
             mount: None,
             tool: false,
@@ -1186,7 +1197,7 @@ impl Job {
                 Some(target),
             )
         };
-        if rest.as_os_str().is_empty() || crate::mount::has_parent(rest) {
+        if rest.as_os_str().is_empty() || crate::mount::has_parent(rest) || self.escapes {
             return None;
         }
         let mut arg = OsString::new();
@@ -15829,6 +15840,82 @@ mod tests {
             assert!(safe.remap);
             safe.mount = Some(root.join("cache/mnt/target"));
             assert!(safe.aliased_out_dir().is_some());
+        }
+    }
+
+    #[test]
+    fn target_symlink_escapes_disable_remap_before_recipe_or_mount() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("target");
+        let native = root.join("native");
+        let nested_out = target.join("aaa/bbb/out");
+        let safe_out = target.join("safe/out");
+        fs::create_dir_all(&nested_out).unwrap();
+        fs::create_dir_all(&safe_out).unwrap();
+        fs::create_dir_all(&native).unwrap();
+        fs::write(native.join("libpick.a"), b"real").unwrap();
+        fs::write(safe_out.join("libfoo.so.1"), b"real").unwrap();
+        symlink("../native", target.join("native-link")).unwrap();
+        symlink("native-link", target.join("alias")).unwrap();
+        symlink("../../../../native/libpick.a", nested_out.join("libpick.a")).unwrap();
+        symlink("libfoo.so.1", safe_out.join("libfoo.so")).unwrap();
+
+        let make = |extra: Vec<OsString>, out: String| {
+            let mut args: Vec<OsString> = vec![
+                "--crate-name".into(),
+                "app".into(),
+                "src/main.rs".into(),
+                "--out-dir".into(),
+                out.into(),
+                "-C".into(),
+                format!("incremental={}/debug/incremental", target.display()).into(),
+            ];
+            args.extend(extra);
+            Job::unit(
+                Request {
+                    program: "rustc".into(),
+                    args,
+                    cwd: root.to_owned(),
+                    env: Env::default(),
+                    spare: true,
+                },
+                Some(&target),
+            )
+        };
+        for extra in [
+            vec![format!("-Lnative={}/native-link", target.display()).into()],
+            vec![format!("-Lnative={}/alias", target.display()).into()],
+            vec![format!("-Lnative={}", nested_out.display()).into()],
+            vec![
+                "--extern".into(),
+                format!("dep={}/alias/libdep.rlib", target.display()).into(),
+            ],
+        ] {
+            let mut job = make(extra, target.join("debug/deps").display().to_string());
+            job.enable_mount(&root.join("cache"));
+            assert!(!job.remap && job.mounted().is_none() && !job.state_travels());
+            assert_eq!(&job.argv()[1..], job.request.args);
+            let literal = job.recipe();
+            job.remap = true;
+            assert_ne!(literal, job.recipe());
+        }
+        // Relative symlinked --out-dir also stays literal even if remap is forced.
+        let mut out_link = make(Vec::new(), "target/native-link".to_string());
+        out_link.enable_mount(&root.join("cache"));
+        assert!(!out_link.remap && out_link.mounted().is_none());
+        out_link.remap = true;
+        out_link.mount = Some(root.join("cache/mnt/target"));
+        assert!(out_link.aliased_out_dir().is_none());
+
+        // Safe same-dir symlink in a search directory still allows mounting.
+        let safe = make(
+            vec![format!("-Lnative={}", safe_out.display()).into()],
+            target.join("debug/deps").display().to_string(),
+        );
+        if cfg!(target_os = "linux") && env::var_os("JATO_REMAP").is_none_or(|v| v != "0") {
+            assert!(safe.remap);
         }
     }
 

@@ -55,6 +55,12 @@ fn main() {
         r#"const _: &[u8; 2] = include_bytes!(env!("MOUNT_SENTINEL"));"#,
     )
     .unwrap();
+    // A harmless same-directory relative symlink inside target must still
+    // permit compiling through the target bind mount.
+    fs::create_dir_all(real.join("debug/deps")).unwrap();
+    fs::write(real.join("debug/deps/libharmless.so.1"), b"ok").unwrap();
+    std::os::unix::fs::symlink("libharmless.so.1", real.join("debug/deps/libharmless.so")).unwrap();
+
     let output = Command::new(env!("CARGO_BIN_EXE_jato"))
         .current_dir(&workspace)
         .env("CARGO_HOME", dir.path().join("cargo"))

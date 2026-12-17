@@ -793,9 +793,11 @@ impl std::fmt::Display for OldRootLookups {
     }
 }
 
-// Old mounted compilers could read the cache mount's parent, then
-// record that read as TARGET/../... . A whole-build hit never sees the
-// compiler argv. Separate those results without changing ordinary keys.
+// Old mounted compilers could read the cache mount's parent via `..` or via
+// a relative symlink below TARGET (including chained links where only the
+// first hop is recorded), then record that path under TARGET. A whole-build
+// hit never sees the compiler argv. Separate only those results without
+// changing ordinary, absolute-link, configured-root, or parent-only keys.
 fn target_parent(root: u8, path: &Path) -> bool {
     root == crate::roots::TARGET
         && memchr::memmem::find(path.as_os_str().as_bytes(), b"..").is_some()
@@ -804,11 +806,24 @@ fn target_parent(root: u8, path: &Path) -> bool {
             .any(|c| c == std::path::Component::ParentDir)
 }
 
-fn result_hasher(parent: bool) -> blake3::Hasher {
-    blake3::Hasher::new_derive_key(if parent {
-        "jato command result with literal target parents v1"
-    } else {
-        "jato command result v1"
+fn target_relative_link(root: u8, path: &Path, link: Option<&[u8]>) -> bool {
+    root == crate::roots::TARGET
+        && !path.as_os_str().is_empty()
+        && link.is_some_and(|target| target.first().is_some_and(|&b| b != b'/' && b != 0))
+}
+
+#[derive(Clone, Copy)]
+struct ResultKeyDomain {
+    parent: bool,
+    relative_link: bool,
+}
+
+fn result_hasher(domain: ResultKeyDomain) -> blake3::Hasher {
+    blake3::Hasher::new_derive_key(match (domain.parent, domain.relative_link) {
+        (false, false) => "jato command result v1",
+        (true, false) => "jato command result with literal target parents v1",
+        (false, true) => "jato command result with literal target links v1",
+        (true, true) => "jato command result with literal target parents and links v1",
     })
 }
 
@@ -1171,7 +1186,13 @@ impl Manifest {
     }
 
     fn key_from_conditions(&self, recipe: &Digest, conditions: &[u8]) -> Digest {
-        let mut hash = result_hasher(self.inputs.iter().any(|i| target_parent(i.root, &i.path)));
+        let mut hash = result_hasher(ResultKeyDomain {
+            parent: self.inputs.iter().any(|i| target_parent(i.root, &i.path)),
+            relative_link: self
+                .inputs
+                .iter()
+                .any(|i| target_relative_link(i.root, &i.path, i.link.as_deref())),
+        });
         hash.update(recipe);
         hash.update(conditions);
         // Saved sessions with the same observations can be taken at different times.
@@ -1367,6 +1388,7 @@ impl Manifest {
         let n_inputs = r.count()?;
         let mut root_input = false;
         let mut parent = false;
+        let mut relative_link = false;
         for _ in 0..n_inputs {
             let (root, path) = input_path(&mut r)?;
             parent |= target_parent(root, path);
@@ -1374,7 +1396,8 @@ impl Manifest {
                 let _ = r.optional()?;
             }
             root_input |= root != crate::roots::ABSOLUTE;
-            let _ = r.optional()?;
+            let link = r.optional()?;
+            relative_link |= target_relative_link(root, path, link);
             let _ = State::decode(&mut r)?;
         }
         check_root_epoch(work.is_some(), root_input)?;
@@ -1449,7 +1472,10 @@ impl Manifest {
         let _ = r.digest()?;
         let _ = r.digest()?;
         let saved_at = if n_saved > 0 { r.number()? } else { 0 };
-        let mut hash = result_hasher(parent);
+        let mut hash = result_hasher(ResultKeyDomain {
+            parent,
+            relative_link,
+        });
         hash.update(recipe);
         hash.update(&raw[..cond_end]);
         if n_saved > 0 {
@@ -5212,36 +5238,123 @@ mod tests {
                 state: State::Absent,
             });
         }
-        // The target mount used to walk to the cache parent while the
-        // observer translated the same spelling back to the project. Check
-        // both readers, including an early pin rejection on a large record.
+        // The target mount used to walk to the cache parent via `..` or via a
+        // relative symlink below TARGET (even a chained hop with no `..`),
+        // while the observer translated the lexical path back to the project.
+        // Check both readers, including an early pin rejection on a large record.
         manifest.pins.push((WORK, PathBuf::from("/other/checkout")));
-        for (root, path, retired) in [
-            (WORK, "../native/libpick.a", false),
-            (crate::roots::TARGET, "lib..rlib", false),
-            (crate::roots::TARGET, "../native/libpick.a", true),
-            (crate::roots::TARGET, "sub/../libpick.a", true),
+        for (root, path, link, legacy_domain, retired) in [
+            (
+                WORK,
+                "../native/libpick.a",
+                None,
+                "jato command result v1",
+                false,
+            ),
+            (
+                WORK,
+                "native-link",
+                Some(&b"../native"[..]),
+                "jato command result v1",
+                false,
+            ),
+            (
+                crate::roots::TARGET,
+                "lib..rlib",
+                None,
+                "jato command result v1",
+                false,
+            ),
+            (
+                crate::roots::TARGET,
+                "",
+                Some(&b"../real-target"[..]),
+                "jato command result v1",
+                false,
+            ),
+            (
+                crate::roots::TARGET,
+                "abs-link",
+                Some(&b"/abs/native"[..]),
+                "jato command result v1",
+                false,
+            ),
+            (
+                crate::roots::TARGET,
+                "work-link",
+                Some(&b"\0jato:work\0/native"[..]),
+                "jato command result v1",
+                false,
+            ),
+            (
+                crate::roots::TARGET,
+                "../native/libpick.a",
+                None,
+                "jato command result v1",
+                true,
+            ),
+            (
+                crate::roots::TARGET,
+                "sub/../libpick.a",
+                None,
+                "jato command result v1",
+                true,
+            ),
+            (
+                crate::roots::TARGET,
+                "alias",
+                Some(&b"native-link"[..]),
+                "jato command result v1",
+                true,
+            ),
+            (
+                crate::roots::TARGET,
+                "aaa/bbb/out/libpick.a",
+                Some(&b"../../../../native/libpick.a"[..]),
+                "jato command result v1",
+                true,
+            ),
+            (
+                crate::roots::TARGET,
+                "sub/../alias",
+                Some(&b"native-link"[..]),
+                "jato command result with literal target parents v1",
+                true,
+            ),
         ] {
             manifest.inputs[0].root = root;
             manifest.inputs[0].path = path.into();
+            manifest.inputs[0].link = link.map(|b| b.to_vec());
             let (key, bytes) = manifest.encode_with_key(&recipe).unwrap();
-            let mut legacy = blake3::Hasher::new_derive_key("jato command result v1");
+            let mut legacy = blake3::Hasher::new_derive_key(legacy_domain);
             legacy.update(&recipe).update(&manifest.conditions());
             let before = *legacy.finalize().as_bytes();
-            assert_eq!(key != before, retired);
+            assert_eq!(key != before, retired, "{root} {path} {link:?}");
             assert_eq!(
                 Manifest::decode_verified(&bytes, &recipe, &before).is_err(),
-                retired
+                retired,
+                "{root} {path} {link:?}"
             );
             assert_eq!(
                 Manifest::decode_for_reuse(&bytes, &recipe, &before, Some(&roots)).is_err(),
-                retired
+                retired,
+                "{root} {path} {link:?}"
             );
             assert!(matches!(
                 Manifest::decode_for_reuse(&bytes, &recipe, &key, Some(&roots)),
                 Ok(ReuseDecode::PinnedOut(..))
             ));
         }
+        // Parent-only keys keep their 0.22.245 domain unchanged.
+        manifest.inputs[0].root = crate::roots::TARGET;
+        manifest.inputs[0].path = "../native/libpick.a".into();
+        manifest.inputs[0].link = None;
+        let (parent_key, parent_bytes) = manifest.encode_with_key(&recipe).unwrap();
+        let mut parent_legacy =
+            blake3::Hasher::new_derive_key("jato command result with literal target parents v1");
+        parent_legacy.update(&recipe).update(&manifest.conditions());
+        assert_eq!(parent_key, *parent_legacy.finalize().as_bytes());
+        Manifest::decode_verified(&parent_bytes, &recipe, &parent_key).unwrap();
         manifest.pins.clear();
         manifest.inputs.remove(0);
         for escaped in [false, true] {

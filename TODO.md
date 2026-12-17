@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Keep a compilation on its original paths when a relative link below the target leads above it. Exercise chained and dangling links, a library link in a searched directory and in `OUT_DIR`, an `--extern` path and a linked output directory. Retire older results that read such a link.
+
+- [ ] Measure the listing of searched and written target directories before each compilation in a target with tens of thousands of files in `deps`. Check whether one listing can serve all the compilers of a build.
+
 - [x] Keep a cached build script’s original file check when a later compiler reads its replacement. Reject overlapping reads, second writers and changes during staging.
 
 - [x] Check relative compiler output paths before choosing a target alias. Exercise parent steps through symlinks and a safe mounted standalone compilation.

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Links out of the target in 0.22.250
+
+Keep your cache. Jato skips older results that read a relative symbolic link below the target directory and makes them again once. If a previous Linux build searched through such a link, for example `-Lnative=/work/target/native-link` where the link names `../native`, or linked a library that a build script linked into `OUT_DIR` from outside the target, and Cargo still considers the binary fresh, run `cargo clean -p <package>` for the affected package and rebuild it.
+
 ## Cached script replacements in 0.22.249
 
 Keep your cache and targets. Jato can now record a whole build when a cached script replaces an archive in `OUT_DIR` and rustc later reads the verified replacement. Jato still checks the original file before replay.

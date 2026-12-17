@@ -14,7 +14,10 @@
 //! Systems and containers that restrict unprivileged user namespaces fall back
 //! automatically to the existing `/proc/self/cwd` and descriptor-alias paths.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -301,9 +304,16 @@ mod imp {
 pub use imp::attach_files;
 pub use imp::{Plan, attach, available, enter_for_exec};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgKind {
+    SearchDir,
+    OutputOrInc,
+    Extern,
+}
+
 /// The path at the end of an argument that can be redirected to a target
 /// alias. Keep this grammar identical for preflight and actual rewriting.
-fn arg_path<'a>(prev: Option<&OsStr>, arg: &'a OsStr) -> Option<&'a [u8]> {
+fn arg_path_kind<'a>(prev: Option<&OsStr>, arg: &'a OsStr) -> Option<(ArgKind, &'a [u8])> {
     let bytes = arg.as_bytes();
     let prev = prev.map(OsStr::as_bytes);
     if let Some(path) = bytes
@@ -311,19 +321,21 @@ fn arg_path<'a>(prev: Option<&OsStr>, arg: &'a OsStr) -> Option<&'a [u8]> {
         .or_else(|| bytes.strip_prefix(b"-Cincremental="))
         .or_else(|| bytes.strip_prefix(b"--codegen=incremental="))
     {
-        return Some(path);
+        return Some((ArgKind::OutputOrInc, path));
     }
     if prev == Some(b"--out-dir") {
-        return Some(bytes);
+        return Some((ArgKind::OutputOrInc, bytes));
     }
     if matches!(prev, Some(b"-C" | b"--codegen")) {
-        return bytes.strip_prefix(b"incremental=");
+        return bytes
+            .strip_prefix(b"incremental=")
+            .map(|path| (ArgKind::OutputOrInc, path));
     }
     if let Some(value) = bytes
         .strip_prefix(b"--extern=")
         .or_else(|| (prev == Some(b"--extern")).then_some(bytes))
     {
-        return Some(&value[memchr::memchr(b'=', value)? + 1..]);
+        return Some((ArgKind::Extern, &value[memchr::memchr(b'=', value)? + 1..]));
     }
     let search = bytes
         .strip_prefix(b"-L")
@@ -336,32 +348,190 @@ fn arg_path<'a>(prev: Option<&OsStr>, arg: &'a OsStr) -> Option<&'a [u8]> {
         b"all=",
     ] {
         if let Some(path) = search.strip_prefix(kind) {
-            return Some(path);
+            return Some((ArgKind::SearchDir, path));
         }
     }
-    Some(search)
+    Some((ArgKind::SearchDir, search))
+}
+
+fn arg_path<'a>(prev: Option<&OsStr>, arg: &'a OsStr) -> Option<&'a [u8]> {
+    arg_path_kind(prev, arg).map(|(_, path)| path)
 }
 
 pub(crate) fn has_parent(path: &Path) -> bool {
     path.components().any(|c| c == Component::ParentDir)
 }
 
-/// Only the suffix moves to the alias. A configured target may itself
-/// contain a parent component.
-pub fn target_suffix_has_parent_dir(path: &Path, real_target: &Path) -> bool {
-    path.strip_prefix(real_target).is_ok_and(has_parent)
+/// Resolve `rest` below `real_target` component-by-component without folding
+/// symlinks. Returns true if any parent step or relative symlink chain can
+/// step above `real_target` (where a bind mount has the cache's `mnt/`
+/// directory as its parent instead of the target's real parent), if symlink
+/// resolution hits a loop or error, or if `forbid_abs_link` is set and an
+/// absolute symlink leaves the mount.
+fn suffix_escapes_target(real_target: &Path, rest: &Path, forbid_abs_link: bool) -> bool {
+    const MAX_SYMLINKS: usize = 40;
+    enum Step {
+        Normal(OsString),
+        Parent,
+    }
+    if has_parent(rest) {
+        return true;
+    }
+    let mut pending = VecDeque::new();
+    for component in rest.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) => pending.push_back(Step::Normal(name.to_os_string())),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    let mut stack: Vec<OsString> = Vec::new();
+    let mut hops = 0usize;
+    let mut missing = false;
+    while let Some(step) = pending.pop_front() {
+        match step {
+            Step::Parent => {
+                if stack.pop().is_none() {
+                    return true;
+                }
+            }
+            Step::Normal(name) => {
+                stack.push(name);
+                if missing {
+                    continue;
+                }
+                let mut cur = real_target.to_path_buf();
+                for part in &stack {
+                    cur.push(part);
+                }
+                match fs::symlink_metadata(&cur) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        missing = true;
+                    }
+                    Err(_) => return true,
+                    Ok(meta) if !meta.file_type().is_symlink() => {}
+                    Ok(_) => {
+                        hops += 1;
+                        if hops > MAX_SYMLINKS {
+                            return true;
+                        }
+                        stack.pop();
+                        let Ok(target) = fs::read_link(&cur) else {
+                            return true;
+                        };
+                        if target.is_absolute() {
+                            return forbid_abs_link;
+                        }
+                        let mut parts = Vec::new();
+                        for component in target.components() {
+                            match component {
+                                Component::CurDir => {}
+                                Component::ParentDir => parts.push(Step::Parent),
+                                Component::Normal(part) => {
+                                    parts.push(Step::Normal(part.to_os_string()));
+                                }
+                                Component::RootDir | Component::Prefix(_) => return true,
+                            }
+                        }
+                        for step in parts.into_iter().rev() {
+                            pending.push_front(step);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
+/// Inspect immediate children of a directory below `real_target` using
+/// `DirEntry::file_type()` (zero extra stat syscalls for regular files and
+/// directories on Linux) to catch symlinked libraries or outputs that walk
+/// above the bind mount root.
+fn dir_children_escape_target(real_target: &Path, dir_rest: &Path, forbid_abs_link: bool) -> bool {
+    let dir = real_target.join(dir_rest);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return false;
+        }
+        Err(_) => return true,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let Ok(ft) = entry.file_type() else {
+            return true;
+        };
+        if ft.is_symlink()
+            && suffix_escapes_target(
+                real_target,
+                &dir_rest.join(entry.file_name()),
+                forbid_abs_link,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Only the suffix moves to the alias. A configured target may itself
+/// contain a parent component or symlink.
+///
 /// The parent of the bind mount is in the cache. Keep the entire invocation
-/// on its original paths if an argument might walk there. Even "dir/.."
-/// cannot be folded away, since dir may be missing or a symlink.
-pub fn target_arg_has_parent_dir(args: &[OsString], real_target: &Path) -> bool {
-    args.iter().enumerate().any(|(i, arg)| {
+/// on its original paths if any redirected argument, symlink chain, or
+/// immediate entry in a redirected search or output directory can walk above
+/// the target root (or leave the mount for output/incremental directories).
+///
+/// This is asked of a whole compilation: its arguments, and the output
+/// directory a relative `--out-dir` names once it is joined to the working
+/// directory. It runs for every compilation before its recipe is chosen,
+/// so each directory is listed once however many arguments name it. A
+/// directory that is written as well as searched is held to the rule for
+/// outputs, which refuses everything the rule for searches does.
+pub fn target_unit_escapes_target(
+    args: &[OsString],
+    out_dir: Option<&Path>,
+    real_target: &Path,
+) -> bool {
+    let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
+    let mut listed = |rest: &Path, forbid_abs: bool| match dirs.iter_mut().find(|(d, _)| d == rest)
+    {
+        Some((_, strict)) => *strict |= forbid_abs,
+        None => dirs.push((rest.to_path_buf(), forbid_abs)),
+    };
+    for (i, arg) in args.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| args[p].as_os_str());
-        arg_path(prev, arg).is_some_and(|path| {
-            target_suffix_has_parent_dir(Path::new(OsStr::from_bytes(path)), real_target)
-        })
-    })
+        let Some((kind, raw)) = arg_path_kind(prev, arg) else {
+            continue;
+        };
+        let path = Path::new(OsStr::from_bytes(raw));
+        let Ok(rest) = path.strip_prefix(real_target) else {
+            continue;
+        };
+        let forbid_abs = kind == ArgKind::OutputOrInc;
+        if suffix_escapes_target(real_target, rest, forbid_abs) {
+            return true;
+        }
+        if matches!(kind, ArgKind::SearchDir | ArgKind::OutputOrInc) {
+            listed(rest, forbid_abs);
+        }
+    }
+    if let Some(rest) = out_dir.and_then(|out| out.strip_prefix(real_target).ok()) {
+        if suffix_escapes_target(real_target, rest, true) {
+            return true;
+        }
+        listed(rest, true);
+    }
+    dirs.iter()
+        .any(|(rest, forbid_abs)| dir_children_escape_target(real_target, rest, *forbid_abs))
 }
 
 /// Translate only paths that cannot walk out through the mount's parent.
@@ -398,6 +568,14 @@ pub fn rewrite_arg(
 mod tests {
     use super::*;
 
+    fn target_arg_escapes_target(args: &[OsString], real_target: &Path) -> bool {
+        target_unit_escapes_target(args, None, real_target)
+    }
+
+    fn target_output_escapes_target(path: &Path, real_target: &Path) -> bool {
+        target_unit_escapes_target(&[], Some(path), real_target)
+    }
+
     #[test]
     fn parent_in_any_target_argument_disables_aliasing_for_the_unit() {
         let real = Path::new("/work/base/../target");
@@ -426,15 +604,124 @@ mod tests {
             ] {
                 let original = format!("{flag}{}{suffix}", real.display());
                 let args: Vec<OsString> = original.split(' ').map(Into::into).collect();
-                assert_eq!(target_arg_has_parent_dir(&args, real), parent, "{original}");
+                assert_eq!(target_arg_escapes_target(&args, real), parent, "{original}");
                 let prev = (args.len() == 2).then(|| args[0].as_os_str());
                 let got = rewrite_arg(prev, args.last().unwrap(), real, mp);
                 assert_eq!(got.is_some(), alias, "{original}");
             }
         }
-        assert!(!target_arg_has_parent_dir(
+        assert!(!target_arg_escapes_target(
             &["/work/base/../target/../src.rs".into()],
             real
+        ));
+    }
+
+    #[test]
+    fn target_symlinks_escaping_the_mount_disable_aliasing_while_safe_links_remain_mountable() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("target");
+        let native = root.join("native");
+        let nested_out = target.join("aaa/bbb/out");
+        let safe_out = target.join("safe/out");
+        let abs_dir = root.join("abs-native");
+        fs::create_dir_all(&nested_out).unwrap();
+        fs::create_dir_all(&safe_out).unwrap();
+        fs::create_dir_all(&native).unwrap();
+        fs::create_dir_all(&abs_dir).unwrap();
+        fs::write(native.join("libpick.a"), b"real").unwrap();
+        fs::write(safe_out.join("libfoo.so.1"), b"real").unwrap();
+        fs::write(abs_dir.join("libabs.a"), b"real").unwrap();
+
+        // Single-hop, chained, dangling, cyclic, and child escaping relative symlinks.
+        symlink("../native", target.join("native-link")).unwrap();
+        symlink("native-link", target.join("alias")).unwrap();
+        symlink("../missing", target.join("dangling")).unwrap();
+        symlink("loop_b", target.join("loop_a")).unwrap();
+        symlink("loop_a", target.join("loop_b")).unwrap();
+        symlink("../../../../native/libpick.a", nested_out.join("libpick.a")).unwrap();
+        // Same-dir safe relative symlink inside target.
+        symlink("libfoo.so.1", safe_out.join("libfoo.so")).unwrap();
+        // Absolute symlink inside target.
+        symlink(&abs_dir, target.join("abs-link")).unwrap();
+        // Configured target root itself is a relative symlink.
+        let root_link = root.join("linked-target");
+        symlink("target", &root_link).unwrap();
+
+        let search_arg = |p: PathBuf| vec![OsString::from(format!("-Lnative={}", p.display()))];
+        assert!(target_arg_escapes_target(
+            &search_arg(target.join("native-link")),
+            &target
+        ));
+        assert!(target_arg_escapes_target(
+            &search_arg(target.join("alias")),
+            &target
+        ));
+        assert!(target_arg_escapes_target(
+            &search_arg(target.join("dangling")),
+            &target
+        ));
+        assert!(target_arg_escapes_target(
+            &search_arg(target.join("loop_a")),
+            &target
+        ));
+        // Real search directory containing an escaping child symlink.
+        assert!(target_arg_escapes_target(&search_arg(nested_out), &target));
+        // Chained --extern symlink.
+        assert!(target_arg_escapes_target(
+            &[
+                OsString::from("--extern"),
+                OsString::from(format!("dep={}/alias/libdep.rlib", target.display())),
+            ],
+            &target
+        ));
+        // Output directory: both escaping relative and absolute symlinks stay literal.
+        assert!(target_output_escapes_target(
+            &target.join("native-link"),
+            &target
+        ));
+        assert!(target_output_escapes_target(
+            &target.join("abs-link"),
+            &target
+        ));
+        // Safe same-dir relative symlink and absolute read-only search dir remain mountable.
+        assert!(!target_arg_escapes_target(&search_arg(safe_out), &target));
+        assert!(!target_arg_escapes_target(
+            &search_arg(target.join("abs-link")),
+            &target
+        ));
+        // A symlink in the configured target root itself does not disable mounting.
+        assert!(!target_arg_escapes_target(
+            &search_arg(root_link.join("safe/out")),
+            &root_link
+        ));
+        // A directory that is written as well as searched is listed once and
+        // held to the rule for outputs, whichever argument comes first.
+        let mixed = target.join("mixed");
+        fs::create_dir_all(&mixed).unwrap();
+        symlink(abs_dir.join("libabs.a"), mixed.join("libabs.a")).unwrap();
+        let search = OsString::from(format!("-Ldependency={}", mixed.display()));
+        let out = OsString::from(format!("--out-dir={}", mixed.display()));
+        assert!(!target_arg_escapes_target(
+            std::slice::from_ref(&search),
+            &target
+        ));
+        assert!(target_arg_escapes_target(
+            &[search.clone(), out.clone()],
+            &target
+        ));
+        assert!(target_arg_escapes_target(&[out, search.clone()], &target));
+        // The output directory of a relative --out-dir counts the same way.
+        assert!(target_unit_escapes_target(
+            std::slice::from_ref(&search),
+            Some(&mixed),
+            &target
+        ));
+        assert!(!target_unit_escapes_target(
+            &[search],
+            Some(&target.join("safe/out")),
+            &target
         ));
     }
 

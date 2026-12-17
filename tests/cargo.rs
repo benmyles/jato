@@ -15460,6 +15460,314 @@ fn standalone_rustc_keeps_relative_target_parent_outputs_in_place() {
 }
 
 #[test]
+fn target_symlinks_leaving_the_mount_link_and_output_to_the_real_paths() {
+    use std::os::unix::fs::symlink;
+    if !observes() {
+        return;
+    }
+    let archive = |dir: &Path, value| {
+        let source = dir.join("pick.c");
+        let object = dir.join("pick.o");
+        write(&source, &format!("int pick(void) {{ return {value}; }}"));
+        success(
+            Command::new("cc")
+                .arg("-c")
+                .arg(&source)
+                .arg("-o")
+                .arg(&object),
+        );
+        success(
+            Command::new("ar")
+                .arg("crs")
+                .arg(dir.join("libpick.a"))
+                .arg(object),
+        );
+    };
+
+    // 1. Direct, chained, dangling, and child relative symlinks under TARGET
+    //    (including inside a real search dir and from a build script OUT_DIR).
+    for (mode, whole) in [
+        (None, false),
+        (Some("0"), false),
+        (Some("1"), false),
+        (Some("1"), true),
+    ] {
+        let p = Project {
+            whole,
+            ..Project::new()
+        };
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"
+            #[link(name="pick",kind="static")]
+            extern "C" { fn pick() -> i32; }
+            fn main() { println!("{}", unsafe { pick() }); }
+        "#,
+        );
+        let target = p.root.join("target");
+        let real = p.root.join("native");
+        let backup = p.root.join("backup");
+        let decoy = p.temp.path().join("cache/mnt/native");
+        let dangling_decoy = p.temp.path().join("cache/mnt/missing");
+        archive(&real, 11);
+        archive(&backup, 44);
+        archive(&decoy, 22);
+        archive(&dangling_decoy, 22);
+
+        let setup_links = || {
+            fs::create_dir_all(target.join("aaa/bbb/out")).unwrap();
+            let _ = fs::remove_file(target.join("native-link"));
+            let _ = fs::remove_file(target.join("alias"));
+            let _ = fs::remove_file(target.join("dangling"));
+            let _ = fs::remove_file(target.join("aaa/bbb/out/libpick.a"));
+            symlink("../native", target.join("native-link")).unwrap();
+            symlink("native-link", target.join("alias")).unwrap();
+            symlink("../missing", target.join("dangling")).unwrap();
+            symlink(
+                "../../../../native/libpick.a",
+                target.join("aaa/bbb/out/libpick.a"),
+            )
+            .unwrap();
+        };
+        if whole {
+            write(
+                p.root.join("build.rs"),
+                &format!(
+                    r#"fn main() {{
+                println!("cargo:rustc-link-search=native={}/alias");
+                println!("cargo:rustc-link-search=native={}");
+                println!("cargo:rerun-if-changed=build.rs");
+            }}"#,
+                    target.display(),
+                    backup.display()
+                ),
+            );
+        }
+        let build = |suffix: &str, expected: i32| {
+            let primary = format!("-Lnative={}", target.join(suffix).display());
+            let fallback = format!("-Lnative={}", backup.display());
+            let mut cmd = match mode {
+                None => p.command_with(env!("CARGO").as_ref(), &p.root),
+                Some(mount) => {
+                    let mut cmd = p.command();
+                    cmd.env("JATO_MOUNT", mount);
+                    cmd
+                }
+            };
+            cmd.env("CARGO_INCREMENTAL", "1").arg("build");
+            if !whole {
+                cmd.env(
+                    "CARGO_ENCODED_RUSTFLAGS",
+                    format!("{primary}\x1f{fallback}"),
+                );
+            }
+            let out = success(&mut cmd);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let binary = target.join("debug/app");
+            assert_eq!(
+                success(&mut Command::new(binary)).stdout,
+                format!("{expected}\n").as_bytes(),
+                "{mode:?} whole={whole} {primary}\n{stderr}"
+            );
+        };
+        let empty = || {
+            p.clean();
+            setup_links();
+        };
+
+        setup_links();
+        build("native-link", 11);
+        if mode.is_none() {
+            continue;
+        }
+        // Decoy change must not break cache reuse; backdated real change must rebuild.
+        let counter = if whole { "build_hit" } else { "hit" };
+        let hits = p.count(counter);
+        empty();
+        archive(&decoy, 99);
+        build("native-link", 11);
+        assert!(
+            p.count(counter) > hits,
+            "{mode:?} whole={whole} {}",
+            p.stats()
+        );
+
+        empty();
+        archive(&real, 33);
+        make_old(&real.join("libpick.a"));
+        build("native-link", 33);
+        empty();
+        build("native-link", 33);
+
+        if mode == Some("1") && !whole {
+            // Chained alias -> native-link -> ../native
+            empty();
+            build("alias", 33);
+            // Dangling link -> ../missing must skip decoy 22 and pick backup 44.
+            empty();
+            build("dangling", 44);
+            // Real search dir target/aaa/bbb/out containing escaping child symlink.
+            empty();
+            build("aaa/bbb/out", 33);
+            // Edit real archive back to 11 (backdated) and verify child-symlink dir updates.
+            empty();
+            archive(&real, 11);
+            make_old(&real.join("libpick.a"));
+            build("aaa/bbb/out", 11);
+            let hits = p.count("hit");
+            empty();
+            build("aaa/bbb/out", 11);
+            assert!(p.count("hit") > hits, "{}", p.stats());
+        }
+    }
+
+    // 2. Build-script-created relative library symlink in OUT_DIR.
+    {
+        let p = Project::new();
+        let real = p.root.join("native");
+        let decoy = p.temp.path().join("cache/mnt/native");
+        archive(&real, 11);
+        archive(&decoy, 22);
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        let target = p.root.join("target");
+        write(
+            p.root.join("build.rs"),
+            &format!(
+                r#"use std::{{env, fs, os::unix::fs::symlink, path::{{Path, PathBuf}}}};
+fn main() {{
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let target = Path::new({target:?});
+    let ups = out.strip_prefix(target).unwrap().components().count() + 1;
+    let mut rel = PathBuf::new();
+    for _ in 0..ups {{
+        rel.push("..");
+    }}
+    rel.push("native/libpick.a");
+    let link = out.join("libpick.a");
+    let _ = fs::remove_file(&link);
+    symlink(&rel, &link).unwrap();
+    println!("cargo:rustc-link-search=native={{}}", out.display());
+    println!("cargo:rerun-if-changed=build.rs");
+}}"#
+            ),
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"
+            #[link(name="pick",kind="static")]
+            extern "C" { fn pick() -> i32; }
+            fn main() { println!("{}", unsafe { pick() }); }
+        "#,
+        );
+        success(
+            p.command()
+                .env("JATO_MOUNT", "1")
+                .env("CARGO_INCREMENTAL", "1")
+                .arg("build"),
+        );
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            b"11\n"
+        );
+    }
+
+    // 3. --extern through a relative symlink inside TARGET + standalone
+    //    relative --out-dir symlinked outside TARGET.
+    {
+        let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
+        let p = Project::new();
+        let target = p.root.join("target");
+        let real_ext = p.root.join("ext");
+        let decoy_ext = p.temp.path().join("cache/mnt/ext");
+        let real_dest = p.root.join("dest");
+        let decoy_dest = p.temp.path().join("cache/mnt/dest");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&real_ext).unwrap();
+        fs::create_dir_all(&decoy_ext).unwrap();
+        fs::create_dir_all(&real_dest).unwrap();
+        fs::create_dir_all(&decoy_dest).unwrap();
+        write(target.join("CACHEDIR.TAG"), "");
+        write(p.root.join("dep_real.rs"), "pub fn val() -> i32 { 11 }");
+        write(p.root.join("dep_decoy.rs"), "pub fn val() -> i32 { 22 }");
+        success(p.command_with(&rustc, &p.root).args([
+            "--crate-name=extdep",
+            "--crate-type=rlib",
+            "dep_real.rs",
+            "--out-dir",
+            real_ext.to_str().unwrap(),
+        ]));
+        success(p.command_with(&rustc, &p.root).args([
+            "--crate-name=extdep",
+            "--crate-type=rlib",
+            "dep_decoy.rs",
+            "--out-dir",
+            decoy_ext.to_str().unwrap(),
+        ]));
+        symlink("../ext", target.join("ext-link")).unwrap();
+        symlink("../dest", target.join("out-link")).unwrap();
+        write(decoy_dest.join("standalone"), "untouched");
+        write(
+            p.root.join("main.rs"),
+            "fn main() { println!(\"{}\", extdep::val()); }",
+        );
+
+        // Chained --extern through target/ext-link with normal out-dir in target.
+        success(
+            p.command()
+                .env("JATO_REMAP", "1")
+                .env("JATO_MOUNT", "1")
+                .arg(&rustc)
+                .args([
+                    "--crate-name=extbin",
+                    "--crate-type=bin",
+                    "main.rs",
+                    "--extern",
+                    &format!("extdep={}/ext-link/libextdep.rlib", target.display()),
+                    "--out-dir",
+                    target.join("debug").to_str().unwrap(),
+                    &format!("-Cincremental={}/inc", target.display()),
+                ]),
+        );
+        assert_eq!(
+            success(&mut Command::new(target.join("debug/extbin"))).stdout,
+            b"11\n"
+        );
+
+        // Standalone relative --out-dir=target/out-link (-> ../dest) + incremental.
+        success(
+            p.command()
+                .env("JATO_REMAP", "1")
+                .env("JATO_MOUNT", "1")
+                .arg(&rustc)
+                .args([
+                    "--crate-name=standalone",
+                    "--crate-type=bin",
+                    "main.rs",
+                    "--extern",
+                    &format!("extdep={}/libextdep.rlib", real_ext.display()),
+                    "--out-dir=target/out-link",
+                    "-Cincremental=target/inc",
+                ]),
+        );
+        assert_eq!(
+            fs::read(decoy_dest.join("standalone")).unwrap(),
+            b"untouched"
+        );
+        assert_eq!(
+            success(&mut Command::new(real_dest.join("standalone"))).stdout,
+            b"11\n"
+        );
+    }
+}
+
+#[test]
 fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
     if !observes() {
         return;

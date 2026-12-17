@@ -20,6 +20,8 @@ If an object is missing before that restore starts, Jato checks for another usab
 
 On Linux, Jato keeps the compiler’s original paths when a target-relative argument contains `..`. A search such as `-Lnative=/work/target/../native` then finds the same libraries as plain Cargo, even with target mounting enabled. This also keeps a relative `--out-dir target/../dest` in the same place as a standalone rustc invocation.
 
+The same applies when a relative symbolic link below the target leads above it. That covers a linked search or output directory, a chain of links, a dangling link, an `--extern` path, and a library link inside a searched directory, such as one a build script creates in `OUT_DIR`. Jato follows each such path one component at a time and lists each searched or written directory once per compilation. A link that stays inside the target, such as `libfoo.so -> libfoo.so.1`, still allows mounting.
+
 When you switch Cargo commands in one target directory, Jato can keep verified files from the previous command. If its latest cache entry was evicted, Jato checks the target’s recent history for an earlier result that still matches.
 
 When a check of the existing target fails, `jato why` identifies Cargo’s saved build-script output as `script_stdout`, `script_stderr`, `script_root` or `script_timestamp`. `output_change=marked_contents` means the file still differed after substituting paths for the current checkout.

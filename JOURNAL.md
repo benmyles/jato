@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.250
+
+On 0.22.249 a search through `target/native-link`, a link to `../native`, linked 22 from a decoy beside the cache mount where plain Cargo and an unmounted build linked 11. A real search directory holding a relative library link did the same, and linked 44 from a fallback search when there was no decoy. A chained link, a dangling link, an `--extern` path, a link a build script made in `OUT_DIR` and a linked standalone `--out-dir` failed the same way. The chained case recorded only `alias -> native-link`, with no `..` anywhere.
+
+Follow each redirected argument below the target one component at a time, links included. Keep the compilation on its original paths when a step leads above the target, when a chain loops or cannot be read, or when an output path leaves the mount. Check the immediate entries of each searched or written directory the same way. Links that stay inside the target still mount. Separate older results that read a relative link below the target without changing other keys.
+
+Listing a directory of 20,000 entries took 5.5 ms on this host’s Btrfs, and the first version asked about the output directory several times per compilation. Each directory is now listed once, under the stricter rule when it is both searched and written.
+
+The upgrade check ran on the final tree against the installed 0.22.249 with its cache. A direct link, a chained link and a library link in a searched directory each linked 22 and replayed 22 from that cache, then built and replayed 11 after the fix. A clean control gave 11 throughout. Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (535 unit, 636 Cargo, 40 fresh mount checks + safe mounted Cargo and standalone controls) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.249
 
 Reproduced the `rav1d` recording refusal with a cached script that replaced an archive in `OUT_DIR`. Keep the old file as a script input and bind a later compiler’s read to the restored output. Verify the file across staging and reject conflicting writers or overlapping reads. Live `rav1d` verification awaits deployment.
