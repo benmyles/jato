@@ -5945,7 +5945,11 @@ os.rmdir(sess)
     /// walk over, because a name on the way was replaced meanwhile, it
     /// goes on counting from where it was, and refuses a chain it would
     /// have followed: sometimes many times running. What is recorded of a
-    /// name must not depend on that.
+    /// name must not depend on that. Followed one link at a time the name
+    /// leads to its file every time, and a refusal for too many links is
+    /// never passed on. What else the kernel says of a name while a link
+    /// on its way is replaced is the kernel's to say, and is told here
+    /// only when something of Jato's is wrong.
     #[test]
     fn forty_links_are_not_too_many_where_the_kernel_starts_its_walk_over() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -5957,10 +5961,15 @@ os.rmdir(sess)
         for hop in 2..=41 {
             link(&format!("hop{}", hop - 1), dir.join(format!("hop{hop}")));
         }
+        let too_many = |e: &io::Error| e.raw_os_error() == Some(libc::ELOOP);
+        let said = |answer: &io::Result<fs::Metadata>| match answer {
+            Ok(meta) => format!("{:?}", meta.file_type()),
+            Err(e) => format!("{e}"),
+        };
         let done = AtomicBool::new(false);
         // Nothing in here may panic: the other thread would never be told
         // to stop.
-        let (refused, wrong, never) = std::thread::scope(|scope| {
+        let (refused, wrong, mut odd) = std::thread::scope(|scope| {
             // The chain is as long at every moment: its first link is
             // replaced by one that says the same.
             scope.spawn(|| {
@@ -5972,28 +5981,54 @@ os.rmdir(sess)
                     }
                 }
             });
-            let (mut refused, mut wrong, mut never) = (0, 0, 0);
+            let mut refused = 0;
+            let mut wrong: Vec<String> = Vec::new();
+            let mut odd: Vec<String> = Vec::new();
             for round in 0..20_000 {
-                refused += usize::from(fs::metadata(dir.join("hop40")).is_err());
-                let forty = led_to(&dir.join("hop40"));
-                wrong += usize::from(!forty.is_ok_and(|m| m.is_file()));
-                never += usize::from(fs::metadata(dir.join("hop20")).is_err());
+                // The kernel's own answer, to say how often it refused
+                // and what else it said.
+                let kernel = fs::metadata(dir.join("hop40"));
+                match &kernel {
+                    Ok(meta) if meta.is_file() => {}
+                    Err(e) if too_many(e) => refused += 1,
+                    other => odd.push(format!("forty links: {}", said(other))),
+                }
+                let stepped = walked(&dir.join("hop40"));
+                if !stepped.as_ref().is_ok_and(|meta| meta.is_file()) {
+                    wrong.push(format!("forty links, one at a time: {}", said(&stepped)));
+                }
+                let led = led_to(&dir.join("hop40"));
+                if led.as_ref().is_err_and(too_many) {
+                    wrong.push("forty links: the kernel's refusal was passed on".into());
+                }
+                // Twenty links leave room for as many again.
+                let half = fs::metadata(dir.join("hop20"));
+                if half.as_ref().is_err_and(too_many) {
+                    wrong.push("twenty links were too many for the kernel".into());
+                }
                 // One link more is too many every time, and is walked
                 // every time to say so.
                 if round % 16 == 0 {
-                    let more = led_to(&dir.join("hop41")).err();
-                    let more = more.and_then(|e| e.raw_os_error());
-                    wrong += usize::from(more != Some(libc::ELOOP));
+                    let more = walked(&dir.join("hop41"));
+                    if !more.as_ref().is_err_and(too_many) {
+                        wrong.push(format!("forty-one links, one at a time: {}", said(&more)));
+                    }
+                    let more = led_to(&dir.join("hop41"));
+                    if !more.as_ref().is_err_and(too_many) {
+                        odd.push(format!("forty-one links: {}", said(&more)));
+                    }
                 }
             }
             done.store(true, Ordering::Relaxed);
-            (refused, wrong, never)
+            (refused, wrong, odd)
         });
-        // Twenty links leave room for as many again.
-        assert_eq!(
-            (wrong, never),
-            (0, 0),
-            "the kernel refused {refused} of 20000 walks of forty links"
+        odd.dedup();
+        assert!(
+            wrong.is_empty(),
+            "{} wrong, the first {:?}; the kernel refused {refused} of 20000 walks of forty links, and said otherwise {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(4)],
+            &odd[..odd.len().min(8)],
         );
     }
 

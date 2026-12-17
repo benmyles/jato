@@ -6,6 +6,8 @@
 
 - [x] Rest on another command’s build whose script made a directory in the target for a Cargo of its own, and answer for that Cargo’s freshness records. Clippy after a check is recorded where two such Cargos at once had left it unrecorded.
 
+- [ ] Find what GitHub’s runner says of a name forty links away while its first link is replaced. Two of 20,000 answers were not the file on Ubuntu 24.04 with ext4; here, on Fedora 44 with Btrfs, every answer is the file or a refusal for too many links. The test tells what was said when something of Jato’s is wrong.
+
 - [ ] Translate the mount point in a compiler’s own dependency file. Under the target’s mount rustc writes `<cache>/mnt/target/…/out/NAME.d: …` where Cargo alone has the real target directory. Cargo reads only the sources after the colon, so nothing has gone wrong by it, but the file is not the one Cargo alone would leave, and it names the cache.
 
 - [ ] Show the stale Clippy answer end to end in the suite. With a Cargo home of its own every build of the look-alike is recorded, and the answer only showed where Clippy’s build after the edit was not. The suite fails without the fix by what the check’s record holds.
