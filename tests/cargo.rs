@@ -15270,6 +15270,75 @@ fn a_native_search_through_the_target_parent_links_the_real_archive() {
 }
 
 #[test]
+fn standalone_rustc_keeps_relative_target_parent_outputs_in_place() {
+    if !observes() {
+        return;
+    }
+    let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
+    for (out, real) in [
+        ("target/../dest", "dest"),
+        ("target/sub/../dest", "other/dest"),
+        ("target/clean", "target/clean"),
+    ] {
+        for mount in ["0", "1"] {
+            let p = Project::new();
+            write(p.root.join("target/CACHEDIR.TAG"), "");
+            write(p.root.join("main.rs"), r#"fn main() { println!("real"); }"#);
+            fs::create_dir_all(p.root.join("other/child")).unwrap();
+            std::os::unix::fs::symlink("../other/child", p.root.join("target/sub")).unwrap();
+            let mnt = p.temp.path().join("cache/mnt");
+            fs::create_dir_all(mnt.join("other/child")).unwrap();
+            let decoy = mnt
+                .join(if out == real { "dest" } else { real })
+                .join("standalone");
+            write(&decoy, "untouched");
+            let dest = p.root.join(real);
+            let binary = dest.join("standalone");
+            let log = p.temp.path().join("wrapper.log");
+            let compile = |native: bool| {
+                fs::create_dir(&dest).unwrap();
+                let mut cmd = if native {
+                    p.command_with(&rustc, &p.root)
+                } else {
+                    let mut cmd = p.command();
+                    cmd.arg(&rustc);
+                    cmd
+                };
+                cmd.env("JATO_REMAP", "1")
+                    .env("JATO_MOUNT", mount)
+                    .env("JATO_LOG", &log)
+                    .args(["--crate-name", "standalone", "--crate-type=bin", "main.rs"]);
+                if real == "dest" {
+                    cmd.args(["--out-dir", out]);
+                } else {
+                    cmd.arg(format!("--out-dir={out}"));
+                }
+                success(cmd.arg("-Cincremental=target/inc"));
+                assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
+                assert!(!p.root.join("target/dest/standalone").exists());
+                assert_eq!(success(&mut Command::new(&binary)).stdout, b"real\n");
+                fs::remove_dir_all(&dest).unwrap();
+            };
+            compile(true);
+            fs::remove_dir_all(p.root.join("target/inc")).unwrap();
+            compile(false);
+            let hits = p.hits();
+            compile(false);
+            // A parent below TARGET is never a safe restore path. Prove
+            // the clean relative control still restores the executable.
+            if out == real {
+                assert_eq!(
+                    p.hits(),
+                    hits + 1,
+                    "mount={mount} out={out}\n{}",
+                    fs::read_to_string(&log).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
     if !observes() {
         return;

@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.248
+
+Check a relative `--out-dir` against the target after joining it to the compiler’s working directory. Keep paths literal when the suffix contains `..`. A parent in the configured target itself still permits a mount.
+
+All 116 focused checks passed, with 16 unit and 13 Cargo tests each on default, `JATO_NOTES=0`, `JATO_STORAGE=packed` and Rust 1.89.0. Both parent paths produced the same executable output as rustc on repeated runs. The safe relative path also hit after clearing the destination. All four mount controls passed, including Cargo and standalone compilers reading a file visible only through the bind mount. Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (532 unit, 634 Cargo, 40 fresh mount checks + safe mounted Cargo and standalone controls) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.247
 
 Track each editor’s original folder URIs and their Cargo workspace roots. Apply removals before waking the editor and check active owners before sending a batch. Cancelling the entire batch lets queued queries resume without waiting for a reload.

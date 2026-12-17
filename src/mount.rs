@@ -342,8 +342,14 @@ fn arg_path<'a>(prev: Option<&OsStr>, arg: &'a OsStr) -> Option<&'a [u8]> {
     Some(search)
 }
 
-fn has_parent(path: &Path) -> bool {
+pub(crate) fn has_parent(path: &Path) -> bool {
     path.components().any(|c| c == Component::ParentDir)
+}
+
+/// Only the suffix moves to the alias. A configured target may itself
+/// contain a parent component.
+pub fn target_suffix_has_parent_dir(path: &Path, real_target: &Path) -> bool {
+    path.strip_prefix(real_target).is_ok_and(has_parent)
 }
 
 /// The parent of the bind mount is in the cache. Keep the entire invocation
@@ -353,9 +359,7 @@ pub fn target_arg_has_parent_dir(args: &[OsString], real_target: &Path) -> bool 
     args.iter().enumerate().any(|(i, arg)| {
         let prev = i.checked_sub(1).map(|p| args[p].as_os_str());
         arg_path(prev, arg).is_some_and(|path| {
-            Path::new(OsStr::from_bytes(path))
-                .strip_prefix(real_target)
-                .is_ok_and(has_parent)
+            target_suffix_has_parent_dir(Path::new(OsStr::from_bytes(path)), real_target)
         })
     })
 }

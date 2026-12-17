@@ -779,6 +779,12 @@ impl Job {
             // Decide before aliasing out-dir or choosing a saved-state recipe.
             && !roots.path(roots::TARGET).is_some_and(|target| {
                 crate::mount::target_arg_has_parent_dir(&request.args, target)
+                    // A standalone wrapper can get a relative --out-dir.
+                    // aliased_out_dir sees that argument joined to cwd.
+                    || (facts.out_dir_at.is_some()
+                        && facts.hint.as_ref().is_some_and(|out| {
+                            crate::mount::target_suffix_has_parent_dir(out, target)
+                        }))
             });
         let mut job = Self {
             path: path_dirs(&request.cwd, &request.env),
@@ -1165,36 +1171,29 @@ impl Job {
             return None;
         }
         let out = self.facts.hint.as_ref()?;
-        if let Some((target, mp)) = self.mounted() {
-            let rest = out.strip_prefix(target).ok()?;
-            if rest.as_os_str().is_empty() {
+        let (alias, rest, held) = if let Some((target, mp)) = self.mounted() {
+            (mp, out.strip_prefix(target).ok()?, None)
+        } else if let Ok(rest) = out.strip_prefix(&self.request.cwd) {
+            (Path::new(WORK_ALIAS), rest, None)
+        } else {
+            let target = self.roots.path(roots::TARGET)?;
+            if self.facts.links || !self.descriptor {
                 return None;
             }
-            let mut arg = OsString::new();
-            if self.request.args[at].as_bytes().starts_with(b"--out-dir=") {
-                arg.push("--out-dir=");
-            }
-            arg.push(mp.join(rest));
-            return Some((at, arg, None));
-        }
-        let (alias, rest, held) = match out.strip_prefix(&self.request.cwd) {
-            Ok(rest) => (WORK_ALIAS, rest, None),
-            Err(_) => {
-                let target = self.roots.path(roots::TARGET)?;
-                if self.facts.links || !self.descriptor {
-                    return None;
-                }
-                (HELD_ALIAS, out.strip_prefix(target).ok()?, Some(target))
-            }
+            (
+                Path::new(HELD_ALIAS),
+                out.strip_prefix(target).ok()?,
+                Some(target),
+            )
         };
-        if rest.as_os_str().is_empty() {
+        if rest.as_os_str().is_empty() || crate::mount::has_parent(rest) {
             return None;
         }
         let mut arg = OsString::new();
         if self.request.args[at].as_bytes().starts_with(b"--out-dir=") {
             arg.push("--out-dir=");
         }
-        arg.push(Path::new(alias).join(rest));
+        arg.push(alias.join(rest));
         Some((at, arg, held))
     }
 
@@ -15479,6 +15478,70 @@ mod tests {
         let literal = job.recipe();
         job.remap = true;
         assert_ne!(literal, job.recipe());
+    }
+
+    #[test]
+    fn relative_out_dir_checks_the_suffix_after_joining_to_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cwd = root.join("work");
+        let target = cwd.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let unit = |out: &str, named: Option<&str>| {
+            let mut env = Env::default();
+            if let Some(name) = named {
+                env.insert("CARGO_TARGET_DIR".into(), name.into());
+            }
+            let args = format!("x.rs {out} -Cincremental={}/inc", named.unwrap_or("target"));
+            Job::unit(
+                Request {
+                    program: "rustc".into(),
+                    args: args.split_ascii_whitespace().map(OsString::from).collect(),
+                    cwd: cwd.clone(),
+                    env,
+                    spare: true,
+                },
+                None,
+            )
+        };
+        for named in [Some("target"), None] {
+            if named.is_none() {
+                fs::write(target.join("CACHEDIR.TAG"), "").unwrap();
+            }
+            for out in [
+                "--out-dir=target/../dest",
+                "--out-dir target/../dest",
+                "--out-dir=target/sub/../dest",
+            ] {
+                let mut job = unit(out, named);
+                assert_eq!(job.roots.path(roots::TARGET), Some(target.as_path()));
+                job.enable_mount(&root.join("cache"));
+                assert!(!job.remap && job.mounted().is_none() && !job.state_travels());
+                assert_eq!(&job.argv()[1..], job.request.args);
+                let literal = job.recipe();
+                // Even if enabled later, none of cwd, descriptor and mount
+                // may be used to spell an output with a parent suffix.
+                job.remap = true;
+                assert_ne!(literal, job.recipe());
+                assert!(job.aliased_out_dir().is_none());
+                job.request.cwd = root.join("elsewhere");
+                job.descriptor = true;
+                assert!(job.held().is_none());
+                job.mount = Some(root.join("cache/mnt/target"));
+                assert!(job.aliased_out_dir().is_none());
+            }
+        }
+        // The configured target itself can still be mounted with a clean suffix.
+        let mut safe = unit("--out-dir=../target/out", Some("../target"));
+        assert_eq!(
+            safe.roots.path(roots::TARGET),
+            Some(cwd.join("../target").as_path())
+        );
+        if cfg!(target_os = "linux") && env::var_os("JATO_REMAP").is_none_or(|v| v != "0") {
+            assert!(safe.remap);
+            safe.mount = Some(root.join("cache/mnt/target"));
+            assert!(safe.aliased_out_dir().is_some());
+        }
     }
 
     #[test]

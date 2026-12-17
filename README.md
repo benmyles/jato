@@ -18,7 +18,7 @@ If you’ve edited a crate, Jato can restore the parts that still match and let 
 
 If an object is missing before that restore starts, Jato checks for another usable build of the same command.
 
-On Linux, Jato keeps the compiler’s original paths when a target-relative argument contains `..`. A search such as `-Lnative=/work/target/../native` then finds the same libraries as plain Cargo, even with target mounting enabled.
+On Linux, Jato keeps the compiler’s original paths when a target-relative argument contains `..`. A search such as `-Lnative=/work/target/../native` then finds the same libraries as plain Cargo, even with target mounting enabled. This also keeps a relative `--out-dir target/../dest` in the same place as a standalone rustc invocation.
 
 When you switch Cargo commands in one target directory, Jato can keep verified files from the previous command. If its latest cache entry was evicted, Jato checks the target’s recent history for an earlier result that still matches.
 

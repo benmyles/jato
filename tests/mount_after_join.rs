@@ -72,6 +72,29 @@ fn main() {
     assert!(output.status.success(), "{output:?}");
     assert!(!alias.exists());
     println!("safe Cargo unit compiled through the target bind mount");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_jato"))
+        .current_dir(&workspace)
+        .env("CARGO_TARGET_DIR", "../target")
+        .env("JATO_CACHE_DIR", &cache)
+        .env("JATO_EDIT_WINDOW", "0")
+        .env("JATO_BUSY", "0")
+        .env("MOUNT_SENTINEL", &alias)
+        .arg(Path::new(env!("CARGO")).with_file_name("rustc"))
+        .args([
+            "--crate-name=standalone",
+            "--crate-type=lib",
+            "--emit=metadata",
+            "src/lib.rs",
+            "--out-dir=../target/debug",
+            "-Cincremental=../target/inc",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(real.join("debug/libstandalone.rmeta").is_file());
+    assert!(!alias.exists());
+    println!("safe standalone relative out-dir compiled through the target bind mount");
 }
 
 #[cfg(not(target_os = "linux"))]

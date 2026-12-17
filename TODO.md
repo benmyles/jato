@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Check relative compiler output paths before choosing a target alias. Exercise parent steps through symlinks and a safe mounted standalone compilation.
+
 - [x] Track extra rust-analyzer folders by their original URIs. Check shared workspaces, moved links, removals on wake and cancellation before loading.
 
 - [x] Route shared rust-analyzer diagnostics and clears by buffer text and document version. Check late updates after editor switches and reopens.

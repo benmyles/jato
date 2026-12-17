@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Relative compiler output directories in 0.22.248
+
+Keep your cache and targets. If a standalone Linux compilation with a relative output directory such as `--out-dir target/../dest` left the executable in the wrong place, rerun it after upgrading. Jato now keeps the compiler’s original output and incremental paths together.
+
 ## Editor workspace folders in 0.22.247
 
 Keep your cache and targets. When the shared rust-analyzer daemon next starts, removing an extra folder will release the workspace it originally registered, even if the folder was a symlink that moved. Your primary workspace stays attached.
