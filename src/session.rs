@@ -2495,15 +2495,52 @@ fn continue_build(
     store: &mut Store,
     recipe: &crate::scan::Digest,
     cache: &mut LookupCache,
-) -> std::result::Result<command::Start, &'static str> {
+) -> std::result::Result<command::Start, command::ContinuationMiss> {
     match command::continue_from_cached(job, store, recipe, Some(cache)) {
-        Err(
-            reason @ ("left_to_cargo_no_prior"
-            | "left_to_cargo_evicted"
-            | "left_to_cargo_unreadable"
-            | "left_to_cargo_no_parts"),
-        ) => command::rest_on(job, store, recipe).ok_or(reason),
+        Err(miss)
+            if matches!(
+                miss.reason,
+                "left_to_cargo_no_prior"
+                    | "left_to_cargo_evicted"
+                    | "left_to_cargo_unreadable"
+                    | "left_to_cargo_no_parts"
+            ) =>
+        {
+            command::rest_on(job, store, recipe).ok_or(miss)
+        }
         result => result,
+    }
+}
+
+// The last failed candidate can still be rescued by rest_on. Report
+// only the caller's decision, independently of delegation counters.
+fn report_continuation_miss(
+    name: &str,
+    entry: &'static str,
+    miss: &command::ContinuationMiss,
+    delegate: bool,
+) {
+    let (decision, action) = if delegate {
+        ("delegated the populated target to Cargo", "delegate")
+    } else {
+        ("verifying the populated target", "verify")
+    };
+    let reason = miss.reason;
+    let detail = format!(
+        "action={action} entry={entry} stage={}{}",
+        miss.stage, miss.fields
+    );
+    let line = format!("{decision} ({reason}) {detail}");
+    crate::why::build_event(name, &line);
+    if delegate && entry == "build" {
+        log(
+            name,
+            format_args!(
+                "the target is already built ({reason}): leaving this build to Cargo {detail}"
+            ),
+        );
+    } else {
+        log(name, line);
     }
 }
 
@@ -2673,29 +2710,17 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             }
             // The unobserved path cannot tell that Cargo is about to
             // reuse an unlinted dependency as a primary package.
-            Err(reason)
+            Err(miss)
                 if job.clippy_no_deps()
                     || crate::why::is_diagnostic()
-                    || !command::leave_to_cargo(reason) =>
+                    || !command::leave_to_cargo(miss.reason) =>
             {
-                crate::why::build_event(
-                    name,
-                    &format!("verifying the populated target ({reason})"),
-                );
+                report_continuation_miss(name, "build", &miss, false);
             }
-            Err(reason) => {
-                crate::why::build_event(
-                    name,
-                    &format!("delegated the populated target to Cargo ({reason})"),
-                );
-                log(
-                    name,
-                    format_args!(
-                        "the target is already built ({reason}): leaving this build to Cargo"
-                    ),
-                );
+            Err(miss) => {
+                report_continuation_miss(name, "build", &miss, true);
                 store.count("build_left_to_cargo", 1);
-                store.count(reason, 1);
+                store.count(miss.reason, 1);
                 store.settle();
                 return supervise_unwatched(
                     cmd,
@@ -3220,18 +3245,12 @@ pub fn ready(
     {
         match continue_build(job, store, recipe, &mut cache) {
             Ok(start) => Some(start),
-            Err(reason) if command::leave_to_cargo(reason) => {
-                crate::why::build_event(
-                    name,
-                    &format!("delegated the populated target to Cargo ({reason})"),
-                );
+            Err(miss) if command::leave_to_cargo(miss.reason) => {
+                report_continuation_miss(name, "ready", &miss, true);
                 return Ok(ReadyOutcome::Ready(None));
             }
-            Err(reason) => {
-                crate::why::build_event(
-                    name,
-                    &format!("verifying the populated target ({reason})"),
-                );
+            Err(miss) => {
+                report_continuation_miss(name, "ready", &miss, false);
                 None
             }
         }

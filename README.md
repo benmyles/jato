@@ -179,6 +179,8 @@ When several builds share the cache, `jato stats` shows how often diagnostic upd
 
 A first miss such as `now exists` can describe a generated directory that Jato then verifies. If Jato still needs Cargo, look for `live script validation failed` in `jato why`. Its `stage` tells you which check failed. The line can include the number of differences, the input category and its recorded state.
 
+When an edit cannot continue from a populated target, `jato why` and `JATO_LOG` report the final decision once. `action=verify` means Jato checks the target as Cargo runs. `action=delegate` leaves the build to Cargo. `entry=build` identifies a build command and `entry=ready` a build before launch. Look for `stage` and, where available, `check` to see what prevented continuation. For example, `stage=selection check=settings` means a Cargo setting changed.
+
 When tools replace files in a build script’s output directory, `generated output snapshots` reports how much Jato read before those replacements. A build can spend up to 128 MiB on 8,192 open attempts, at most 16 MiB per file. `attempts` includes failed opens. `charged_bytes` counts at least 4 KiB for each attempt. `verified_bytes` counts bytes read successfully, `unsettled` counts probes of recent files and `elapsed_us` sums time spent on all attempts.
 
 If a build was not stored because a program examined a file before writing it, `jato why` shows who used the file (`owner`), its original size and its link counts before and after the write. The flags show whether the program probed the file, opened it for reading or tried to remove it. `capture` describes the first attempt to preserve the old digest. `proof=changed_bytes` means that Jato compared the digests and found a difference.

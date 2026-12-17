@@ -41384,6 +41384,196 @@ fn warm_test_gap(gap: TestGap) {
     );
 }
 
+// Check the terminal decision independently of ordinary lookup misses,
+// which can describe a different candidate and include a file name.
+fn check_continuation(p: &Project, out: &Output, expected: Option<(&str, &str)>) {
+    let workspace = p.run(&["why"]);
+    let target = p.run(&["why", "--target-dir", "target"]);
+    for (log, bytes) in [
+        (true, &out.stderr),
+        (false, &workspace.stdout),
+        (false, &target.stdout),
+    ] {
+        let text = String::from_utf8_lossy(bytes);
+        let mut decisions = text.lines().filter(|line| line.contains("(left_to_cargo_"));
+        let Some((reason, detail)) = expected else {
+            assert!(decisions.next().is_none(), "{text}");
+            continue;
+        };
+        let line = decisions.next().unwrap_or_else(|| panic!("{text}"));
+        assert!(decisions.next().is_none(), "{text}");
+        assert!(line.contains(reason) && line.contains(detail), "{line}");
+        if !log {
+            let prefix = if detail.starts_with("action=verify ") {
+                "verifying the populated target"
+            } else {
+                "delegated the populated target to Cargo"
+            };
+            assert!(
+                line.contains(&format!("{prefix} ({reason}) {detail}")),
+                "{line}"
+            );
+        }
+        assert!(
+            !line.contains('/') && !line.contains("LEAF_ENV") && !line.contains("private_value"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_environment_reports_one_ready_decision_without_delegation_counts() {
+    if !observes() {
+        return;
+    }
+    for (window, action) in [("0", "verify"), ("600", "delegate")] {
+        let p = Project::whole();
+        assert_eq!(p.run(&["run", "-q"]).stdout, b"one:none\n");
+        let out = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .env("JATO_EDIT_WINDOW", window)
+                .env("LEAF_ENV", "private_value")
+                .args(["run", "-q"]),
+        );
+        assert_eq!(out.stdout, b"one:private_value\n");
+        check_continuation(
+            &p,
+            &out,
+            Some((
+                "left_to_cargo_non_compiler",
+                &format!("action={action} entry=ready stage=comparison check=env"),
+            )),
+        );
+        assert_eq!(p.count("build_left_to_cargo"), 0);
+        assert_eq!(p.count("left_to_cargo_non_compiler"), 0);
+    }
+}
+
+#[test]
+fn a_changed_cargo_setting_reports_the_selection_check_without_a_path() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let settings = p.root.join(".cargo/config.toml");
+    write(&settings, "# first\n");
+    p.run(&["build"]);
+    write(&settings, "# second\n");
+    edit_leaf(&p.root, "second");
+    let out = success(p.command().env("JATO_LOG", "debug").arg("build"));
+    check_continuation(
+        &p,
+        &out,
+        Some((
+            "left_to_cargo_non_compiler",
+            "action=verify entry=build stage=selection check=settings",
+        )),
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .any(|line| line.contains("stage=selection check=settings")
+                && line.contains("input_root=workspace input_kind=toml recorded=file")),
+        "{out:?}"
+    );
+    assert_eq!(p.count("build_left_to_cargo"), 0);
+    assert_eq!(
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+        b"second\n"
+    );
+}
+
+#[test]
+fn an_evicted_history_entry_reports_only_if_no_older_build_continues() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    p.run(&["build"]);
+    let history = fs::read_dir(p.root.join("target"))
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .as_encoded_bytes()
+                .starts_with(b".jato-builds-v")
+        })
+        .unwrap()
+        .path();
+    let original = fs::read_to_string(&history).unwrap();
+    let pair = original.lines().last().unwrap();
+    let recipe = pair.split_once(' ').unwrap().0;
+    let missing = format!("{recipe} {}\n", "f".repeat(64));
+    let edit = |text| {
+        edit_leaf(&p.root, text);
+        success(p.command().env("JATO_LOG", "debug").arg("build"))
+    };
+    // Simulate a newer entry that has left the index. The previous
+    // entry can still supply an in-place continuation.
+    write(&history, &format!("{original}{missing}"));
+    let rescued = edit("older");
+    check_continuation(&p, &rescued, None);
+    assert!(
+        String::from_utf8_lossy(&rescued.stderr).contains("continuing in-place"),
+        "{rescued:?}"
+    );
+    // Keep only the missing key, preserving any target identity header.
+    write(&history, &original.replace(&format!("{pair}\n"), &missing));
+    let out = edit("last");
+    check_continuation(
+        &p,
+        &out,
+        Some((
+            "left_to_cargo_evicted",
+            "action=verify entry=build stage=entry",
+        )),
+    );
+    assert_eq!(p.count("left_to_cargo_evicted"), 0);
+    assert_eq!(
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+        b"last\n"
+    );
+}
+
+#[test]
+fn a_verified_other_command_rescues_a_missing_continuation_without_a_report() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let data = p.root.join("leaf/src/text file");
+    p.run(&["build"]);
+    // Seed a different recipe with the same artifact names but a
+    // different input. It cannot hit in this target, and the original
+    // build still verifies here when the input is put back.
+    let locked = ["build", "--locked"];
+    write(&data, "two");
+    success(
+        p.command()
+            .env("CARGO_TARGET_DIR", p.temp.path().join("second-target"))
+            .env("JATO_SEED", "0")
+            .args(locked),
+    );
+    write(&data, "one");
+    let out = success(
+        p.command()
+            .env("JATO_EDIT_WINDOW", "600")
+            .env("JATO_LOG", "debug")
+            .args(locked),
+    );
+    check_continuation(&p, &out, None);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("resting on another command's build"),
+        "{out:?}"
+    );
+    assert_eq!(p.count("build_left_to_cargo"), 0);
+    assert_eq!(
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+        b"one:none\n"
+    );
+}
+
 #[test]
 fn a_missing_retained_output_has_a_path_free_explanation() {
     if !observes() {
@@ -41405,7 +41595,16 @@ fn a_missing_retained_output_has_a_path_free_explanation() {
         p.root.join("src/main.rs"),
         r#"fn main() { println!("edit: {}", leaf::value()); }"#,
     );
-    p.run(&["build"]);
+    let out = success(p.command().env("JATO_LOG", "debug").arg("build"));
+    check_continuation(
+        &p,
+        &out,
+        Some((
+            "left_to_cargo_diverged",
+            "action=verify entry=build stage=outputs",
+        )),
+    );
+    assert_eq!(p.count("left_to_cargo_diverged"), 0);
     let why = p.run(&["why", "--target-dir", "target"]);
     let report = String::from_utf8_lossy(&why.stdout);
     let line = report
@@ -41443,7 +41642,20 @@ fn build_left_to_cargo_records_exact_reasons_in_stats() {
     //    mutated kept outputs on disk, so `continue_from_cached` classifies it
     //    precisely as `left_to_cargo_diverged`.
     edit_leaf(&p.root, "after-unwatched");
-    success(p.command().env("JATO_EDIT_WINDOW", "600").args(["build"]));
+    let out = success(
+        p.command()
+            .env("JATO_EDIT_WINDOW", "600")
+            .env("JATO_LOG", "debug")
+            .args(["build"]),
+    );
+    check_continuation(
+        &p,
+        &out,
+        Some((
+            "left_to_cargo_diverged",
+            "action=delegate entry=build stage=outputs",
+        )),
+    );
     assert_eq!(p.count("build_left_to_cargo"), 2, "{}", p.stats());
     assert_eq!(p.count("left_to_cargo_diverged"), 1, "{}", p.stats());
 
@@ -41506,7 +41718,8 @@ fn populated_target_rests_on_other_recorded_command_instead_of_no_prior() {
     p.run(&["build"]);
     let stored_before = p.count("build_stored");
     let no_prior_before = p.count("left_to_cargo_no_prior");
-    p.run(&["check"]);
+    let out = success(p.command().env("JATO_LOG", "debug").arg("check"));
+    check_continuation(&p, &out, None);
     assert_eq!(
         p.count("left_to_cargo_no_prior"),
         no_prior_before,

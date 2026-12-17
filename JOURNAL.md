@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.238
+
+Report the final reason an edit could not continue from a populated target. Carry the failed check and redacted input or output fields through candidate selection. Verify that a usable older build or a different Cargo command suppresses the decline. Exercise verification and delegation for both builds and launches, preserving the existing counters.
+
+Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (515 unit, 628 Cargo, 40 fresh mount checks) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.237
 
 Reserve 16 MiB per build for final whole-build comparisons of external files larger than 4 KiB. Keep initial reads and script checks within the shared 32 MiB. Reproduce a 19,105-byte comparison with 16,638 bytes left and charge the entire read to the reserve. Cargo fixtures restored builds with 129 unchanged 128 KiB indexes, or 96 with script caching. Changed bytes, replaced files, extra links and exhausted budgets still prevented reuse.

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Populated targets in 0.22.238
+
+Keep your cache and targets. When an edit cannot continue in place, `jato why` and `JATO_LOG` now identify the failed stage and Jato’s next action. The `left_to_cargo` counters still count only delegated build commands. Verification and pre-launch decisions leave those totals unchanged.
+
 ## External index checks in 0.22.237
 
 Keep your cache and targets. Whole builds can use an extra 16 MiB for final comparisons of external files larger than 4 KiB opened for update. Initial reads and script checks still share the original 32 MiB allowance. `jato why` shows the extra usage as `overflow_bytes`.

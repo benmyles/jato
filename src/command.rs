@@ -5311,8 +5311,8 @@ fn try_near(
         if current_script {
             match continue_live_edit(job, store, &mut manifest, &mut here, Reuse::LiveScript) {
                 Ok(start) => return Ok(Some(start)),
-                Err(reason) => {
-                    let line = format!("live script continuation skipped reason={reason}");
+                Err(miss) => {
+                    let line = format!("live script continuation skipped reason={}", miss.reason);
                     job.explain(&line);
                     log(job.name(), line);
                 }
@@ -5322,7 +5322,7 @@ fn try_near(
         let differences = match manifest.differences_with_seen(&mut here, store, MOST, save_seen) {
             Ok(differences) => differences,
             Err(reason) => {
-                why.get_or_insert(reason);
+                why.get_or_insert(reason.why);
                 continue;
             }
         };
@@ -5671,6 +5671,31 @@ fn omissions(manifest: &Manifest, again: &[bool], scripts: &[bool], replanned: b
     Omissions { leave, owed, rerun }
 }
 
+/// A continuation can try more than one record and then borrow from a
+/// different command. Carry only fixed labels and redacted observations
+/// until the caller knows whether it actually has to fall back.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ContinuationMiss {
+    pub reason: &'static str,
+    pub stage: &'static str,
+    pub fields: String,
+}
+
+impl ContinuationMiss {
+    fn new(reason: &'static str, stage: &'static str) -> Self {
+        Self {
+            reason,
+            stage,
+            fields: String::new(),
+        }
+    }
+
+    fn with_fields(mut self, fields: String) -> Self {
+        self.fields = fields;
+        self
+    }
+}
+
 /// Continue an edited build in-place in an already-built target directory so
 /// the resulting build is recorded whole (and any hidden inputs Cargo would
 /// miss, such as files read only by proc macros or older mtimes, are
@@ -5684,21 +5709,24 @@ pub fn continue_from_cached(
     store: &mut Store,
     recipe: &Digest,
     mut cache: Option<&mut LookupCache>,
-) -> std::result::Result<Start, &'static str> {
+) -> std::result::Result<Start, ContinuationMiss> {
     if env::var_os("JATO_NEAR").is_some_and(|v| v == "0")
         || env::var_os("JATO_RECORD_EDITS").is_some_and(|v| v == "0")
     {
-        return Err("left_to_cargo_disabled");
+        return Err(ContinuationMiss::new("left_to_cargo_disabled", "disabled"));
     }
     let Some(target) = job.roots.path(roots::TARGET) else {
-        return Err("left_to_cargo_other");
+        return Err(ContinuationMiss::new("left_to_cargo_other", "no_target"));
     };
     if !target.is_dir() {
-        return Err("left_to_cargo_other");
+        return Err(ContinuationMiss::new(
+            "left_to_cargo_other",
+            "target_directory",
+        ));
     }
     let window = edit_window();
     if window > 0 && busy_for_whole_build() {
-        return Err("left_to_cargo_busy");
+        return Err(ContinuationMiss::new("left_to_cargo_busy", "busy"));
     }
     let mut edit_hash = blake3::Hasher::new_derive_key("jato edited build here v1");
     edit_hash.update(recipe);
@@ -5709,7 +5737,10 @@ pub fn continue_from_cached(
             .since_noted(&edit_key)
             .is_some_and(|seconds| seconds < window);
         if recent {
-            return Err("left_to_cargo_edit_window");
+            return Err(ContinuationMiss::new(
+                "left_to_cargo_edit_window",
+                "edit_window",
+            ));
         }
     }
     // Find the most recent recorded build of this exact command in this target.
@@ -5718,22 +5749,25 @@ pub fn continue_from_cached(
     // earlier release), prefer a clean cached candidate for `recipe` whose
     // kept outputs match this target so persistent lanes heal into portable
     // whole builds automatically without `cargo clean`.
-    let mut reason = "left_to_cargo_no_prior";
+    let mut miss = ContinuationMiss::new("left_to_cargo_no_prior", "history");
     for (r, key) in builds_here(&job.roots).into_iter().rev() {
         if r != *recipe {
             continue;
         }
-        let Some(entry) = store.entry(&key).map_err(|_| "left_to_cargo_unreadable")? else {
-            reason = "left_to_cargo_evicted";
+        let Some(entry) = store
+            .entry(&key)
+            .map_err(|_| ContinuationMiss::new("left_to_cargo_unreadable", "entry"))?
+        else {
+            miss = ContinuationMiss::new("left_to_cargo_evicted", "entry");
             continue;
         };
         let Some(manifest) = build_manifest(store, recipe, &entry, cache.as_deref_mut()) else {
             // A concurrent eviction can remove the record between reads.
             if matches!(store.entry(&key), Ok(None)) {
-                reason = "left_to_cargo_evicted";
+                miss = ContinuationMiss::new("left_to_cargo_evicted", "record");
                 continue;
             }
-            return Err("left_to_cargo_unreadable");
+            return Err(ContinuationMiss::new("left_to_cargo_unreadable", "record"));
         };
         // Keep the verified fallback while testing at most one alternative
         // at a time. Pass the same decoded record on for output validation.
@@ -5759,11 +5793,11 @@ pub fn continue_from_cached(
                 if !matches!(store.entry(&key), Ok(None)) {
                     return Err(why);
                 }
-                reason = "left_to_cargo_evicted";
+                miss = ContinuationMiss::new("left_to_cargo_evicted", "validation");
             }
         }
     }
-    Err(reason)
+    Err(miss)
 }
 
 fn needs_script_outputs(manifest: &Manifest) -> bool {
@@ -5860,7 +5894,7 @@ fn nested_script_locks(
     job: &Job,
     manifest: &Manifest,
     reuse: Reuse,
-) -> std::result::Result<Option<crate::target_lock::NestedProfiles>, &'static str> {
+) -> std::result::Result<Option<crate::target_lock::NestedProfiles>, ContinuationMiss> {
     use crate::target_lock::{NestedProfiles, profile};
     if reuse == Reuse::Other
         || !manifest.inputs.iter().any(|i| {
@@ -5882,23 +5916,23 @@ fn nested_script_locks(
         {
             profiles.insert(dir.to_owned());
             if profiles.len() > 32 {
-                return Err("left_to_cargo_locked");
+                return Err(ContinuationMiss::new(
+                    "left_to_cargo_locked",
+                    "nested_limit",
+                ));
             }
         }
     }
     if profiles.is_empty() {
         return Ok(None);
     }
-    let target = job.roots.path(roots::TARGET).ok_or("left_to_cargo_other")?;
+    let target = job
+        .roots
+        .path(roots::TARGET)
+        .ok_or_else(|| ContinuationMiss::new("left_to_cargo_other", "no_target"))?;
     NestedProfiles::lock(target, profiles)
         .map(Some)
-        .map_err(|e| {
-            log(
-                job.name(),
-                format_args!("leaving a nested target to Cargo: {e}"),
-            );
-            "left_to_cargo_locked"
-        })
+        .map_err(|_| ContinuationMiss::new("left_to_cargo_locked", "nested_lock"))
 }
 
 /// A script can create the inner target before it starts Cargo. Its
@@ -6339,7 +6373,7 @@ fn continue_in_target(
     mut manifest: Manifest,
     cache: Option<&mut LookupCache>,
     reuse: Reuse,
-) -> std::result::Result<Start, &'static str> {
+) -> std::result::Result<Start, ContinuationMiss> {
     let seen = cache
         .map(|c| std::mem::take(&mut c.seen))
         .unwrap_or_default();
@@ -6392,11 +6426,14 @@ fn continue_live_edit(
     manifest: &mut Manifest,
     here: &mut Here<'_>,
     reuse: Reuse,
-) -> std::result::Result<Start, &'static str> {
+) -> std::result::Result<Start, ContinuationMiss> {
     let nested = nested_script_locks(job, manifest, reuse)?;
     let existing = live_script_paths(job, store, manifest, nested.as_ref(), reuse, None);
     if reuse == Reuse::LiveScript && existing.is_empty() {
-        return Err("left_to_cargo_no_script_probe");
+        return Err(ContinuationMiss::new(
+            "left_to_cargo_no_script_probe",
+            "script_probe",
+        ));
     }
     let result = continue_checked(job, store, manifest, here, reuse, &existing);
     if result.is_err() {
@@ -6487,6 +6524,13 @@ fn output_mismatch_fields(manifest: &Manifest, failure: crate::cas::OutputMismat
     )
 }
 
+fn continuation_input(input: &Input) -> String {
+    let root = crate::manifest::root_name(input.root);
+    let kind = crate::manifest::path_kind(&input.path);
+    let state = state_label(&input.state);
+    format!(" input_root={root} input_kind={kind} recorded={state}")
+}
+
 /// The ordinary lookup reports the first difference, even if the
 /// following check verified that very probe against the live target.
 /// Describe what actually stopped that check without printing names.
@@ -6503,13 +6547,7 @@ fn live_script_mismatch(
         let _ = write!(line, " differences={count}");
     }
     if let Some(input) = input {
-        let root = crate::manifest::root_name(input.root);
-        let kind = crate::manifest::path_kind(&input.path);
-        let state = state_label(&input.state);
-        let _ = write!(
-            line,
-            " input_root={root} input_kind={kind} recorded={state}"
-        );
+        line.push_str(&continuation_input(input));
     }
     job.explain(&line);
     log(job.name(), line);
@@ -6522,13 +6560,13 @@ fn continue_checked(
     here: &mut Here<'_>,
     reuse: Reuse,
     existing: &[(usize, State)],
-) -> std::result::Result<Start, &'static str> {
+) -> std::result::Result<Start, ContinuationMiss> {
     let other = reuse == Reuse::Other;
     let Some(target) = job.roots.path(roots::TARGET) else {
-        return Err("left_to_cargo_other");
+        return Err(ContinuationMiss::new("left_to_cargo_other", "no_target"));
     };
     if manifest.parts.is_empty() {
-        return Err("left_to_cargo_no_parts");
+        return Err(ContinuationMiss::new("left_to_cargo_no_parts", "parts"));
     }
     let begun = Instant::now();
     let mut timing = RecordMetrics::new("inputs", begun, true);
@@ -6536,34 +6574,27 @@ fn continue_checked(
     let elsewhere = manifest.placed(&job.roots).err();
     if elsewhere.is_some() && manifest.pinned.is_empty() {
         store.end_read();
-        return Err("left_to_cargo_pinned");
+        return Err(ContinuationMiss::new("left_to_cargo_pinned", "placement"));
     }
     let differences = match manifest.differences_with_seen(here, store, MOST, false) {
         Ok(d) => d,
         Err(why) => {
             if reuse == Reuse::LiveScript {
                 live_script_mismatch(job, "comparison", existing.len(), None, None);
-                log(
-                    job.name(),
-                    format_args!("live script input check stopped: {why}"),
-                );
-            }
-            if other {
-                log(
-                    job.name(),
-                    format_args!("another build cannot supply this target: {why:?}"),
-                );
             }
             store.end_read();
-            return Err("left_to_cargo_non_compiler");
+            return Err(
+                ContinuationMiss::new("left_to_cargo_non_compiler", "comparison")
+                    .with_fields(format!(" check={}", why.check)),
+            );
         }
     };
     timing.next("selection");
     let mut stale = match manifest.stale_for_selection(&differences, elsewhere.is_some(), other) {
         Ok(s) => s,
         Err((at, why)) => {
+            let input = &manifest.inputs[at as usize];
             if reuse == Reuse::LiveScript {
-                let input = &manifest.inputs[at as usize];
                 live_script_mismatch(
                     job,
                     "selection",
@@ -6571,22 +6602,18 @@ fn continue_checked(
                     Some(differences.len()),
                     Some(input),
                 );
-                log(
-                    job.name(),
-                    format_args!("live script input differs: {} {why}", input.path.display()),
-                );
-            }
-            if other {
-                log(
-                    job.name(),
-                    format_args!(
-                        "another build cannot supply this target: {} {why}",
-                        manifest.inputs[at as usize].path.display()
-                    ),
-                );
             }
             store.end_read();
-            return Err("left_to_cargo_non_compiler");
+            return Err(
+                ContinuationMiss::new("left_to_cargo_non_compiler", "selection").with_fields(
+                    format!(
+                        " check={} differences={}{}",
+                        why.check,
+                        differences.len(),
+                        continuation_input(input)
+                    ),
+                ),
+            );
         }
     };
     let Stale {
@@ -6603,7 +6630,7 @@ fn continue_checked(
             );
         }
         store.end_read();
-        return Err("left_to_cargo_diverged");
+        return Err(ContinuationMiss::new("left_to_cargo_diverged", "removals"));
     }
     if reuse != Reuse::Same
         && (elsewhere.is_some()
@@ -6611,37 +6638,21 @@ fn continue_checked(
             || scripts.iter().any(|s| *s)
             || (other && differences.is_empty() && !stale.again.contains(&true)))
     {
+        let (stage, at) = if elsewhere.is_some() {
+            ("placement", None)
+        } else if let Some(&at) = replanned.first() {
+            ("cargo", Some(at))
+        } else if scripts.contains(&true) {
+            ("script", stale.causes.first_script_input)
+        } else {
+            ("other_selection", None)
+        };
         if reuse == Reuse::LiveScript {
-            let (stage, at) = if elsewhere.is_some() {
-                ("placement", None)
-            } else if let Some(&at) = replanned.first() {
-                ("cargo", Some(at))
-            } else {
-                ("script", stale.causes.first_script_input)
-            };
             let input = at.map(|i| &manifest.inputs[i as usize]);
             live_script_mismatch(job, stage, existing.len(), Some(differences.len()), input);
-            if let Some(input) = input {
-                log(
-                    job.name(),
-                    format_args!("live script input differs: {}", input.path.display()),
-                );
-            }
-        }
-        if other {
-            log(
-                job.name(),
-                format_args!(
-                    "cannot continue from another selection: placement={elsewhere:?}, {} replans, {} stale scripts, {} differences, {} removed",
-                    replanned.len(),
-                    scripts.iter().filter(|v| **v).count(),
-                    differences.len(),
-                    manifest.removed.len()
-                ),
-            );
         }
         store.end_read();
-        return Err("left_to_cargo_non_compiler");
+        return Err(ContinuationMiss::new("left_to_cargo_non_compiler", stage));
     }
     if other
         && manifest.outputs.iter().any(|output| {
@@ -6653,11 +6664,14 @@ fn continue_checked(
         })
     {
         store.end_read();
-        return Err("left_to_cargo_other");
+        return Err(ContinuationMiss::new("left_to_cargo_other", "output_path"));
     }
     if !replanned.is_empty() && manifest.replans >= REPLANS {
         store.end_read();
-        return Err("left_to_cargo_non_compiler");
+        return Err(
+            ContinuationMiss::new("left_to_cargo_non_compiler", "replan_limit")
+                .with_fields(continuation_input(&manifest.inputs[replanned[0] as usize])),
+        );
     }
     let mut outputs = omissions(manifest, &stale.again, scripts, !replanned.is_empty());
     if reuse != Reuse::Same && !outputs.compilers_only(manifest) {
@@ -6671,15 +6685,20 @@ fn continue_checked(
             );
         }
         store.end_read();
-        return Err("left_to_cargo_non_compiler");
+        return Err(ContinuationMiss::new(
+            "left_to_cargo_non_compiler",
+            "omissions",
+        ));
     }
     timing.next("profile_lock");
     let cargo_locks = match crate::target_lock::Profiles::manifest(manifest).lock(target) {
         Ok(locks) => locks,
-        Err(e) => {
-            log(job.name(), format_args!("leaving the target to Cargo: {e}"));
+        Err(_) => {
             store.end_read();
-            return Err("left_to_cargo_locked");
+            return Err(ContinuationMiss::new(
+                "left_to_cargo_locked",
+                "profile_lock",
+            ));
         }
     };
     timing.next("target_inputs");
@@ -6693,7 +6712,7 @@ fn continue_checked(
             live_script_mismatch(job, "paths", existing.len(), Some(differences.len()), None);
         }
         store.end_read();
-        return Err("left_to_cargo_diverged");
+        return Err(ContinuationMiss::new("left_to_cargo_diverged", "paths"));
     }
     let mut live_tests = keep_live_tests(manifest, target, &mut outputs.leave);
     let target_check = manifest.check_target(&job.roots, store, Some(&outputs.leave), true);
@@ -6837,37 +6856,35 @@ fn continue_checked(
     }
     timing.next("cleanup");
     if !inputs_hold || mismatch.is_some() {
-        let fields = match target_check {
-            Err(input) => format!(" {input}"),
-            Ok(()) => mismatch
-                .map(|failure| output_mismatch_fields(manifest, failure))
-                .unwrap_or_default(),
+        let (stage, fields) = match target_check {
+            Err(input) => ("target_inputs", format!(" {input}")),
+            Ok(()) => (
+                "outputs",
+                mismatch
+                    .map(|failure| output_mismatch_fields(manifest, failure))
+                    .unwrap_or_default(),
+            ),
         };
         let line = format!(
             "in-place validation failed target_inputs_match={inputs_hold} output_hashed_bytes={hashed}{}{fields}",
             timing.fields
         );
-        job.explain(&line);
-        log(job.name(), line);
+        let decline = |reason| ContinuationMiss::new(reason, stage).with_fields(format!(" {line}"));
         if reuse == Reuse::LiveScript {
+            job.explain(&line);
+            log(job.name(), &line);
             store.end_read();
-            return Err("left_to_cargo_diverged");
+            return Err(decline("left_to_cargo_diverged"));
         }
         if !manifest.scripts.is_empty() && !manifest.target_outputs_avoid_symlinks(target) {
             store.end_read();
-            return Err("left_to_cargo_other");
+            return Err(decline("left_to_cargo_other"));
         }
         if elsewhere.is_none() {
             recheck_incomplete_scripts(job, store, manifest, target, None);
         }
-        if other {
-            log(
-                job.name(),
-                "another selection's retained targets have changed",
-            );
-        }
         store.end_read();
-        return Err("left_to_cargo_diverged");
+        return Err(decline("left_to_cargo_diverged"));
     }
     let cost_ms = 0u64;
     store.end_read();
@@ -6875,7 +6892,7 @@ fn continue_checked(
     // completely intact so edits compile incrementally at full speed) so Cargo
     // is guaranteed to recompile hidden inputs and rerun stale build scripts.
     let Ok(cleanup) = crate::target_cleanup::Target::open(target) else {
-        return Err("left_to_cargo_other");
+        return Err(ContinuationMiss::new("left_to_cargo_other", "cleanup_open"));
     };
     let mut preserved_programs = manifest.existing_borrowed_programs(&job.roots, other);
     preserved_programs.extend(live_tests);
@@ -6894,7 +6911,12 @@ fn continue_checked(
             match cleanup.remove_file(&path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return Err("left_to_cargo_other"),
+                Err(_) => {
+                    return Err(ContinuationMiss::new(
+                        "left_to_cargo_other",
+                        "cleanup_remove",
+                    ));
+                }
             }
             cleanup.note_parents(&path, &mut emptied);
         }
@@ -15046,7 +15068,7 @@ mod tests {
         note_build(&job.roots, &other, &key);
         assert_eq!(
             continue_from_cached(&job, &mut store, &other, Some(&mut cache)).err(),
-            Some("left_to_cargo_unreadable")
+            Some(ContinuationMiss::new("left_to_cargo_unreadable", "record"))
         );
         assert!(!mostly_built_cached(
             &job,
@@ -15058,13 +15080,13 @@ mod tests {
         note_build(&job.roots, &recipe, &key);
         assert_eq!(
             continue_from_cached(&job, &mut store, &recipe, Some(&mut cache)).err(),
-            Some("left_to_cargo_no_parts")
+            Some(ContinuationMiss::new("left_to_cargo_no_parts", "parts"))
         );
         assert!(cache.manifests.is_empty());
         store.retire(&key);
         assert_eq!(
             continue_from_cached(&job, &mut store, &recipe, None).err(),
-            Some("left_to_cargo_evicted")
+            Some(ContinuationMiss::new("left_to_cargo_evicted", "entry"))
         );
     }
 

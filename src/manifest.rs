@@ -476,6 +476,20 @@ pub struct Part {
     pub outputs: Vec<u32>,
 }
 
+/// Only the fixed check name belongs in continuation telemetry. The
+/// ordinary explanation can contain paths and environment variables.
+#[derive(Debug)]
+pub(crate) struct CheckFailure<T> {
+    pub check: &'static str,
+    pub why: T,
+}
+
+impl<T> CheckFailure<T> {
+    fn new(check: &'static str, why: T) -> Self {
+        Self { check, why }
+    }
+}
+
 /// An input that is not as it was recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Difference {
@@ -2265,6 +2279,7 @@ impl Manifest {
         most: usize,
     ) -> Result<Vec<Difference>, String> {
         self.differences_with_seen(here, store, most, true)
+            .map_err(|e| e.why)
     }
 
     /// Like `differences`, with `save_seen` controlling whether observed path
@@ -2277,7 +2292,7 @@ impl Manifest {
         store: &mut Store,
         most: usize,
         save_seen: bool,
-    ) -> Result<Vec<Difference>, String> {
+    ) -> Result<Vec<Difference>, CheckFailure<String>> {
         self.settled_anywhere(here)?;
         if self.inputs.len() >= 512 {
             return self.differences_parallel(here, store, most, save_seen);
@@ -2286,7 +2301,10 @@ impl Manifest {
         for (at, input) in self.inputs.iter().enumerate() {
             if let Err((why, changed)) = self.as_recorded(input, here, store) {
                 if found.len() == most {
-                    return Err(format!("{why}, and more than {most} other files"));
+                    return Err(CheckFailure::new(
+                        "difference_limit",
+                        format!("{why}, and more than {most} other files"),
+                    ));
                 }
                 found.push(Difference::new(at as u32, changed));
             }
@@ -2300,7 +2318,7 @@ impl Manifest {
         store: &mut Store,
         most: usize,
         save_seen: bool,
-    ) -> Result<Vec<Difference>, String> {
+    ) -> Result<Vec<Difference>, CheckFailure<String>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let dir_own = self.index_dir_own();
         let mut work_wave: Vec<usize> = Vec::new();
@@ -2374,7 +2392,9 @@ impl Manifest {
                     .collect();
                 crate::parallel::join_all(handles)
             })
-            .ok_or("an input comparison worker failed")?;
+            .ok_or_else(|| {
+                CheckFailure::new("worker", "an input comparison worker failed".into())
+            })?;
             let mut hashed_bytes = 0u64;
             for (diffs, seen_local, hashed) in lanes {
                 all_diffs.extend(diffs);
@@ -2392,7 +2412,10 @@ impl Manifest {
         all_diffs.sort_by_key(|(d, _)| d.input);
         if all_diffs.len() > most {
             let why = &all_diffs[most].1;
-            return Err(format!("{why}, and more than {most} other files"));
+            return Err(CheckFailure::new(
+                "difference_limit",
+                format!("{why}, and more than {most} other files"),
+            ));
         }
         Ok(all_diffs.into_iter().map(|(d, _)| d).collect())
     }
@@ -2920,6 +2943,7 @@ impl Manifest {
         elsewhere: bool,
     ) -> Result<Stale, (u32, &'static str)> {
         self.stale_for_selection(differences, elsewhere, false)
+            .map_err(|(at, e)| (at, e.why))
     }
 
     /// Cargo can also have probed a file that no compiler actually read.
@@ -2949,7 +2973,7 @@ impl Manifest {
         differences: &[Difference],
         elsewhere: bool,
         other: bool,
-    ) -> Result<Stale, (u32, &'static str)> {
+    ) -> Result<Stale, (u32, CheckFailure<&'static str>)> {
         let mut stale = Stale {
             again: vec![false; self.parts.len()],
             scripts: vec![false; self.scripts.len()],
@@ -2972,7 +2996,10 @@ impl Manifest {
                 if self.strays.binary_search(&at).is_ok() {
                     return Err((
                         at,
-                        "which a program examined that cannot be had to run again",
+                        CheckFailure::new(
+                            "stray",
+                            "which a program examined that cannot be had to run again",
+                        ),
                     ));
                 }
                 // The build scripts that examined it run again, and see
@@ -2991,9 +3018,13 @@ impl Manifest {
                 // again: all there is to it where no script looked.
                 let cargo_s = self.read.binary_search(&at).is_ok() || !scripted;
                 if cargo_s {
-                    if !self.cargo_s_to_plan_with(difference, scripted) {
-                        return Err((at, "which the build itself examined"));
-                    }
+                    self.cargo_s_to_plan_with(difference, scripted)
+                        .map_err(|check| {
+                            (
+                                at,
+                                CheckFailure::new(check, "which the build itself examined"),
+                            )
+                        })?;
                     stale.replanned.push(at);
                 }
             }
@@ -3008,13 +3039,17 @@ impl Manifest {
             let asked = self.asked.binary_search(&at).is_ok();
             // What it finds there this time is for Cargo to plan with.
             if asked && difference.contents.is_none() {
-                if !self.cargo_s_to_plan_with(difference, false) {
-                    return Err((at, "which Cargo had found there"));
-                }
+                self.cargo_s_to_plan_with(difference, false)
+                    .map_err(|check| {
+                        (at, CheckFailure::new(check, "which Cargo had found there"))
+                    })?;
                 stale.replanned.push(at);
             }
             if !asked && readers == 0 {
-                return Err((at, "which the build itself examined"));
+                return Err((
+                    at,
+                    CheckFailure::new("no_reader", "which the build itself examined"),
+                ));
             }
         }
         // A build script runs again when Cargo finds its program made
@@ -3042,7 +3077,10 @@ impl Manifest {
                         .find(|at| script.inputs.binary_search(at).is_ok());
                     return Err((
                         at.unwrap_or(0),
-                        "and no compiler of the build made the build script that read it",
+                        CheckFailure::new(
+                            "script_program",
+                            "and no compiler of the build made the build script that read it",
+                        ),
                     ));
                 }
             }
@@ -3079,7 +3117,9 @@ impl Manifest {
         elsewhere: bool,
         seed: bool,
     ) -> Result<Stale, (u32, &'static str)> {
-        let current = self.stale_for_selection(differences, elsewhere, seed)?;
+        let current = self
+            .stale_for_selection(differences, elsewhere, seed)
+            .map_err(|(at, e)| (at, e.why))?;
         // A different selection may never revalidate a compiler that
         // received a changed script directive through Cargo.
         if seed && current.scripts.iter().any(|dirty| *dirty) {
@@ -3135,6 +3175,7 @@ impl Manifest {
         }
         guarded.extend_from_slice(differences);
         self.stale_for_selection(&guarded, elsewhere, seed)
+            .map_err(|(at, e)| (at, e.why))
     }
 
     /// When one local compiler file is missing, Cargo can regenerate its
@@ -3296,7 +3337,11 @@ impl Manifest {
     /// it built on. Where build scripts examined the input as well, and
     /// run again for it, `scripted` says so: then what Cargo read has to
     /// be a manifest, a lock file or a directory.
-    fn cargo_s_to_plan_with(&self, difference: &Difference, scripted: bool) -> bool {
+    fn cargo_s_to_plan_with(
+        &self,
+        difference: &Difference,
+        scripted: bool,
+    ) -> Result<(), &'static str> {
         let input = &self.inputs[difference.input as usize];
         let settings = input
             .path
@@ -3306,17 +3351,24 @@ impl Manifest {
                 .path
                 .file_name()
                 .is_some_and(|name| name == "rust-toolchain" || name == "rust-toolchain.toml");
-        if settings || input.root == crate::roots::TARGET {
-            return false;
+        if settings {
+            return Err("settings");
+        }
+        if input.root == crate::roots::TARGET {
+            return Err("target");
         }
         if !scripted {
             let only = |list: &[u32]| list.binary_search(&difference.input).is_ok();
-            return only(&self.cargos) || only(&self.asked);
+            return (only(&self.cargos) || only(&self.asked))
+                .then_some(())
+                .ok_or("shared_read");
         }
         let name = input.path.file_name();
-        name.is_some_and(|name| name == "Cargo.toml" || name == "Cargo.lock")
+        (name.is_some_and(|name| name == "Cargo.toml" || name == "Cargo.lock")
             || difference.entries
-            || matches!(input.state, State::Dir(..))
+            || matches!(input.state, State::Dir(..)))
+        .then_some(())
+        .ok_or("script_read")
     }
 
     /// What `position` among the inputs is called here.
@@ -3334,7 +3386,7 @@ impl Manifest {
     /// a search above the workspace find.
     fn settled(&self, here: &mut Here<'_>) -> Result<(), String> {
         self.placed(here.roots)?;
-        self.settled_anywhere(here)
+        self.settled_anywhere(here).map_err(|e| e.why)
     }
 
     /// A script can turn a watched path into a number or a hash. Preserve
@@ -3386,22 +3438,29 @@ impl Manifest {
     }
 
     /// The same as `settled`, wherever the result was made.
-    fn settled_anywhere(&self, here: &mut Here<'_>) -> Result<(), String> {
+    fn settled_anywhere(&self, here: &mut Here<'_>) -> Result<(), CheckFailure<String>> {
         if let Some(work) = here.roots.path(WORK)
             && !self.walks.is_empty()
         {
             let around = Surroundings::of(work, here.env);
-            self.walks_hold(work, |path| around.named(path))?;
+            self.walks_hold(work, |path| around.named(path))
+                .map_err(|why| CheckFailure::new("ancestor", why))?;
         }
         if let Some(width) = self.width
             && width != here.width
         {
-            return Err("its diagnostics were laid out for another terminal width".into());
+            return Err(CheckFailure::new(
+                "width",
+                "its diagnostics were laid out for another terminal width".into(),
+            ));
         }
         if let Some(ansi) = self.ansi
             && ansi != here.ansi
         {
-            return Err("its diagnostics were rendered with different colour settings".into());
+            return Err(CheckFailure::new(
+                "colour",
+                "its diagnostics were rendered with different colour settings".into(),
+            ));
         }
         for (name, recorded) in &self.env {
             let variable = OsStr::from_bytes(name);
@@ -3431,20 +3490,27 @@ impl Manifest {
                             })
                     })
                 {
-                    return Err(format!(
-                        "the environment variable {} needs its original location",
-                        variable.to_string_lossy()
+                    return Err(CheckFailure::new(
+                        "env_location",
+                        format!(
+                            "the environment variable {} needs its original location",
+                            variable.to_string_lossy()
+                        ),
                     ));
                 }
                 continue;
             }
             if name == LIBRARY_PATH && self.loader_only {
-                self.libraries_found_alike(recorded.as_deref(), here)?;
+                self.libraries_found_alike(recorded.as_deref(), here)
+                    .map_err(|why| CheckFailure::new("loader", why))?;
                 continue;
             }
-            return Err(format!(
-                "the environment variable {} changed",
-                variable.to_string_lossy()
+            return Err(CheckFailure::new(
+                "env",
+                format!(
+                    "the environment variable {} changed",
+                    variable.to_string_lossy()
+                ),
             ));
         }
         for (name, recorded) in &self.which {
@@ -3464,11 +3530,14 @@ impl Manifest {
                         .to_string(),
                     None => "nowhere".to_owned(),
                 };
-                return Err(format!(
-                    "PATH now finds a different {}: at {}, where it was at {}",
-                    name.to_string_lossy(),
-                    at(found),
-                    at(recorded)
+                return Err(CheckFailure::new(
+                    "path",
+                    format!(
+                        "PATH now finds a different {}: at {}, where it was at {}",
+                        name.to_string_lossy(),
+                        at(found),
+                        at(recorded)
+                    ),
                 ));
             }
         }
@@ -4130,6 +4199,11 @@ mod tests {
                 if count == 512 && !save {
                     assert!(here.seen.len() <= 1);
                 }
+                let failure = manifest
+                    .differences_with_seen(&mut here, &mut store, 0, save)
+                    .unwrap_err();
+                assert_eq!(failure.check, "difference_limit");
+                assert!(failure.why.contains("more than 0 other files"));
             }
         }
     }
@@ -4343,10 +4417,16 @@ mod tests {
             .into_iter()
             .collect();
         let mut moved = Here::new(&other, &changed, &[], None, false);
-        assert!(m.settled_anywhere(&mut moved).is_err());
+        assert_eq!(
+            m.settled_anywhere(&mut moved).unwrap_err().check,
+            "env_location"
+        );
         assert!(loaded.settled(&mut moved).is_ok());
         m.pins.retain(|(id, _)| *id != TARGET);
-        assert!(m.settled_anywhere(&mut here).is_err());
+        assert_eq!(
+            m.settled_anywhere(&mut here).unwrap_err().check,
+            "env_location"
+        );
         m.env = vec![(b"WATCHED".to_vec(), Some(marked))];
         let literal: Env = [("WATCHED".into(), dir.to_owned())].into_iter().collect();
         here = Here::new(&roots, &literal, &[], None, false);
@@ -4743,6 +4823,13 @@ mod tests {
                 .map(|s| s.again)
                 .map_err(|(at, _)| at)
         };
+        let check = |manifest: &Manifest, index| {
+            let (at, failure) = manifest
+                .stale_for_selection(&[other(index)], false, false)
+                .unwrap_err();
+            assert_eq!(at, index);
+            failure.check
+        };
         assert_eq!(again(&[]), Ok(vec![false, false]));
         assert_eq!(again(&[other(1)]), Ok(vec![true, false]));
         assert_eq!(again(&[other(2)]), Ok(vec![false, true]));
@@ -4783,6 +4870,7 @@ mod tests {
         // An input in no list is the build's own.
         let mut loose = m.clone();
         loose.own.clear();
+        assert_eq!(check(&loose, 0), "no_reader");
         assert_eq!(
             loose.stale_parts(&[other(0)], false).map_err(|(at, _)| at),
             Err(0)
@@ -4829,6 +4917,7 @@ mod tests {
         );
         // Settings are Cargo's own too, and no plan: they reach
         // compilers in ways Cargo does not remember.
+        assert_eq!(check(&planned, 6), "settings");
         assert_eq!(
             planned
                 .stale_parts(&[other(6)], false)
@@ -4836,6 +4925,7 @@ mod tests {
             Err(6)
         );
         planned.cargos = vec![5];
+        assert_eq!(check(&planned, 0), "shared_read");
         assert_eq!(
             planned
                 .stale_parts(&[other(0)], false)
@@ -4910,6 +5000,7 @@ mod tests {
         );
         // Something that cannot be run again read it as well.
         scripted.strays = vec![7];
+        assert_eq!(check(&scripted, 7), "stray");
         assert_eq!(
             scripted
                 .stale_parts(&[other(7)], false)
@@ -4918,9 +5009,13 @@ mod tests {
         );
         // No compiler of the build made the program.
         scripted.strays.clear();
+        scripted.read.push(7);
+        assert_eq!(check(&scripted, 7), "script_read");
+        scripted.read.pop();
         scripted.outputs[0].digest = [9; 32];
         scripted.parts[0].outputs = vec![1];
         scripted.parts[1].outputs = vec![];
+        assert_eq!(check(&scripted, 7), "script_program");
         assert_eq!(
             scripted
                 .stale_parts(&[other(7)], false)
