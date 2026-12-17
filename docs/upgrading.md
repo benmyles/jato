@@ -1,5 +1,32 @@
 # Upgrading Jato
 
+## A script’s Cargo keeps what it compiled in 0.22.258
+
+Keep your cache and targets. Whole builds are recorded again once: a build recorded by an earlier version is not put back by this one. Compilations, build scripts and test runs recorded earlier are still found.
+
+This release is again for workspaces in which a build script starts a Cargo of its own with a target directory inside the outer one.
+
+When a crate that such a Cargo compiles has changed, the script runs again and its Cargo finds what it compiled before: it compiles the changed crate and what is made from it, and nothing else. In 0.22.257 the script started in directories from which everything it had written was taken away, and its Cargo asked for every compilation and linked every program again. That holds for `check`, `build` and `clippy` in the target directory the last build was made in. A test build, a build in an empty target and one in another checkout still have that Cargo ask for everything, answered from the cache.
+
+The same holds straight after the first build in a new target directory, and where several scripts each start a Cargo in a directory of their own: one that does not run again keeps its directory and everything in it. On the workspace below the first build in a new target took 179 s with almost every compilation answered from the cache, and an edit straight after it 116 s, then 8.6 s, then 1.1 s. Where a build is left to Cargo all the same, `jato why` names the path that kept the recorded build from going on in that target.
+
+Three kinds of build are recorded now that were not. One in which a script’s Cargo took the old archive or program of a changed crate away before its compiler wrote the next, in a target directory that no record of this version describes: `jato why` said `not stored: … removed …` followed by `owner=nested_cargo … read=0 … proof=changed_bytes`, on every release build before a push in one workspace here. The first build after a change to the build script of a crate that a script’s Cargo builds (`was built again and ran where the one before it had`). And a build put back whole, or started from its record in another checkout, now has the `CACHEDIR.TAG` that the script’s Cargo put into the directories it made. Compilers started by that Cargo go by the nearest such file for the directory their files are named from. Without it they were looked up as other commands after a build had been put back, and compiled what the cache already held.
+
+After the upgrade the first build in each built target has Cargo look at every unit once, as after 0.22.256. Where scripts start Cargos of their own, that Cargo is asked for everything once, the build after it has those scripts run once more, and a third of a few seconds follows where a script used zig: 186 s, 218 s, 18 s and then 1.2 s on the workspace below, under a load of 100 to 119.
+
+Measured on a clone of the same workspace of 158 packages as for 0.22.257, four of whose build scripts build daemons for other machines (3,639 compilations in `jato check --workspace`; 64 cores, 251 GiB, Btrfs, 16 jobs, a cache of its own, Cargo alone at the same time in a target of its own, load 67 to 119 from other projects’ builds, one run a line):
+
+| `check --workspace` after an edit | 0.22.257 | 0.22.258 | Cargo alone |
+| --- | --- | --- | --- |
+| to a crate the nested builds compile and their script watches | 265 s, then 13.6 s, then 0.7 to 1.1 s | 129.5 s, then 7.8 s, then 1.0 s | 126.7 s, then 1.2 s |
+| the same again | | 138.1 s, then 4.7 s, then 0.47 s | 134.8 s, then 1.1 s |
+| and a third time | | 87.0 s, then 5.4 s, then 0.43 s | 84.1 s, then 1.4 s |
+| to a crate the nested builds compile, which their script does not watch | 159 s, then 6.9 s, then 0.37 s | 106 s, then 8.1 s, then 1.0 s | 3.1 s, then 1.7 s |
+
+Fifteen of the 3,639 compilations are made again for the first edit where 0.22.257 made 225 again, four units are compiled where it compiled eight, and recording the build takes 2 to 3.5 s where it took 32 s.
+
+The last line is as before. Cargo alone leaves the nested builds as they were, because the script that starts them does not name that crate in `cargo:rerun-if-changed`, and its daemons are then older than their sources. Jato has the script run again because a compiler it started read the file. If you see that difference, add the crate to what the script watches: both tools then build the same.
+
 ## Build scripts with a Cargo of their own in 0.22.257
 
 Keep your cache and targets. Records of earlier builds are still used.

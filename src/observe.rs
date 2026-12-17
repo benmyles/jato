@@ -526,6 +526,65 @@ impl Access {
         }
     }
 
+    /// A name that the Cargo of one build script took from the file that
+    /// had it and gave to another file as its second, after it alone had
+    /// asked about the old file or opened it: Cargo opens a name it is
+    /// about to give away to see whether it is the same file already.
+    /// Nobody ran the old file, and nothing else of the build saw it.
+    pub(crate) fn linked_anew_by_nested_cargo(&self, now: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.nested_cargo
+            && self.kind == Kind::File
+            && self.link.is_none()
+            && self.origin.is_none()
+            && matches!(self.links, 1 | 2)
+            && self.created
+            && self.tried_removal
+            && !self.removed
+            && !self.appeared
+            && !self.updated
+            && !self.exclusive_create
+            && !self.executed
+            && !self.stray
+            && !self.own_read
+            && !self.own_wrote
+            && self.first < self.made
+            && self.by.as_slice() == [self.wrote]
+            && now.is_file()
+            && now.nlink() == 2
+    }
+
+    pub(crate) fn linked_anew_by_nested_cargo_at(&self, now: &io::Result<fs::Metadata>) -> bool {
+        now.as_ref()
+            .is_ok_and(|meta| self.linked_anew_by_nested_cargo(meta))
+    }
+
+    /// A file that the Cargo of one build script asked about and removed,
+    /// which nobody read, ran, wrote or changed under that name before it
+    /// went, and where a file is now: with one name, or with the second
+    /// that Cargo gives a program, as the old one may have had.
+    pub(crate) fn taken_away_unread(&self, now: &fs::Metadata, linked_by_cargo: bool) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.nested_cargo
+            && self.kind == Kind::File
+            && self.link.is_none()
+            && self.origin.is_none()
+            && matches!(self.links, 1 | 2)
+            && self.removed
+            && self.tried_removal
+            && !self.read
+            && !self.executed
+            && !self.written
+            && !self.updated
+            && !self.exclusive_create
+            && !self.stray
+            && !self.own_read
+            && !self.own_wrote
+            && self.by.len() == 1
+            && now.is_file()
+            && (now.nlink() == 1 || (now.nlink() == 2 && linked_by_cargo))
+    }
+
     /// A Cargo that one build script started wrote this file anew, whole
     /// and under its one name, after it alone had read or asked about the
     /// file that was there before.
@@ -2525,14 +2584,16 @@ mod imp {
                 return;
             }
             // Cargo also discovers the outer package's targets when it
-            // runs under a build script. Record the existence probe as
-            // Cargo's, just as without a separate script scope. The script
-            // record keeps the input. A read or any probe by another program
-            // still makes its contents a condition of the enclosing script.
+            // runs under a build script, and asks about every file a
+            // compiler of its own told it of: whether it is there, when
+            // it changed and where its name leads. Record that as
+            // Cargo's asking, just as without a separate script scope.
+            // The script record keeps the input. A read or any probe by
+            // another program still makes its contents a condition of
+            // the enclosing script.
             let others = self.others
                 && !(self.script_cargo
-                    && matches!(how, Use::Probe)
-                    && path.extension() == Some(OsStr::new("rs"))
+                    && matches!(how, Use::Probe | Use::ReadLink)
                     && self.config.roots.split(path).0 == crate::roots::WORK);
             // Look at the name only after mapping the target and skipping
             // ignored paths. A failed conditional write is a probe. Reuse
@@ -5125,6 +5186,156 @@ mod tests {
             created: true,
             made: at,
             ..seen(first, there)
+        }
+    }
+
+    /// A Cargo takes a library's old archive away before its compiler
+    /// writes the next, and gives a program's second name to the next
+    /// program. Either says nothing about the old file only where nobody
+    /// but the Cargo of one build script saw it.
+    #[test]
+    fn what_a_scripts_cargo_took_away_unread_is_told_from_what_anyone_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let one = tmp.path().join("one");
+        let two = tmp.path().join("two");
+        fs::write(&one, "a").unwrap();
+        fs::write(&two, "b").unwrap();
+        fs::hard_link(&two, tmp.path().join("second")).unwrap();
+        let one = fs::symlink_metadata(&one).unwrap();
+        let two = fs::symlink_metadata(&two).unwrap();
+        let dir = fs::symlink_metadata(tmp.path()).unwrap();
+
+        let taken = Access {
+            nested_cargo: true,
+            probed: true,
+            removed: true,
+            tried_removal: true,
+            others: true,
+            by: vec![1],
+            ..seen(4, true)
+        };
+        assert!(taken.taken_away_unread(&one, false));
+        // The second name Cargo gave the new file, and one the old had.
+        assert!(taken.taken_away_unread(&two, true));
+        assert!(!taken.taken_away_unread(&two, false));
+        assert!(!taken.taken_away_unread(&dir, false));
+        assert!(
+            Access {
+                links: 2,
+                ..taken.clone()
+            }
+            .taken_away_unread(&one, false)
+        );
+        for used in [
+            Access {
+                nested_cargo: false,
+                ..taken.clone()
+            },
+            Access {
+                read: true,
+                ..taken.clone()
+            },
+            Access {
+                executed: true,
+                ..taken.clone()
+            },
+            Access {
+                written: true,
+                ..taken.clone()
+            },
+            Access {
+                updated: true,
+                ..taken.clone()
+            },
+            Access {
+                stray: true,
+                ..taken.clone()
+            },
+            Access {
+                own_read: true,
+                ..taken.clone()
+            },
+            Access {
+                by: vec![1, 2],
+                ..taken.clone()
+            },
+            Access {
+                links: 3,
+                ..taken.clone()
+            },
+            Access {
+                removed: false,
+                ..taken.clone()
+            },
+            Access {
+                kind: Kind::Dir,
+                ..taken.clone()
+            },
+            Access {
+                link: Some("elsewhere".into()),
+                ..taken.clone()
+            },
+        ] {
+            assert!(!used.taken_away_unread(&one, false), "{used:?}");
+        }
+
+        // The name given anew: Cargo opened the old file to see whether
+        // it was the same already, took it away and made the link.
+        let linked = Access {
+            nested_cargo: true,
+            probed: true,
+            read: true,
+            tried_removal: true,
+            others: true,
+            by: vec![1],
+            wrote: 1,
+            ..made(4, true, 9)
+        };
+        assert!(linked.linked_anew_by_nested_cargo(&two));
+        assert!(linked.linked_anew_by_nested_cargo_at(&Ok(two.clone())));
+        assert!(!linked.linked_anew_by_nested_cargo(&one));
+        assert!(
+            !linked.linked_anew_by_nested_cargo_at(&Err(io::Error::from(io::ErrorKind::NotFound)))
+        );
+        for used in [
+            Access {
+                nested_cargo: false,
+                ..linked.clone()
+            },
+            Access {
+                executed: true,
+                ..linked.clone()
+            },
+            Access {
+                tried_removal: false,
+                ..linked.clone()
+            },
+            Access {
+                updated: true,
+                ..linked.clone()
+            },
+            Access {
+                stray: true,
+                ..linked.clone()
+            },
+            Access {
+                own_wrote: true,
+                ..linked.clone()
+            },
+            Access {
+                by: vec![2],
+                ..linked.clone()
+            },
+            Access {
+                first: 9,
+                ..linked.clone()
+            },
+            Access {
+                appeared: true,
+                ..linked.clone()
+            },
+        ] {
+            assert!(!used.linked_anew_by_nested_cargo(&two), "{used:?}");
         }
     }
 

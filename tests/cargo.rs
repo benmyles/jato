@@ -8977,7 +8977,7 @@ fn a_helper_executed_under_target_can_name_the_checkout() {
         write(
             &path,
             &format!(
-                "#!/bin/sh\nbase='{}'\nprintf '%s %s\\n' '{value}' \"${{#base}}\"\n",
+                "#!/bin/sh\nbase='{}'\nprintf '%s %s\n' '{value}' \"${{#base}}\"\n",
                 root.display()
             ),
         );
@@ -19956,7 +19956,7 @@ fn another_wrapper_named_for_the_workspace_still_runs() {
     let driver = |note: &str| {
         write(
             &helper,
-            &format!("#!/bin/sh\nprintf '{note} %s\\n' \"$1\" > \"$DRIVER_MARK\"\nexec \"$@\"\n"),
+            &format!("#!/bin/sh\nprintf '{note} %s\n' \"$1\" > \"$DRIVER_MARK\"\nexec \"$@\"\n"),
         );
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
     };
@@ -48605,4 +48605,918 @@ fn linked_harness_rechecks_file_attributes_and_new_includes_after_an_edit() {
     failure();
     write(&alias, "a");
     success(&mut run());
+}
+
+/// A workspace whose build script starts a Cargo of its own in the target
+/// directory and reads the program it made, as one does that carries a
+/// program built for another machine. That Cargo compiles three crates,
+/// one of them with a build script.
+fn carried_project(p: &Project) {
+    carried_project_at(&p.root, false);
+}
+
+/// The same in any checkout, and with a Cargo that is told which machine
+/// to build for: what it builds to run here, a build script, then goes
+/// into a profile of its own beside the one for that machine.
+fn carried_project_at(root: &Path, named: bool) {
+    write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['inner','dep','side']\n",
+    );
+    write(
+        root.join("inner/Cargo.toml"),
+        "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\nside={path='../side'}\n",
+    );
+    write(
+        root.join("inner/src/main.rs"),
+        r#"fn main(){print!("{}{}{}", dep::word(), dep::note(), side::word());}"#,
+    );
+    write(
+        root.join("dep/Cargo.toml"),
+        "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        root.join("dep/src/lib.rs"),
+        r#"pub fn word() -> &'static str { "WORD=one;" }
+pub fn note() -> &'static str { include_str!("note.txt") }"#,
+    );
+    write(root.join("dep/src/note.txt"), "NOTE=n1;");
+    write(
+        root.join("side/Cargo.toml"),
+        "[package]\nname='side'\nversion='0.1.0'\nedition='2021'\nbuild='build.rs'\n",
+    );
+    write(
+        root.join("side/build.rs"),
+        r#"fn main(){
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/word.rs"), "pub fn word() -> &'static str { \"SIDE=side;\" }").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+    );
+    write(
+        root.join("side/src/lib.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/word.rs"));"#,
+    );
+    write(
+        root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("CARRIED"));}"#,
+    );
+    let script = r#"use std::process::Command;
+fn main() {
+    for watched in ["inner/src", "dep/src", "side/src", "side/build.rs"] {
+        println!("cargo:rerun-if-changed={watched}");
+    }
+    let named: Vec<String> = NAMED;
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--locked", "-p", "inner", "--target-dir", "target/inside"])
+        .args(&named)
+        .status().unwrap();
+    assert!(status.success());
+    let made = match named.last() {
+        Some(triple) => format!("target/inside/{triple}/debug/inner"),
+        None => "target/inside/debug/inner".to_owned(),
+    };
+    let program = std::fs::read(made).unwrap();
+    let word = |key: &[u8]| {
+        let at = program.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+        let end = program[at..].iter().position(|b| *b == b';').unwrap();
+        String::from_utf8(program[at..at + end].to_vec()).unwrap()
+    };
+    println!("cargo:rustc-env=CARRIED={}:{}:{}", word(b"WORD="), word(b"NOTE="), word(b"SIDE="));
+}"#;
+    write(
+        root.join("build.rs"),
+        &script.replace(
+            "NAMED",
+            if named {
+                r#"vec!["--target".to_owned(), std::env::var("TARGET").unwrap()]"#
+            } else {
+                "Vec::new()"
+            },
+        ),
+    );
+}
+
+/// What a target directory holds, file for file. The compiler names the
+/// object files in an archive after the session that made them, seven
+/// characters that no two compilations share: those are taken out.
+fn bytes_of(target: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    files_of(target)
+        .into_iter()
+        .map(|file| {
+            let mut bytes = fs::read(target.join(&file)).unwrap();
+            if file.extension().is_some_and(|kind| kind == "rlib") {
+                let ends: Vec<usize> = memchr::memmem::find_iter(&bytes, b".rcgu.o").collect();
+                for end in ends {
+                    if end >= 8 && bytes[end - 8] == b'.' {
+                        bytes[end - 7..end].fill(b'0');
+                    }
+                }
+            }
+            (file, bytes)
+        })
+        .collect()
+}
+
+/// The same sources built from nothing, with a cache of its own. Compilers
+/// are shown the target directory at a place in the cache, and say so in
+/// what they write: the other cache has a name as long.
+fn carried_from_nothing(p: &Project) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    carried_from_nothing_in(p, &p.root, &["build", "-p", "app"])
+}
+
+/// The same for any checkout and command.
+fn carried_from_nothing_in(
+    p: &Project,
+    root: &Path,
+    args: &[&str],
+) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let target = root.join("target");
+    let aside = root.join("target.aside");
+    fs::rename(&target, &aside).unwrap();
+    let cache = p.temp.path().join("other");
+    let _ = fs::remove_dir_all(&cache);
+    success(p.command_in(root).env("JATO_CACHE_DIR", &cache).args(args));
+    let (theirs, ours) = (b"/other/mnt/", b"/cache/mnt/");
+    let mut fresh = bytes_of(&target);
+    for bytes in fresh.values_mut() {
+        let mut at = 0;
+        while let Some(found) = memchr::memmem::find(&bytes[at..], theirs) {
+            bytes[at + found..at + found + ours.len()].copy_from_slice(ours);
+            at += found + ours.len();
+        }
+    }
+    fs::remove_dir_all(&target).unwrap();
+    fs::rename(&aside, &target).unwrap();
+    fresh
+}
+
+/// A target directory holds the files of another build, each with the
+/// same bytes. What a script's Cargo said while it worked is the one
+/// thing that tells how much it had to do, and how long it took.
+fn same_bytes(target: &Path, fresh: &std::collections::BTreeMap<PathBuf, Vec<u8>>, trace: &str) {
+    let here = bytes_of(target);
+    let names = |all: &std::collections::BTreeMap<PathBuf, Vec<u8>>| {
+        all.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(names(&here), names(fresh), "{trace}");
+    // A Cargo from before units had directories of their own keeps what it
+    // remembers of each under `.fingerprint`. It writes two kinds of file
+    // in an order no two of its runs share, the answers it saved of its
+    // compilers and the files a unit was made from, and it keeps what a
+    // build script said directly in the script's directory.
+    let older = here.keys().any(|file| {
+        file.components()
+            .any(|part| part.as_os_str() == ".fingerprint")
+    });
+    let another_order = |file: &Path, bytes: &[u8], other: &[u8]| {
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let within = |dir: &str| {
+            file.parent()
+                .and_then(Path::parent)
+                .is_some_and(|above| above.ends_with(dir))
+        };
+        if name == ".rustc_info.json" {
+            let said = |all: &[u8]| serde_json::from_slice::<Value>(all).ok();
+            said(bytes).is_some() && said(bytes) == said(other)
+        } else if name.starts_with("dep-") && within(".fingerprint") {
+            let sorted = |all: &[u8]| {
+                let mut all = all.to_vec();
+                all.sort_unstable();
+                all
+            };
+            sorted(bytes) == sorted(other)
+        } else {
+            name == "stderr" && within("build")
+        }
+    };
+    // Each file that differs, with what stands where the two part.
+    let differ: Vec<_> = here
+        .iter()
+        .filter(|(file, bytes)| {
+            fresh[*file] != **bytes
+                && !file.ends_with("run/stderr")
+                && !(older && another_order(file, bytes, &fresh[*file]))
+        })
+        .map(|(file, bytes)| {
+            let other = &fresh[file];
+            let at = bytes
+                .iter()
+                .zip(other)
+                .position(|(a, b)| a != b)
+                .unwrap_or(bytes.len().min(other.len()));
+            let shown = |all: &[u8]| {
+                let from = at.saturating_sub(60);
+                String::from_utf8_lossy(&all[from..all.len().min(at + 60)]).into_owned()
+            };
+            (file.clone(), at, shown(bytes), shown(other))
+        })
+        .collect();
+    assert!(differ.is_empty(), "{differ:#?}\n{trace}");
+}
+
+#[test]
+fn a_scripts_cargo_keeps_what_it_compiled_where_one_of_its_crates_changed() {
+    if !observes() {
+        return;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let p = Project::whole();
+    carried_project(&p);
+    let target = p.root.join("target");
+    let run = |want: &[u8]| {
+        let out = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .args(["build", "-p", "app"]),
+        );
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            want,
+            "{trace}"
+        );
+        trace
+    };
+    let from_nothing = || carried_from_nothing(&p);
+    let same = |fresh: &std::collections::BTreeMap<PathBuf, Vec<u8>>, trace: &str| {
+        same_bytes(&target, fresh, trace);
+    };
+    let made = |name: &str, kind: &str| {
+        let found: Vec<_> = files_of(&target)
+            .into_iter()
+            .filter(|file| {
+                let file = file.to_string_lossy();
+                file.starts_with("inside/") && file.contains(name) && file.ends_with(kind)
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{name}: {found:?}");
+        let meta = fs::metadata(target.join(&found[0])).unwrap();
+        (
+            found[0].clone(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        )
+    };
+    let first = run(b"one:n1:side");
+    assert_eq!(p.count("build_stored"), 1, "{first}");
+    let side = made("/out/word", ".rs");
+    let archive = made("/libside-", ".rlib");
+    // One step of the scenario: an edit, the build after it, and the same
+    // build again.
+    let step = |want: &[u8], stored: u64| {
+        let edited = run(want);
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(edited.contains("continuing in-place"), "{edited}\n{why}");
+        // The script ran again, its Cargo compiled what had changed and
+        // what is made from it, and nothing else of what it made before:
+        // not the crate with a build script, nor that script.
+        assert_eq!(made("/out/word", ".rs"), side, "{edited}\n{why}");
+        assert_eq!(made("/libside-", ".rlib"), archive, "{edited}\n{why}");
+        assert!(!edited.contains("[side] "), "{edited}\n{why}");
+        assert!(!why.contains("pre-existing"), "{edited}\n{why}");
+        assert_eq!(p.count("build_stored"), stored, "{edited}\n{why}");
+        same(&from_nothing(), &edited);
+        let hits = p.count("build_hit");
+        let again = run(want);
+        assert_eq!(p.count("build_hit"), hits + 1, "{again}");
+        edited
+    };
+
+    // A crate that only the script's Cargo compiles has changed.
+    write(
+        p.root.join("dep/src/lib.rs"),
+        r#"pub fn word() -> &'static str { "WORD=two;" }
+pub fn note() -> &'static str { include_str!("note.txt") }"#,
+    );
+    step(b"two:n1:side", 2);
+
+    // A text that one of its crates takes in.
+    write(p.root.join("dep/src/note.txt"), "NOTE=n2;");
+    step(b"two:n2:side", 3);
+
+    // A change that looks older than everything made from the file.
+    let source = p.root.join("dep/src/lib.rs");
+    write(
+        &source,
+        r#"pub fn word() -> &'static str { "WORD=old;" }
+pub fn note() -> &'static str { include_str!("note.txt") }"#,
+    );
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    step(b"old:n2:side", 4);
+
+    // A build script of that Cargo's own has changed. Everything the
+    // outer script wrote is made again, and the build is as one from
+    // nothing all the same.
+    write(
+        p.root.join("side/build.rs"),
+        r#"fn main(){
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/word.rs"), "pub fn word() -> &'static str { \"SIDE=other;\" }").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+    );
+    let rebuilt = run(b"old:n2:other");
+    assert_eq!(p.count("build_stored"), 5, "{rebuilt}");
+    same(&from_nothing(), &rebuilt);
+    let hits = p.count("build_hit");
+    let again = run(b"old:n2:other");
+    assert_eq!(p.count("build_hit"), hits + 1, "{again}");
+
+    // And the next change to a crate goes as the first did.
+    let side = made("/out/word", ".rs");
+    let archive = made("/libside-", ".rlib");
+    write(
+        p.root.join("dep/src/lib.rs"),
+        r#"pub fn word() -> &'static str { "WORD=new;" }
+pub fn note() -> &'static str { include_str!("note.txt") }"#,
+    );
+    let edited = run(b"new:n2:other");
+    assert!(edited.contains("continuing in-place"), "{edited}");
+    assert_eq!(made("/out/word", ".rs"), side, "{edited}");
+    assert_eq!(made("/libside-", ".rlib"), archive, "{edited}");
+    assert!(!edited.contains("[side] "), "{edited}");
+    assert_eq!(p.count("build_stored"), 6, "{edited}");
+    same(&from_nothing(), &edited);
+
+    // Put back in an empty target, the build is whole: the program the
+    // script's Cargo made is there with what that Cargo keeps of it.
+    p.clean();
+    let hits = p.count("build_hit");
+    let back = run(b"new:n2:other");
+    assert_eq!(p.count("build_hit"), hits + 1, "{back}");
+    // A Cargo makes its locks where it runs, and marks a target directory
+    // it makes: no record holds the locks, nor the mark of a directory
+    // that Cargo of the script's made by moving it into place.
+    same(&without_locks(from_nothing()), &back);
+    assert!(target.join("inside/CACHEDIR.TAG").is_file(), "{back}");
+}
+
+/// A Cargo takes a library's old archive away before its compiler writes
+/// the next one, and a program's old file too. In a target directory
+/// built before Jato knew of it, the Cargo of a build script does that to
+/// files no record holds, and what the compiler then writes has other
+/// bytes wherever the crate has really changed. Nobody read the old file:
+/// the build is the one that finds none there, and it is recorded.
+#[test]
+fn a_build_is_recorded_where_a_scripts_cargo_took_an_old_archive_away() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    carried_project(&p);
+    let run = |cache: Option<&str>, want: &[u8]| {
+        let mut command = p.command();
+        if let Some(cache) = cache {
+            command.env("JATO_CACHE_DIR", p.temp.path().join(cache));
+        }
+        let out = success(
+            command
+                .env("JATO_LOG", "debug")
+                .args(["build", "-p", "app"]),
+        );
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            want,
+            "{trace}"
+        );
+        trace
+    };
+    // The crate is one file here. An older Cargo lists the files a unit
+    // was made from in an order no two of its runs share, and a list of
+    // two that it read and then wrote anew may then have other bytes: the
+    // record says so, and the script that started that Cargo runs again.
+    let edit = |word: &str| {
+        write(
+            p.root.join("dep/src/lib.rs"),
+            &format!(
+                r#"pub fn word() -> &'static str {{ "WORD={word};" }}
+pub fn note() -> &'static str {{ "NOTE=n1;" }}"#
+            ),
+        );
+    };
+    edit("one");
+    run(Some("before"), b"one:n1:side");
+    edit("two");
+    let edited = run(None, b"two:n1:side");
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert_eq!(p.count("build_stored"), 1, "{edited}\n{why}");
+    // It holds where it was made.
+    let again = run(None, b"two:n1:side");
+    assert_eq!(p.count("build_hit"), 1, "{again}");
+    // The next change starts from it.
+    edit("three");
+    let next = run(None, b"three:n1:side");
+    assert!(next.contains("continuing in-place"), "{next}");
+    assert_eq!(p.count("build_stored"), 2, "{next}");
+    let again = run(None, b"three:n1:side");
+    assert_eq!(p.count("build_hit"), 2, "{again}");
+    same_bytes(&p.root.join("target"), &carried_from_nothing(&p), &next);
+}
+
+/// A Cargo runs a build script again for any change to the script's
+/// package where the script names nothing to watch. The Cargo of a build
+/// script does so too when one of its crates has changed, in a directory
+/// that holds what the script's earlier run left. What that run wrote and
+/// this one neither wrote nor looked at goes, as it does for a build
+/// script of the build's own: a build from nothing would not have it.
+#[test]
+fn a_script_of_a_scripts_cargo_that_runs_again_leaves_only_what_it_wrote() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    carried_project(&p);
+    // One file every time, under a name no two runs share.
+    write(
+        p.root.join("side/build.rs"),
+        r#"fn main(){
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/word.rs"), "pub fn word() -> &'static str { \"SIDE=side;\" }").unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    std::fs::write(format!("{out}/run-{}", now.as_nanos()), "").unwrap();
+}"#,
+    );
+    let target = p.root.join("target");
+    let run = |want: &[u8]| {
+        let out = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .args(["build", "-p", "app"]),
+        );
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            want,
+            "{trace}"
+        );
+        trace
+    };
+    let runs = || -> Vec<PathBuf> {
+        files_of(&target)
+            .into_iter()
+            .filter(|file| {
+                file.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .strip_prefix("run-")
+                        .is_some_and(|at| at.bytes().all(|digit| digit.is_ascii_digit()))
+                })
+            })
+            .collect()
+    };
+    let first = run(b"one:n1:side");
+    assert_eq!(p.count("build_stored"), 1, "{first}");
+    let before = runs();
+    assert_eq!(before.len(), 1, "{first}");
+    // The crate with the script has changed, and nothing the script reads.
+    write(
+        p.root.join("side/src/lib.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/word.rs"));
+pub fn more() {}"#,
+    );
+    let edited = run(b"one:n1:side");
+    assert!(edited.contains("continuing in-place"), "{edited}");
+    assert!(!edited.contains("[dep] "), "{edited}");
+    assert_eq!(p.count("build_stored"), 2, "{edited}");
+    let after = runs();
+    assert_eq!(after.len(), 1, "{before:?} {after:?}\n{edited}");
+    assert_ne!(after, before, "{edited}");
+    // Put back in an empty target, it is the one file again.
+    p.clean();
+    let back = run(b"one:n1:side");
+    assert_eq!(p.count("build_hit"), 1, "{back}");
+    assert_eq!(runs(), after, "{back}");
+}
+
+/// A Cargo makes its locks where it runs, and no record holds them: a
+/// build that is put back whole is without them until a Cargo runs.
+fn without_locks(
+    mut fresh: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fresh.retain(|file, _| {
+        !file.ends_with(".cargo-artifact-lock") && !file.ends_with(".cargo-build-lock")
+    });
+    fresh
+}
+
+/// One file of a script's Cargo, by a part of its name and its ending,
+/// with what tells whether it was written again.
+fn carried_file(target: &Path, name: &str, kind: &str) -> (PathBuf, u64, i64, i64) {
+    carried_file_of(target, &[(name, kind)])
+}
+
+/// The same for a file that Cargo has kept under one name or another.
+fn carried_file_of(target: &Path, names: &[(&str, &str)]) -> (PathBuf, u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    let found: Vec<_> = files_of(target)
+        .into_iter()
+        .filter(|file| {
+            let file = file.to_string_lossy();
+            file.starts_with("inside/")
+                && names
+                    .iter()
+                    .any(|(name, kind)| file.contains(name) && file.ends_with(kind))
+        })
+        .collect();
+    let name = names[0].0;
+    assert_eq!(found.len(), 1, "{name}: {found:?}");
+    let meta = fs::metadata(target.join(&found[0])).unwrap();
+    (
+        found[0].clone(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    )
+}
+
+fn carried_edit(root: &Path, word: &str) {
+    write(
+        root.join("dep/src/lib.rs"),
+        &format!(
+            r#"pub fn word() -> &'static str {{ "WORD={word};" }}
+pub fn note() -> &'static str {{ include_str!("note.txt") }}"#
+        ),
+    );
+}
+
+/// The Cargo of a build script builds for a machine it names. What it
+/// builds to run here, the build script of one of its crates, is in a
+/// profile directly below its directory, and what that script wrote and
+/// the crate's archive are in the profile for the machine. Both stay
+/// where a crate beside them has changed.
+#[test]
+fn a_scripts_cargo_for_a_named_machine_keeps_what_it_compiled() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    carried_project_at(&p.root, true);
+    let target = p.root.join("target");
+    let run = |want: &[u8]| {
+        let out = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .args(["build", "-p", "app"]),
+        );
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            want,
+            "{trace}"
+        );
+        trace
+    };
+    let first = run(b"one:n1:side");
+    assert_eq!(p.count("build_stored"), 1, "{first}");
+    let kept = || {
+        (
+            carried_file(&target, "/out/word", ".rs"),
+            carried_file(&target, "/libside-", ".rlib"),
+            // The program of the crate's build script, where a Cargo
+            // keeps it now and where it did.
+            carried_file_of(
+                &target,
+                &[
+                    ("/side/", "/out/build_script_build"),
+                    ("/side-", "/build-script-build"),
+                ],
+            ),
+        )
+    };
+    let before = kept();
+    // The script's program is in the profile for this machine, and what
+    // it wrote in the one for the machine that was named.
+    assert!(before.2.0.starts_with("inside/debug"), "{before:?}");
+    assert!(!before.0.0.starts_with("inside/debug"), "{before:?}");
+
+    for (word, stored) in [("two", 2), ("three", 3)] {
+        carried_edit(&p.root, word);
+        let want = format!("{word}:n1:side");
+        let edited = run(want.as_bytes());
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(edited.contains("continuing in-place"), "{edited}\n{why}");
+        assert_eq!(kept(), before, "{edited}\n{why}");
+        assert!(!edited.contains("[side] "), "{edited}\n{why}");
+        assert_eq!(p.count("build_stored"), stored, "{edited}\n{why}");
+        same_bytes(&target, &carried_from_nothing(&p), &edited);
+        let hits = p.count("build_hit");
+        let again = run(want.as_bytes());
+        assert_eq!(p.count("build_hit"), hits + 1, "{again}");
+    }
+
+    // Put back in an empty target, it is the build from nothing but for
+    // what a Cargo makes where it runs.
+    p.clean();
+    let hits = p.count("build_hit");
+    let back = run(b"three:n1:side");
+    assert_eq!(p.count("build_hit"), hits + 1, "{back}");
+    same_bytes(&target, &without_locks(carried_from_nothing(&p)), &back);
+    // The directories that Cargo made are marked as it marks them.
+    for marked in ["inside", "inside/TRIPLE"] {
+        let marked = marked.replace(
+            "TRIPLE",
+            &before.0.0.iter().nth(1).unwrap().to_string_lossy(),
+        );
+        assert!(
+            target.join(&marked).join("CACHEDIR.TAG").is_file(),
+            "{marked}\n{back}"
+        );
+    }
+    // And the next change goes on from there as from the build itself.
+    carried_edit(&p.root, "four");
+    let edited = run(b"four:n1:side");
+    assert_eq!(p.count("build_stored"), 4, "{edited}");
+    same_bytes(&target, &carried_from_nothing(&p), &edited);
+}
+
+/// A test build establishes which sources made its programs, and starts
+/// from its record where a build goes on in place. The script runs again
+/// for the crate its Cargo compiles, because nobody else could have that
+/// Cargo compile it, and finds nothing of what it wrote before.
+#[test]
+fn a_test_build_has_its_script_run_again_for_what_the_scripts_cargo_compiles() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    carried_project(&p);
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("CARRIED"));}
+#[test]
+fn carried() { println!("carried={}", env!("CARRIED")); }"#,
+    );
+    let target = p.root.join("target");
+    let args = ["test", "-p", "app", "--", "--nocapture"];
+    let run = |want: &str| {
+        let out = success(p.command().env("JATO_LOG", "debug").args(args));
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(said.contains(&format!("carried={want}")), "{said}\n{trace}");
+        trace
+    };
+    let first = run("one:n1:side");
+    assert_eq!(p.count("build_stored"), 1, "{first}");
+    for (word, stored) in [("two", 2), ("three", 3)] {
+        carried_edit(&p.root, word);
+        let want = format!("{word}:n1:side");
+        let edited = run(&want);
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(
+            edited.contains("starting from an earlier build")
+                && edited.contains("with a build script to run again"),
+            "{edited}\n{why}"
+        );
+        assert_eq!(p.count("build_stored"), stored, "{edited}\n{why}");
+        same_bytes(
+            &target,
+            &carried_from_nothing_in(&p, &p.root, &args),
+            &edited,
+        );
+        let hits = p.count("build_hit");
+        let again = run(&want);
+        assert_eq!(p.count("build_hit"), hits + 1, "{again}");
+    }
+}
+
+/// Anywhere but in the target directory the build was made in, a script
+/// that runs again finds nothing of what it wrote before: its Cargo
+/// compiles everything there. From then on that checkout has a build of
+/// its own to go on from.
+#[test]
+fn a_scripts_cargo_compiles_everything_in_another_checkout_and_keeps_it_from_then_on() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    carried_project(&p);
+    let run = |root: &Path, want: &[u8]| {
+        let out = success(
+            p.command_in(root)
+                .env("JATO_LOG", "debug")
+                .args(["build", "-p", "app"]),
+        );
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            success(&mut Command::new(root.join("target/debug/app"))).stdout,
+            want,
+            "{trace}"
+        );
+        trace
+    };
+    let first = run(&p.root, b"one:n1:side");
+    assert_eq!(p.count("build_stored"), 1, "{first}");
+
+    // Another checkout with a change in it, and nothing built.
+    let copy = p.temp.path().join("second/project");
+    populate(&copy);
+    carried_project_at(&copy, false);
+    fs::copy(p.root.join("Cargo.lock"), copy.join("Cargo.lock")).unwrap();
+    carried_edit(&copy, "two");
+    let there = run(&copy, b"two:n1:side");
+    let why = String::from_utf8(success(p.command_in(&copy).arg("why")).stdout).unwrap();
+    assert!(!there.contains("continuing in-place"), "{there}\n{why}");
+    assert_eq!(p.count("build_stored"), 2, "{there}\n{why}");
+    let target = copy.join("target");
+    let from_nothing = || carried_from_nothing_in(&p, &copy, &["build", "-p", "app"]);
+    same_bytes(&target, &from_nothing(), &there);
+    let hits = p.count("build_hit");
+    let again = run(&copy, b"two:n1:side");
+    assert_eq!(p.count("build_hit"), hits + 1, "{again}");
+
+    // The next change there is made where the build stands.
+    let kept = || {
+        (
+            carried_file(&target, "/out/word", ".rs"),
+            carried_file(&target, "/libside-", ".rlib"),
+        )
+    };
+    let before = kept();
+    carried_edit(&copy, "three");
+    let edited = run(&copy, b"three:n1:side");
+    let why = String::from_utf8(success(p.command_in(&copy).arg("why")).stdout).unwrap();
+    assert!(edited.contains("continuing in-place"), "{edited}\n{why}");
+    assert_eq!(kept(), before, "{edited}\n{why}");
+    assert_eq!(p.count("build_stored"), 3, "{edited}\n{why}");
+    same_bytes(&target, &from_nothing(), &edited);
+
+    // The first checkout knows nothing of either change: its own build
+    // is put back as it was.
+    let hits = p.count("build_hit");
+    let back = run(&p.root, b"one:n1:side");
+    assert_eq!(p.count("build_hit"), hits + 1, "{back}");
+}
+
+/// Two build scripts with a Cargo of their own each, in directories they
+/// make in the target. A crate that only one of those Cargos compiles
+/// changes straight after the first build in a new target directory, whose
+/// record says that neither directory was there. The other script does not
+/// run again: everything it wrote is in place, and its directory is its
+/// own doing as much as when nothing had changed at all.
+#[test]
+fn a_build_goes_on_where_one_of_two_scripts_with_a_cargo_of_its_own_runs_again() {
+    if !observes() {
+        return;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let p = Project::whole();
+    carried_project(&p);
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ntool={path='tool'}\n[workspace]\nmembers=['inner','dep','side','tool','extra']\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}+{}",env!("CARRIED"),tool::second());}"#,
+    );
+    write(
+        p.root.join("tool/Cargo.toml"),
+        "[package]\nname='tool'\nversion='0.1.0'\nedition='2021'\nbuild='build.rs'\n",
+    );
+    write(
+        p.root.join("tool/src/lib.rs"),
+        r#"pub fn second() -> &'static str { env!("SECOND") }"#,
+    );
+    write(
+        p.root.join("tool/build.rs"),
+        r#"use std::process::Command;
+fn main() {
+    println!("cargo:rerun-if-changed=../extra/src");
+    let here = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let dir = here.parent().unwrap().join("target/second");
+    // The script makes its Cargo's target directory itself.
+    std::fs::create_dir_all(&dir).unwrap();
+    let triple = std::env::var("TARGET").unwrap();
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--locked", "-p", "extra", "--target", &triple, "--target-dir"])
+        .arg(&dir)
+        .status().unwrap();
+    assert!(status.success());
+    let program = std::fs::read(dir.join(&triple).join("debug/extra")).unwrap();
+    let key = b"EXTRA=";
+    let at = program.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+    let end = program[at..].iter().position(|b| *b == b';').unwrap();
+    println!("cargo:rustc-env=SECOND={}", String::from_utf8(program[at..at + end].to_vec()).unwrap());
+}"#,
+    );
+    // Its crate has a build script, so that its Cargo, which is told a
+    // machine, keeps something in its profile for this one.
+    write(
+        p.root.join("extra/Cargo.toml"),
+        "[package]\nname='extra'\nversion='0.1.0'\nedition='2021'\nbuild='build.rs'\n",
+    );
+    write(
+        p.root.join("extra/build.rs"),
+        r#"fn main(){ println!("cargo:rerun-if-changed=build.rs"); }"#,
+    );
+    let extra = |word: &str| {
+        write(
+            p.root.join("extra/src/main.rs"),
+            &format!(r#"fn main(){{print!("EXTRA={word};");}}"#),
+        );
+    };
+    extra("x1");
+    let target = p.root.join("target");
+    let run = |want: &[u8]| {
+        let out = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .args(["build", "-p", "app"]),
+        );
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            success(&mut Command::new(target.join("debug/app"))).stdout,
+            want,
+            "{trace}"
+        );
+        trace
+    };
+    // The program one of the two Cargos made, with what tells whether it
+    // was written again.
+    let program = |below: &str, name: &str| {
+        let found: Vec<_> = files_of(&target)
+            .into_iter()
+            .filter(|file| file.starts_with(below) && file.ends_with(format!("debug/{name}")))
+            .collect();
+        assert_eq!(found.len(), 1, "{name}: {found:?}");
+        let meta = fs::metadata(target.join(&found[0])).unwrap();
+        (meta.ino(), meta.mtime(), meta.mtime_nsec())
+    };
+    // `idle` names the directory of a Cargo that has not run since the
+    // build was put back: it has made no locks there yet. An older Cargo
+    // has one lock for all of a profile, which every record holds.
+    let went_on = |want: &[u8], idle: Option<&str>| {
+        let stored = p.count("build_stored");
+        let edited = run(want);
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(edited.contains("continuing in-place"), "{edited}\n{why}");
+        assert_eq!(p.count("build_stored"), stored + 1, "{edited}\n{why}");
+        let mut fresh = carried_from_nothing(&p);
+        if let Some(idle) = idle {
+            fresh.retain(|file, _| {
+                !(file.starts_with(idle)
+                    && (file.ends_with(".cargo-artifact-lock")
+                        || file.ends_with(".cargo-build-lock")))
+            });
+        }
+        same_bytes(&target, &fresh, &edited);
+        let hits = p.count("build_hit");
+        // The record says of each script that its directory was not
+        // there. Where the target holds them, Cargo is asked once more,
+        // compiles nothing, and from then on the build is put back.
+        let again = run(want);
+        if p.count("build_hit") == hits {
+            assert!(
+                again.contains("verified the current build"),
+                "{edited}\n=====\n{again}"
+            );
+            assert!(!again.contains("Compiling"), "{again}");
+            let settled = run(want);
+            assert_eq!(p.count("build_hit"), hits + 1, "{settled}");
+        }
+        edited
+    };
+
+    let first = run(b"one:n1:side+x1");
+    assert_eq!(p.count("build_stored"), 1, "{first}");
+    assert!(target.join("second").is_dir(), "{first}");
+    let (inner, second) = (program("inside", "inner"), program("second", "extra"));
+
+    // Straight after the first build, a crate of the first script's Cargo.
+    carried_edit(&p.root, "two");
+    let edited = went_on(b"two:n1:side+x1", None);
+    assert_ne!(program("inside", "inner"), inner, "{edited}");
+    assert_eq!(program("second", "extra"), second, "{edited}");
+    assert!(!edited.contains("[extra] "), "{edited}");
+
+    // Then the crate of the second, whose script made its directory.
+    let inner = program("inside", "inner");
+    extra("x2");
+    let edited = went_on(b"two:n1:side+x2", None);
+    assert_eq!(program("inside", "inner"), inner, "{edited}");
+    assert_ne!(program("second", "extra"), second, "{edited}");
+    assert!(!edited.contains("[inner] "), "{edited}");
+
+    // Put back whole in a new target, and an edit straight after that.
+    let fresh = without_locks(carried_from_nothing(&p));
+    fs::remove_dir_all(&target).unwrap();
+    let hits = p.count("build_hit");
+    let back = run(b"two:n1:side+x2");
+    assert_eq!(p.count("build_hit"), hits + 1, "{back}");
+    same_bytes(&target, &fresh, &back);
+    let second = program("second", "extra");
+    carried_edit(&p.root, "three");
+    let edited = went_on(b"three:n1:side+x2", Some("second"));
+    assert_eq!(program("second", "extra"), second, "{edited}");
 }

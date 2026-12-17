@@ -12,15 +12,39 @@
 
 - [x] Know a file that a compiler or a script of the build wrote by where it is when asking who read it. By its bytes, the few lines of C every script tries flags on had 515 units compiled again for an edit that needs three.
 
-- [ ] Let a script’s Cargo keep its own target when its script runs again. The script starts in directories from which everything it wrote was taken away, and its Cargo asks for every compilation and link again: 143 s of a 159 s check on 158 packages after an edit to a crate four nested builds compile. It needs the rule for what Cargo keeps of a unit, one level down.
+- [x] Let a script’s Cargo keep its own target when its script runs again. Where the script runs again only because a crate its Cargo compiles has changed, and the build goes on in the target it was made in, that Cargo keeps what it holds of the crates that did not change: 130 s against Cargo’s 127 s at the same time on 158 packages, where it was 265 s against 113 s.
+
+- [x] Record a build in which a script’s Cargo took a changed crate’s old archive or program away unread, before its compiler wrote the next, in a target no record describes. The release build before each push of the 158-package workspace ended `not stored: … removed … read=0 … proof=changed_bytes`.
+
+- [x] Record and put back the `CACHEDIR.TAG` of directories that a script’s Cargo made. Without it the compilers that Cargo starts name their files from the directory above: after a build was put back whole they were looked up as other commands, compiled again and wrote other bytes.
+
+- [x] Go on in the target where one build script runs again and another, which made a directory there for a Cargo of its own, does not. The record said that directory was not there, the build was left to Cargo, and every compilation was asked for again: an edit straight after the first build in a new target of the 158-package workspace took 261 s and 313 s, and the two builds after it 168 to 214 s and 9 to 10 s.
+
+- [x] Keep saying of a script that ran again for its own Cargo’s compilations alone that it made its directory where there was none. The record after such a run named the directory for that Cargo’s compilers only, and the next edit was left to Cargo.
+
+- [x] Put a build back whole in an empty target after a script’s Cargo found the empty directory one of its own build scripts writes to. It was recorded as a directory the build needs and nothing makes.
+
+- [x] Say which path kept a recorded build from going on in the target directory, and why a directory there is not taken for its build script’s to make.
+
+- [x] Put a build back whole under a Cargo from before units had directories of their own, after a script’s Cargo ran again for its compilations. That Cargo keeps a `deps` directory for the profile of this machine that holds nothing where it builds for a machine it was told, a compiler made again listed it, and the record named a directory nothing puts back. Run the scenarios for a script’s Cargo with Rust 1.89, whose Cargo writes `.rustc_info.json` and a unit’s `dep-` file in another order every time.
+
+- [ ] Put the same build back at once after a build that went on in place where a build script made a directory in the target. The record says the directory was not there, Cargo is asked once more with nothing to compile, 4 to 13 s on the 158-package workspace, and only the build after that is put back.
+
+- [ ] Let a test build go on in place where a script runs again for its own Cargo’s compilations. A test build starts from its record, the script finds nothing of what it wrote, and its Cargo asks for everything again.
+
+- [ ] Let a script’s Cargo keep its target in an empty target and in another checkout: put back what that Cargo holds of unchanged crates before the script runs, where the directory is the Cargo’s own to make.
+
+- [ ] Spare the second build after a new Jato in a built target. A nested Cargo writes `.rustc_info.json` anew when the Jato in front of the compiler is another file, the first record there says its script must run again, and the build after it has every nested compilation asked for once more: 186 s, then 218 s, then 18 s on 158 packages before the first hit.
+
+- [ ] Say in `jato why` when a script ran again for a file it does not name in `cargo:rerun-if-changed`, and name the file. Cargo alone leaves such a nested build as it was: 106 s against 3.1 s for an edit to one crate of the 158-package workspace.
 
 - [ ] Put a build back whole after a script used zig. Zig leaves a directory under `~/.cache/zig/tmp` that the script opened to change, the record says the script must run again, and the next run, 4 to 7 s with nothing to compile, is the first one a hit follows.
 
-- [ ] Record the first build after the build script of a crate changed that a script’s Cargo builds. It ends `was built again and ran where the one before it had`; the build after it is recorded.
+- [x] Record the first build after the build script of a crate changed that a script’s Cargo builds. The script’s program is that script’s by its unit, whoever of that Cargo’s compilers built it again.
 
 - [ ] Measure the release build before a push on the 158-package workspace, with a few files changed, against Cargo alone: 441 s and 446 s with 0.22.256, never recorded.
 
-- [ ] Cut what recording a build of 156,000 inputs costs: 12 to 38 s after a build in which scripts ran, 1.3 s after one in which none did.
+- [ ] Cut what recording a build of 156,000 inputs costs: 38 to 42 s after a build in which every script’s Cargo ran everything, 2 to 3.5 s after an edit to one crate such a Cargo compiles, 1.3 s after a build in which no script ran.
 
 - [x] Keep what Cargo keeps of a unit in a record only with what the unit’s compiler or script wrote. A check that had rested on Clippy’s build kept Cargo’s freshness records of Clippy’s compilations without the compilations and put them back later with a new time, and `jato clippy` said nothing about an edit that only the check had seen.
 
@@ -76,7 +100,7 @@
 
 - [x] Go on from the build in the target when a build script has to run again there: for test builds, and where the script made a directory for its own Cargo. The directory is proven by what that Cargo compiled, and only for the script that runs again.
 
-- [ ] Store a build in which a script’s Cargo took its previous program away before linking (`not stored: … removed …/out/<program>`) where the build could not go on in place: an editing spell, a busy machine, a target whose build is not the recorded one.
+- [ ] Exercise a build in which a script’s Cargo took its previous program away before linking, where the build could not go on in place for an editing spell or a busy machine. In a target whose build is not the recorded one it is recorded since 0.22.258.
 
 - [ ] Ask Cargo again only for what cannot be vouched for when a built target has `nothing to start from`. Today every compilation of the earlier selection is asked for again, which is a build from nothing wherever the cache does not hold them.
 

@@ -616,6 +616,12 @@ impl InputEdit {
 }
 
 impl InputMismatch {
+    /// Which of the manifest's inputs it is. The line with the fixed
+    /// vocabulary does not say, and a person has to be told.
+    pub(crate) fn input<'a>(&self, manifest: &'a Manifest) -> Option<&'a Input> {
+        manifest.inputs.get(self.position)
+    }
+
     fn remember_edit(self, store: &Store, key: &Digest, manifest: &Manifest) -> Option<InputEdit> {
         let Changed::Contents(current) = self.change else {
             return None;
@@ -708,6 +714,10 @@ pub struct Script {
     pub program: u32,
     pub inputs: Vec<u32>,
     pub outputs: Vec<u32>,
+    /// The files of the build that it or what it started ran as
+    /// programs, by their positions among the outputs: a program its own
+    /// Cargo built, a build script of that Cargo's.
+    pub started: Vec<u32>,
 }
 
 /// What a build that starts from another has to do about the inputs that
@@ -721,6 +731,12 @@ pub struct Stale {
     /// has been made again, so the compiler that made it is among the
     /// parts above.
     pub scripts: Vec<bool>,
+    /// Which of those run again for nothing but compilations of a Cargo
+    /// of their own that are to be made again, in the target the build
+    /// was made in: nothing their own programs examined differs. By
+    /// their positions among the scripts, in order. Such a script's Cargo
+    /// keeps what it holds there of everything else.
+    pub light: Vec<u32>,
     /// The inputs among those that differ which are Cargo's own to make
     /// something of: manifests, lock files and the directories it finds
     /// packages and targets in. Cargo reads them again whenever it runs
@@ -1277,13 +1293,20 @@ impl Manifest {
             .filter(|(_, part)| part.selection)
             .map(|(i, _)| i as u32)
             .collect();
-        if !selection.is_empty() || self.parts.iter().any(|part| !part.reads.is_empty()) {
+        let started = self.scripts.iter().any(|script| !script.started.is_empty());
+        if started || !selection.is_empty() || self.parts.iter().any(|part| !part.reads.is_empty())
+        {
             for part in &self.parts {
                 positions(&mut w, &part.reads);
             }
         }
-        if !selection.is_empty() {
+        if started || !selection.is_empty() {
             positions(&mut w, &selection);
+        }
+        if started {
+            for script in &self.scripts {
+                positions(&mut w, &script.started);
+            }
         }
         ensure!(w.0.len() <= MAX_MANIFEST, "too many inputs to record");
         let mut packer = zstd::bulk::Compressor::new(1)?;
@@ -1644,6 +1667,7 @@ impl Manifest {
                 program,
                 inputs: read_positions(&mut r, self.inputs.len())?,
                 outputs: read_positions(&mut r, self.outputs.len())?,
+                started: Vec::new(),
             });
         }
         self.read = read_positions(&mut r, self.inputs.len())?;
@@ -1656,10 +1680,22 @@ impl Manifest {
         }
         if !r.0.is_empty() {
             let selected = read_positions(&mut r, self.parts.len())?;
-            ensure!(!selected.is_empty(), "empty package selection list");
+            // Only what the scripts started may follow a list of none.
+            ensure!(
+                !selected.is_empty() || !r.0.is_empty(),
+                "empty package selection list"
+            );
             for position in selected {
                 self.parts[position as usize].selection = true;
             }
+        }
+        if !r.0.is_empty() {
+            let mut any = false;
+            for script in &mut self.scripts {
+                script.started = read_positions(&mut r, self.outputs.len())?;
+                any |= !script.started.is_empty();
+            }
+            ensure!(any, "empty list of started programs");
         }
         ensure!(r.0.is_empty(), "trailing manifest bytes");
         self.unparsed_build_tail = false;
@@ -2577,6 +2613,37 @@ impl Manifest {
             && crate::roots::is_own_jato_path(joined)
     }
 
+    /// The marks of directories below the top of the target directory
+    /// that a Cargo made for itself, each with its directory. Cargo
+    /// writes one only into a directory it makes, so it goes where the
+    /// directory goes: it is never taken out of a directory that stays,
+    /// and is put back wherever anything else below it is. A file of
+    /// that name which a compiler or a build script of the build wrote
+    /// is that one's like any other.
+    pub(crate) fn inner_marks(&self) -> Vec<(usize, &Path)> {
+        let named = |output: &&Output| {
+            output.root == crate::roots::TARGET
+                && output.path.file_name() == Some(OsStr::new("CACHEDIR.TAG"))
+        };
+        if !self.outputs.iter().any(|output| named(&output)) {
+            return Vec::new();
+        }
+        let theirs: HashSet<u32> = self
+            .parts
+            .iter()
+            .flat_map(|part| &part.outputs)
+            .chain(self.scripts.iter().flat_map(|script| &script.outputs))
+            .copied()
+            .collect();
+        self.outputs
+            .iter()
+            .enumerate()
+            .filter(|(at, output)| named(output) && !theirs.contains(&(*at as u32)))
+            .filter_map(|(at, output)| Some((at, output.path.parent()?)))
+            .filter(|(_, dir)| !dir.as_os_str().is_empty())
+            .collect()
+    }
+
     /// A build script may inspect a file it then replaces. If the
     /// script must run again, leave that live input where it was.
     /// Its new result cannot inherit the omitted output.
@@ -3021,9 +3088,22 @@ impl Manifest {
         elsewhere: bool,
         other: bool,
     ) -> Result<Stale, (u32, CheckFailure<&'static str>)> {
+        self.stale_where(differences, elsewhere, other, false)
+    }
+
+    /// As above. `live` says that the build goes on in the target it was
+    /// made in, where a build script's own Cargo can keep what it made.
+    pub(crate) fn stale_where(
+        &self,
+        differences: &[Difference],
+        elsewhere: bool,
+        other: bool,
+        live: bool,
+    ) -> Result<Stale, (u32, CheckFailure<&'static str>)> {
         let mut stale = Stale {
             again: vec![false; self.parts.len()],
             scripts: vec![false; self.scripts.len()],
+            light: Vec::new(),
             replanned: Vec::new(),
             causes: RebuildCauses::default(),
         };
@@ -3150,7 +3230,213 @@ impl Manifest {
             }
         }
         self.invalidate_consumers(&mut stale);
+        let first = differences.first().map_or(0, |difference| difference.input);
+        self.scripts_of_stale_units(&mut stale, live && !elsewhere && !other, first)?;
         Ok(stale)
+    }
+
+    /// The units whose freshness records a build script's own Cargo
+    /// wrote, each with the scripts that did: by the profile directory
+    /// and the unit's hash, at whatever depth below the target.
+    pub(crate) fn script_units(&self) -> HashMap<(&Path, &[u8]), Vec<usize>> {
+        let mut units: HashMap<(&Path, &[u8]), Vec<usize>> = HashMap::new();
+        for (i, script) in self.scripts.iter().enumerate() {
+            for &at in &script.outputs {
+                let out = &self.outputs[at as usize];
+                if out.root == crate::roots::TARGET
+                    && let Some(unit) = crate::command::cargo_dep_unit(&out.path)
+                {
+                    let scripts = units.entry(unit).or_default();
+                    if !scripts.contains(&i) {
+                        scripts.push(i);
+                    }
+                }
+            }
+        }
+        units
+    }
+
+    /// What a build script's own Cargo holds in the profiles it compiled
+    /// in, of all the script's doing wrote: what that Cargo keeps of its
+    /// units, what the build scripts it ran wrote, and its copies. By
+    /// their positions among the outputs.
+    pub(crate) fn kept_with_cargo(&self, script: usize) -> HashSet<u32> {
+        let script = &self.scripts[script];
+        let mut profiles: Vec<&Path> = Vec::new();
+        for &at in &script.outputs {
+            let out = &self.outputs[at as usize];
+            if out.root == crate::roots::TARGET
+                && let Some((profile, _)) = crate::command::cargo_dep_unit(&out.path)
+                && !profiles.contains(&profile)
+            {
+                profiles.push(profile);
+            }
+        }
+        script
+            .outputs
+            .iter()
+            .copied()
+            .filter(|&at| {
+                let out = &self.outputs[at as usize];
+                out.root == crate::roots::TARGET
+                    && profiles.iter().any(|profile| out.path.starts_with(profile))
+            })
+            .collect()
+    }
+
+    /// Of what a light script's Cargo holds in its profiles, the files
+    /// that stay as they are while these compilers are made again: those
+    /// of a unit none of them wrote for, other than copies of what one of
+    /// them wrote.
+    fn unchanged_with_cargo(&self, script: usize, again: &[bool]) -> HashSet<u32> {
+        let mut units: HashSet<(&Path, &[u8])> = HashSet::new();
+        let mut bytes: HashSet<Digest> = HashSet::new();
+        for (part, _) in self.parts.iter().zip(again).filter(|(_, again)| **again) {
+            for &at in &part.outputs {
+                let out = &self.outputs[at as usize];
+                bytes.insert(out.digest);
+                if out.root == crate::roots::TARGET {
+                    crate::command::units_at_any_depth(&out.path, |profile, hash| {
+                        units.insert((profile, hash));
+                    });
+                }
+            }
+        }
+        let mut kept = self.kept_with_cargo(script);
+        kept.retain(|&at| {
+            let out = &self.outputs[at as usize];
+            let mut named = false;
+            let mut made_again = false;
+            crate::command::units_at_any_depth(&out.path, |profile, hash| {
+                named = true;
+                made_again |= units.contains(&(profile, hash));
+            });
+            named && !made_again && !bytes.contains(&out.digest)
+        });
+        kept
+    }
+
+    /// The compilers a build script's own Cargo started are made again
+    /// by nobody but that Cargo. A script runs again when one of them is
+    /// to be made again: Cargo runs it because its program is made again,
+    /// as for a changed input of the script.
+    ///
+    /// Where that is all there is to it, nothing the script's own
+    /// programs examined differs, and the build goes on in the target it
+    /// was made in, the script is light: its Cargo keeps what it holds
+    /// there of everything else. Not so where a program has to be made
+    /// again that the script or that Cargo ran, a build script of that
+    /// Cargo's own or what it built for the script to start: it would
+    /// run where the one before it had.
+    fn scripts_of_stale_units(
+        &self,
+        stale: &mut Stale,
+        live: bool,
+        first: u32,
+    ) -> Result<(), (u32, CheckFailure<&'static str>)> {
+        if self.scripts.is_empty() || !stale.again.contains(&true) {
+            return Ok(());
+        }
+        let units = self.script_units();
+        if units.is_empty() {
+            return Ok(());
+        }
+        // What a script or its Cargo ran as a program, under whatever
+        // name: Cargo gives a program a second one.
+        let started: HashSet<Digest> = self
+            .scripts
+            .iter()
+            .flat_map(|script| &script.started)
+            .map(|&at| self.outputs[at as usize].digest)
+            .collect();
+        loop {
+            // Each script with a compilation of its Cargo's to make
+            // again, and whether all of them are plain compilations.
+            let mut theirs: std::collections::BTreeMap<usize, bool> =
+                std::collections::BTreeMap::new();
+            for (part, _) in self
+                .parts
+                .iter()
+                .zip(&stale.again)
+                .filter(|(_, again)| **again)
+            {
+                let mut of: Vec<usize> = Vec::new();
+                let mut program = false;
+                for &at in &part.outputs {
+                    let out = &self.outputs[at as usize];
+                    if out.root != crate::roots::TARGET {
+                        continue;
+                    }
+                    program |= started.contains(&out.digest)
+                        || out.path.file_name().is_some_and(|name| {
+                            let name = name.as_encoded_bytes();
+                            name.starts_with(b"build_script_") || name.starts_with(b"build-script-")
+                        });
+                    crate::command::units_at_any_depth(&out.path, |profile, hash| {
+                        if let Some(scripts) = units.get(&(profile, hash)) {
+                            for script in scripts {
+                                if !of.contains(script) {
+                                    of.push(*script);
+                                }
+                            }
+                        }
+                    });
+                }
+                let alone = of.len() == 1;
+                for script in of {
+                    *theirs.entry(script).or_insert(true) &= alone && !program;
+                }
+            }
+            let mut changed = false;
+            for (script, plain) in theirs {
+                let at = script as u32;
+                if stale.scripts[script] {
+                    if !plain && let Ok(light) = stale.light.binary_search(&at) {
+                        stale.light.remove(light);
+                        changed = true;
+                    }
+                    continue;
+                }
+                stale.scripts[script] = true;
+                stale.causes.scripts += 1;
+                let program = &self.outputs[self.scripts[script].program as usize];
+                let maker = self.parts.iter().position(|part| {
+                    part.outputs
+                        .iter()
+                        .any(|at| self.outputs[*at as usize].digest == program.digest)
+                });
+                match maker {
+                    Some(part) if program.size > 0 => {
+                        stale.causes.programs += usize::from(!stale.again[part]);
+                        stale.again[part] = true;
+                    }
+                    _ => {
+                        return Err((
+                            first,
+                            CheckFailure::new(
+                                "script_program",
+                                "and no compiler of the build made the build script whose Cargo compiled what read it",
+                            ),
+                        ));
+                    }
+                }
+                if live && plain && stale.replanned.is_empty() {
+                    let slot = stale.light.binary_search(&at).unwrap_or_else(|slot| slot);
+                    stale.light.insert(slot, at);
+                }
+                changed = true;
+            }
+            // Whoever read what such a script wrote, or what its Cargo
+            // keeps of a unit that is now to be made again, is made
+            // again too, and may be a compiler of that Cargo in turn.
+            let before = stale.again.iter().filter(|again| **again).count();
+            if changed || !stale.light.is_empty() {
+                self.invalidate_consumers(stale);
+            }
+            if !changed && stale.again.iter().filter(|again| **again).count() == before {
+                return Ok(());
+            }
+        }
     }
 
     /// Cargo may decide to rerun any script after a partial restore,
@@ -3419,7 +3705,16 @@ impl Manifest {
             } else {
                 &self.scripts[i - n].outputs
             };
+            // What a light script's Cargo keeps of a unit is as it was
+            // unless the unit's compiler is made again. A copy of what
+            // such a compiler wrote changes with it, and so may anything
+            // kept beside the units.
+            let kept = (i >= n && stale.light.binary_search(&((i - n) as u32)).is_ok())
+                .then(|| self.unchanged_with_cargo(i - n, &stale.again));
             for &out in outputs {
+                if kept.as_ref().is_some_and(|kept| kept.contains(&out)) {
+                    continue;
+                }
                 let of_file = readers.remove(&out);
                 let of_bytes = copies.remove(&self.outputs[out as usize].digest);
                 for j in of_file.into_iter().chain(of_bytes).flatten() {
@@ -4007,6 +4302,7 @@ mod tests {
                     program,
                     inputs: Vec::new(),
                     outputs: vec![output],
+                    started: Vec::new(),
                 })
                 .collect(),
             ..Default::default()
@@ -4927,6 +5223,7 @@ mod tests {
                 program: 0,
                 inputs: vec![0, 2],
                 outputs: vec![0],
+                started: vec![0],
             }],
             read: vec![0],
             strays: vec![2],
@@ -4955,6 +5252,21 @@ mod tests {
         let mut wrong = m.clone();
         wrong.parts[0].outputs = vec![1];
         assert!(Manifest::decode(&wrong.encode().unwrap()).is_err());
+        let mut wrong = m.clone();
+        wrong.scripts[0].started = vec![1];
+        assert!(Manifest::decode(&wrong.encode().unwrap()).is_err());
+        // What a script started is said with or without a selection, and
+        // a record of a script that started nothing says nothing of it.
+        let mut selected = m.clone();
+        selected.parts[0].selection = true;
+        assert_eq!(
+            Manifest::decode(&selected.encode().unwrap()).unwrap(),
+            selected
+        );
+        let mut quiet = m.clone();
+        quiet.scripts[0].started.clear();
+        assert_eq!(Manifest::decode(&quiet.encode().unwrap()).unwrap(), quiet);
+        assert!(quiet.encode().unwrap().len() < m.encode().unwrap().len());
         other.saved_at += 1;
         assert_ne!(other.key(&[1; 32]), key);
         other.saved.clear();
@@ -5050,6 +5362,7 @@ mod tests {
                 again: vec![true, false],
                 scripts: vec![],
                 replanned: vec![1],
+                light: vec![],
             })
         );
         assert_eq!(
@@ -5091,6 +5404,7 @@ mod tests {
                 again: vec![false, true],
                 scripts: vec![],
                 replanned: vec![0],
+                light: vec![],
             })
         );
         assert_eq!(
@@ -5151,6 +5465,7 @@ mod tests {
             program: 0,
             inputs: vec![0, 7],
             outputs: vec![],
+            started: Vec::new(),
         }];
         assert_eq!(
             scripted.stale_parts(&[other(7)], false),
@@ -5165,6 +5480,7 @@ mod tests {
                 again: vec![true, false],
                 scripts: vec![true],
                 replanned: vec![],
+                light: vec![],
             })
         );
         assert_eq!(
@@ -5180,6 +5496,7 @@ mod tests {
                 again: vec![true, false],
                 scripts: vec![true],
                 replanned: vec![0],
+                light: vec![],
             })
         );
         // A file the script read that is gone is the script's to miss.
@@ -5211,6 +5528,272 @@ mod tests {
                 .map_err(|(at, _)| at),
             Err(7)
         );
+    }
+
+    #[test]
+    fn a_script_runs_again_for_what_its_own_cargo_compiled_and_is_light_where_that_is_all() {
+        let input = |path: &str| Input {
+            root: 1,
+            path: path.into(),
+            link: None,
+            state: State::File([1; 32], 0o644, 1),
+        };
+        let output = |path: &str, digest: u8| Output {
+            root: 2,
+            path: path.into(),
+            digest: [digest; 32],
+            size: 9,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        // A build script with a Cargo of its own in `inside`, which
+        // compiles three crates, one of them with a build script.
+        let m = Manifest {
+            inputs: [
+                "dep/src/lib.rs",
+                "inner/src/main.rs",
+                "side/src/lib.rs",
+                "side/build.rs",
+                "build.rs",
+                "data.txt",
+            ]
+            .map(input)
+            .to_vec(),
+            outputs: vec![
+                // 0: the script's program, and 1: what it writes for its crate.
+                output(
+                    "debug/build/app/1111111111111111/out/build_script_build",
+                    10,
+                ),
+                output("debug/build/app/2222222222222222/out/carried", 11),
+                // What its Cargo keeps beside the profile.
+                output("inside/.rustc_info.json", 12),
+                // 3, 4: a library its Cargo compiles.
+                output(
+                    "inside/debug/build/dep/aaaaaaaaaaaaaaaa/fingerprint/dep-lib-dep",
+                    13,
+                ),
+                output(
+                    "inside/debug/build/dep/aaaaaaaaaaaaaaaa/out/libdep-aaaaaaaaaaaaaaaa.rlib",
+                    14,
+                ),
+                // 5, 6: the program.
+                output(
+                    "inside/debug/build/inner/bbbbbbbbbbbbbbbb/fingerprint/dep-bin-inner",
+                    15,
+                ),
+                output("inside/debug/build/inner/bbbbbbbbbbbbbbbb/out/inner", 16),
+                // 7, 8: a library with a build script, 9, 10: that script's
+                // program, and 11: what it wrote when that Cargo ran it.
+                output(
+                    "inside/debug/build/side/cccccccccccccccc/fingerprint/dep-lib-side",
+                    17,
+                ),
+                output(
+                    "inside/debug/build/side/cccccccccccccccc/out/libside-cccccccccccccccc.rlib",
+                    18,
+                ),
+                output(
+                    "inside/debug/build/side/dddddddddddddddd/fingerprint/dep-build-script-build-script-build",
+                    19,
+                ),
+                output(
+                    "inside/debug/build/side/dddddddddddddddd/out/build_script_build",
+                    20,
+                ),
+                output("inside/debug/build/side/eeeeeeeeeeeeeeee/out/word.rs", 21),
+                // 12: the program's second name.
+                output("inside/debug/inner", 16),
+            ],
+            own: vec![5],
+            parts: vec![
+                Part {
+                    selection: false,
+                    inputs: vec![4],
+                    reads: vec![],
+                    outputs: vec![0],
+                },
+                Part {
+                    selection: false,
+                    inputs: vec![0],
+                    reads: vec![],
+                    outputs: vec![4],
+                },
+                Part {
+                    selection: false,
+                    inputs: vec![1],
+                    reads: vec![4, 8],
+                    outputs: vec![6],
+                },
+                Part {
+                    selection: false,
+                    inputs: vec![2],
+                    reads: vec![11],
+                    outputs: vec![8],
+                },
+                Part {
+                    selection: false,
+                    inputs: vec![3],
+                    reads: vec![],
+                    outputs: vec![10],
+                },
+                // A compiler of the build's own Cargo that takes in what
+                // the script wrote for its crate.
+                Part {
+                    selection: false,
+                    inputs: vec![],
+                    reads: vec![1],
+                    outputs: vec![],
+                },
+            ],
+            scripts: vec![Script {
+                program: 0,
+                inputs: vec![5],
+                outputs: vec![1, 2, 3, 5, 7, 9, 11, 12],
+                started: Vec::new(),
+            }],
+            ..Manifest::default()
+        };
+        let other = |input: u32| Difference {
+            input,
+            contents: Some([1; 32]),
+            entries: false,
+        };
+        let stale = |differences: &[Difference], elsewhere: bool, live: bool| {
+            let stale = m
+                .stale_where(differences, elsewhere, false, live)
+                .map_err(|(at, failure)| (at, failure.check))
+                .unwrap();
+            (stale.again, stale.scripts, stale.light)
+        };
+        let kept: Vec<u32> = {
+            let mut kept: Vec<u32> = m.kept_with_cargo(0).into_iter().collect();
+            kept.sort_unstable();
+            kept
+        };
+        assert_eq!(kept, [3, 5, 7, 9, 11, 12]);
+
+        // A crate only the script's Cargo compiles has changed. Nobody
+        // but that Cargo makes its compilers again, so the script runs
+        // again, by its program being made again. Anywhere but where the
+        // build was made, everything the script wrote goes, and with it
+        // whoever read any of it.
+        assert_eq!(
+            stale(&[other(0)], false, false),
+            (
+                vec![true, true, true, true, false, true],
+                vec![true],
+                vec![]
+            )
+        );
+        assert_eq!(stale(&[other(0)], true, true).2, Vec::<u32>::new());
+        // Where it was made, the Cargo keeps what it holds of the crates
+        // that are as they were: the library that takes in what a script
+        // of that Cargo wrote is not made again. The compiler of the
+        // build's own that takes in what the script wrote for its crate
+        // is.
+        assert_eq!(
+            stale(&[other(0)], false, true),
+            (
+                vec![true, true, true, false, false, true],
+                vec![true],
+                vec![0]
+            )
+        );
+        // Of what that Cargo keeps, what belongs to a unit whose compiler
+        // is made again changes with it, and so do the program's second
+        // name and whatever names no unit.
+        let unchanged = |again: &[bool]| {
+            let mut kept: Vec<u32> = m.unchanged_with_cargo(0, again).into_iter().collect();
+            kept.sort_unstable();
+            kept
+        };
+        assert_eq!(
+            unchanged(&[true, true, true, false, false, true]),
+            [7, 9, 11]
+        );
+        assert_eq!(
+            unchanged(&[false, false, false, false, false, false]),
+            [3, 5, 7, 9, 11]
+        );
+
+        // The library with the build script: its script is not built
+        // again, and the other library stays.
+        assert_eq!(
+            stale(&[other(2)], false, true),
+            (
+                vec![true, false, true, true, false, true],
+                vec![true],
+                vec![0]
+            )
+        );
+        // A build script of that Cargo's own has to be built again: it
+        // would run where the one before it had, so everything goes.
+        assert_eq!(
+            stale(&[other(3)], false, true),
+            (
+                vec![true, false, true, true, true, true],
+                vec![true],
+                vec![]
+            )
+        );
+        // Something the script's own programs examined differs as well.
+        assert_eq!(
+            stale(&[other(0), other(5)], false, true),
+            (
+                vec![true, true, true, true, false, true],
+                vec![true],
+                vec![]
+            )
+        );
+        // The script itself is built again: it runs where nothing of the
+        // earlier one's is left, and whoever read any of that goes too.
+        assert_eq!(
+            stale(&[other(4)], false, true),
+            (
+                vec![true, false, true, true, false, true],
+                vec![true],
+                vec![]
+            )
+        );
+
+        // No compiler of the build made the script's program: nothing
+        // could have it run again.
+        let mut unmade = m.clone();
+        unmade.parts[0].outputs.clear();
+        assert_eq!(
+            unmade
+                .stale_where(&[other(0)], false, false, true)
+                .map_err(|(at, failure)| (at, failure.check)),
+            Err((0, "script_program"))
+        );
+        // The script ran the program its Cargo built, under the second
+        // name Cargo gave it. Built again, the program would run where
+        // the one before it had: everything the script wrote goes. A
+        // crate the program is not made of may still change.
+        let mut ran = m.clone();
+        ran.scripts[0].started = vec![12];
+        let light = |ran: &Manifest, differences: &[Difference]| {
+            ran.stale_where(differences, false, false, true)
+                .unwrap()
+                .light
+        };
+        assert_eq!(light(&ran, &[other(0)]), Vec::<u32>::new());
+        assert_eq!(light(&ran, &[other(1)]), Vec::<u32>::new());
+        ran.parts[2].reads = vec![8];
+        assert_eq!(light(&ran, &[other(0)]), [0]);
+
+        // Two scripts whose Cargos share a unit: neither keeps anything.
+        let mut shared = m.clone();
+        shared.scripts.push(Script {
+            program: 0,
+            inputs: vec![],
+            outputs: vec![3],
+            started: Vec::new(),
+        });
+        let both = shared.stale_where(&[other(0)], false, false, true).unwrap();
+        assert_eq!(both.scripts, [true, true]);
+        assert_eq!(both.light, Vec::<u32>::new());
     }
 
     #[test]
@@ -5653,6 +6236,7 @@ mod tests {
                 program: 0,
                 inputs: vec![0],
                 outputs: vec![1],
+                started: Vec::new(),
             }],
             parts: vec![part(0, vec![]), part(2, vec![1]), part(3, vec![])],
             own: vec![0],
@@ -5729,6 +6313,7 @@ mod tests {
                 program: 1,
                 inputs: vec![0],
                 outputs: vec![0],
+                started: Vec::new(),
             }],
             ..Manifest::default()
         };

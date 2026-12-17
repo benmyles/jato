@@ -5499,6 +5499,12 @@ impl Store {
             return verdict.map(|_| None);
         }
         if !target_missing {
+            // The mark of a directory that stays is not taken out of it.
+            let marks: HashSet<usize> = if leave.is_some() {
+                manifest.inner_marks().iter().map(|(at, _)| *at).collect()
+            } else {
+                HashSet::new()
+            };
             for (i, dest) in dests.iter().enumerate() {
                 // What is left out is taken out of the target directory, for
                 // Cargo to find missing. A file anywhere else is the person's.
@@ -5507,6 +5513,7 @@ impl Store {
                     && !preserved_programs.contains(&i)
                     && manifest.outputs[i].root == crate::roots::TARGET
                     && crate::split_debug::unit_name(&manifest.outputs[i].path).is_none()
+                    && !marks.contains(&i)
                     && let Err(e) = fs::remove_file(dest)
                     && e.kind() != io::ErrorKind::NotFound
                 {

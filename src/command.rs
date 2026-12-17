@@ -68,9 +68,13 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// compiler that created and removed it in the same build.
 /// What Cargo keeps of a unit stays with what the unit's compiler wrote:
 /// records from before v50 can hold the one without the other.
+/// What a build script's own Cargo only asked about in the workspace is
+/// no input of the script, which runs again for what that Cargo compiled,
+/// and a record says what a script started: records from before v51 name
+/// those files as the script's and say nothing of what it ran.
 macro_rules! whole_build_version {
     () => {
-        "v50"
+        "v51"
     };
 }
 
@@ -4112,6 +4116,48 @@ fn recheck_incomplete_scripts(
     removed
 }
 
+impl Start {
+    /// The freshness records a light script's Cargo may go by: those of
+    /// the units a compiler of the earlier build wrote for, with all it
+    /// wrote in its place and nothing of it to be made again. The
+    /// earlier build's record says what each of those compilations
+    /// examined, and this build's record takes that in.
+    fn kept_markers(&self) -> HashSet<PathBuf> {
+        let manifest = &self.manifest;
+        let mut kept: HashSet<(&Path, &[u8])> = HashSet::new();
+        let mut made: HashSet<(&Path, &[u8])> = HashSet::new();
+        for (part, again) in manifest.parts.iter().zip(&self.again) {
+            let whole = !*again && part.outputs.iter().all(|at| self.placed[*at as usize]);
+            for &at in &part.outputs {
+                let out = &manifest.outputs[at as usize];
+                if out.root == roots::TARGET {
+                    units_at_any_depth(&out.path, |profile, hash| {
+                        if whole {
+                            kept.insert((profile, hash));
+                        } else {
+                            made.insert((profile, hash));
+                        }
+                    });
+                }
+            }
+        }
+        let mut markers = HashSet::new();
+        for &script in &self.light {
+            for at in manifest.kept_with_cargo(script as usize) {
+                let out = &manifest.outputs[at as usize];
+                if self.placed[at as usize]
+                    && let Some(unit) = cargo_dep_unit(&out.path)
+                    && kept.contains(&unit)
+                    && !made.contains(&unit)
+                {
+                    markers.insert(out.path.clone());
+                }
+            }
+        }
+        markers
+    }
+}
+
 /// A build made before that another starts from. Its files are put in the
 /// target directory, all but those written by the compilers whose inputs
 /// have changed since. Cargo finds those missing and runs their compilers
@@ -4149,6 +4195,10 @@ pub struct Start {
     /// The programs of the build scripts that have to run again, by
     /// their positions among the outputs.
     rerun: Vec<u32>,
+    /// Which of the build scripts run again for their own Cargos'
+    /// compilations alone, by their positions among the scripts: what
+    /// those Cargos hold in their profiles was left in place.
+    light: Vec<u32>,
     /// Whether this build is continuing in-place from a recorded build already
     /// sitting in the target directory (so compiled crates should also mark
     /// their edit window timestamps).
@@ -4234,6 +4284,33 @@ fn units_named<'a>(path: &'a Path, mut found: impl FnMut((&'a Path, &'a [u8]))) 
             && (at == 0 || stem[at - 1] == b'-')
         {
             found((profile, &stem[at..]));
+        }
+    }
+}
+
+/// The units a file names that a compiler wrote for a Cargo at whatever
+/// depth below the target, as a build script's own is: each with the
+/// profile directory above `build`, `deps` or `examples`.
+pub(crate) fn units_at_any_depth<'a>(path: &'a Path, mut found: impl FnMut(&'a Path, &'a [u8])) {
+    for dir in path.ancestors().skip(1) {
+        if !dir
+            .file_name()
+            .is_some_and(|name| name == "build" || name == "deps" || name == "examples")
+        {
+            continue;
+        }
+        let (Some(profile), Ok(below)) = (dir.parent(), path.strip_prefix(dir)) else {
+            continue;
+        };
+        for name in below.components() {
+            let name = name.as_os_str().as_bytes();
+            let stem = name.split(|c| *c == b'.').next().unwrap_or(name);
+            if let Some(at) = stem.len().checked_sub(16)
+                && unit_hash(&stem[at..])
+                && (at == 0 || stem[at - 1] == b'-')
+            {
+                found(profile, &stem[at..]);
+            }
         }
     }
 }
@@ -4628,7 +4705,7 @@ fn live_script_programs(
     stale: &Stale,
     probe: Option<usize>,
 ) -> Option<HashSet<PathBuf>> {
-    let again = omissions(manifest, &stale.again, &stale.scripts, false);
+    let again = omissions(manifest, &stale.again, &stale.scripts, false, &[]);
     if !again.compilers_only(manifest) {
         return None;
     }
@@ -5043,6 +5120,17 @@ pub(crate) fn shared_guards(start: Option<&Start>, clippy_no_deps: bool) -> obse
 /// compilations examined, and this build's record takes that in. Any
 /// other start leaves that Cargo to be asked for everything again.
 pub(crate) fn nested_guards(start: Option<&Start>) -> HashSet<PathBuf> {
+    // A script that runs again for its Cargo's compilations alone: that
+    // Cargo finds the records of the units it is not to make again.
+    if let Some(start) = start.filter(|s| {
+        s.in_place
+            && !s.light.is_empty()
+            && !s.other
+            && s.replanned.is_empty()
+            && !inherited_fingerprints(&s.manifest)
+    }) {
+        return start.kept_markers();
+    }
     start
         .filter(|s| {
             s.other
@@ -5569,6 +5657,7 @@ fn try_near(
                 again,
                 scripts,
                 replanned,
+                ..
             }) => {
                 let count = again.iter().filter(|again| **again).count();
                 // A manifest that differs may have Cargo compile nothing
@@ -5656,7 +5745,7 @@ fn try_near(
         mut leave,
         owed,
         rerun,
-    } = omissions(&manifest, &again, &scripts, !replanned.is_empty());
+    } = omissions(&manifest, &again, &scripts, !replanned.is_empty(), &[]);
     let mut failure = crate::cas::RestoreFailure::default();
     let how = crate::cas::Placing {
         build_tail: None,
@@ -5743,10 +5832,23 @@ fn try_near(
         now,
         replanned,
         rerun,
+        light: Vec::new(),
         in_place: false,
         applied_paths: None,
         cost_ms: restored.cost_ms,
     }))
+}
+
+/// The directories above a profile that the Cargo building there marks
+/// when it makes them: its target directory, and the one for a machine
+/// it was told. The top of this build's own target directory is not one
+/// of them: its mark is always the build's.
+fn marked_above(profile: &Path) -> impl Iterator<Item = &Path> {
+    profile
+        .ancestors()
+        .skip(1)
+        .take(2)
+        .filter(|dir| !dir.as_os_str().is_empty())
 }
 
 /// An on-disk continuation and a partial restore must omit the same
@@ -5828,7 +5930,7 @@ fn leave_missing(
         }
         next = manifest.without_compiler_file(&next, index)?;
     }
-    let mut retry = omissions(manifest, &next.again, &next.scripts, false);
+    let mut retry = omissions(manifest, &next.again, &next.scripts, false, &next.light);
     if !retry.compilers_only(manifest) {
         return None;
     }
@@ -5841,13 +5943,25 @@ fn leave_missing(
     Some((next, retry))
 }
 
-fn omissions(manifest: &Manifest, again: &[bool], scripts: &[bool], replanned: bool) -> Omissions {
+fn omissions(
+    manifest: &Manifest,
+    again: &[bool],
+    scripts: &[bool],
+    replanned: bool,
+    light: &[u32],
+) -> Omissions {
     // What the compilers to be run again wrote is left out, and with it
     // any copy Cargo made under another name: for a program, the copy is
     // where Cargo looks.
     let mut leave = vec![false; manifest.outputs.len()];
     let mut owed = vec![false; manifest.outputs.len()];
     let mut kept = script_outputs(manifest);
+    // What the Cargos of light scripts hold: a copy one of them made of
+    // what its compiler wrote goes with that, and is its to make again.
+    let light_kept: Vec<HashSet<u32>> = light
+        .iter()
+        .map(|script| manifest.kept_with_cargo(*script as usize))
+        .collect();
     // What was left out, by its bytes, and whether it is owed.
     let mut gone: HashMap<Digest, bool> = HashMap::new();
     for (at, (part, again)) in manifest.parts.iter().zip(again).enumerate() {
@@ -5871,6 +5985,11 @@ fn omissions(manifest: &Manifest, again: &[bool], scripts: &[bool], replanned: b
         {
             leave[at] = true;
             owed[at] |= *own;
+        } else if output.size > 0
+            && gone.contains_key(&output.digest)
+            && light_kept.iter().any(|kept| kept.contains(&(at as u32)))
+        {
+            leave[at] = true;
         }
         // With manifests that differ, what the earlier build wrote
         // outside the target directory, a lock file for one, is not
@@ -5885,11 +6004,23 @@ fn omissions(manifest: &Manifest, again: &[bool], scripts: &[bool], replanned: b
     // input it examined differs or because its own program is being rebuilt —
     // is left out with its program: the script writes what it writes this
     // time where nothing of the last time is.
+    //
+    // A light script runs again for its Cargo's compilations alone, in
+    // the target the build was made in. What that Cargo holds in its
+    // profiles stays for it to find: Cargo makes again what it finds
+    // missing and what follows from that, as the build's own Cargo does.
     let mut rerun: Vec<u32> = Vec::new();
-    for (script, again) in manifest.scripts.iter().zip(scripts) {
+    for (index, (script, again)) in manifest.scripts.iter().zip(scripts).enumerate() {
         if *again || leave[script.program as usize] {
             rerun.push(script.program);
+            let kept = light
+                .binary_search(&(index as u32))
+                .ok()
+                .map(|at| &light_kept[at]);
             for &output in &script.outputs {
+                if kept.is_some_and(|kept| kept.contains(&output)) {
+                    continue;
+                }
                 if !leave[output as usize] {
                     leave[output as usize] = true;
                     owed[output as usize] = false;
@@ -5933,6 +6064,26 @@ fn omissions(manifest: &Manifest, again: &[bool], scripts: &[bool], replanned: b
                 owed[at as usize] = false;
             }
         }
+    }
+    // The mark of a directory that a Cargo made for itself is put back
+    // with anything else below it, and only then: where nothing is, that
+    // Cargo makes the directory again and marks it, or a build script
+    // does that has to find none.
+    let marks = manifest.inner_marks();
+    for &(at, dir) in &marks {
+        let stays = manifest
+            .outputs
+            .iter()
+            .zip(&leave)
+            .enumerate()
+            .any(|(other, (file, left))| {
+                !left
+                    && file.root == roots::TARGET
+                    && file.path.starts_with(dir)
+                    && !marks.iter().any(|(mark, _)| *mark == other)
+            });
+        leave[at] = !stays;
+        owed[at] = false;
     }
     Omissions { leave, owed, rerun }
 }
@@ -6229,6 +6380,19 @@ fn existing_nested_roots(
             }
         }
     }
+    // Say why a directory that was not there for the recorded build is
+    // not taken for its script's: once for each, and for a few.
+    let mut told: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unknown = |dir: &Path, why: String| {
+        if told.len() < 4 && told.insert(dir.to_path_buf()) {
+            let line = format!(
+                "{} is not known to be its build script's to make: {why}",
+                target.join(dir).display()
+            );
+            job.explain(&line);
+            log(job.name(), line);
+        }
+    };
     for (profile, (script, marker)) in marked {
         let mut verified = None;
         for dir in profile
@@ -6244,24 +6408,32 @@ fn existing_nested_roots(
             };
             let index = at as u32;
             let input = &manifest.inputs[at];
-            if input.state != State::RequiresAbsence
-                || input.link.is_some()
-                || script.inputs.binary_search(&index).is_err()
-                || [
-                    &manifest.strays,
-                    &manifest.read,
-                    &manifest.cargos,
-                    &manifest.asked,
-                ]
-                .iter()
-                .any(|group| group.binary_search(&index).is_ok())
-                || manifest
-                    .scripts
-                    .iter()
-                    .filter(|s| s.inputs.binary_search(&index).is_ok())
-                    .nth(1)
-                    .is_some()
+            if input.state != State::RequiresAbsence {
+                continue;
+            }
+            let listed = |group: &Vec<u32>| group.binary_search(&index).is_ok();
+            let why = if input.link.is_some() {
+                Some("it was a link")
+            } else if script.inputs.binary_search(&index).is_err() {
+                Some("the script whose Cargo compiled below it did not look for it")
+            } else if listed(&manifest.strays) {
+                Some("a program outside any build script looked for it")
+            } else if listed(&manifest.read) || listed(&manifest.cargos) || listed(&manifest.asked)
             {
+                Some("Cargo looked for it")
+            } else if manifest
+                .scripts
+                .iter()
+                .filter(|s| s.inputs.binary_search(&index).is_ok())
+                .nth(1)
+                .is_some()
+            {
+                Some("a second build script looked for it")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                unknown(dir, why.to_string());
                 continue;
             }
             // An inner compiler can also have looked up a component
@@ -6271,22 +6443,43 @@ fn existing_nested_roots(
             // that Cargo builds for the host is in a profile directly
             // below it, which reads like one of the outer Cargo's for
             // another machine and is locked with those.
-            if manifest.parts.iter().any(|part| {
+            let below = |file: &Output| {
+                file.root == roots::TARGET
+                    && file.path.starts_with(dir)
+                    && (file
+                        .path
+                        .ancestors()
+                        .skip(1)
+                        .any(|path| profiles.contains(path))
+                        || crate::target_lock::profile(&file.path)
+                            .is_some_and(|host| host.parent() == Some(dir)))
+            };
+            if let Some(part) = manifest.parts.iter().find(|part| {
                 part.inputs.binary_search(&index).is_ok()
                     && (part.outputs.is_empty()
-                        || !part.outputs.iter().all(|&i| {
-                            let file = &manifest.outputs[i as usize];
-                            file.root == roots::TARGET
-                                && file.path.starts_with(dir)
-                                && (file
-                                    .path
-                                    .ancestors()
-                                    .skip(1)
-                                    .any(|path| profiles.contains(path))
-                                    || crate::target_lock::profile(&file.path)
-                                        .is_some_and(|host| host.parent() == Some(dir)))
-                        }))
+                        || !part
+                            .outputs
+                            .iter()
+                            .all(|&i| below(&manifest.outputs[i as usize])))
             }) {
+                let elsewhere = part
+                    .outputs
+                    .iter()
+                    .map(|&i| &manifest.outputs[i as usize])
+                    .find(|file| !below(file));
+                unknown(
+                    dir,
+                    match elsewhere {
+                        Some(file) => format!(
+                            "a compiler that wrote {} looked for it",
+                            job.roots
+                                .join(file.root, &file.path)
+                                .unwrap_or_else(|| file.path.clone())
+                                .display()
+                        ),
+                        None => "a compiler that wrote nothing looked for it".to_string(),
+                    },
+                );
                 continue;
             }
             let path = target.join(dir);
@@ -6298,6 +6491,14 @@ fn existing_nested_roots(
             {
                 existing.push((at, State::RequiresAbsence));
                 manifest.inputs[at].state = State::directory(None, observe::file_mode(&meta));
+            } else {
+                unknown(
+                    dir,
+                    format!(
+                        "{} is not as its Cargo left it",
+                        target.join(&marker.path).display()
+                    ),
+                );
             }
         }
     }
@@ -6755,6 +6956,18 @@ fn script_transcript(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// The directory of the unit whose transcript this is: where Cargo ran a
+/// build script, with what the script wrote for the crate below it.
+fn script_unit_dir(path: &Path) -> Option<&Path> {
+    script_transcript(path)?;
+    let dir = path.parent()?;
+    if dir.ends_with("run") {
+        dir.parent()
+    } else {
+        Some(dir)
+    }
+}
+
 fn in_fingerprint_dir(path: &Path) -> bool {
     path.parent().is_some_and(|dir| {
         dir.ends_with("fingerprint")
@@ -6884,7 +7097,8 @@ fn continue_checked(
         }
     };
     timing.next("selection");
-    let mut stale = match manifest.stale_for_selection(&differences, elsewhere.is_some(), other) {
+    let live = reuse == Reuse::Same && !inherited_fingerprints(manifest);
+    let mut stale = match manifest.stale_where(&differences, elsewhere.is_some(), other, live) {
         Ok(s) => s,
         Err((at, why)) => {
             let input = &manifest.inputs[at as usize];
@@ -6967,7 +7181,13 @@ fn continue_checked(
                 .with_fields(continuation_input(&manifest.inputs[replanned[0] as usize])),
         );
     }
-    let mut outputs = omissions(manifest, &stale.again, scripts, !replanned.is_empty());
+    let mut outputs = omissions(
+        manifest,
+        &stale.again,
+        scripts,
+        !replanned.is_empty(),
+        &stale.light,
+    );
     if reuse != Reuse::Same && !outputs.compilers_only(manifest) {
         if reuse == Reuse::LiveScript {
             live_script_mismatch(
@@ -6985,16 +7205,25 @@ fn continue_checked(
         ));
     }
     // What follows `proven` are directories taken as they are for the
-    // script that made them, if that script runs again. For any other the
-    // recorded absence stands, and the build is checked as it was before
-    // those directories were looked at.
+    // script that made them, if that script runs again. Where one script
+    // runs again, another that does not and keeps everything it wrote has
+    // its directory as it has where no script runs at all: every file it
+    // wrote is checked in its place below. For any other the recorded
+    // absence stands, and the build is checked as it was before those
+    // directories were looked at.
     if existing.len() > proven {
         let roots: Vec<(usize, State)> = existing.drain(proven..).collect();
+        let stays = |script: &Script| {
+            !outputs.rerun.is_empty()
+                && !outputs.rerun.contains(&script.program)
+                && !outputs.leave[script.program as usize]
+                && script.outputs.iter().all(|&at| !outputs.leave[at as usize])
+        };
         for (i, original) in roots {
             let index = i as u32;
             if manifest.scripts.iter().any(|script| {
-                outputs.rerun.contains(&script.program)
-                    && script.inputs.binary_search(&index).is_ok()
+                script.inputs.binary_search(&index).is_ok()
+                    && (outputs.rerun.contains(&script.program) || stays(script))
             }) {
                 existing.push((i, original));
             } else {
@@ -7119,6 +7348,7 @@ fn continue_checked(
         again,
         replanned,
         causes,
+        light,
         ..
     } = stale;
     let count = again.iter().filter(|a| **a).count();
@@ -7182,6 +7412,27 @@ fn continue_checked(
             "in-place validation failed target_inputs_match={inputs_hold} output_hashed_bytes={hashed}{}{fields}",
             timing.fields
         );
+        // Say which file of the target directory it was: the line above
+        // names none, and this is what keeps one recorded build from
+        // going on here. Another may still do so.
+        if let Err(input) = &target_check
+            && let Some(found) = input.input(manifest)
+            && let Some(path) = job.roots.join(found.root, &found.path)
+        {
+            let named = if matches!(found.state, State::Absent | State::RequiresAbsence) {
+                format!(
+                    "one recorded build cannot go on in this target: {} was not there for it",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "one recorded build cannot go on in this target: {} is not as it found it",
+                    path.display()
+                )
+            };
+            job.explain(&named);
+            log(job.name(), named);
+        }
         let decline = |reason| ContinuationMiss::new(reason, stage).with_fields(format!(" {line}"));
         if reuse == Reuse::LiveScript {
             job.explain(&line);
@@ -7210,6 +7461,7 @@ fn continue_checked(
     let mut preserved_programs = manifest.existing_borrowed_programs(&job.roots, other);
     preserved_programs.extend(live_tests);
     let script_inputs = manifest.script_rerun_inputs(&leave);
+    let marks: HashSet<usize> = manifest.inner_marks().iter().map(|(at, _)| *at).collect();
     let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
     for (at, (output, left)) in manifest.outputs.iter().zip(&leave).enumerate() {
         if *left
@@ -7218,7 +7470,10 @@ fn continue_checked(
             && output.root == roots::TARGET
             && let Some(path) = job.roots.join(output.root, &output.path)
         {
-            if probed.contains(&path) || crate::split_debug::unit_name(&output.path).is_some() {
+            if probed.contains(&path)
+                || crate::split_debug::unit_name(&output.path).is_some()
+                || marks.contains(&at)
+            {
                 continue;
             }
             match cleanup.remove_file(&path) {
@@ -7342,6 +7597,7 @@ fn continue_checked(
         now,
         replanned,
         rerun,
+        light,
         in_place: true,
         applied_paths,
         cost_ms,
@@ -7907,6 +8163,7 @@ fn rest_on_over_stale(
         now: HashMap::new(),
         replanned: Vec::new(),
         rerun: Vec::new(),
+        light: Vec::new(),
         in_place: false,
         applied_paths: None,
         cost_ms: 0,
@@ -8035,6 +8292,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
             now: HashMap::new(),
             replanned: Vec::new(),
             rerun: Vec::new(),
+            light: Vec::new(),
             in_place: false,
             applied_paths: None,
             cost_ms: 0,
@@ -8389,6 +8647,7 @@ fn seed_from_in_read(
             again,
             scripts,
             replanned,
+            ..
         }) = manifest.restore_parts(&differences, elsewhere.is_some(), true)
         else {
             continue;
@@ -8529,6 +8788,7 @@ fn seed_from_in_read(
         now,
         replanned,
         rerun,
+        light: Vec::new(),
         in_place: false,
         applied_paths: None,
         cost_ms: restored.cost_ms,
@@ -8743,6 +9003,7 @@ pub fn seed_target_for_workspace(
             again,
             scripts,
             replanned,
+            ..
         } = match manifest.restore_parts(&differences, elsewhere.is_some(), true) {
             Ok(s) => s,
             Err(e) => {
@@ -9537,7 +9798,7 @@ fn record(
                     found && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
                 })
         };
-        for script in &base.scripts {
+        for (index, script) in base.scripts.iter().enumerate() {
             let program = start.place(script.program);
             let outputs = script.outputs.iter().map(|at| start.place(*at));
             let dropped = gone.contains(&program);
@@ -9546,7 +9807,49 @@ fn record(
             if dropped {
                 gone.extend(outputs);
             } else if reran {
-                gone.extend(outputs.filter(|place| !written_now(place) && !found_now(place)));
+                // What a light script's Cargo held in its profiles was
+                // left there for it, and is the build's for as long as
+                // it is there.
+                let light = start.light.binary_search(&(index as u32)).is_ok();
+                // Not so where a build script of that Cargo's own ran
+                // again, as Cargo's new transcript of it says: what its
+                // earlier run left in the unit's directory, and this one
+                // neither wrote nor looked at, goes as it does for a
+                // script of the build's own.
+                let mut ran_again: Vec<&Path> = Vec::new();
+                if light {
+                    for &at in &script.outputs {
+                        let file = &base.outputs[at as usize];
+                        if file.root == roots::TARGET
+                            && let Some(unit) = script_unit_dir(&file.path)
+                            && !ran_again.contains(&unit)
+                            && written_now(&start.place(at))
+                        {
+                            ran_again.push(unit);
+                        }
+                    }
+                }
+                let kept = |at: u32| {
+                    light
+                        && start.placed[at as usize]
+                        && !ran_again
+                            .iter()
+                            .any(|unit| base.outputs[at as usize].path.starts_with(unit))
+                        && roots
+                            .join(start.place(at).0, &start.place(at).1)
+                            .is_some_and(|path| {
+                                !report.paths.get(&path).is_some_and(|a| a.removed)
+                                    && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+                            })
+                };
+                gone.extend(
+                    script
+                        .outputs
+                        .iter()
+                        .filter(|at| !kept(**at))
+                        .map(|at| start.place(*at))
+                        .filter(|place| !written_now(place) && !found_now(place)),
+                );
             }
         }
         // What Cargo keeps of a unit is carried only where someone answers
@@ -9665,6 +9968,27 @@ fn record(
             }
         }
     }
+    // What the earlier build's light scripts' Cargos held in their
+    // profiles and found there again: this build's own, whether such a
+    // Cargo only read a file of it or read it and then wrote it anew, as
+    // it does with what it remembers of a unit it makes again.
+    let mut kept_for_cargo: HashSet<Place> = HashSet::new();
+    // The profiles such a Cargo keeps them in.
+    let mut kept_profiles: HashSet<&Path> = HashSet::new();
+    if let Some(start) = start {
+        for &script in &start.light {
+            for at in start.manifest.kept_with_cargo(script as usize) {
+                let place = start.place(at);
+                if start.placed[at as usize] && carried.contains_key(&place) {
+                    let output = &start.manifest.outputs[at as usize];
+                    if let Some((profile, _)) = cargo_dep_unit(&output.path) {
+                        kept_profiles.insert(profile);
+                    }
+                    kept_for_cargo.insert(place);
+                }
+            }
+        }
+    }
     // Who examined each input, for a build that will start from this one.
     // The inputs something other than a compiler of Cargo's examined, and
     // among them the files Cargo itself only asked about.
@@ -9716,6 +10040,9 @@ fn record(
     }
     // Programs this run started from inside the target directory.
     let mut started: Vec<(Place, PathBuf)> = Vec::new();
+    // What ran as a program from the target directory under a build
+    // script, with the scripts it ran under.
+    let mut ran_by: Vec<(Place, Vec<u16>)> = Vec::new();
     // The names found in each listed directory. Those that turn out to be
     // this command's own outputs are taken out before they are recorded.
     let mut listings: HashMap<Place, Vec<observe::ListedEntry>> = HashMap::new();
@@ -10026,6 +10353,9 @@ fn record(
         if access.executed && root == roots::TARGET && start.is_some() {
             started.push(((root, rel.to_owned()), path.clone()));
         }
+        if access.executed && root == roots::TARGET && !access.by.is_empty() {
+            ran_by.push(((root, rel.to_owned()), access.by.clone()));
+        }
         let own_metadata = job.scope == Scope::Build
             && root == roots::TARGET
             && !access.stray
@@ -10175,6 +10505,15 @@ fn record(
         } else {
             Err("ownership_or_order")
         };
+        let own_again = access.written
+            && root == roots::TARGET
+            && job.scope == Scope::Build
+            && tool.is_none()
+            && !prior_absence
+            && access.nested_cargo
+            && !access.stray
+            && !kept_for_cargo.is_empty()
+            && kept_for_cargo.contains(&(root, rel.to_owned()));
         if access.written
             && let Err(proof) = update
         {
@@ -10209,8 +10548,40 @@ fn record(
             };
             // The probe branch consumes the result. A read without a
             // preceding probe must still report the actual failed check.
-            let rewrite_failure = rewrite.as_ref().err().copied();
-            if !prior_absence
+            // A second name that the Cargo of a script gave a file of
+            // this build, where another file had the name before and
+            // nothing says its bytes were the same. That Cargo took the
+            // old file away unread, and what the name holds now is the
+            // file it was given to whatever was there: the build is the
+            // one that finds nothing, and the name is the script's.
+            let relinked = rewrite.is_err()
+                && eligible
+                && !own_again
+                && access.linked_anew_by_nested_cargo_at(&now)
+                && report.cargo_links.contains(path)
+                && !parts.is_some_and(|p| p.outputs.contains_key(&(root, rel.to_owned())));
+            if relinked {
+                let place = (root, rel.to_owned());
+                conditional_outputs.insert(place.clone());
+                own.insert(place.clone());
+                if let Some(did) = scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1)) {
+                    did.0.push(place);
+                }
+                manifest.inputs.push(Input {
+                    root,
+                    path: rel.to_owned(),
+                    link: None,
+                    state: State::Absent,
+                });
+            }
+            let rewrite_failure = if own_again || relinked {
+                None
+            } else {
+                rewrite.as_ref().err().copied()
+            };
+            if !own_again
+                && !relinked
+                && !prior_absence
                 && !(root == roots::TARGET
                     && !access.stray
                     && !access.own_read
@@ -10509,6 +10880,26 @@ fn record(
                         });
                         continue;
                     }
+                    // Other bytes than before, as wherever the crate has
+                    // really changed. Nobody read the old file: that Cargo
+                    // asked whether it was there and took it away, as it
+                    // does with a library's archive before the compiler
+                    // writes the next. The build is the one that finds
+                    // none there, and the file is the compiler's alone.
+                    Err("changed_bytes" | "size_or_mode")
+                        if access.taken_away_unread(meta, report.cargo_links.contains(path)) =>
+                    {
+                        did.0.push(place.clone());
+                        conditional_outputs.insert(place.clone());
+                        own.insert(place);
+                        manifest.inputs.push(Input {
+                            root,
+                            path: rel.to_owned(),
+                            link: None,
+                            state: State::Absent,
+                        });
+                        continue;
+                    }
                     Err(why) => unproven = Some(why),
                 }
             }
@@ -10590,6 +10981,47 @@ fn record(
             // A script can still depend on the existence of an empty
             // directory inside it, even if nobody lists that directory.
             if passed && !access.others {
+                continue;
+            }
+            // Nor does the Cargo of a script that runs again for that
+            // Cargo's compilations alone depend on a directory it keeps
+            // in a profile of its own, however far down: the directory a
+            // build script of its own writes to, which may hold nothing.
+            // It found there what the earlier build had made, and makes
+            // each where it is missing. A build from nothing says nothing
+            // of them.
+            if passed
+                && access.nested_cargo
+                && !access.stray
+                && !access.own_read
+                && !access.own_wrote
+                && access.by.len() == 1
+                && rel
+                    .ancestors()
+                    .skip(1)
+                    .any(|profile| kept_profiles.contains(profile))
+            {
+                continue;
+            }
+            // A Cargo from before units had directories of their own
+            // keeps a profile's libraries in one directory and tells every
+            // compiler to look there. Where it builds for a machine it
+            // was told, the one of the profile for this machine may hold
+            // nothing: a compiler finds nothing in it, as it finds nothing
+            // where it is not there, and that Cargo makes it again.
+            if examined
+                && access.kind == Kind::Dir
+                && access.link.is_none()
+                && listing.is_none_or(Vec::is_empty)
+                && !access.stray
+                && !access.own_read
+                && !access.own_wrote
+                && access.by.len() == 1
+                && rel.file_name() == Some(OsStr::new("deps"))
+                && rel
+                    .parent()
+                    .is_some_and(|profile| kept_profiles.contains(profile))
+            {
                 continue;
             }
             // When git walks an unignored target on Cargo's behalf, it
@@ -11333,10 +11765,23 @@ fn record(
             // A script that ran this time supplies its current observations,
             // including any new directory entries. Carry the earlier input
             // only where another retained reader still depends on it.
+            // A script that ran again for its own Cargo's compilations
+            // alone found what it had made where there was nothing: that
+            // is its own to make still, as its earlier run says, unless
+            // this run says something of the place itself.
             let mut superseded_inputs = HashSet::<u32>::new();
-            for (script, &superseded) in base.scripts.iter().zip(&superseded_scripts) {
+            for (index, (script, &superseded)) in
+                base.scripts.iter().zip(&superseded_scripts).enumerate()
+            {
                 if superseded {
-                    superseded_inputs.extend(&script.inputs);
+                    let light = start.light.binary_search(&(index as u32)).is_ok();
+                    superseded_inputs.extend(script.inputs.iter().filter(|&&at| {
+                        let input = &base.inputs[at as usize];
+                        !(light
+                            && input.root == roots::TARGET
+                            && input.state == State::RequiresAbsence
+                            && !examined_now.contains(&(input.root, input.path.clone())))
+                    }));
                 }
             }
             if !superseded_inputs.is_empty() {
@@ -11454,6 +11899,9 @@ fn record(
             // written, and the build is not one to put back somewhere else.
             // A program a build script made and started, as its own Cargo
             // does, is one of that script's outputs and goes by the same.
+            // Where a compiler of that Cargo wrote the program, it is the
+            // script's by the unit that Cargo keeps a freshness record of.
+            let mut units = None;
             for (place, path) in &started {
                 let was = base
                     .outputs
@@ -11474,7 +11922,23 @@ fn record(
                             None => {
                                 let mut made =
                                     base.scripts.iter().filter(|s| s.outputs.contains(&prog_at));
-                                made.next().is_some_and(left_out) && made.all(left_out)
+                                match made.next() {
+                                    Some(first) => left_out(first) && made.all(left_out),
+                                    None => {
+                                        let units =
+                                            units.get_or_insert_with(|| base.script_units());
+                                        let mut owners: Vec<usize> = Vec::new();
+                                        units_at_any_depth(&was.path, |profile, hash| {
+                                            if let Some(scripts) = units.get(&(profile, hash)) {
+                                                owners.extend(scripts);
+                                            }
+                                        });
+                                        !owners.is_empty()
+                                            && owners
+                                                .iter()
+                                                .all(|&script| left_out(&base.scripts[script]))
+                                    }
+                                }
                             }
                         };
                         unchanged || cleared
@@ -11663,6 +12127,35 @@ fn record(
             && !outputs.iter().any(|(_, _, path)| *path == tag)
         {
             outputs.push((roots::TARGET, PathBuf::from(TARGET_TAG), tag));
+        }
+        // A Cargo marks every directory it makes for itself in the same
+        // way: the one it builds in for a machine it was told, and the
+        // target directory of a Cargo that a build script started. A
+        // compiler such a Cargo starts is told by the nearest mark which
+        // directory its files are named from. Without the mark it would
+        // name them from the directory above, write other bytes, and be
+        // looked up as another command.
+        if let Some(target) = roots.path(roots::TARGET) {
+            let mut marks: BTreeSet<PathBuf> = BTreeSet::new();
+            let made = outputs
+                .iter()
+                .map(|(root, rel, _)| (*root, rel.as_path()))
+                .chain(carried.keys().map(|(root, rel)| (*root, rel.as_path())));
+            for (root, rel) in made {
+                if root == roots::TARGET {
+                    units_at_any_depth(rel, |profile, _| {
+                        marks.extend(marked_above(profile).map(|dir| dir.join(TARGET_TAG)));
+                    });
+                }
+            }
+            for rel in marks {
+                let tag = target.join(&rel);
+                if fs::symlink_metadata(&tag).is_ok_and(|meta| meta.is_file())
+                    && !outputs.iter().any(|(_, _, path)| *path == tag)
+                {
+                    outputs.push((roots::TARGET, rel, tag));
+                }
+            }
         }
         for (root, rel, path) in &outputs {
             if *root == roots::TARGET
@@ -12251,7 +12744,14 @@ fn record(
                 .flat_map(|number| position[*number as usize].iter().copied())
                 .filter(of_own),
         );
-        let mut scripts: BTreeMap<u32, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
+        // By its program: what it examined, wrote and started.
+        #[derive(Default)]
+        struct Did {
+            inputs: Vec<u32>,
+            outputs: Vec<u32>,
+            started: Vec<u32>,
+        }
+        let mut scripts: BTreeMap<u32, Did> = BTreeMap::new();
         let mut ran_now: HashSet<Place> = HashSet::new();
         for (number, program) in report.programs.iter().enumerate() {
             let number = number as u16 + 1;
@@ -12278,8 +12778,15 @@ fn record(
             match output_at(&place) {
                 Some(program) => {
                     let script = scripts.entry(program).or_default();
-                    script.0.extend(inputs);
-                    script.1.extend(outputs);
+                    script.inputs.extend(inputs);
+                    script.outputs.extend(outputs);
+                    script.started.extend(
+                        ran_by
+                            .iter()
+                            .filter(|(_, by)| by.contains(&number))
+                            .filter_map(|(ran, _)| output_at(ran))
+                            .filter(|ran| *ran != program),
+                    );
                 }
                 None => {
                     strays.extend(inputs);
@@ -12308,9 +12815,15 @@ fn record(
         // this time, with what they did then.
         if let Some(start) = start {
             let base = &start.manifest;
-            for script in &base.scripts {
+            for (index, script) in base.scripts.iter().enumerate() {
                 let place = start.place(script.program);
-                let Some(program) = output_at(&place).filter(|_| !ran_now.contains(&place)) else {
+                // A light script ran for its Cargo's compilations alone.
+                // What that Cargo kept of the earlier run rests on what
+                // the script's doing examined then.
+                let light = start.light.binary_search(&(index as u32)).is_ok();
+                let Some(program) =
+                    output_at(&place).filter(|_| light || !ran_now.contains(&place))
+                else {
                     continue;
                 };
                 let inputs = script.inputs.iter().map(|at| {
@@ -12318,19 +12831,26 @@ fn record(
                     (input.root, input.path.clone())
                 });
                 let outputs = script.outputs.iter().map(|at| start.place(*at));
+                let ran = script.started.iter().map(|at| start.place(*at));
                 let script = scripts.entry(program).or_default();
-                script.0.extend(inputs.filter_map(|place| own_at(&place)));
                 script
-                    .1
+                    .inputs
+                    .extend(inputs.filter_map(|place| own_at(&place)));
+                script
+                    .outputs
                     .extend(outputs.filter_map(|place| output_at(&place)));
+                script
+                    .started
+                    .extend(ran.filter_map(|place| output_at(&place)));
             }
         }
         manifest.scripts = scripts
             .into_iter()
-            .map(|(program, (inputs, outputs))| Script {
+            .map(|(program, did)| Script {
                 program,
-                inputs: ordered(inputs),
-                outputs: ordered(outputs),
+                inputs: ordered(did.inputs),
+                outputs: ordered(did.outputs),
+                started: ordered(did.started),
             })
             .collect();
         // Cargo exposes the physical directories to each script. A script
@@ -14578,6 +15098,7 @@ mod tests {
                 program: 3,
                 inputs: vec![0, 2],
                 outputs: Vec::new(),
+                started: Vec::new(),
             }],
             ..Manifest::default()
         };
@@ -14791,6 +15312,175 @@ mod tests {
         check.remaining = 4096;
         assert_eq!(check.matches(&store, &path, now, old), Err("changed_bytes"));
         assert_eq!(check.remaining, 0);
+    }
+
+    /// The mark of a directory that a Cargo made for itself goes where the
+    /// directory goes. It is put back with anything else below it, and
+    /// left for that Cargo to make where nothing is.
+    #[test]
+    fn the_mark_of_a_directory_cargo_made_stays_with_what_is_below_it() {
+        let output = |path: &str, digest: u8| Output {
+            root: roots::TARGET,
+            path: path.into(),
+            digest: [digest; 32],
+            size: 9,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        let manifest = Manifest {
+            outputs: vec![
+                output("CACHEDIR.TAG", 1),
+                output("debug/build/app/1111111111111111/out/build_script_build", 2),
+                output("inside/.rustc_info.json", 3),
+                output("inside/CACHEDIR.TAG", 1),
+                output(
+                    "inside/debug/build/dep/aaaaaaaaaaaaaaaa/out/libdep-aaaaaaaaaaaaaaaa.rlib",
+                    4,
+                ),
+                output(
+                    "inside/debug/build/side/cccccccccccccccc/out/libside-cccccccccccccccc.rlib",
+                    5,
+                ),
+                output("inside/triple/CACHEDIR.TAG", 1),
+                output(
+                    "inside/triple/debug/build/inner/bbbbbbbbbbbbbbbb/out/inner",
+                    6,
+                ),
+            ],
+            parts: vec![
+                Part {
+                    outputs: vec![1],
+                    ..Part::default()
+                },
+                Part {
+                    outputs: vec![4],
+                    ..Part::default()
+                },
+                Part {
+                    outputs: vec![5],
+                    ..Part::default()
+                },
+                Part {
+                    outputs: vec![7],
+                    ..Part::default()
+                },
+            ],
+            scripts: vec![Script {
+                program: 1,
+                inputs: vec![],
+                outputs: vec![2],
+                started: vec![],
+            }],
+            ..Manifest::default()
+        };
+        assert_eq!(
+            manifest.inner_marks(),
+            [(3, Path::new("inside")), (6, Path::new("inside/triple"))]
+        );
+        // A file of that name that a build script wrote is the script's.
+        let mut written = manifest.clone();
+        written.scripts[0].outputs.push(3);
+        assert_eq!(written.inner_marks(), [(6, Path::new("inside/triple"))]);
+        let theirs = omissions(&written, &[false; 4], &[true], false, &[]);
+        assert!(theirs.leave[2] && theirs.leave[3] && !theirs.leave[4]);
+        let left = |again: [bool; 4], script: bool| {
+            let omitted = omissions(&manifest, &again, &[script], false, &[]);
+            assert!(!omitted.owed[3] && !omitted.owed[6]);
+            omitted.leave
+        };
+        // Nothing is made again: everything is put back.
+        assert_eq!(left([false; 4], false), [false; 8]);
+        // The program for the machine that was named is made again. Its
+        // directory is that Cargo's to make, with its mark. The one above
+        // holds an archive that is put back, and is marked with it.
+        assert_eq!(
+            left([false, false, false, true], false),
+            [false, false, false, false, false, false, true, true]
+        );
+        // The script runs again and everything below its Cargo's
+        // directory is made again: no mark is put where nothing else is,
+        // and one mark is no reason to put another back.
+        assert_eq!(
+            left([true, true, true, true], true),
+            [false, true, true, true, true, true, true, true]
+        );
+        // One archive stays: so does the mark above it, and only that one.
+        assert_eq!(
+            left([true, true, false, true], true),
+            [false, true, true, false, true, false, true, true]
+        );
+        // The top of the target directory is the build's own, whatever
+        // is made again.
+        assert!(!left([true; 4], true)[0]);
+
+        // The directories a Cargo marks, above a profile of its own.
+        let above = |profile: &'static str| marked_above(Path::new(profile)).collect::<Vec<_>>();
+        assert_eq!(above("debug"), Vec::<&Path>::new());
+        assert_eq!(above("triple/debug"), [Path::new("triple")]);
+        assert_eq!(above("inside/debug"), [Path::new("inside")]);
+        assert_eq!(
+            above("inside/triple/debug"),
+            [Path::new("inside/triple"), Path::new("inside")]
+        );
+        assert_eq!(
+            above("a/b/inside/triple/debug"),
+            [Path::new("a/b/inside/triple"), Path::new("a/b/inside")]
+        );
+    }
+
+    /// A Cargo that a build script starts keeps its profiles at whatever
+    /// depth the script chose. What its compilers wrote names the unit by
+    /// the profile above `build`, `deps` or `examples`, and the directory
+    /// a build script of its own ran in is told by Cargo's transcript.
+    #[test]
+    fn a_unit_of_a_scripts_cargo_is_named_at_any_depth_below_the_target() {
+        let named = |path: &'static str| {
+            let mut found = Vec::new();
+            units_at_any_depth(Path::new(path), |profile, hash| found.push((profile, hash)));
+            found
+        };
+        let hash = &b"0123abcd4567ef89"[..];
+        let inside = Path::new("carried/musl/x86_64-unknown-linux-musl/release");
+        for file in [
+            "carried/musl/x86_64-unknown-linux-musl/release/build/leaf/0123abcd4567ef89/out/libleaf-0123abcd4567ef89.rlib",
+            "carried/musl/x86_64-unknown-linux-musl/release/build/leaf/0123abcd4567ef89/out/build_script_build",
+            "carried/musl/x86_64-unknown-linux-musl/release/build/leaf/0123abcd4567ef89/fingerprint/dep-lib-leaf",
+            "carried/musl/x86_64-unknown-linux-musl/release/build/leaf/0123abcd4567ef89/run/stdout",
+            "carried/musl/x86_64-unknown-linux-musl/release/deps/libleaf-0123abcd4567ef89.rmeta",
+            "carried/musl/x86_64-unknown-linux-musl/release/deps/leaf-0123abcd4567ef89.d",
+            "carried/musl/x86_64-unknown-linux-musl/release/examples/show-0123abcd4567ef89",
+            "carried/musl/x86_64-unknown-linux-musl/release/build/leaf-0123abcd4567ef89/out/made.rs",
+        ] {
+            let found = named(file);
+            assert!(found.contains(&(inside, hash)), "{file}: {found:?}");
+        }
+        // Beside the units, and outside any profile: no unit.
+        for file in [
+            "carried/musl/x86_64-unknown-linux-musl/release/leaf",
+            "carried/musl/x86_64-unknown-linux-musl/release/leaf.d",
+            "carried/musl/.rustc_info.json",
+            "carried/musl/x86_64-unknown-linux-musl/release/build/leaf/notes.txt",
+            "carried/musl/x86_64-unknown-linux-musl/release/deps/libleaf.rlib",
+        ] {
+            assert_eq!(named(file), [], "{file}");
+        }
+
+        let ran = |path: &'static str| script_unit_dir(Path::new(path));
+        assert_eq!(
+            ran("inside/debug/build/leaf/0123abcd4567ef89/run/stdout"),
+            Some(Path::new("inside/debug/build/leaf/0123abcd4567ef89"))
+        );
+        assert_eq!(
+            ran("inside/debug/build/leaf-0123abcd4567ef89/output"),
+            Some(Path::new("inside/debug/build/leaf-0123abcd4567ef89"))
+        );
+        for other in [
+            "inside/debug/build/leaf/0123abcd4567ef89/out/stdout",
+            "inside/debug/build/leaf/0123abcd4567ef89/fingerprint/dep-lib-leaf",
+            "inside/debug/leaf",
+        ] {
+            assert_eq!(ran(other), None, "{other}");
+        }
     }
 
     /// What Cargo keeps of a unit is told from what the unit's compiler
@@ -15849,6 +16539,7 @@ mod tests {
                 program: 0,
                 inputs: vec![0],
                 outputs: vec![],
+                started: Vec::new(),
             }],
             ..Manifest::default()
         };
@@ -15868,6 +16559,7 @@ mod tests {
             program: 1,
             inputs: vec![0],
             outputs: vec![],
+            started: Vec::new(),
         });
         assert_eq!(script_readers(&m)[0], 2);
     }
@@ -15921,6 +16613,7 @@ mod tests {
                 program: 0,
                 inputs: vec![0],
                 outputs: vec![1],
+                started: Vec::new(),
             }],
             inputs: vec![Input {
                 root: roots::TARGET,
@@ -15951,6 +16644,7 @@ mod tests {
             program: 1,
             inputs: vec![1],
             outputs: vec![2],
+            started: Vec::new(),
         };
         assert!(same_script_runs(&old, &edited));
         for i in [1, 2, 3] {
@@ -16033,6 +16727,7 @@ mod tests {
                 program: 2,
                 inputs: vec![],
                 outputs: vec![0],
+                started: Vec::new(),
             }],
             outputs: vec![
                 file(rel),
@@ -16364,6 +17059,7 @@ mod tests {
                 program: 0,
                 inputs: vec![0],
                 outputs: vec![],
+                started: Vec::new(),
             });
             assert!(inherited_marker(&manifest, true).is_none());
             assert!(inherited_fingerprints(&manifest));
@@ -16756,6 +17452,7 @@ mod tests {
                 program,
                 inputs: vec![],
                 outputs: vec![],
+                started: Vec::new(),
             });
         }
         let key = retained_output_key(&recorded, 0).unwrap();
