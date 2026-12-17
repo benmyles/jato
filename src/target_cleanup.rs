@@ -88,6 +88,13 @@ pub(crate) struct Target<'a> {
 /// A target or cache directory held open for one scan or batch of removals.
 pub(crate) struct Directory(File);
 
+#[cfg(target_os = "linux")]
+impl std::os::fd::AsFd for Directory {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,

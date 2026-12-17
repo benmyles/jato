@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Repeated binary edits in 0.22.231
+
+Keep your cache and targets. Quiet direct runs now check the entire library search directory before reusing its links. On Linux, Jato uses atomic file exchanges where available. If an unexpected directory or link appears in the temporary stage, Jato leaves it in place and reports the stage path in `JATO_LOG`.
+
 ## External files opened for update in 0.22.230
 
 Keep your cache and targets. When `jato why` reports that a program opened a file for update, check `proof`. With `proof=no_predecessor`, Jato lacked the original digest. With `proof=final_budget`, it ran out of room for the final read. Only `proof=changed_bytes` confirms a difference by comparing digests. The read limits and reuse rules are unchanged.

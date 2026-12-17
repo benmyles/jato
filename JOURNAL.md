@@ -1,5 +1,23 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.231
+
+On Linux, exchange the two executable names after a direct edit, publishing the public binary last. Clean up only known regular files and the empty stage directory. Keep the compiler’s library links when the entire directory matches the verified dependency set.
+
+Measured the review build with `bench/loop.py`, 12 path libraries and two jobs. Changed one integer in `src/main.rs` and timed `run -q -p loopbench` through cleanup and program exit in the incremental dev profile. Used one Git checkout with independent targets and caches, release Jato and `JATO_LOG`. After one cold run and four warm-up edits per command, repeated all six orders four times. Verified 87 commands and 87 independent public launches. All 48 measured Jato edits ran directly.
+
+| Command | Median ms | Mean ms | Min ms | Max ms |
+| --- | ---: | ---: | ---: | ---: |
+| Cargo | 98.3105 | 117.7055 | 88.469 | 515.652 |
+| Jato 0.22.230 | 108.3420 | 116.3146 | 94.945 | 296.470 |
+| Jato with exchanges and verified links | 102.9140 | 118.8394 | 87.747 | 316.121 |
+
+The candidate median was 5.01% lower than 0.22.230. Paired wall times improved by a median 4.9660 ms against Jato (16/24 wins) and trailed Cargo by 2.9080 ms (8/24 wins). The candidate had the highest mean. Retained its first two rounds at 316.121 and 314.826 ms and the second round for Cargo at 515.652 ms and 0.22.230 at 296.470 ms.
+
+Median pre-checks fell from 7.9955 to 6.8360 ms and publication from 7.7945 to 2.0320 ms. Wall time outside the compiler, including cleanup, improved by a median 6.5530 ms paired (23/24 wins). The host ran x86_64 Linux 7.3.4 on an AMD EPYC 9354 with 64 logical CPUs, Btrfs and rustc and Cargo 1.100.1. One-minute load ranged from 44.06 to 46.78 with median 46.78.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 501 unit tests, 606 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.230
 
 An external compiler index opened for update can remain unchanged. Report the original size, recording scope and exact check that prevented verification. Distinguish a changed stamp, an exhausted comparison budget and a measured byte difference without opening the file again.

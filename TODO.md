@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Exchange both executable names on Linux after a direct run edit. Test nonrecursive cleanup, a missing destination, verified library links and a stale search directory across consecutive edits.
+
 - [x] Explain refusals for external files opened for update. Include the original size, recording scope and failed check. Exercise the shared read limit in both script and whole-build recording.
 
 - [x] Let build scripts snapshot up to 128 MiB of generated outputs while keeping the shared limit of 8,192 open attempts. Report charged bytes and distinguish both limits in refusal diagnostics.

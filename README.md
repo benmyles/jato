@@ -88,6 +88,8 @@ If you edit only the binary’s root source file, a quiet run from the workspace
 
 Jato needs a recorded native dev build in the same target directory with verified local libraries. Cargo handles ambiguous selections, changes to other inputs, new modules, build scripts, procedural macros and custom runners. You can keep editing between runs. A repeat without an edit lets Cargo warm the cache again.
 
+Between direct edits, Jato keeps the compiler’s library links only when every name and destination still matches the verified build. On Linux it can exchange each executable with its staged replacement, updating the public binary last. Filesystems without exchange support use ordinary rename.
+
 ```sh
 jato watch                # On save, check the edited package first, then the workspace
 jato watch --watch ../schemas  # Follow edits and replacements of an external directory

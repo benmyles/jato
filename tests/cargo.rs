@@ -26590,7 +26590,9 @@ fn direct_run_consecutive_edits_leave_only_the_binary_stale_for_cargo() {
     let leaf = run_marker(&p, "dep-lib-leaf");
     let stamp = fs::metadata(&leaf).unwrap().modified().unwrap();
     let exe = p.root.join("target/debug/app");
-    let mut prior = fs::metadata(&exe).unwrap().ino();
+    let mut prior = fs::File::open(&exe).unwrap();
+    let profile = exe.parent().unwrap();
+    let mut links: Option<fs::File> = None;
     let before = (p.count("build_miss"), p.misses());
     for i in 1..=3 {
         write(
@@ -26610,8 +26612,33 @@ fn direct_run_consecutive_edits_leave_only_the_binary_stale_for_cargo() {
         );
         let meta = fs::metadata(&exe).unwrap();
         assert_eq!(meta.nlink(), 2);
-        assert_ne!(meta.ino(), prior);
-        prior = meta.ino();
+        assert_ne!(meta.ino(), prior.metadata().unwrap().ino());
+        prior = fs::File::open(&exe).unwrap();
+        assert!(fs::read_dir(profile).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".jato-run-")
+        }));
+        let deps = fs::read_dir(p.temp.path().join("cache/direct-test"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("deps"))
+            .find(|dir| dir.is_dir())
+            .unwrap();
+        if let Some(first) = &links {
+            let reused = fs::metadata(&deps).unwrap().ino() == first.metadata().unwrap().ino();
+            assert_eq!(
+                reused,
+                i == 2,
+                "only an exact library set can stay in place"
+            );
+            assert!(!deps.join("stale.rmeta").exists());
+            if i == 2 {
+                write(deps.join("stale.rmeta"), "unexpected");
+            }
+        } else {
+            links = Some(fs::File::open(&deps).unwrap());
+        }
         assert_eq!(success(&mut Command::new(&exe)).stdout, out.stdout);
     }
     assert_eq!(before, (p.count("build_miss"), p.misses()));

@@ -5,7 +5,7 @@ use super::*;
 use crate::command::{self, LookupCache};
 use crate::direct_exec::{self, ResolvedBinary};
 use crate::manifest::{Encoding, Manifest};
-use crate::target_cleanup::Target;
+use crate::target_cleanup::{Directory, Target};
 use crate::target_lock::{CargoLocks, Profiles};
 use anyhow::{bail, ensure};
 use std::os::unix::fs::OpenOptionsExt;
@@ -537,6 +537,69 @@ fn hint(build: &Digest, source: &Digest, binary: &Digest) -> Vec<u8> {
     [b"JAR1".as_slice(), build, source, binary].concat()
 }
 
+// An exchange leaves the old destination in our stage. A directory
+// raced into that name must never become part of a recursive cleanup.
+struct Stage<'a> {
+    path: PathBuf,
+    dir: Directory,
+    raw: &'a OsStr,
+    dep: &'a OsStr,
+}
+
+impl<'a> Stage<'a> {
+    fn new(profile: &Path, raw: &'a OsStr, dep: &'a OsStr) -> io::Result<Self> {
+        let tmp = tempfile::Builder::new()
+            .prefix(".jato-run-")
+            .tempdir_in(profile)?;
+        let dir = Directory::open(tmp.path())?;
+        Ok(Self {
+            path: tmp.keep(),
+            dir,
+            raw,
+            dep,
+        })
+    }
+
+    // Both parents stay pinned through publication. On Btrfs an
+    // ordinary rename over either old executable can stall the edit.
+    fn publish_executable(&self, from: &OsStr, dest: &Directory, to: &OsStr) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{RenameFlags, renameat_with};
+            use rustix::io::Errno;
+            match renameat_with(&self.dir, from, dest, to, RenameFlags::EXCHANGE) {
+                Ok(()) => return Ok(()),
+                Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP | Errno::NOENT) => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        fs::rename(self.dir.anchored().join(from), dest.anchored().join(to))
+    }
+}
+
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        let base = self.dir.anchored();
+        for name in [
+            self.raw,
+            self.dep,
+            OsStr::new(".hint"),
+            OsStr::new(".uplift"),
+        ] {
+            let path = base.join(name);
+            if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                let _ = self.dir.remove_file(&path);
+            }
+        }
+        if !self.dir.still_named(&self.path) || fs::remove_dir(&self.path).is_err() {
+            log(
+                "direct-run",
+                format_args!("left unexpected stage contents at {}", self.path.display()),
+            );
+        }
+    }
+}
+
 impl Files {
     fn verify(&self, job: &Job, store: &mut Store, m: &Manifest, source: &Digest) -> Result<bool> {
         let target = job.roots.path(roots::TARGET).unwrap();
@@ -616,7 +679,7 @@ impl Files {
         &self,
         target: &Path,
         m: &Manifest,
-        staged: &Path,
+        stage: &Stage<'_>,
         source: &Digest,
         first: bool,
     ) -> Result<()> {
@@ -626,7 +689,8 @@ impl Files {
         let raw_dir = root.directory(path(self.raw).parent().unwrap())?;
         let public_dir = root.directory(&target.join(PROFILE))?;
         let hint_dir = root.directory(target)?;
-        let file = staged.join(raw.path.file_name().unwrap());
+        let staged = stage.dir.anchored();
+        let file = staged.join(stage.raw);
         let meta = file.symlink_metadata()?;
         ensure!(
             meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o7777 == raw.mode & 0o7777,
@@ -647,16 +711,12 @@ impl Files {
         if first {
             command::invalidate_marker(&root, &path(self.marker))?;
         }
-        fs::rename(
-            &file,
-            raw_dir.anchored().join(raw.path.file_name().unwrap()),
-        )?;
+        stage.publish_executable(stage.raw, &raw_dir, stage.raw)?;
         fs::rename(hint_file, hint_dir.anchored().join(HINT))?;
-        fs::rename(
-            uplift,
-            public_dir
-                .anchored()
-                .join(m.outputs[self.public].path.file_name().unwrap()),
+        stage.publish_executable(
+            OsStr::new(".uplift"),
+            &public_dir,
+            m.outputs[self.public].path.file_name().unwrap(),
         )?;
         Ok(())
     }
@@ -780,21 +840,28 @@ pub(crate) fn edit(
         "jato direct run incremental v1",
         &crate::overlay::location(work, target),
     );
-    let overlay = overlays().acquire(&store.dir, &blake3::Hash::from(name).to_hex()[..16])?;
+    let libraries: Vec<_> = files
+        .libs
+        .iter()
+        .map(|&i| target.join(&m.outputs[i].path))
+        .collect();
+    let overlay = overlays().acquire_for_run(
+        &store.dir,
+        &blake3::Hash::from(name).to_hex()[..16],
+        &libraries,
+    )?;
     let search = overlay.dir.join("deps");
-    for &i in &files.libs {
-        let rel = &m.outputs[i].path;
-        std::os::unix::fs::symlink(target.join(rel), search.join(rel.file_name().unwrap()))?;
-    }
-    let stage = tempfile::Builder::new()
-        .prefix(".jato-run-")
-        .tempdir_in(target.join(PROFILE))?;
+    let stage = Stage::new(
+        &target.join(PROFILE),
+        m.outputs[files.raw].path.file_name().unwrap(),
+        m.outputs[files.dep].path.file_name().unwrap(),
+    )?;
     let compiling = Instant::now();
     let (success, mut text) = compile(
         &plan,
         job,
         &store.dir,
-        stage.path(),
+        &stage.path,
         &search,
         t.run_unit.as_ref().unwrap().incremental,
     )?;
@@ -814,11 +881,11 @@ pub(crate) fn edit(
         io::stderr().write_all(&display.render(&text.rendered))?;
         return Ok(None);
     }
-    let dep = stage
-        .path()
-        .join(m.outputs[files.dep].path.file_name().unwrap());
+    let dep = stage.dir.anchored().join(stage.dep);
     ensure!(
-        deps(&dep, work, &source)? == recorded && fs::read_dir(stage.path())?.count() == 2,
+        stage.dir.still_named(&stage.path)
+            && deps(&dep, work, &source)? == recorded
+            && stage.dir.entries()?.count() == 2,
         "compiler outputs or dependencies changed"
     );
     ensure!(
@@ -827,7 +894,7 @@ pub(crate) fn edit(
         "build changed during compile"
     );
     let swapping = Instant::now();
-    files.publish(target, &m, stage.path(), &digest, first)?;
+    files.publish(target, &m, &stage, &digest, first)?;
     let done = Instant::now();
     let ms = |from: Instant, to: Instant| to.duration_since(from).as_secs_f64() * 1000.0;
     log(
@@ -855,6 +922,60 @@ pub(crate) fn edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_executable_uses_rename_in_the_pinned_parent() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dest = tmp.path().join("dest");
+        let moved = tmp.path().join("moved");
+        fs::create_dir(&dest)?;
+        let parent = Directory::open(&dest)?;
+        fs::rename(&dest, &moved)?;
+        fs::create_dir(&dest)?;
+        let stage = Stage::new(tmp.path(), OsStr::new("app"), OsStr::new("app.d"))?;
+        let path = stage.path.clone();
+        fs::write(path.join("app"), b"new")?;
+        fs::write(path.join("app.d"), b"inputs")?;
+        stage.publish_executable(stage.raw, &parent, stage.raw)?;
+        drop(stage);
+        assert_eq!(fs::read(moved.join("app"))?, b"new");
+        assert!(!dest.join("app").exists() && !path.exists());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stage_cleanup_leaves_an_exchanged_directory_intact() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let parent = Directory::open(tmp.path())?;
+        let dest = tmp.path().join("app");
+        let stage = Stage::new(tmp.path(), OsStr::new("raw"), OsStr::new("raw.d"))?;
+        let path = stage.path.clone();
+        fs::write(path.join(".uplift"), b"new")?;
+        fs::write(path.join("raw.d"), b"inputs")?;
+        std::os::unix::fs::symlink("elsewhere", path.join("raw"))?;
+        fs::write(path.join("unknown"), b"unrelated")?;
+        // A directory appeared in place of the verified executable.
+        fs::create_dir(&dest)?;
+        fs::write(dest.join("keep"), b"old")?;
+        let kept = match stage.publish_executable(OsStr::new(".uplift"), &parent, OsStr::new("app"))
+        {
+            Ok(()) => {
+                assert_eq!(fs::read(&dest)?, b"new");
+                path.join(".uplift")
+            }
+            // Plain rename cannot replace a directory on filesystems
+            // without exchange support.
+            Err(e) if e.kind() == io::ErrorKind::IsADirectory => dest,
+            Err(e) => return Err(e),
+        };
+        drop(stage);
+        assert_eq!(fs::read(kept.join("keep"))?, b"old");
+        assert_eq!(fs::read(path.join("unknown"))?, b"unrelated");
+        assert!(path.join("raw").is_symlink());
+        assert!(!path.join("raw.d").exists());
+        Ok(())
+    }
 
     #[test]
     fn binary_roots_require_a_normal_relative_path() {

@@ -345,6 +345,49 @@ pub(crate) fn reset_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+enum Dependencies<'a> {
+    Reset,
+    Quarantine,
+    Run(&'a [PathBuf]),
+}
+
+// Only the direct run uses a directory made entirely of links to
+// verified local libraries. An extra entry could change rustc's search.
+fn run_libraries(deps: &Path, libraries: &[PathBuf]) -> Result<()> {
+    let mut expected = HashMap::with_capacity(libraries.len());
+    for path in libraries {
+        let Some(name) = path.file_name() else {
+            bail!("missing library name");
+        };
+        ensure!(
+            expected.insert(name, path.as_os_str()).is_none(),
+            "duplicate library name"
+        );
+    }
+    let mut matches = || -> io::Result<bool> {
+        let dir = crate::target_cleanup::Directory::open(deps)?;
+        // Removing each match bounds the scan to libraries.len() + 1.
+        for entry in dir.entries()? {
+            let entry = entry?;
+            let Some(target) = expected.remove(entry.file_name().as_os_str()) else {
+                return Ok(false);
+            };
+            if !entry.file_type()?.is_symlink() || entry.path().read_link()?.as_os_str() != target {
+                return Ok(false);
+            }
+        }
+        Ok(expected.is_empty() && dir.still_named(deps))
+    };
+    if matches().unwrap_or(false) {
+        return Ok(());
+    }
+    reset_dir(deps)?;
+    for path in libraries {
+        std::os::unix::fs::symlink(path, deps.join(path.file_name().unwrap()))?;
+    }
+    Ok(())
+}
+
 pub(crate) struct GeneratedFile<'a> {
     pub rel: &'a Path,
     pub digest: Digest,
@@ -1008,14 +1051,23 @@ impl Pool {
     }
 
     pub fn acquire(&self, cache: &Path, name: &str) -> Result<Overlay> {
-        self.prepare(cache, name, false)
+        self.prepare(cache, name, Dependencies::Reset)
     }
 
     pub fn acquire_for_test(&self, cache: &Path, name: &str) -> Result<Overlay> {
-        self.prepare(cache, name, true)
+        self.prepare(cache, name, Dependencies::Quarantine)
     }
 
-    fn prepare(&self, cache: &Path, name: &str, keep: bool) -> Result<Overlay> {
+    pub(crate) fn acquire_for_run(
+        &self,
+        cache: &Path,
+        name: &str,
+        libraries: &[PathBuf],
+    ) -> Result<Overlay> {
+        self.prepare(cache, name, Dependencies::Run(libraries))
+    }
+
+    fn prepare(&self, cache: &Path, name: &str, deps_mode: Dependencies<'_>) -> Result<Overlay> {
         ensure!(hex_name(name, 16), "invalid overlay key");
         let root = cache.join(self.folder);
         ensure_dir(&root)?;
@@ -1035,7 +1087,7 @@ impl Pool {
         // Stale dependency metadata or a previously materialized target
         // can shadow the verified files in the user's real target.
         let deps = overlay.dir.join("deps");
-        if keep && !overlay.ephemeral {
+        if matches!(deps_mode, Dependencies::Quarantine) && !overlay.ephemeral {
             // Quarantine all previous outputs under the overlay lock. Only
             // whole verified units can return to the new search directory.
             let previous = overlay.dir.join("previous-deps");
@@ -1050,7 +1102,10 @@ impl Pool {
                 overlay.previous_deps = Some(previous);
             }
         }
-        reset_dir(&deps)?;
+        match deps_mode {
+            Dependencies::Run(libraries) => run_libraries(&deps, libraries)?,
+            _ => reset_dir(&deps)?,
+        }
         let target = overlay.dir.join("target");
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_dir() => fs::remove_dir_all(target)?,
@@ -1543,6 +1598,69 @@ mod tests {
         restored.remove(&rel);
         assert!(fill(&mut restored, &rel, b"good").is_err());
         assert!(!restored.contains_key(&rel));
+    }
+
+    #[test]
+    fn only_exact_run_library_links_survive_overlay_reuse() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir()?;
+        let cache = tmp.path();
+        let pool = crate::direct_test::overlays();
+        let libraries = [cache.join("liba.rlib"), cache.join("liba.rmeta")];
+        for path in &libraries {
+            fs::write(path, b"live")?;
+        }
+        let acquire = || pool.acquire_for_run(cache, NAME, &libraries);
+        let first = acquire()?;
+        let deps = first.dir.join("deps");
+        let a = deps.join("liba.rlib");
+        let b = deps.join("liba.rmeta");
+        let original = fs::File::open(&deps)?;
+        // Another caller gets its own temporary directory under contention.
+        let other = acquire()?;
+        assert_ne!(other.dir, first.dir);
+        assert_eq!(other.dir.join("deps/liba.rlib").read_link()?, libraries[0]);
+        drop(other);
+        drop(first);
+        drop(acquire()?);
+        assert_eq!(original.metadata()?.ino(), deps.metadata()?.ino());
+
+        let reset = || -> Result<()> {
+            let before = fs::File::open(&deps)?;
+            let current = acquire()?;
+            assert_eq!(current.dir.join("deps"), deps);
+            assert_ne!(before.metadata()?.ino(), deps.metadata()?.ino());
+            assert_eq!(fs::read_dir(&deps)?.count(), 2);
+            assert_eq!(a.read_link()?.as_os_str(), libraries[0].as_os_str());
+            assert_eq!(b.read_link()?.as_os_str(), libraries[1].as_os_str());
+            Ok(())
+        };
+        symlink(&libraries[0], deps.join("extra.rmeta"))?;
+        reset()?;
+        fs::remove_file(&a)?;
+        symlink(&libraries[1], &a)?;
+        reset()?;
+        // Even a different spelling of the same referent must be replaced.
+        fs::remove_file(&a)?;
+        symlink(cache.join("./liba.rlib"), &a)?;
+        reset()?;
+        fs::remove_file(&a)?;
+        fs::write(&a, b"live")?;
+        reset()?;
+        fs::remove_file(&b)?;
+        reset()?;
+        assert!(
+            pool.acquire_for_run(
+                cache,
+                NAME,
+                &[libraries[0].clone(), cache.join("other/liba.rlib")]
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&libraries[0])?, b"live");
+        let clean = pool.acquire(cache, NAME)?;
+        assert!(fs::read_dir(clean.dir.join("deps"))?.next().is_none());
+        Ok(())
     }
 
     #[test]
