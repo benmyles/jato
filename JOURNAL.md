@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.240
+
+Reserve 16 MiB for native tools to snapshot settled outputs up to 2 MiB each when the shared 128 MiB cannot cover a read. Charge each attempt to one pool and keep the combined limit of 8,192 opens. Report charges by caller.
+
+Reproduced a 2,192-byte object with 3,810 bytes left, below the 4 KiB minimum. In a Cargo fixture, `cc` replaced an identical object after the script used 128 MiB. The repeat hit and a changed object invalidated it. Live verification on ShiftUp awaits deployment.
+
+Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (519 unit, 629 Cargo, 40 fresh mount checks) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.239
 
 Report why Jato could not verify a target file that a program read and replaced without a prior probe. Exercise a nested Cargo rewriting `.rustc_info.json` alone and after its parent script read it. Verify that an identical rewrite still records and replays. Distinguish a missing original digest from a byte mismatch.

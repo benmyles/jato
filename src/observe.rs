@@ -4267,12 +4267,14 @@ mod imp {
 
         /// From now on, record what the descendants of `root` do apart
         /// from the rest of the command.
-        pub fn begin(&self, root: u32, config: Config) {
+        pub fn begin(&self, root: u32, mut config: Config, scope: crate::cas::OutputScope) {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let mut config = config;
-            config
+            config.predecessors = state
+                .whole
+                .config
                 .predecessors
-                .clone_from(&state.whole.config.predecessors);
+                .as_ref()
+                .map(|p| p.for_scope(scope));
             state.scopes.insert(
                 root,
                 (
@@ -4429,7 +4431,7 @@ mod imp {
                 let root = std::process::id();
                 let inner = u32::MAX; // A tracker only. No such Linux process.
                 scopes.begin_script(root, Config::default(), 1);
-                scopes.begin(inner, Config::default());
+                scopes.begin(inner, Config::default(), crate::cas::OutputScope::Tool);
                 if after_first {
                     let path = b"/fixture";
                     let mut note = [0; abi::HEADER + 8];
@@ -4457,7 +4459,7 @@ mod imp {
                     "script could be cached"
                 );
                 assert!(scopes.0.lock().unwrap().whole.report.incomplete.is_some());
-                scopes.begin(root, Config::default());
+                scopes.begin(root, Config::default(), crate::cas::OutputScope::Compiler);
                 assert!(scopes.end(root).unwrap().incomplete.is_none());
             }
         }
@@ -4827,7 +4829,7 @@ mod imp {
         pub fn events(&self) -> u64 {
             0
         }
-        pub fn begin(&self, _: u32, _: Config) {}
+        pub fn begin(&self, _: u32, _: Config, _: crate::cas::OutputScope) {}
         pub fn begin_script(&self, _: u32, _: Config, _: u16) {}
         pub fn own_program(&self, _: u32) -> bool {
             false

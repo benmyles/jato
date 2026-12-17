@@ -13853,14 +13853,22 @@ fn a_warm_assembler_output_is_verified_before_its_first_replacement() {
     if !observes() {
         return;
     }
-    for scripts in ["0", "1"] {
+    for (scripts, saturate) in [("0", false), ("1", false), ("0", true)] {
         let p = Project::whole();
         write(p.root.join("large.s"), ".data\n.space 2000000,7\n");
         write(
             p.root.join("build.rs"),
-            r#"use std::{env,path::PathBuf,process::Command};
+            r#"use std::{env,fs,path::PathBuf,process::Command};
 fn main() {
     let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    if out.join("0.pad").is_file() {
+        for i in 0..8 {
+            let path=out.join(format!("{i}.pad"));
+            let size=fs::metadata(&path).unwrap().len();
+            fs::remove_file(&path).unwrap();
+            fs::File::create(path).unwrap().set_len(size).unwrap();
+        }
+    }
     let obj=out.join("large.o");
     assert!(Command::new("cc").args(["-c","large.s","-o"]).arg(&obj).status().unwrap().success());
     println!("cargo:rerun-if-changed=large.s");
@@ -13879,10 +13887,43 @@ fn main() {
         );
         let run = || probe_build(&p, scripts, &args);
         let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+        // With only the old files in OUT_DIR, the script spends all 128 MiB
+        // before cc starts. The assembler still needs the exact old object.
+        let original = saturate.then(|| {
+            let target = p.root.join("target");
+            let object = target.join(
+                files_of(&target)
+                    .into_iter()
+                    .find(|f| f.ends_with("large.o"))
+                    .unwrap(),
+            );
+            let bytes = fs::read(&object).unwrap();
+            let dir = object.parent().unwrap();
+            p.clean();
+            fs::create_dir_all(dir).unwrap();
+            for i in 0..8 {
+                fs::File::create(dir.join(format!("{i}.pad")))
+                    .unwrap()
+                    .set_len(16 << 20)
+                    .unwrap();
+            }
+            fs::write(&object, &bytes).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            bytes
+        });
         let (out, _) = run();
         let object = out.join("large.o");
         let bytes = fs::read(&object).unwrap();
         assert!(bytes.len() >= 2000000);
+        if let Some(original) = original {
+            assert!(bytes == original);
+            let reserve = bytes.len().div_ceil(4096) * 4096;
+            let metrics = format!(
+                "attempts=9 charged_bytes=134217728 tool_bytes={reserve} compiler_bytes=0 other_bytes=134217728 large_bytes=134217728 reserve_bytes={reserve} reserve_limit_bytes=16777216 declined_bytes=0"
+            );
+            let report = why();
+            assert!(report.contains(&metrics), "expected {metrics}\n{report}");
+        }
         assert_eq!(p.count("build_stored"), 1, "scripts {scripts}: {}", why());
         if scripts == "1" {
             assert!(p.count("script_stored") > 0, "{}", why());

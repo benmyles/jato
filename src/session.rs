@@ -8,7 +8,7 @@
 //! wrapper it starts asks this process, over a socket, to look its command
 //! up or to record it, so the wrappers stay small and the observer can tell
 //! one compiler's file accesses from another's.
-use crate::cas::{SharedStamps, Store};
+use crate::cas::{OutputScope, SharedStamps, Store};
 use crate::command::{self, Job, LookupCache, Outcome, Parts, Ran, Request, Run, log};
 use crate::manifest::{Env, Manifest};
 use crate::observe::{self, Report, Scopes};
@@ -1056,7 +1056,12 @@ impl Server {
                 };
                 w.optional(effective_state.as_deref().map(|p| p.as_os_str().as_bytes()));
                 store.count(job.counter("miss"), 1);
-                scopes.begin(pid, job.observer(&store));
+                let scope = if job.tool {
+                    OutputScope::Tool
+                } else {
+                    OutputScope::Compiler
+                };
+                scopes.begin(pid, job.observer(&store), scope);
                 let done = wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
                 let mut report = scopes.end(pid).unwrap_or_default();
                 let Ok(done) = done else {

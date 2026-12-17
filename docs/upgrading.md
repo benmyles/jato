@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Native tool snapshots in 0.22.240
+
+Keep your cache and targets. Native tools can use an extra 16 MiB per build for settled files up to 2 MiB each when the shared 128 MiB snapshot budget runs short. The combined limit stays at 8,192 open attempts. In `jato why`, `charged_bytes` still measures the shared budget and `reserve_bytes` shows the extra usage.
+
 ## Target file changes in 0.22.239
 
 Keep your cache and targets. When a program replaces a target file it read, `jato why` now shows who used the file, the kind of path and which check prevented recording. The reuse rules are unchanged.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Reserve 16 MiB for small, settled native tool outputs after the shared snapshot budget runs short. Keep the combined open limit and report charges by caller.
+
 - [x] Explain why a read followed by a write in the target directory prevented recording. Distinguish a nested Cargo from a script that also read the file.
 
 - [x] Explain the final decision to verify or delegate an edited build. Keep paths out of the new fields and suppress declines when another recorded build works.
