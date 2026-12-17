@@ -3344,7 +3344,16 @@ impl Manifest {
 
     /// A compiler that read a stale library cannot supply a finished binary,
     /// even when this Cargo selection never asks for that binary. Cargo may
-    /// have copied an output to another path before a consumer opened it.
+    /// have copied an output to another path before a consumer opened it:
+    /// a file that no compiler or script of the build wrote is known by
+    /// its bytes, and whoever read it read every file with those bytes.
+    ///
+    /// A file that one of them wrote is that one's. It stays as it is for
+    /// as long as its writer is not made again, whoever else writes the
+    /// same bytes somewhere else. Every script that asks a C compiler
+    /// which flags it takes writes the same few lines to try them on:
+    /// known by their bytes, one such script that ran again had every
+    /// other one run again with it, and everything made from theirs.
     fn invalidate_consumers(&self, stale: &mut Stale) {
         if !stale.again.iter().chain(&stale.scripts).any(|v| *v)
             || (self.theirs.is_empty() && self.parts.iter().all(|part| part.reads.is_empty()))
@@ -3352,20 +3361,35 @@ impl Manifest {
             return;
         }
         let n = self.parts.len();
-        let mut readers: HashMap<Digest, Vec<usize>> = HashMap::new();
-        for (i, part) in self.parts.iter().enumerate() {
-            for &at in &part.reads {
-                readers
+        let mut written = vec![false; self.outputs.len()];
+        let writers = self.parts.iter().map(|part| &part.outputs);
+        for &at in writers
+            .chain(self.scripts.iter().map(|script| &script.outputs))
+            .flatten()
+        {
+            written[at as usize] = true;
+        }
+        // Readers of a file someone wrote, by the file, and of any other,
+        // by what it holds.
+        let mut readers: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut copies: HashMap<Digest, Vec<usize>> = HashMap::new();
+        let mut reads = |at: u32, who: usize| {
+            if written[at as usize] {
+                readers.entry(at).or_default().push(who);
+            } else {
+                copies
                     .entry(self.outputs[at as usize].digest)
                     .or_default()
-                    .push(i);
+                    .push(who);
+            }
+        };
+        for (i, part) in self.parts.iter().enumerate() {
+            for &at in &part.reads {
+                reads(at, i);
             }
         }
         for (i, script) in self.scripts.iter().enumerate() {
-            readers
-                .entry(self.outputs[script.program as usize].digest)
-                .or_default()
-                .push(n + i);
+            reads(script.program, n + i);
         }
         let mut pending: Vec<_> = stale
             .again
@@ -3396,17 +3420,17 @@ impl Manifest {
                 &self.scripts[i - n].outputs
             };
             for &out in outputs {
-                if let Some(used_by) = readers.remove(&self.outputs[out as usize].digest) {
-                    for j in used_by {
-                        let dirty = if j < n {
-                            &mut stale.again[j]
-                        } else {
-                            &mut stale.scripts[j - n]
-                        };
-                        if !*dirty {
-                            *dirty = true;
-                            pending.push(j);
-                        }
+                let of_file = readers.remove(&out);
+                let of_bytes = copies.remove(&self.outputs[out as usize].digest);
+                for j in of_file.into_iter().chain(of_bytes).flatten() {
+                    let dirty = if j < n {
+                        &mut stale.again[j]
+                    } else {
+                        &mut stale.scripts[j - n]
+                    };
+                    if !*dirty {
+                        *dirty = true;
+                        pending.push(j);
                     }
                 }
             }
@@ -3939,6 +3963,81 @@ mod tests {
         assert_eq!(calls.get(), 2);
         assert_eq!(stale, [false, true, true, true, false]);
         assert_eq!(build.displaced_readers(|_| false), [false; 5]);
+    }
+
+    /// Two build scripts write a file with the same bytes, as every
+    /// script does that asks a C compiler which flags it takes, and a
+    /// compiler reads each. When the first script runs again, the reader
+    /// of its file is made again, and whoever read Cargo's copy of what
+    /// that reader wrote. The second script's reader read another file.
+    #[test]
+    fn a_file_someone_wrote_has_no_readers_among_those_of_the_same_bytes_elsewhere() {
+        // 0 and 1 are the scripts' programs, 2 and 3 their files, 4 and 5
+        // what the two readers wrote, and 6 is Cargo's copy of 4.
+        let build = Manifest {
+            outputs: [10, 11, 7, 7, 20, 21, 20]
+                .into_iter()
+                .enumerate()
+                .map(|(i, digest)| Output {
+                    root: crate::roots::TARGET,
+                    path: format!("debug/{i}").into(),
+                    digest: [digest; 32],
+                    size: 1,
+                    mode: 0o644,
+                    encoding: Encoding::Raw,
+                })
+                .collect(),
+            parts: [
+                (vec![], vec![0]),
+                (vec![], vec![1]),
+                (vec![2], vec![4]),
+                (vec![3], vec![5]),
+                (vec![6], vec![]),
+            ]
+            .into_iter()
+            .map(|(reads, outputs)| Part {
+                reads,
+                outputs,
+                ..Default::default()
+            })
+            .collect(),
+            scripts: [(0, 2), (1, 3)]
+                .into_iter()
+                .map(|(program, output)| Script {
+                    program,
+                    inputs: Vec::new(),
+                    outputs: vec![output],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let consumers = |scripts: [bool; 2]| {
+            let mut stale = Stale {
+                again: vec![false; 5],
+                scripts: scripts.to_vec(),
+                ..Stale::default()
+            };
+            build.invalidate_consumers(&mut stale);
+            (stale.again, stale.scripts)
+        };
+        assert_eq!(
+            consumers([true, false]),
+            (vec![false, false, true, false, true], vec![true, false])
+        );
+        assert_eq!(
+            consumers([false, true]),
+            (vec![false, false, false, true, false], vec![false, true])
+        );
+        // The compiler that makes a script's program is made again: the
+        // script runs again, and its reader with it.
+        let mut stale = Stale {
+            again: vec![false, true, false, false, false],
+            scripts: vec![false; 2],
+            ..Stale::default()
+        };
+        build.invalidate_consumers(&mut stale);
+        assert_eq!(stale.again, [false, true, false, true, false]);
+        assert_eq!(stale.scripts, [false, true]);
     }
 
     #[test]

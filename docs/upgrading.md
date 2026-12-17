@@ -1,5 +1,26 @@
 # Upgrading Jato
 
+## Build scripts with a Cargo of their own in 0.22.257
+
+Keep your cache and targets. Records of earlier builds are still used.
+
+This release is for workspaces in which a build script starts a Cargo of its own with a target directory inside the outer one, and most of all for those where that Cargo links large programs or compiles C. There, 0.22.256 often recorded no build at all in a built target (`not stored: … removed …` in `jato why`), and every command had Cargo look at all of it again.
+
+In a target built by an earlier version the first build has Cargo look at every unit once. A nested Cargo writes its saved compiler answers anew whenever the Jato in front of the compiler is another file, so the build after that has those scripts run once more. A third of a few seconds follows where a script used zig, and from then on a build with nothing changed is a hit: 144 s, 122 s, 8.8 s and then 0.37 s on the workspace below. After an edit the build is recorded, a second build of a few seconds follows where a script used zig, and then hits.
+
+Measured on a clone of a workspace of 158 packages, four of whose build scripts build daemons for other machines that way (3,639 compilations in `jato check --workspace`; 64 cores, Btrfs, 16 jobs, load 37 to 97, a cache of its own, Cargo alone at the same time in a target of its own):
+
+| `check --workspace` | 0.22.256 | 0.22.257 | Cargo alone |
+| --- | --- | --- | --- |
+| nothing changed | 100 to 133 s | 0.36 to 0.38 s | 0.84 to 0.91 s |
+| edit to a crate no nested build compiles, 59 units | not recorded | 5.6 s, then 3.7 s, then 0.36 s | 5.0 s, then 0.89 s |
+| edit to a crate the nested builds compile, which their script does not watch | not recorded | 159 s, then 6.9 s, then 0.37 s | 3.0 s, then 0.9 s |
+| edit to one their script watches | not measured | 265 s, then 13.6 s, then 0.7 to 1.1 s | 113 s, then 1.4 s |
+
+In the third line Cargo alone leaves the nested builds as they were, because the script that starts them does not name that crate in `cargo:rerun-if-changed`. Jato has a build script run again whenever something it or its compilers read has changed, whatever the script says it watches. If a crate your nested build compiles is missing from that list, `cargo` and `jato` differ in exactly this way, and Cargo’s result is the stale one. An edit to a crate that the script does watch has both build the daemons again. At the same time, under a load of 110: Cargo alone 113 s and four units, Jato 265 s and eight, 32 s of it recording, then 13.6 s, then hits in 0.7 to 1.1 s against Cargo’s 1.4 to 1.9 s.
+
+What is not better yet: a script that runs again starts in directories from which everything it wrote before was taken away, so its Cargo asks for every compilation again and links again. They are answered from the cache, and it still takes most of the time of such a build: 265 s against Cargo’s 113 s in the last line.
+
 ## Freshness records and their compilations in 0.22.256
 
 Keep your cache and targets. Whole builds are recorded again once: a build recorded by an earlier version is not put back by this one. Compilations, build scripts and test runs recorded earlier are still found, so the first build after the upgrade runs Cargo and gets its compilers answered from the cache.

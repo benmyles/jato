@@ -1,5 +1,39 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.257
+
+The Olo lead wrote that nobody there repeats a whole-workspace check, that builders run `-p` commands, and that the one build they wait for is the release build before each push: 441 s and 446 s the last two times, `not stored: … removed …` both times. I measured on a clone of that workspace with a cache of its own: 158 packages, 3,639 compilations in one `jato check --workspace`, 203 build scripts, four of which start Cargos of their own in directories they make in the target and build daemons there for other machines with zig. 64 cores, 251 GiB, Btrfs, 16 jobs, load 37 to 97 from other projects’ builds, one run a line.
+
+0.22.256 never recorded a check there in a built target. A repeat with nothing changed took 100 to 133 s, every time, where Cargo alone takes 0.9 to 2.7 s. Five things were wrong, each behind the one before.
+
+The allowance. A script’s Cargo gives each program it links a second name and removes the first before the linker writes it again. Jato reads such a file before it goes, to say afterwards whether what was written is the same. One build could read 128 MiB that way and no single file of more. Those four scripts link four programs of 50 MB and six smaller ones, 273 MB together. No build was recorded. The allowance is 2 GiB now, counted over the files and not for each, and the refusal says which check failed.
+
+The profile for this machine. Where the directory a script made is itself its Cargo’s target directory and that Cargo is told another machine, what it builds to run here, build scripts and procedural macros, is in a profile directly below the directory. By its place that reads like a profile of the outer Cargo. The check that says the directory is the script’s doing went by the compilations further down and took the compilers of this profile, which had looked the directory up on the way to their own files, for strangers. The build could not go on in its own target.
+
+What a script printed. A script’s Cargo keeps what each build script it ran printed. Four crates there compile C through zig and print a line for each compiler in the order they finish, another order every time. Cargo reads the old file and writes it anew, which no record can put back, so the record says that script has to run again. It ran again, found the file of the run before, and the next record said the same. What a script’s Cargo kept of a script’s printed lines now goes with everything else the run wrote.
+
+The file a script found. What a script that ran again wrote before and not this time is taken away. A driver for C compilers writes a few lines of C to try flags on, and only where the file is not there. Run again it found the file and left it, and Jato took it away while the record said the script had read it. That record held nowhere, and every build after it began with Cargo looking at everything: 135 s, 208 s, 218 s with nothing changed. The file stays where the script went by it. The first fix only saw a script that opened the file. On the clone the script was answered from its record of an earlier run and opened nothing, so now the record that answers says what it went by.
+
+Readers by bytes. Who is made again because a script runs again was found by the bytes of what the script wrote, since Cargo copies what a compiler wrote before another opens it. Those few lines of C are the same in every crate. A script of a nested build that ran again had four tree-sitter grammars’ scripts in the outer build run again with it, and everything made from them: 770 of the 3,639 compilations and 515 units in the outer Cargo, where Cargo alone compiles three. A file that a compiler or a script of the build wrote is now known by where it is, and only what nobody of the build wrote by its bytes: 228 compilations and nine units.
+
+The same on the clone with all of it, against Cargo alone in a target of its own at the same time:
+
+| `check --workspace` | 0.22.256 | 0.22.257 | Cargo alone |
+| --- | --- | --- | --- |
+| nothing changed | 100 to 133 s | 0.36 to 0.38 s | 0.84 to 0.91 s |
+| empty target, compilers answered from the cache | not measured | 187 s, then 6.5 s, then 0.56 s | not measured |
+| edit to a crate no nested build compiles, 59 units | not recorded | 5.6 s, then 3.7 s, then 0.36 s | 5.0 s, then 0.89 s |
+| edit to a crate the nested builds compile, which their script does not watch | not recorded | 159 s, then 6.9 s, then 0.37 s | 3.0 s, then 0.9 s |
+| edit to one their script watches | not measured | 265 s, then 13.6 s, then 0.7 to 1.1 s | 113 s, then 1.4 s |
+
+The third line is not the comparison it looks like. Cargo alone compiles three units and leaves the four daemons as they were, because the build script that carries them does not list that crate among what it watches. Jato has the scripts run again because their compilers read the file. I told the Olo lead. An edit to a crate that the script does watch has both build the daemons again. At the same time, under a load of 110: Cargo alone 113 s and four units, Jato 265 s and eight, 32 s of it recording, then 13.6 s, then hits in 0.7 to 1.1 s against Cargo’s 1.4 to 1.9 s.
+
+Three things stay slow there, and each has a line in the checklist. A script that runs again starts in directories from which everything it wrote was taken away, so its Cargo asks for every compilation again and links again, 143 s of the 159. The run after a build in which a script ran is not yet a hit: zig leaves a directory of its own outside the target that the record cannot put back, and one more run of 4 to 7 s settles it. And the first build after a new Jato in a built target has Cargo look at everything once, as before.
+
+A change to the build script of a crate that a script’s Cargo builds is still not recorded the first time (`was built again and ran where the one before it had`). In a small project the build after it was recorded and the two after that were hits.
+
+Four scenarios in the suite. A script’s Cargo with a profile for this machine below the directory its script made: again, put back, edited, and a check that rests on it. A script of that Cargo that never prints the same twice. A script that writes a file only where there is none, run again by Cargo, and then answered from its record in a target whose build wrote the file. Two crates whose scripts write the same bytes. Each fails without its change. Five unit tests: the allowance, the refusal, the rule for readers, and the profile for this machine and its lock. The last two show that the profile is found and held; nothing in the suite fails without the lock, which keeps a Cargo at work there from being overlooked.
+
 ## 2026-12-17 · Jato 0.22.256
 
 A wrong answer, found while measuring. A smaller look-alike than the 150-crate one: six libraries in a chain, a program, and a build script that starts two Cargos of its own in directories it makes in the target. Check, build, Clippy and a test build, twice. An edit to what the script’s Cargos build, and the four commands twice more. Then a function in the middle library that Clippy objects to, and `jato check`, `jato build`, `jato clippy --workspace`. Clippy printed nothing and checked two crates. Cargo alone prints two warnings and checks four. 0.22.254 did the same, and the answer was recorded: asked again, Jato put it back as a hit.

@@ -4136,6 +4136,16 @@ pub(crate) struct Predecessors {
 }
 
 impl Predecessors {
+    /// What one build may read of the files a script's own Cargo removes
+    /// before its compilers write them again, and as much again to compare
+    /// what they wrote. A file Cargo gave a second name has another change
+    /// time than the one a result was put back with, so nothing remembers
+    /// its bytes and they are read. One workspace's scripts build four
+    /// executables of 50 MB and six smaller ones that way, 273 MB together:
+    /// at 128 MiB none of its builds in a built target was recorded, and
+    /// every one of them had Cargo go through all of it again.
+    pub(crate) const REPLACED_BY_CARGO: usize = 2 << 30;
+
     pub(crate) fn new(stamps: &StampCache) -> Self {
         Self {
             stamps: stamps.clone(),
@@ -4155,7 +4165,7 @@ impl Predecessors {
             #[cfg(target_os = "linux")]
             scope: OutputScope::Other,
             #[cfg(target_os = "linux")]
-            cargo: Arc::new(std::sync::atomic::AtomicUsize::new(128 << 20)),
+            cargo: Arc::new(std::sync::atomic::AtomicUsize::new(Self::REPLACED_BY_CARGO)),
         }
     }
 
@@ -4312,10 +4322,8 @@ impl Predecessors {
         if let Some(digest) = self.stamps.get(&stamp) {
             return Ok(digest);
         }
-        if stamp.size > 128 << 20 {
-            return Err("budget");
-        }
-        reserve_snapshot(&self.cargo, (stamp.size as usize).max(4096)).ok_or("budget")?;
+        let size = usize::try_from(stamp.size).map_err(|_| "budget")?;
+        reserve_snapshot(&self.cargo, size.max(4096)).ok_or("budget")?;
         let digest = self.snapshot(stamp, || {
             crate::target_cleanup::Target::open(target)
                 .and_then(|root| root.open_predecessor(path))
@@ -8821,7 +8829,7 @@ mod tests {
         // Only a previous verified digest may bypass exhaustion.
         assert_eq!(worker.capture(&roots, &object, stable), digest);
         assert_eq!(probes.outputs.usage(), spent);
-        assert_eq!(probes.cargo.load(Relaxed), 128 << 20);
+        assert_eq!(probes.cargo.load(Relaxed), Predecessors::REPLACED_BY_CARGO);
         let line = probes.output_metrics().unwrap();
         assert!(
             line.contains("reads=1 declined=2 unsettled=0 verified_bytes=2097152 "),
@@ -8839,6 +8847,60 @@ mod tests {
         for p in ["linked-file", "linked-dir/header"] {
             assert!(dir.open_predecessor(&out.join(p)).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scripts_cargo_may_replace_more_than_one_large_program() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let deps = target.join("own/release/deps");
+        fs::create_dir_all(&deps).unwrap();
+        let roots = Roots {
+            work: None,
+            target: Some(crate::roots::Root::at(target.clone())),
+        };
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let probes = Predecessors::new(store.stamps());
+        // Two programs of 96 MiB and one of 160 MiB, more together and the
+        // last more alone than all a build could once have read. Files
+        // with nothing in them cost the test no room.
+        let mut left = Predecessors::REPLACED_BY_CARGO;
+        for (name, size) in [
+            ("one", 96usize << 20),
+            ("two", 96 << 20),
+            ("three", 160 << 20),
+        ] {
+            let program = deps.join(name);
+            fs::File::create(&program)
+                .unwrap()
+                .set_len(size as u64)
+                .unwrap();
+            crate::stamps::wait_for_stable_stamp(&program);
+            let stamp = Stamp::of(&fs::metadata(&program).unwrap());
+            let digest = probes.capture_rewrite(&roots, &program, stamp).unwrap();
+            left -= size;
+            assert_eq!(probes.cargo.load(Relaxed), left, "{name}");
+            // What is known of a file is not read again, nor counted.
+            assert_eq!(probes.capture_rewrite(&roots, &program, stamp), Ok(digest));
+            assert_eq!(probes.cargo.load(Relaxed), left, "{name}");
+        }
+        // The room there is has an end all the same.
+        probes.cargo.store(4095, Relaxed);
+        let small = deps.join("small");
+        fs::write(&small, b"x").unwrap();
+        crate::stamps::wait_for_stable_stamp(&small);
+        let stamp = Stamp::of(&fs::metadata(&small).unwrap());
+        assert_eq!(probes.capture_rewrite(&roots, &small, stamp), Err("budget"));
+        // And nothing outside the target directory is read for it.
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"x").unwrap();
+        let stamp = Stamp::of(&fs::metadata(&outside).unwrap());
+        assert_eq!(
+            probes.capture_rewrite(&roots, &outside, stamp),
+            Err("no_attempt")
+        );
     }
 
     #[cfg(target_os = "linux")]

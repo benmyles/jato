@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- [x] Record a build whose scripts’ Cargos replace more than 128 MiB of what they linked. One build may read 2 GiB of files such a Cargo removes before its compilers write them again, and the refusal says which check failed.
+
+- [x] Take the profile a script’s Cargo keeps for this machine, directly below a directory its script made, for that Cargo’s, and hold it where a command rests on the build.
+
+- [x] Take away what a script’s Cargo kept of a build script’s printed lines when the script that started it runs again. A script that prints what its compilers said in the order they finished had every record say it must run again.
+
+- [x] Keep a file that a script which ran again found in the target and left, also where the script was answered from its record. The record named a file as found that was gone, and every build after it had Cargo look at everything.
+
+- [x] Know a file that a compiler or a script of the build wrote by where it is when asking who read it. By its bytes, the few lines of C every script tries flags on had 515 units compiled again for an edit that needs three.
+
+- [ ] Let a script’s Cargo keep its own target when its script runs again. The script starts in directories from which everything it wrote was taken away, and its Cargo asks for every compilation and link again: 143 s of a 159 s check on 158 packages after an edit to a crate four nested builds compile. It needs the rule for what Cargo keeps of a unit, one level down.
+
+- [ ] Put a build back whole after a script used zig. Zig leaves a directory under `~/.cache/zig/tmp` that the script opened to change, the record says the script must run again, and the next run, 4 to 7 s with nothing to compile, is the first one a hit follows.
+
+- [ ] Record the first build after the build script of a crate changed that a script’s Cargo builds. It ends `was built again and ran where the one before it had`; the build after it is recorded.
+
+- [ ] Measure the release build before a push on the 158-package workspace, with a few files changed, against Cargo alone: 441 s and 446 s with 0.22.256, never recorded.
+
+- [ ] Cut what recording a build of 156,000 inputs costs: 12 to 38 s after a build in which scripts ran, 1.3 s after one in which none did.
+
 - [x] Keep what Cargo keeps of a unit in a record only with what the unit’s compiler or script wrote. A check that had rested on Clippy’s build kept Cargo’s freshness records of Clippy’s compilations without the compilations and put them back later with a new time, and `jato clippy` said nothing about an edit that only the check had seen.
 
 - [x] Rest on another command’s build whose script made a directory in the target for a Cargo of its own, and answer for that Cargo’s freshness records. Clippy after a check is recorded where two such Cargos at once had left it unrecorded.
@@ -12,7 +32,7 @@
 
 - [ ] Show the stale Clippy answer end to end in the suite. With a Cargo home of its own every build of the look-alike is recorded, and the answer only showed where Clippy’s build after the edit was not. The suite fails without the fix by what the check’s record holds.
 
-- [ ] Find the builds that are never recorded in real workspaces. A command that follows another and has no record of its own has Cargo look at every one of its units again: with the fix alone, Clippy on 150 crates took 4 to 26 s with nothing changed while its build went unrecorded.
+- [x] Find the builds that are never recorded in real workspaces. A command that follows another and has no record of its own has Cargo look at every one of its units again: with the fix alone, Clippy on 150 crates took 4 to 26 s with nothing changed while its build went unrecorded. On a clone of a 158-package workspace no check in a built target was recorded, for the five reasons above.
 
 - [x] Have watched programs tell of the calls that made them wait most: the names on the way to every library a compiler is given, the length asked of a file just opened, and Cargo’s repeated reads of a crate’s freshness record. A compilation with 150 libraries waits for 390 calls instead of 3,300.
 

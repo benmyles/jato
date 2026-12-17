@@ -175,6 +175,18 @@ impl NestedProfiles {
         })
     }
 
+    /// Hold more profiles of the same Cargo with these: the one it keeps
+    /// directly below a directory its script made, for what it builds to
+    /// run on this machine. By its place that profile is one of the outer
+    /// Cargo's, and a caller that holds those must not ask for it twice.
+    pub(crate) fn with(mut self, target: &Path, more: BTreeSet<PathBuf>) -> io::Result<Self> {
+        let more = Profiles(more);
+        let mut held = more.lock_existing(target)?;
+        self.locks.0.append(&mut held.0);
+        self.profiles.extend(more.0);
+        Ok(self)
+    }
+
     /// Keep every inner profile locked through the same point as the
     /// outer profiles when accepting a complete build in place.
     pub(crate) fn keep(mut self, outer: &mut CargoLocks) {
@@ -507,6 +519,38 @@ mod tests {
         let profiles = Profiles::new(std::iter::once(Path::new("triple/debug/deps/libx.rmeta")));
         assert!(profiles.lock(&target).is_err());
         assert!(!foreign.join("debug").exists());
+    }
+
+    /// The profile a script's Cargo keeps for this machine, directly
+    /// below the directory its script made, is held with the profiles
+    /// further down and let go with them. A Cargo at work in it keeps it
+    /// from being taken, and one without its lock is no profile to go by.
+    #[test]
+    fn a_host_profile_is_held_with_the_nested_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let host = PathBuf::from("carried/release");
+        let cross = PathBuf::from("carried/triple/release");
+        for profile in [&host, &cross] {
+            fs::create_dir_all(target.join(profile)).unwrap();
+            File::create_new(target.join(profile).join(".cargo-lock")).unwrap();
+        }
+        let theirs = File::open(target.join(&host).join(".cargo-lock")).unwrap();
+        let both = || {
+            NestedProfiles::lock(&target, BTreeSet::from([cross.clone()]))
+                .unwrap()
+                .with(&target, BTreeSet::from([host.clone()]))
+        };
+        let held = both().unwrap();
+        assert!(held.contains(&host) && held.contains(&cross));
+        assert!(theirs.try_lock().is_err());
+        drop(held);
+        theirs.try_lock().unwrap();
+        assert!(both().is_err());
+        theirs.unlock().unwrap();
+        drop(both().unwrap());
+        fs::remove_file(target.join(&host).join(".cargo-lock")).unwrap();
+        assert!(both().is_err());
     }
 
     #[test]
