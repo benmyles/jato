@@ -8,6 +8,8 @@
 
 - [ ] Measure what recording one small compilation costs and where: 10 ms each on the 159-crate chain, 1.7 s of a 9.6 s check from nothing, most of it looking up libraries that the compilation before it had just recorded.
 
+- [ ] Find what the kernel reports on Ubuntu 24.04 for a build of one small program after an edit: 2,375 calls on GitHub’s runner against 873 on Fedora 44, for the same sixteen-crate chain with the same compiler and Cargo.
+
 - [ ] Tell of a directory’s listing. The C library reads the entries from inside itself, so each listing is still reported: 310 calls for a compiler given 150 library directories.
 
 - [ ] Stand in for `__realpath_chk` and `canonicalize_file_name`, which C programs built with checks call, once a C compiler or linker is seen to ask for many real names.

@@ -1940,7 +1940,7 @@ fn inspect(path: &Path, roots: &Roots) -> io::Result<Seen> {
         Ok(m) if m.is_symlink() => {
             let target = fs::read_link(path)?;
             let link = roots.mark_os(target.as_os_str()).into_owned();
-            (fs::metadata(path), Some(link))
+            (crate::observe::led_to(path), Some(link))
         }
         other => (other, None),
     };

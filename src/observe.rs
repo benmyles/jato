@@ -149,6 +149,87 @@ pub fn kind_of(meta: &fs::Metadata) -> Kind {
     }
 }
 
+/// What a name leads to. The kernel follows forty links on the way, and it
+/// keeps its count when it starts a walk over, as it does where a name on
+/// the way is replaced or forgotten meanwhile: a chain of more than twenty
+/// links can be refused for too many, and refused again the next time it
+/// is asked about. Such a refusal is not believed. The name is followed
+/// one link at a time instead, which no walk has to start over for.
+pub fn led_to(path: &Path) -> io::Result<fs::Metadata> {
+    match fs::metadata(path) {
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => walked(path),
+        answer => answer,
+    }
+}
+
+/// As many links as the kernel follows on the way to one name.
+const MOST_LINKS: usize = 40;
+
+/// Follow a name as the kernel does, asking about one name at a time and
+/// never through a link.
+fn walked(path: &Path) -> io::Result<fs::Metadata> {
+    use std::path::Component;
+    let names = |path: &Path| -> Vec<OsString> {
+        let mut names: Vec<_> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(name) => Some(name.to_owned()),
+                Component::ParentDir => Some(OsString::from("..")),
+                _ => None,
+            })
+            .collect();
+        names.reverse();
+        names
+    };
+    // Where the walk is: a directory reached through no link.
+    let mut at = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(".")
+    };
+    let mut rest = names(path);
+    let mut followed = 0;
+    let mut found = fs::symlink_metadata(&at)?;
+    while let Some(name) = rest.pop() {
+        if !found.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        if name == ".." {
+            // The directory above the one the walk is in, whatever links
+            // led there.
+            at = fs::canonicalize(&at)?;
+            at.pop();
+            found = fs::symlink_metadata(&at)?;
+            continue;
+        }
+        let next = at.join(&name);
+        let meta = fs::symlink_metadata(&next)?;
+        if !meta.is_symlink() {
+            at = next;
+            found = meta;
+            continue;
+        }
+        followed += 1;
+        if followed > MOST_LINKS {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        let to = fs::read_link(&next)?;
+        if to.as_os_str().is_empty() {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        if to.is_absolute() {
+            at = PathBuf::from("/");
+            found = fs::symlink_metadata(&at)?;
+        }
+        rest.extend(names(&to));
+    }
+    // A name that ends in a separator is a directory's.
+    if path.as_os_str().as_bytes().ends_with(b"/") && !found.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    Ok(found)
+}
+
 /// Evidence available only to the live supervisor. Keep this off
 /// the common path for the many probes that never replace anything.
 #[derive(Clone, Debug, Default)]
@@ -527,10 +608,7 @@ impl Access {
             (Ok(meta), Some(link))
                 if meta.is_symlink() && fs::read_link(path).is_ok_and(|to| to == *link) =>
             {
-                fs::metadata(path)
-                    .err()
-                    .as_ref()
-                    .and_then(Kind::lookup_error)
+                led_to(path).err().as_ref().and_then(Kind::lookup_error)
             }
             _ => None,
         };
@@ -2462,7 +2540,7 @@ mod imp {
                 let stat = fs::symlink_metadata(path);
                 let exists = match &stat {
                     Ok(m) if matches!(mode, WriteMode::Existing) && m.is_symlink() => {
-                        match fs::metadata(path) {
+                        match led_to(path) {
                             Ok(_) => true,
                             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
                             Err(_) => {
@@ -2560,7 +2638,7 @@ mod imp {
             {
                 Ok(m) if m.file_type().is_symlink() => {
                     let link = fs::read_link(path).ok();
-                    match fs::metadata(path) {
+                    match led_to(path) {
                         Ok(m) => (
                             kind_of(&m),
                             Some(Stamp::of(&m)),
@@ -5844,6 +5922,119 @@ os.rmdir(sess)
         let (mut child, session) = spawn(&mut cmd, cfg).unwrap();
         assert!(child.wait().unwrap().success());
         session.finish()
+    }
+
+    /// Forty links are as many as the kernel follows. Where it starts the
+    /// walk over, because a name on the way was replaced meanwhile, it
+    /// goes on counting from where it was, and refuses a chain it would
+    /// have followed: sometimes many times running. What is recorded of a
+    /// name must not depend on that.
+    #[test]
+    fn forty_links_are_not_too_many_where_the_kernel_starts_its_walk_over() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("file"), "x").unwrap();
+        let link = |to: &str, at: PathBuf| std::os::unix::fs::symlink(to, at).unwrap();
+        link("file", dir.join("hop1"));
+        for hop in 2..=41 {
+            link(&format!("hop{}", hop - 1), dir.join(format!("hop{hop}")));
+        }
+        let done = AtomicBool::new(false);
+        // Nothing in here may panic: the other thread would never be told
+        // to stop.
+        let (refused, wrong, never) = std::thread::scope(|scope| {
+            // The chain is as long at every moment: its first link is
+            // replaced by one that says the same.
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let replaced = std::os::unix::fs::symlink("file", dir.join("hop1.new"))
+                        .and_then(|()| fs::rename(dir.join("hop1.new"), dir.join("hop1")));
+                    if replaced.is_err() {
+                        break;
+                    }
+                }
+            });
+            let (mut refused, mut wrong, mut never) = (0, 0, 0);
+            for round in 0..20_000 {
+                refused += usize::from(fs::metadata(dir.join("hop40")).is_err());
+                let forty = led_to(&dir.join("hop40"));
+                wrong += usize::from(!forty.is_ok_and(|m| m.is_file()));
+                never += usize::from(fs::metadata(dir.join("hop20")).is_err());
+                // One link more is too many every time, and is walked
+                // every time to say so.
+                if round % 16 == 0 {
+                    let more = led_to(&dir.join("hop41")).err();
+                    let more = more.and_then(|e| e.raw_os_error());
+                    wrong += usize::from(more != Some(libc::ELOOP));
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            (refused, wrong, never)
+        });
+        // Twenty links leave room for as many again.
+        assert_eq!(
+            (wrong, never),
+            (0, 0),
+            "the kernel refused {refused} of 20000 walks of forty links"
+        );
+    }
+
+    /// The walk Jato makes where the kernel refused one finds what the
+    /// kernel finds wherever the kernel does not refuse.
+    #[test]
+    fn a_name_followed_one_link_at_a_time_leads_where_the_kernel_goes() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = fs::canonicalize(temp.path()).unwrap();
+        let deep = work.join("deep/a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("file"), "x").unwrap();
+        let link = |to: &str, at: PathBuf| std::os::unix::fs::symlink(to, at).unwrap();
+        link("deep/a/b", work.join("by-name"));
+        link(work.join("deep/a").to_str().unwrap(), work.join("by-root"));
+        link("round", work.join("round"));
+        link("../../a/b/c/file", deep.join("up"));
+        link("nowhere", work.join("dangling"));
+        link("file", deep.join("hop1"));
+        for hop in 2..=41 {
+            link(&format!("hop{}", hop - 1), deep.join(format!("hop{hop}")));
+        }
+        let answer = |found: io::Result<fs::Metadata>| {
+            found
+                .map(|m| (m.ino(), m.is_dir()))
+                .map_err(|e| e.raw_os_error())
+        };
+        for name in [
+            "deep/a/b/c/file",
+            "deep/a/b/c/file/",
+            "deep/a/b/c/file/..",
+            "deep/a/b/c/file/more",
+            "deep/a/b/c/",
+            "deep/a/b/c/.",
+            "deep/a/b/c/..",
+            "deep/a/b/c/up",
+            "by-name/c/file",
+            "by-name/c/../c/./up",
+            "by-name/../by-name",
+            "by-root/b/c/hop1",
+            "by-root/b/c/hop20",
+            "by-root/b/c/hop20/",
+            "deep/a/b/c/hop41",
+            "by-name/c/hop41",
+            "round",
+            "round/more",
+            "dangling",
+            "nothing/there",
+            "nothing",
+            "..",
+            ".",
+        ] {
+            let path = work.join(name);
+            assert_eq!(answer(walked(&path)), answer(fs::metadata(&path)), "{name}");
+        }
+        // Forty links, with nothing going on, are followed either way.
+        let forty = answer(walked(&deep.join("hop40")));
+        assert_eq!(forty, answer(fs::symlink_metadata(deep.join("file"))));
     }
 
     /// rustc asks for the real name of every library it is given, and the
