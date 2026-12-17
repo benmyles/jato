@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Focused test fallbacks in 0.22.234
+
+Keep your cache and targets. `jato stats` now breaks down the DirectTest totals for `upstream_plan` and `guard`. In `jato stats --json`, look under `counters` for `dt_upstream_*` and `dt_guard_*`. Older versions contributed only to the totals. Compare changes between two readings after upgrading to see how often each reason occurs.
+
 ## Nested compiler inputs in 0.22.233
 
 Keep your cache and targets. New refusals for a replaced nested compiler input include the reader, writer and observed order. `access=cached` means the original access kind was unavailable on a cache hit. For a tool that wrote the file, `differing=1` means conflicting observations prevented reuse even if the file was missing at first or the output carried a condition. The recording rules are unchanged.

@@ -58,6 +58,7 @@ use crate::observe::Stamp;
 use crate::overlay::{DirectRecord, IncIdentity};
 use crate::roots::{self, PlanLocation, Root, Roots};
 use crate::scan::{self, Digest};
+use crate::stamps::TestFallback;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -2243,13 +2244,13 @@ enum PlanMismatch {
     Selection,
 }
 
+fn plan_origin(relocated: bool) -> &'static str {
+    if relocated { "repository" } else { "workspace" }
+}
+
 impl PlanMismatch {
-    fn explain(self, item: &LoadedBuildPlan, workspace: &Path, target: &Path) -> String {
-        let origin = if item.relocated {
-            "repository"
-        } else {
-            "workspace"
-        };
+    fn explain(self, plan: &BuildPlan, relocated: bool, workspace: &Path, target: &Path) -> String {
+        let origin = plan_origin(relocated);
         let reason = match self {
             Self::Location => "location",
             Self::Compiler => "compiler",
@@ -2257,7 +2258,7 @@ impl PlanMismatch {
             Self::Environment => "environment",
             Self::Selection => "selection",
             Self::Input(i) => {
-                let g = &item.plan.guard_files[i];
+                let g = &plan.guard_files[i];
                 let path = &g.rel_path;
                 let root = if path.starts_with(target) {
                     "target"
@@ -4058,6 +4059,19 @@ fn fallback_log(store: &mut Store, counter: &str, reason: &str) {
     );
 }
 
+// Keep the aggregate and its one detail together. Only fixed labels and
+// guard categories reach the workspace report, never paths or env values.
+fn plan_fallback(store: &mut Store, reason: TestFallback, message: impl std::fmt::Display) {
+    let (counter, _, label) = reason.names();
+    let detail = format!("{message} subreason={label}");
+    store.stamps().note_test_fallback(reason);
+    fallback_log(store, counter, &detail);
+    crate::why::event(
+        "direct-test",
+        &format!("fallback to Cargo ({counter}): {detail}"),
+    );
+}
+
 // Group each consumer's inputs once. Checking every producer against the
 // entire dependency list for every consumer is cubic on a chain of crates.
 // Preserve duplicate observations, even if their digests disagree.
@@ -4277,12 +4291,17 @@ pub fn try_run_direct_test(
     }
     let Some(target_idx) = matched else {
         if let Some((item, reason)) = stale {
-            fallback_log(
+            plan_fallback(
                 &mut store,
-                "dt_fb_guard",
-                &format!(
+                TestFallback::Binding,
+                format_args!(
                     "binding BuildPlan guard file changed reason={}",
-                    reason.explain(item, &workspace_root, &effective_target)
+                    reason.explain(
+                        &item.plan,
+                        item.relocated,
+                        &workspace_root,
+                        &effective_target
+                    )
                 ),
             );
         } else {
@@ -4299,9 +4318,9 @@ pub fn try_run_direct_test(
         || target_layout(&workspace_root.join(&bind.exec_target.manifest_dir_rel))
             != Some(bind.layout)
     {
-        fallback_log(
+        plan_fallback(
             &mut store,
-            "dt_fb_guard",
+            TestFallback::TargetInventory,
             "package targets changed since Cargo selected this test",
         );
         return Ok(None);
@@ -4310,9 +4329,9 @@ pub fn try_run_direct_test(
         != Some(bind.discovery.identity)
         || !bind.discovery.holds(&workspace_root, &store)
     {
-        fallback_log(
+        plan_fallback(
             &mut store,
-            "dt_fb_guard",
+            TestFallback::Discovery,
             "workspace discovery changed since Cargo selected this test",
         );
         return Ok(None);
@@ -4389,9 +4408,9 @@ pub fn try_run_direct_test(
         }
     }
 
-    // Move the plans into the mutable execution graph. Retain only
-    // the two flags needed after ranking.
-    let guards_ok: Vec<_> = loaded.iter().map(|item| item.mismatch.is_none()).collect();
+    // Keep the first failed check from ranking. The selected closure can
+    // explain it without a second read after moving the plans.
+    let mismatches: Vec<_> = loaded.iter().map(|item| item.mismatch).collect();
     let relocated: Vec<_> = loaded.iter().map(|item| item.relocated).collect();
     let mut plans: Vec<_> = loaded.into_iter().map(|item| item.plan).collect();
     let mut selected: BTreeSet<usize> = BTreeSet::new();
@@ -4443,9 +4462,9 @@ pub fn try_run_direct_test(
                 matching.next().is_none().then_some(first)
             });
             let Some(bidx) = chosen else {
-                fallback_log(
+                plan_fallback(
                     &mut store,
-                    "dt_fb_upstream_plan",
+                    TestFallback::BinaryBinding,
                     "missing matching BuildPlan for CARGO_BIN_EXE dependency",
                 );
                 return Ok(None);
@@ -4504,10 +4523,14 @@ pub fn try_run_direct_test(
                 {
                     continue;
                 }
-                fallback_log(
+                plan_fallback(
                     &mut store,
-                    "dt_fb_upstream_plan",
-                    "missing upstream workspace BuildPlan",
+                    TestFallback::DirectExtern,
+                    format_args!(
+                        "missing upstream workspace BuildPlan origin={} kind={}",
+                        plan_origin(relocated[idx]),
+                        crate::manifest::path_kind(&ext.target_rel)
+                    ),
                 );
                 return Ok(None);
             }
@@ -4543,10 +4566,14 @@ pub fn try_run_direct_test(
                         continue;
                     }
                     store.count("unverified_ws_dep_fallback", 1);
-                    fallback_log(
+                    plan_fallback(
                         &mut store,
-                        "dt_fb_upstream_plan",
-                        "missing transitive workspace BuildPlan",
+                        TestFallback::TransitiveDep,
+                        format_args!(
+                            "missing transitive workspace BuildPlan origin={} kind={}",
+                            plan_origin(relocated[idx]),
+                            crate::manifest::path_kind(&dep.rel_path)
+                        ),
                     );
                     return Ok(None);
                 }
@@ -4556,8 +4583,20 @@ pub fn try_run_direct_test(
 
     // Validate structural guards across the entire closure.
     for &idx in &closure {
-        if !guards_ok[idx] {
-            fallback_log(&mut store, "dt_fb_guard", "structural guard file changed");
+        if let Some(reason) = mismatches[idx] {
+            plan_fallback(
+                &mut store,
+                TestFallback::Closure,
+                format_args!(
+                    "structural guard file changed reason={}",
+                    reason.explain(
+                        &plans[idx],
+                        relocated[idx],
+                        &workspace_root,
+                        &effective_target
+                    )
+                ),
+            );
             return Ok(None);
         }
         let plan = &plans[idx];
@@ -4566,9 +4605,9 @@ pub fn try_run_direct_test(
                 bind.dependencies.get(&plan.package_manifest) == Some(&digest)
             })
         {
-            fallback_log(
+            plan_fallback(
                 &mut store,
-                "dt_fb_guard",
+                TestFallback::DepManifest,
                 "dependency manifest changed since Cargo selected this test",
             );
             return Ok(None);
@@ -4936,9 +4975,9 @@ pub fn try_run_direct_test(
         plans[idx].marker == crate::overlay::PackageMarker::Legacy
             && plans[idx].out_dir_rel.is_some()
     }) {
-        fallback_log(
+        plan_fallback(
             &mut store,
-            "dt_fb_guard",
+            TestFallback::LegacyScript,
             "missing build script package marker plan",
         );
         return Ok(None);
@@ -5020,9 +5059,9 @@ pub fn try_run_direct_test(
                 // non-pinned plan in `expected_cas_ws_deps`.
                 if is_unverified_workspace_dep(&dep.rel_path, &by_stem, &mut is_workspace_crate) {
                     store.count("unverified_ws_dep_fallback", 1);
-                    fallback_log(
+                    plan_fallback(
                         &mut store,
-                        "dt_fb_upstream_plan",
+                        TestFallback::UnverifiedMaterialization,
                         "refused to materialize unverified workspace crate from downstream plan",
                     );
                     return Ok(None);
@@ -5041,9 +5080,9 @@ pub fn try_run_direct_test(
                     .is_some_and(|&prev| prev != want_content_digest)
                 {
                     store.count("unverified_ws_dep_fallback", 1);
-                    fallback_log(
+                    plan_fallback(
                         &mut store,
-                        "dt_fb_upstream_plan",
+                        TestFallback::ConflictingDigests,
                         "conflicting dependency digests across dirty plans",
                     );
                     return Ok(None);
@@ -5086,9 +5125,9 @@ pub fn try_run_direct_test(
                 )
             {
                 store.count("unverified_ws_dep_fallback", 1);
-                fallback_log(
+                plan_fallback(
                     &mut store,
-                    "dt_fb_upstream_plan",
+                    TestFallback::LiveShadow,
                     "refused to shadow live crate artifact with differing downstream dep",
                 );
                 return Ok(None);
@@ -5967,11 +6006,11 @@ pub fn try_run_direct_test(
         let Some(item) = st.compile_results.get(&idx) else {
             continue;
         };
-        if let Some(name) = &item.unverified {
-            fallback_log(
+        if item.unverified.is_some() {
+            plan_fallback(
                 &mut store,
-                "dt_fb_upstream_plan",
-                &format!("direct compiler read unverified workspace dependency {name}"),
+                TestFallback::CompilerRead,
+                "direct compiler read unverified workspace dependency",
             );
             return Ok(None);
         }
@@ -6201,6 +6240,85 @@ pub fn try_run_direct_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_direct_test_plan_fallback_counts_once_without_an_index_commit() {
+        use TestFallback::*;
+        let cases = [
+            (BinaryBinding, "binary_binding"),
+            (DirectExtern, "direct_extern"),
+            (TransitiveDep, "transitive_dep"),
+            (UnverifiedMaterialization, "unverified_materialization"),
+            (ConflictingDigests, "conflicting_digests"),
+            (LiveShadow, "live_shadow"),
+            (CompilerRead, "compiler_read"),
+            (Binding, "binding"),
+            (TargetInventory, "target_inventory"),
+            (Discovery, "discovery"),
+            (Closure, "closure"),
+            (DepManifest, "dep_manifest"),
+            (LegacyScript, "legacy_script"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(dir.path().join("cache")).unwrap();
+        let version = store.data_version();
+        assert_eq!(TestFallback::ALL.len(), cases.len());
+        for (i, (reason, name)) in cases.into_iter().enumerate() {
+            let (parent, key, label) = reason.names();
+            assert_eq!(reason as usize, i);
+            assert_eq!(label, name);
+            let prefix = if i < 7 {
+                assert_eq!(parent, "dt_fb_upstream_plan");
+                "dt_upstream_"
+            } else {
+                assert_eq!(parent, "dt_fb_guard");
+                "dt_guard_"
+            };
+            assert_eq!(key, format!("{prefix}{name}"));
+            plan_fallback(&mut store, reason, "test");
+            let counts: HashMap<_, _> = store.stamps().read_counters().into_iter().collect();
+            assert_eq!(counts["direct_test_cargo"], i as u64 + 1);
+            for (j, (other, _)) in cases.iter().enumerate() {
+                assert_eq!(counts[other.names().1], u64::from(j <= i));
+            }
+        }
+        assert_eq!(store.data_version(), version);
+        let stats = store.stats(false).unwrap();
+        assert_eq!(stats.counters["dt_fb_upstream_plan"], 7);
+        assert_eq!(stats.counters["dt_fb_guard"], 6);
+        let text = crate::report(&stats);
+        for (reason, name) in cases {
+            let field = format!("{name}=1");
+            assert_eq!(
+                text.split([' ', '(', ')', ','])
+                    .filter(|s| *s == field)
+                    .count(),
+                1,
+                "{text}"
+            );
+            assert!(!text.contains(reason.names().1), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_direct_test_guard_reports_the_recorded_check_without_its_path() {
+        let mut plan = sample_build_plan();
+        let index = plan.guard_files.len();
+        plan.guard_files.push(GuardFile {
+            rel_path: "/work/target/deps/libprivate.rlib".into(),
+            check: GuardCheck::ObservedFile,
+            digest: Some([7; 32]),
+        });
+        assert_eq!(
+            PlanMismatch::Input(index).explain(
+                &plan,
+                true,
+                Path::new("/work"),
+                Path::new("/work/target")
+            ),
+            "input origin=repository root=target kind=rlib check=ObservedFile recorded=true"
+        );
+    }
 
     #[test]
     fn linked_source_digests_round_trip_in_each_plan_layout() {

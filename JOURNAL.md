@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.234
+
+Distinguish seven dependency failures and six guard failures when a focused test returns to Cargo. Report the original failed check without reopening files. Keep the existing totals and count each new reason in the reserved space of the stamp header. Verify compatibility with older readers, unchanged index transaction IDs and a direct launch with a cached helper.
+
+Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (506 unit, 617 Cargo, 40 fresh mount checks) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.233
 
 Explain why replacing a nested compiler input prevented recording. Keep the access kind for observed generated files during the build. Distinguish tools by invocation even when their event windows coincide. Exercise probes, reads, overlapping tools and writes by the parent script. Check that searches for missing files and identical rewrites can still be replayed.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Break down DirectTest dependency and guard failures in `jato stats`. Report the same reason in `jato why` and `JATO_LOG` without exposing input paths. Check that a direct hit leaves all fallback counts unchanged.
+
 - [x] Explain nested compiler input replacements in logs, `jato why` and `jato stats`. Distinguish probes, reads, separate tool invocations and writes by the parent script.
 
 - [x] Support consecutive quiet runs after editing modules and included data used by one binary. Check partial undos, the 64-file limit, changed dependencies and a second edit during linking.

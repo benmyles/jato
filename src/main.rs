@@ -1569,6 +1569,22 @@ fn report(stats: &cas::Stats) -> String {
                 .map(|(n, label)| format!("{label}={n}"))
                 .collect();
             let _ = writeln!(out, "           fallbacks: {}", summary.join(", "));
+            for (group, title) in [
+                ("dt_fb_upstream_plan", "upstream plans"),
+                ("dt_fb_guard", "guards"),
+            ] {
+                let details: Vec<_> = stamps::TestFallback::ALL
+                    .iter()
+                    .filter_map(|reason| {
+                        let (parent, key, label) = reason.names();
+                        let n = count(key);
+                        (parent == group && n > 0).then(|| format!("{label}={n}"))
+                    })
+                    .collect();
+                if !details.is_empty() {
+                    let _ = writeln!(out, "           {title} ({})", details.join(", "));
+                }
+            }
         }
     }
     let ws_dep_guard = count("unverified_ws_dep_fallback");
@@ -2032,7 +2048,12 @@ fn report(stats: &cas::Stats) -> String {
         "unverified_ws_dep_fallback",
     ];
     for (name, value) in &stats.counters {
-        if *value > 0 && !SHOWN.contains(&name.as_str()) {
+        if *value > 0
+            && !SHOWN.contains(&name.as_str())
+            && !stamps::TestFallback::ALL
+                .iter()
+                .any(|reason| reason.names().1 == name)
+        {
             let _ = writeln!(out, "{name:<18} {value}");
         }
     }

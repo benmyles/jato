@@ -283,6 +283,49 @@ pub(crate) const UPSTREAM_COUNTERS: &[(&str, &str)] = &[
     ("compiler_read", "diag_upstream_compiler_read"),
 ];
 
+// One detail per counted DirectTest guard or upstream failure. The slot
+// numbers are shared by all Jato versions using this v3 stamp file.
+macro_rules! test_fallbacks {
+    ($($parent:literal, $prefix:literal => { $($name:ident = $slot:literal: $label:literal),+ $(,)? })+) => {
+        #[derive(Clone, Copy)]
+        #[repr(usize)]
+        pub(crate) enum TestFallback {
+            $($($name = $slot,)+)+
+        }
+
+        impl TestFallback {
+            pub const ALL: &[Self] = &[$($(Self::$name,)+)+];
+
+            /// Existing counter, detail counter and path-free display label.
+            pub const fn names(self) -> (&'static str, &'static str, &'static str) {
+                match self {
+                    $($(Self::$name => ($parent, concat!($prefix, $label), $label),)+)+
+                }
+            }
+        }
+    };
+}
+
+test_fallbacks! {
+    "dt_fb_upstream_plan", "dt_upstream_" => {
+        BinaryBinding = 0: "binary_binding",
+        DirectExtern = 1: "direct_extern",
+        TransitiveDep = 2: "transitive_dep",
+        UnverifiedMaterialization = 3: "unverified_materialization",
+        ConflictingDigests = 4: "conflicting_digests",
+        LiveShadow = 5: "live_shadow",
+        CompilerRead = 6: "compiler_read",
+    }
+    "dt_fb_guard", "dt_guard_" => {
+        Binding = 7: "binding",
+        TargetInventory = 8: "target_inventory",
+        Discovery = 9: "discovery",
+        Closure = 10: "closure",
+        DepManifest = 11: "dep_manifest",
+        LegacyScript = 12: "legacy_script",
+    }
+}
+
 // Producer codes are persisted in the index. Append only. Each group
 // grows down from the end of the reserved stamp counters so pre-existing
 // names, offsets and the first stamp bucket stay put.
@@ -658,10 +701,12 @@ struct WriterCounters {
     unlink_us: AtomicU64,
 }
 
-// Keep the first 17 writer groups in place. Reserve enough room for
-// more before the per-producer removal counters in the zeroed v3 page.
-const WRITER_SLOTS: usize = 24;
+// Keep the first 17 groups in place. The last two unused writer
+// reservations in the zeroed v3 page now hold DirectTest counters.
+const WRITER_SLOTS: usize = 22;
+const TEST_FALLBACK_SLOTS: usize = 16;
 const _: () = assert!(WRITERS.len() <= WRITER_SLOTS);
+const _: () = assert!(TestFallback::ALL.len() <= TEST_FALLBACK_SLOTS);
 
 #[repr(C)]
 struct Header {
@@ -674,6 +719,7 @@ struct Header {
     /// Lock-free monotonic telemetry counters shared across all processes.
     counters: [AtomicU64; MAX_COUNTERS],
     writers: [WriterCounters; WRITER_SLOTS],
+    test_fallbacks: [AtomicU64; TEST_FALLBACK_SLOTS],
     removals: [RemovalCounters; 13],
     /// Keep the seconds field for older writers. Only trust the precise
     /// completion time when both fields describe the same second.
@@ -683,11 +729,12 @@ struct Header {
 const _: () = assert!(std::mem::offset_of!(Header, counters) == 32);
 const _: () = assert!(std::mem::offset_of!(Header, writers) == 2112);
 const _: () = assert!(std::mem::size_of::<WriterCounters>() == 64);
+const _: () = assert!(std::mem::offset_of!(Header, test_fallbacks) == 3520);
 const _: () = assert!(std::mem::offset_of!(Header, removals) == 3648);
 const _: () = assert!(std::mem::size_of::<RemovalCounters>() == 32);
 const _: () = assert!(PRODUCERS.len() <= 13);
 const _: () = assert!(std::mem::offset_of!(Header, last_sync_ns) == 4064);
-const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
+const _: () = assert!(std::mem::size_of::<Header>() == HEADER_BYTES);
 
 fn unix_time() -> Duration {
     SystemTime::now()
@@ -1141,7 +1188,11 @@ impl StampCache {
             .collect()
     }
 
-    /// Read all non-zero lock-free counters from the shared mmap header.
+    pub(crate) fn note_test_fallback(&self, reason: TestFallback) {
+        self.header().test_fallbacks[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Read the lock-free counters from the shared mmap header.
     pub fn read_counters(&self) -> Vec<(&'static str, u64)> {
         let hdr = self.header();
         let mut out = Vec::new();
@@ -1150,6 +1201,13 @@ impl StampCache {
             if v > 0 {
                 out.push((name, v));
             }
+        }
+        for &reason in TestFallback::ALL {
+            let (_, key, _) = reason.names();
+            out.push((
+                key,
+                hdr.test_fallbacks[reason as usize].load(Ordering::Relaxed),
+            ));
         }
         out
     }
@@ -1561,6 +1619,66 @@ mod tests {
             || Duration::from_secs(106),
             |_| panic!("already synced"),
         );
+    }
+
+    #[test]
+    fn direct_test_details_share_the_old_v3_header_without_moving_live_fields() {
+        use std::mem::{offset_of, size_of};
+        use std::os::unix::fs::FileExt;
+
+        assert_eq!(size_of::<Header>(), 4096);
+        assert_eq!(offset_of!(Header, counters), 32);
+        assert_eq!(offset_of!(Header, writers), 2112);
+        assert_eq!(offset_of!(Header, test_fallbacks), 3520);
+        assert_eq!(size_of::<[AtomicU64; TEST_FALLBACK_SLOTS]>(), 128);
+        assert_eq!(offset_of!(Header, removals), 3648);
+        assert_eq!(offset_of!(Header, last_sync_ns), 4064);
+
+        // Simulate an earlier binary using its original byte offsets.
+        // Its aggregate can be older than all of the detail counts.
+        let dir = tempfile::tempdir().unwrap();
+        drop(StampCache::open(dir.path()).unwrap());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("stamps-v3.cache"))
+            .unwrap();
+        let old_guard = 32 + 127 * 8;
+        let old_retire = 2112 + 16 * 64;
+        let old_script_removals = 3648 + 5 * 32;
+        let put = |offset, n: u64| file.write_all_at(&n.to_ne_bytes(), offset).unwrap();
+        let get = |offset| {
+            let mut bytes = [0; 8];
+            file.read_exact_at(&mut bytes, offset).unwrap();
+            u64::from_ne_bytes(bytes)
+        };
+        put(old_guard, 7);
+        put(old_retire, 11);
+        put(old_script_removals, 13);
+        put(4064, 17);
+        let cache = StampCache::open(dir.path()).unwrap();
+        assert_eq!(cache.index_writers()["retire"].writes, 11);
+        assert_eq!(cache.churn()["build script"].superseded, 13);
+        assert!(
+            cache
+                .header()
+                .test_fallbacks
+                .iter()
+                .all(|v| v.load(Ordering::Relaxed) == 0)
+        );
+        cache.note_test_fallback(TestFallback::Binding);
+        cache.add_counter(counter_slot("dt_fb_guard").unwrap(), 1);
+        drop(cache);
+        assert_eq!(get(old_guard), 8);
+        assert_eq!(get(3520 + 7 * 8), 1);
+        assert_eq!(get(old_retire), 11);
+        assert_eq!(get(old_script_removals), 13);
+        assert_eq!(get(4064), 17);
+        put(old_guard, 9);
+        let cache = StampCache::open(dir.path()).unwrap();
+        let counters: HashMap<_, _> = cache.read_counters().into_iter().collect();
+        assert_eq!(counters["dt_fb_guard"], 9);
+        assert_eq!(counters["dt_guard_binding"], 1);
     }
 
     #[test]

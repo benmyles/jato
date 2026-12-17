@@ -38994,6 +38994,238 @@ fn empty_target_seeds_from_fresher_cross_command_build_over_stale_near() {
 }
 
 #[cfg(target_os = "linux")]
+fn check_direct_test_detail(
+    before: &Value,
+    after: &Value,
+    why: &Output,
+    log: &str,
+    expected: Option<(&str, &str)>,
+) {
+    let delta = |key: &str| {
+        after["counters"][key].as_u64().unwrap() - before["counters"][key].as_u64().unwrap()
+    };
+    assert_eq!(
+        delta("direct_test_cargo"),
+        u64::from(expected.is_some()),
+        "{log}"
+    );
+    assert_eq!(
+        delta("direct_test_direct"),
+        u64::from(expected.is_none()),
+        "{log}"
+    );
+    let report = String::from_utf8_lossy(&why.stdout);
+    let mut lines = report
+        .lines()
+        .filter(|line| line.starts_with("[direct-test] "));
+    let mut checked = 0;
+    for (group, prefix) in [("upstream_plan", "dt_upstream_"), ("guard", "dt_guard_")] {
+        let parent = format!("dt_fb_{group}");
+        let wanted = expected.filter(|(g, _)| *g == group);
+        assert_eq!(delta(&parent), u64::from(wanted.is_some()), "{log}");
+        for key in after["counters"].as_object().unwrap().keys() {
+            let Some(label) = key.strip_prefix(prefix) else {
+                continue;
+            };
+            checked += 1;
+            assert_eq!(
+                delta(key),
+                u64::from(wanted == Some((group, label))),
+                "{key}: {log}"
+            );
+        }
+        if let Some((_, label)) = wanted {
+            let line = lines.next().unwrap_or_else(|| panic!("{report}"));
+            assert!(
+                line.contains(&format!("fallback to Cargo ({parent})"))
+                    && line.ends_with(&format!("subreason={label}"))
+                    && !line.contains('/')
+                    && !line.contains("private")
+                    && log.contains(line),
+                "{line}\n{log}"
+            );
+        }
+    }
+    assert_eq!(checked, 13);
+    assert!(lines.next().is_none(), "{report}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_test_distinguishes_missing_extern_and_transitive_producers() {
+    if !observes() {
+        return;
+    }
+    for (transitive, reason) in [(false, "direct_extern"), (true, "transitive_dep")] {
+        let p = Project::whole();
+        // A normal library whose crate root is named build.rs deliberately
+        // gets no linked plan. The consumer is a real Cargo test harness.
+        write(
+            p.root.join("leaf/Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='src/build.rs'\n",
+        );
+        write(
+            p.root.join("leaf/src/build.rs"),
+            "pub fn value() -> u32 { 73 }",
+        );
+        if transitive {
+            write(
+                p.root.join("middle/Cargo.toml"),
+                "[package]\nname='middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}\n",
+            );
+            write(
+                p.root.join("middle/src/lib.rs"),
+                "pub fn value() -> u32 { leaf::value() }",
+            );
+            write(
+                p.root.join("Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['middle','leaf']\n[dependencies]\nmiddle={path='middle'}\n",
+            );
+        }
+        let dep = if transitive { "middle" } else { "leaf" };
+        write(
+            p.root.join("src/lib.rs"),
+            &format!("#[test] fn private_test() {{ assert_eq!({dep}::value(), 73); }}"),
+        );
+        let run = || {
+            success(
+                p.command()
+                    .env("JATO_LOG", "debug")
+                    .env("JATO_CACHE_TESTS", "0")
+                    .args(["test", "-p", "app", "--lib"]),
+            )
+        };
+        run();
+        let before = p.stats();
+        let out = run();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("private_test ... ok"),
+            "{out:?}"
+        );
+        check_direct_test_detail(
+            &before,
+            &p.stats(),
+            &p.run(&["why"]),
+            &log,
+            Some(("upstream_plan", reason)),
+        );
+        assert!(log.contains("origin=workspace kind=rlib"), "{log}");
+        let stats = p.run(&["stats"]);
+        assert!(
+            String::from_utf8_lossy(&stats.stdout)
+                .contains(&format!("upstream plans ({reason}=1)"))
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_test_reports_the_failed_guard_of_a_dependency_script() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"fn main() {
+        println!("cargo:rerun-if-changed=private.txt");
+        println!("cargo:rustc-env=FROM_SCRIPT={}", std::fs::read_to_string("private.txt").unwrap());
+    }"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub fn value() -> &'static str { env!("FROM_SCRIPT") }"#,
+    );
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[test] fn private_test() { println!("value: {}",leaf::value()); }"#,
+    );
+    let input = p.root.join("leaf/private.txt");
+    let run = || {
+        success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .env("JATO_CACHE_TESTS", "0")
+                .args(["test", "-p", "app", "--lib", "--", "--nocapture"]),
+        )
+    };
+    write(&input, "initial");
+    run();
+    let before = p.stats();
+    write(&input, "new private value");
+    let out = run();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("value: new private value"),
+        "{out:?}"
+    );
+    check_direct_test_detail(
+        &before,
+        &p.stats(),
+        &p.run(&["why"]),
+        &log,
+        Some(("guard", "closure")),
+    );
+    assert!(log.contains("reason=input origin=workspace root=workspace kind=other check=ObservedFile recorded=true"), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_test_counts_a_mismatched_helper_but_not_a_cold_cas_launch() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}",env!("PRIVATE_SETTING")); }"#,
+    );
+    let test = p.root.join("tests/helper.rs");
+    let source = r#"#[test] fn private_test() {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_app")).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), std::env::var("PRIVATE_SETTING").unwrap());
+    }"#;
+    write(&test, source);
+    let run = |value: &str| {
+        success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .env("JATO_CACHE_TESTS", "0")
+                .env("PRIVATE_SETTING", value)
+                .args(["test", "-p", "app", "--test", "helper"]),
+        )
+    };
+    run("private-a");
+    let check = |value, reason| {
+        let before = p.stats();
+        let out = run(value);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("private_test ... ok"),
+            "{out:?}"
+        );
+        check_direct_test_detail(&before, &p.stats(), &p.run(&["why"]), &log, reason);
+        log.into_owned()
+    };
+    assert!(check("private-a", None).contains("clean instant run"));
+    // Only the harness changed. The helper can be supplied by its own
+    // verified producer even when Cargo's target has been cleaned.
+    p.clean();
+    fs::create_dir_all(p.root.join("target/debug/deps")).unwrap();
+    write(&test, &format!("{source}\n// edit\n"));
+    let cold = check("private-a", None);
+    assert!(cold.contains("1 dirty crates"), "{cold}");
+    assert!(!p.root.join("target/debug/app").exists());
+    check("private-b", Some(("upstream_plan", "binary_binding")));
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn direct_test_keeps_cargos_binary_across_feature_and_environment_switches() {
     if !observes() {
@@ -39184,11 +39416,11 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
             .env_remove("RUST_TEST_THREADS");
         c
     };
-    let count = |name: &str| -> u64 {
+    let stats = || -> Value {
         let out = success(cmd_in(&repo).args(["stats", "--json"]));
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        v["counters"][name].as_u64().unwrap_or(0)
+        serde_json::from_slice(&out.stdout).unwrap()
     };
+    let count = |name: &str| stats()["counters"][name].as_u64().unwrap_or(0);
 
     // 1. Cold baseline via Cargo populates BuildPlan + DirectTestBinding + Cargo.lock.
     let r1 =
@@ -39412,6 +39644,7 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
         r#"pub fn answer() -> &'static str { "wt2-cold" }"#,
     );
     let trace = dir.path().join("cold-archive.log");
+    let before_cold = stats();
     let cold = cmd_in(&wt2)
         .env("JATO_LOG", &trace)
         .args(portable)
@@ -39426,6 +39659,13 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     let missing_archive = log.lines().any(|line| {
         line.contains("(dt_fb_guard)") && line.contains("reason=input origin=workspace root=target kind=rlib check=ObservedFile recorded=true")
     });
+    check_direct_test_detail(
+        &before_cold,
+        &stats(),
+        &success(cmd_in(&wt2).arg("why")),
+        &log,
+        missing_archive.then_some(("guard", "binding")),
+    );
     assert_eq!(
         count("direct_test_cargo"),
         warm_cargo + u64::from(missing_archive),
@@ -39502,6 +39742,7 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     //    must invalidate guards and fall back to Cargo!
     write(repo.join("crates/app/input.txt"), "seed-v2");
     let trace = dir.path().join("script-change.log");
+    let before_script = stats();
     let bs_fail = cmd_in(&repo)
         .env("JATO_LOG", &trace)
         .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
@@ -39519,6 +39760,13 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
         "build-script input edit must attribute fallback to dt_fb_guard"
     );
     let log = fs::read_to_string(&trace).unwrap();
+    check_direct_test_detail(
+        &before_script,
+        &stats(),
+        &success(cmd_in(&repo).arg("why")),
+        &log,
+        Some(("guard", "binding")),
+    );
     let guard = log
         .lines()
         .find(|line| line.contains("(dt_fb_guard)"))
