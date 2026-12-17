@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Recover an earlier result of another Cargo command after eviction. Stop at the first available record for each command and verify it before reuse.
+
 - [x] Let focused tests record passing results even when the whole binary runs unobserved. Show which backoff applied and why an observation was incomplete.
 
 - [x] Reserve 16 MiB for small, settled native tool outputs after the shared snapshot budget runs short. Keep the combined open limit and report charges by caller.

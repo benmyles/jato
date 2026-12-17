@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Target history in 0.22.242
+
+Keep your cache and targets. When you switch commands, an eviction can leave a gap in the target’s build history. Jato now checks earlier entries for that command until it finds a record. If verification fails, Jato stops looking for older results of that command.
+
 ## Focused test observation in 0.22.241
 
 Keep your cache and targets. On a miss, a leading test filter can now get its own observation even if Jato recently skipped recording the whole binary. `jato why` and `JATO_LOG` show `backoff=whole`, `backoff=filter` or `backoff=exact` when a previous refusal led Jato to run a test unobserved. Incomplete observations include a `class` label.

@@ -7304,6 +7304,36 @@ fn retained_output_key(manifest: &Manifest, index: usize) -> Option<CompiledOutp
 /// for an up-to-date build already on disk in this target directory.
 const REST_ON_RECIPES: usize = 8;
 
+/// A target can remember several results of one command. Only a missing
+/// index entry lets an older result take its place. Resolve the recipe
+/// before checking the record so a failed verification never retries it.
+fn other_build_candidates<T>(
+    recent: Vec<(Digest, Digest)>,
+    other_than: Option<&Digest>,
+    mut lookup: impl FnMut(&Digest) -> Result<Option<T>>,
+) -> Vec<(Digest, Digest, T)> {
+    let mut eligible = HashSet::new();
+    let mut resolved = HashSet::new();
+    let mut candidates = Vec::new();
+    for (theirs, key) in recent.into_iter().rev().take(RECENT_BUILDS) {
+        if Some(&theirs) == other_than || resolved.contains(&theirs) {
+            continue;
+        }
+        // Older keys of the first eight recipes can follow a ninth.
+        if eligible.len() >= REST_ON_RECIPES && !eligible.contains(&theirs) {
+            continue;
+        }
+        eligible.insert(theirs);
+        match lookup(&key) {
+            Ok(None) => continue,
+            Ok(Some(entry)) => candidates.push((theirs, key, entry)),
+            Err(_) => {}
+        }
+        resolved.insert(theirs);
+    }
+    candidates
+}
+
 /// Compare with what Cargo can retain in this target. A previous
 /// script run may have created or replaced a path it inspected. Use
 /// the same live proof for both choices of a starting build. Keep
@@ -7375,17 +7405,8 @@ fn rest_on_over_stale(
     }
 
     let mut best: Option<Choice> = None;
-    let mut seen_recipes: HashSet<Digest> = HashSet::new();
-    for (theirs, key) in recent.into_iter().rev() {
-        if theirs == *recipe || !seen_recipes.insert(theirs) {
-            continue;
-        }
-        if seen_recipes.len() > REST_ON_RECIPES {
-            break;
-        }
-        let Ok(Some(entry)) = store.entry(&key) else {
-            continue;
-        };
+    for (theirs, key, entry) in other_build_candidates(recent, Some(recipe), |key| store.entry(key))
+    {
         let stored = store.record(&entry).unwrap_or_default();
         let mut manifest = match Manifest::decode_verified(&stored, &theirs, &key) {
             Ok(manifest) => manifest,
@@ -7530,17 +7551,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
     );
     let mut best: Option<(usize, Manifest, Vec<bool>)> = None;
     let mut edited = Vec::new();
-    let mut seen_recipes: HashSet<Digest> = HashSet::new();
-    for (theirs, key) in recent.into_iter().rev() {
-        if Some(&theirs) == other_than || !seen_recipes.insert(theirs) {
-            continue;
-        }
-        if seen_recipes.len() > REST_ON_RECIPES {
-            break;
-        }
-        let Ok(Some(entry)) = store.entry(&key) else {
-            continue;
-        };
+    for (theirs, key, entry) in other_build_candidates(recent, other_than, |key| store.entry(key)) {
         let stored = store.record(&entry).unwrap_or_default();
         let mut manifest = match Manifest::decode_verified(&stored, &theirs, &key) {
             Ok(manifest) => manifest,
@@ -15078,6 +15089,57 @@ mod tests {
             &target.join(current),
             &target.join("other")
         ));
+    }
+
+    #[test]
+    fn other_build_candidates_retry_only_missing_entries() {
+        let recent = vec![
+            ([1; 32], [10; 32]),
+            ([2; 32], [20; 32]),
+            ([1; 32], [11; 32]),
+            ([2; 32], [21; 32]),
+            ([1; 32], [12; 32]),
+        ];
+        let mut probes = Vec::new();
+        let found = other_build_candidates(recent, None, |key| {
+            probes.push(key[0]);
+            match key[0] {
+                12 => Ok(None),
+                21 => anyhow::bail!("index error"),
+                11 => Ok(Some("rejected by the caller")),
+                _ => panic!("retried a resolved recipe"),
+            }
+        });
+        assert_eq!(probes, [12, 21, 11]);
+        assert_eq!(found, [([1; 32], [11; 32], "rejected by the caller")]);
+    }
+
+    #[test]
+    fn other_build_candidates_bound_recipes_and_history_separately() {
+        let mut recent = vec![([1; 32], [10; 32])];
+        recent.extend((1..=9).rev().map(|n| ([n; 32], [n; 32])));
+        recent.push(([0; 32], [0; 32])); // Excluded even though newest.
+        let mut probes = Vec::new();
+        let found = other_build_candidates(recent, Some(&[0; 32]), |key| {
+            probes.push(key[0]);
+            Ok((key[0] != 1).then_some(key[0]))
+        });
+        // Skip 9 but still recover the earlier key for 1.
+        assert_eq!(probes, [1, 2, 3, 4, 5, 6, 7, 8, 10]);
+        assert_eq!(found.len(), REST_ON_RECIPES);
+        assert_eq!(found.last(), Some(&([1; 32], [10; 32], 10)));
+
+        let recent = (0..=RECENT_BUILDS)
+            .map(|n| ([1; 32], [n as u8; 32]))
+            .collect();
+        let mut count = 0;
+        let missing = other_build_candidates(recent, None, |key| {
+            count += 1;
+            assert_ne!(key[0], 0, "looked beyond the history bound");
+            Ok(None::<()>)
+        });
+        assert!(missing.is_empty());
+        assert_eq!(count, RECENT_BUILDS);
     }
 
     #[test]

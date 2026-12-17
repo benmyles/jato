@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.242
+
+Look past missing entries when checking another command’s build in the same target. Search at most 16 history rows and verify at most one candidate for each of eight commands. A lookup error or a failed check ends the search for that command.
+
+Switching between ordinary and locked builds and between plain and JSON test builds kept the current executables without extra compilation or delegation. All 104 focused checks passed, with 8 unit and 18 Cargo tests each on default, `JATO_NOTES=0`, `JATO_STORAGE=packed` and Rust 1.89.0. Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (523 unit, 632 Cargo, 40 fresh mount checks) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.241
 
 Use the same key to read and save test observation backoff. After a full run listed `/proc`, a filtered test in the same binary still recorded and replayed. A backdated fixture edit invalidated the pass. Rebuilding preserved the other filter’s backoff. Report the scope of skipped observations and classify incomplete ones.

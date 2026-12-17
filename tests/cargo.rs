@@ -41722,14 +41722,8 @@ fn a_changed_cargo_setting_reports_the_selection_check_without_a_path() {
     );
 }
 
-#[test]
-fn an_evicted_history_entry_reports_only_if_no_older_build_continues() {
-    if !observes() {
-        return;
-    }
-    let p = Project::whole();
-    p.run(&["build"]);
-    let history = fs::read_dir(p.root.join("target"))
+fn build_history_path(p: &Project) -> PathBuf {
+    fs::read_dir(p.root.join("target"))
         .unwrap()
         .flatten()
         .find(|e| {
@@ -41738,7 +41732,80 @@ fn an_evicted_history_entry_reports_only_if_no_older_build_continues() {
                 .starts_with(b".jato-builds-v")
         })
         .unwrap()
-        .path();
+        .path()
+}
+
+fn append_missing_build(p: &Project) {
+    let history = build_history_path(p);
+    let original = fs::read_to_string(&history).unwrap();
+    let (recipe, _) = original.lines().last().unwrap().split_once(' ').unwrap();
+    write(history, &format!("{original}{recipe} {}\n", "f".repeat(64)));
+}
+
+#[test]
+fn an_evicted_key_does_not_let_a_stale_test_build_overwrite_fresh_outputs() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let plain = ["test", "--test", "history", "--no-run"];
+    let source = p.root.join("tests/history.rs");
+    write(&source, "#[test] fn old() {}");
+    p.run(&plain);
+
+    // Only the JSON variant has built the current sources. Simulate
+    // eviction of a newer result of that recipe in this same target.
+    p.clean();
+    edit_leaf(&p.root, "fresh");
+    write(
+        &source,
+        r#"#[test] fn current() { assert_eq!(leaf::value(), "fresh"); }"#,
+    );
+    let json = success(
+        p.command()
+            .env("JATO_NEAR", "0")
+            .args(plain)
+            .arg("--message-format=json"),
+    );
+    let artifact = String::from_utf8_lossy(&json.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v["target"]["name"] == "history" && v["executable"].is_string())
+        .unwrap();
+    let executable = Path::new(artifact["executable"].as_str().unwrap());
+    append_missing_build(&p);
+
+    let counts = || {
+        (
+            p.hits(),
+            p.misses(),
+            p.count("build_near"),
+            p.count("build_left_to_cargo"),
+        )
+    };
+    let before = counts();
+    let out = success(p.command().env("JATO_LOG", "debug").args(plain));
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        log.contains("verified files from another command's up-to-date build"),
+        "{log}"
+    );
+    assert_eq!(counts(), before, "{log}");
+    let ran = success(&mut Command::new(executable));
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).contains("current ... ok"),
+        "{ran:?}"
+    );
+}
+
+#[test]
+fn an_evicted_history_entry_reports_only_if_no_older_build_continues() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    p.run(&["build"]);
+    let history = build_history_path(&p);
     let original = fs::read_to_string(&history).unwrap();
     let pair = original.lines().last().unwrap();
     let recipe = pair.split_once(' ').unwrap().0;
@@ -41794,6 +41861,9 @@ fn a_verified_other_command_rescues_a_missing_continuation_without_a_report() {
             .args(locked),
     );
     write(&data, "one");
+    make_old(&data);
+    append_missing_build(&p);
+    let before = (p.hits(), p.misses());
     let out = success(
         p.command()
             .env("JATO_EDIT_WINDOW", "600")
@@ -41801,6 +41871,7 @@ fn a_verified_other_command_rescues_a_missing_continuation_without_a_report() {
             .args(locked),
     );
     check_continuation(&p, &out, None);
+    assert_eq!((p.hits(), p.misses()), before, "{out:?}");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("resting on another command's build"),
         "{out:?}"
@@ -41810,6 +41881,72 @@ fn a_verified_other_command_rescues_a_missing_continuation_without_a_report() {
         success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
         b"one:none\n"
     );
+}
+
+#[test]
+fn another_commands_history_never_bypasses_a_present_but_invalid_build() {
+    if !observes() {
+        return;
+    }
+    for case in ["all missing", "wrong recipe", "changed input"] {
+        let p = Project::whole();
+        let data = p.root.join("leaf/src/text file");
+        let record = |args: &[&str]| {
+            success(p.command().env("JATO_NEAR", "0").args(args));
+            let text = fs::read_to_string(build_history_path(&p)).unwrap();
+            let (recipe, key) = text.lines().last().unwrap().split_once(' ').unwrap();
+            (recipe.to_owned(), key.to_owned())
+        };
+        // Keep two genuine records for the old input. Neither is a
+        // valid starting build for the unlocked recipe in this target.
+        let locked = ["build", "--locked"];
+        write(&data, "two");
+        let (unlocked_recipe, stale_key) = record(&["build"]);
+        p.clean();
+        let (locked_recipe, locked_key) = record(&locked);
+        p.clean();
+        write(&data, "one");
+        let (recipe, good_key) = record(&["build"]);
+        assert_eq!(recipe, unlocked_recipe);
+        assert_ne!(recipe, locked_recipe);
+        assert_ne!(good_key, stale_key);
+
+        let path = build_history_path(&p);
+        let original = fs::read_to_string(&path).unwrap();
+        let history = match case {
+            "all missing" => original.replace(&good_key, &"f".repeat(64)),
+            // Even with a valid older row, a present key that fails
+            // decode_verified or the input check ends this recipe.
+            "wrong recipe" => format!("{original}{recipe} {locked_key}\n"),
+            "changed input" => format!("{original}{recipe} {stale_key}\n"),
+            _ => unreachable!(),
+        };
+        write(path, &history);
+        let out = success(
+            p.command()
+                .env("JATO_EDIT_WINDOW", "600")
+                .env("JATO_LOG", "debug")
+                .args(locked),
+        );
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !log.contains("resting on another command's build"),
+            "{case}: {log}"
+        );
+        check_continuation(
+            &p,
+            &out,
+            Some((
+                "left_to_cargo_no_prior",
+                "action=delegate entry=build stage=history",
+            )),
+        );
+        assert_eq!(p.count("build_left_to_cargo"), 1, "{case}: {log}");
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            b"one:none\n"
+        );
+    }
 }
 
 #[test]

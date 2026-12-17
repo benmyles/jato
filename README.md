@@ -18,6 +18,8 @@ If you’ve edited a crate, Jato can restore the parts that still match and let 
 
 If an object is missing before that restore starts, Jato checks for another usable build of the same command.
 
+When you switch Cargo commands in one target directory, Jato can keep verified files from the previous command. If its latest cache entry was evicted, Jato checks the target’s recent history for an earlier result that still matches.
+
 When a check of the existing target fails, `jato why` identifies Cargo’s saved build-script output as `script_stdout`, `script_stderr`, `script_root` or `script_timestamp`. `output_change=marked_contents` means the file still differed after substituting paths for the current checkout.
 
 For builds that read thousands of files, Jato classifies each observed path once. It reuses that classification when checking inputs in parallel and when writing the final record. It reuses a buffer for file names reported by the kernel and checks every path, including repeated link probes.
