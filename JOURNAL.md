@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.244
+
+Keep the requesting editor’s original text digest through both rust-analyzer queues. Reject stale reads before lookup or dispatch. During startup, cancel requests by client and ID and drop messages from detached clients.
+
+All 100 focused checks passed, with 18 unit and 7 Cargo tests each on default, `JATO_NOTES=0`, `JATO_STORAGE=packed` and Rust 1.89.0. The fake server paused initialization and workspace loading separately. Seven stale reads stayed out of the backend and syntax cache. Of three clients using the same request ID, only the attached client that kept its request saw it run. Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (525 unit, 632 Cargo, 40 fresh mount checks) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.243
 
 Look up syntax results using the requesting editor’s buffer. Track each document’s revision across switches, closes and reopens so a late reply cannot enter the cache even after the original text returns. Editors with identical text still share reads. Check each editor’s text separately before retrying and never replay writes.

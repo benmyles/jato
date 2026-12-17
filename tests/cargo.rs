@@ -22797,7 +22797,7 @@ fn rust_analyzer_shares_backends_across_worktrees_hibernates_and_shims() {
 //  - Returning the backend's current open document text (`method == "chaos/docText"`)
 //  - Returning backend PID + call counters (`method == "chaos/stats"`)
 const CHAOS_SCRIPT: &str = r#"#!/usr/bin/env python3
-import json, os, sys, threading, time
+import fcntl, json, os, sys, threading, time
 
 log_path = os.environ["CHAOS_LOG"]
 startup = os.environ.get("CHAOS_STARTUP")
@@ -22845,6 +22845,15 @@ def read_msg():
         return None
     return json.loads(body.decode("utf-8"))
 
+def gate(phase):
+    # Only pause the real backend. The capability probe has no folders.
+    path = log_path + "." + phase
+    if folders and os.path.isfile(path):
+        with open(path, "rb") as f:
+            if phase == "ready":
+                send({"jsonrpc":"2.0","method":"chaos/awaitReady"})
+            fcntl.flock(f, fcntl.LOCK_SH)
+
 def handle_request(msg):
     rid = msg["id"]
     method = msg.get("method", "")
@@ -22855,6 +22864,7 @@ def handle_request(msg):
             for wf in params.get("workspaceFolders") or []:
                 folders.add(wf["uri"])
         log({"pid": os.getpid(), "ev": "initialize", "folders": sorted(folders)})
+        gate("init")
         send({
             "jsonrpc": "2.0",
             "id": rid,
@@ -22965,6 +22975,10 @@ while True:
         break
     method = msg.get("method")
     params = msg.get("params") or {}
+    if "queued_tag" in params:
+        with state_lock:
+            tag = params["queued_tag"]
+            counts[tag] = counts.get(tag, 0) + 1
     if "id" in msg and method:
         # Park a specific request on its first dispatch. The reader sees
         # these in order, so a stats request can act as a barrier.
@@ -22985,6 +22999,7 @@ while True:
     if method == "initialized":
         if startup != "idle":
             send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": False}})
+        gate("ready")
         if startup != "busy":
             status = {"quiescent": True}
             if startup == "failed":
@@ -23282,6 +23297,9 @@ fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
         }
         fn close(mut self) {
             let _ = self.req(json!(9999), "shutdown", Value::Null);
+            self.exit();
+        }
+        fn exit(mut self) {
             self.send(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
             drop(self.stdin);
             drop(self.stdout);
@@ -23293,6 +23311,7 @@ fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
     let base = fs::canonicalize(tmp.path()).unwrap();
     let cache = base.join("cache");
     let cache_hib = base.join("cache-hib");
+    let cache_queued = base.join("cache-queued");
     let log_file = base.join("chaos.jsonl");
     let chaos_bin = base.join("chaos-ra.py");
     write(&chaos_bin, CHAOS_SCRIPT);
@@ -23310,7 +23329,10 @@ fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
             }
         }
     }
-    let _guard = StopGuard(jato.to_path_buf(), vec![cache.clone(), cache_hib.clone()]);
+    let _guard = StopGuard(
+        jato.to_path_buf(),
+        vec![cache.clone(), cache_hib.clone(), cache_queued.clone()],
+    );
 
     // Create a 3-worktree git repo.
     let wt1 = base.join("wt1");
@@ -23361,6 +23383,140 @@ fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
         ]));
         serde_json::from_slice(&out.stdout).unwrap()
     };
+
+    // Gate the real initialize response and workspace quiescence separately.
+    // The daemon handles duplicate initialize locally, giving each client
+    // a barrier after its earlier messages without waiting on the backend.
+    {
+        let log = base.join("queued");
+        let gate = |phase: &str| {
+            let file = fs::File::create(log.with_extension(phase)).unwrap();
+            file.lock().unwrap();
+            file
+        };
+        let init = gate("init");
+        let ready = gate("ready");
+        let spawn = || {
+            let mut c = Client::spawn(jato, &wt1, &cache_queued, &chaos_bin, &log, "0");
+            c.init(&wt1);
+            c
+        };
+        let mut a = spawn();
+        let mut b = spawn();
+        let mut detached = spawn();
+        let barrier = |c: &mut Client| {
+            let r = c.req(json!(99), "initialize", json!({}));
+            assert_eq!(r["error"]["code"], -32600, "{r}");
+        };
+        let open = |c: &mut Client, uri: &str, text: &str| {
+            c.send(
+                &json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+                    "textDocument":{"uri":uri,"languageId":"rust","version":1,"text":text}
+                }}),
+            );
+        };
+        let change =
+            |c: &mut Client, uri: &str, version: i32, text: &str| {
+                c.send(&json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+                "textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}]
+            }}));
+            };
+        let close = |c: &mut Client, uri: &str| {
+            c.send(&json!({"jsonrpc":"2.0","method":"textDocument/didClose",
+                          "params":{"textDocument":{"uri":uri}}}));
+        };
+        let hover = "textDocument/hover";
+        let symbols = "textDocument/documentSymbol";
+        let params = |uri: &str| json!({"textDocument":{"uri":uri}});
+        let read = |id: i32, method: &str, uri: &str| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params(uri)});
+        let write = |tag: &str| {
+            json!({"jsonrpc":"2.0","id":"same","method":"workspace/executeCommand",
+                                      "params":{"queued_tag":tag}})
+        };
+        let reject = |c: &mut Client, ids: &[i32]| {
+            for &id in ids {
+                let r = c.recv().unwrap();
+                assert_eq!(r["id"], id, "{r}");
+                assert_eq!(r["error"]["code"], -32801, "{r}");
+            }
+        };
+        let edited = format!("file://{}/src/lib.rs", wt1.display());
+        let closed = format!("file://{}/src/closed.rs", wt1.display());
+        let shared = format!("file://{}/src/shared.rs", wt1.display());
+        open(&mut a, &edited, "A1");
+        open(&mut a, &closed, "closing");
+        open(&mut a, &shared, "unchanged");
+        a.send(&read(1, hover, &edited));
+        a.send(&read(2, symbols, &edited));
+        a.send(&read(3, symbols, &closed));
+        change(&mut a, &edited, 2, "A2");
+        close(&mut a, &closed);
+        // This read must keep its A2 guard as it crosses both queues.
+        a.send(&read(4, hover, &edited));
+        a.send(&read(5, hover, &shared));
+        a.send(&write("cancelled"));
+        a.send(&json!({"jsonrpc":"2.0","method":"chaos/notify","params":{"queued_tag":"note"}}));
+        barrier(&mut a);
+        open(&mut b, &shared, "sibling");
+        b.send(&write("survives"));
+        barrier(&mut b);
+        detached.send(&write("detached"));
+        assert!(detached.req(json!(98), "shutdown", Value::Null)["result"].is_null());
+        a.send(&json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":"same"}}));
+        barrier(&mut a);
+        drop(init);
+
+        reject(&mut a, &[1, 2, 3]);
+        assert_eq!(a.recv().unwrap()["method"], "chaos/awaitReady");
+        open(&mut a, &closed, "closing again");
+        a.send(&read(6, symbols, &edited));
+        a.send(&read(7, hover, &edited));
+        a.send(&read(8, hover, &closed));
+        change(&mut a, &edited, 3, "A3");
+        close(&mut a, &closed);
+        change(&mut b, &shared, 2, "another version");
+        barrier(&mut b);
+        barrier(&mut a);
+        drop(ready);
+
+        reject(&mut a, &[4, 6, 7, 8]);
+        let r = a.recv().unwrap();
+        assert_eq!(r["id"], 5, "{r}");
+        assert!(
+            r["result"]["contents"]
+                .as_str()
+                .unwrap()
+                .ends_with("unchanged"),
+            "{r}"
+        );
+        assert_eq!(
+            b.wait_id(&json!("same"))["result"]["params"]["queued_tag"],
+            "survives"
+        );
+        let stats =
+            |c: &mut Client| c.req(json!(90), "chaos/stats", json!({}))["result"]["counts"].clone();
+        let counts = stats(&mut a);
+        assert_eq!(counts["hover"], 1);
+        assert_eq!(counts["documentSymbol"], 0);
+        assert_eq!(counts["note"], 1);
+        assert_eq!(counts["survives"], 1);
+        assert!(
+            counts["cancelled"].is_null() && counts["detached"].is_null(),
+            "{counts}"
+        );
+        assert_eq!(ra_status(&cache_queued)["cache_hits"], 0);
+        let fresh = a.req(json!(10), symbols, params(&edited));
+        assert_eq!(fresh["result"][0]["name"], "A3");
+        assert_eq!(
+            a.req(json!(11), symbols, params(&edited))["result"],
+            fresh["result"]
+        );
+        assert_eq!(stats(&mut a)["documentSymbol"], 1);
+        assert_eq!(ra_status(&cache_queued)["cache_hits"], 1);
+        detached.exit();
+        b.close();
+        a.close();
+    }
 
     // 1. THUNDERING HERD COLD START: 8 clients start simultaneously -> 1 daemon, 1 cap probe, 8/8 init ok.
     let barrier = Arc::new(Barrier::new(8));

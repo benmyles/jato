@@ -2577,10 +2577,61 @@ impl InFlightRequest {
     }
 }
 
-struct QueuedReadyMsg {
+/// Keep the caller's original coordinates bound to its own text, even
+/// when startup drains straight into a wait for workspace readiness.
+struct ClientMessage {
     client_id: ClientId,
-    workspace_root: PathBuf,
     msg: Value,
+    expected_doc: Option<(String, [u8; 32])>,
+}
+
+impl ClientMessage {
+    fn new(client: &ClientState, msg: Value) -> Self {
+        Self {
+            client_id: client.id,
+            expected_doc: Self::expected_doc(client.is_cli, &msg, &client.open_docs),
+            msg,
+        }
+    }
+
+    fn expected_doc(
+        is_cli: bool,
+        msg: &Value,
+        docs: &HashMap<String, ClientDoc>,
+    ) -> Option<(String, [u8; 32])> {
+        if is_cli
+            || msg.get("id").is_none()
+            || !is_coalesceable_read_method(msg["method"].as_str()?)
+        {
+            return None;
+        }
+        let uri = msg.pointer("/params/textDocument/uri")?.as_str()?;
+        let doc = docs.get(uri)?;
+        Some((uri.to_owned(), doc.digest))
+    }
+
+    fn matches_id(&self, cid: ClientId, id: &Value) -> bool {
+        self.client_id == cid && self.msg.get("id") == Some(id)
+    }
+
+    fn resume(&self, clients: &HashMap<ClientId, ClientState>) -> bool {
+        let Some(client) = clients.get(&self.client_id) else {
+            return false;
+        };
+        if let Some((uri, digest)) = &self.expected_doc
+            && client.open_docs.get(uri).map(|d| d.digest) != Some(*digest)
+        {
+            client.send(&content_modified(self.msg["id"].clone()));
+            return false;
+        }
+        client.query_stage(&self.msg, "query");
+        true
+    }
+}
+
+struct QueuedReadyMsg {
+    request: ClientMessage,
+    workspace_root: PathBuf,
     needs_analysis: bool,
     retries_left: u8,
 }
@@ -2626,7 +2677,7 @@ struct BackendState {
     /// queued while waiting for the backend's `initialize` response.
     pending_raw: VecDeque<Value>,
     /// Client messages queued while waiting for the backend's `initialize` response.
-    pending_init: VecDeque<(ClientId, Value)>,
+    pending_init: VecDeque<ClientMessage>,
     /// Semantic queries held briefly while a newly-added worktree finishes `cargo metadata`.
     pending_folder_ready: VecDeque<QueuedReadyMsg>,
     last_activity: Instant,
@@ -3151,8 +3202,8 @@ impl Daemon {
             workspaces.sort();
             let mut waiting_navigation = 0;
             let mut waiting_diagnostics = 0;
-            for request in b.pending_folder_ready.iter().filter(|q| q.needs_analysis) {
-                if request.msg["method"]
+            for item in b.pending_folder_ready.iter().filter(|q| q.needs_analysis) {
+                if item.request.msg["method"]
                     .as_str()
                     .is_some_and(is_diagnostic_request)
                 {
@@ -3338,7 +3389,7 @@ impl Daemon {
             self.cli_queries += 1;
         }
 
-        self.dispatch_to_backend(bid, cid, msg);
+        self.dispatch_to_backend(bid, ClientMessage::new(&self.clients[&cid], msg));
     }
 
     fn on_client_initialize(&mut self, cid: ClientId, msg: Value) {
@@ -4263,7 +4314,9 @@ impl Daemon {
         }
     }
 
-    fn dispatch_to_backend(&mut self, bid: BackendId, cid: ClientId, mut msg: Value) {
+    fn dispatch_to_backend(&mut self, bid: BackendId, mut request: ClientMessage) {
+        let cid = request.client_id;
+        let msg = &mut request.msg;
         let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
         let client_root = self
             .clients
@@ -4322,7 +4375,7 @@ impl Daemon {
                         if let Some(td) = msg.pointer_mut("/params/textDocument") {
                             td["version"] = json!(doc.version);
                         }
-                        msg
+                        request.msg
                     };
                     b.document_changed(&uri);
                     if b.ready {
@@ -4410,12 +4463,12 @@ impl Daemon {
         }
 
         if !b.ready {
-            self.clients[&cid].query_stage(&msg, "startup");
-            b.pending_init.push_back((cid, msg));
+            self.clients[&cid].query_stage(msg, "startup");
+            b.pending_init.push_back(request);
             return;
         }
 
-        self.send_request_or_notif(bid, cid, msg);
+        self.send_request(bid, request, MAX_CONTENT_MODIFIED_RETRIES);
     }
 
     /// A CLI invocation temporarily holds disk snapshots for editor-open
@@ -4493,14 +4546,12 @@ impl Daemon {
         selected
     }
 
-    fn send_request_or_notif(&mut self, bid: BackendId, cid: ClientId, msg: Value) {
-        self.send_request(bid, cid, msg, MAX_CONTENT_MODIFIED_RETRIES);
-    }
-
-    fn send_request(&mut self, bid: BackendId, cid: ClientId, mut msg: Value, retries_left: u8) {
+    fn send_request(&mut self, bid: BackendId, request: ClientMessage, retries_left: u8) {
+        let cid = request.client_id;
+        let msg = &request.msg;
         let Some(client_req_id) = msg.get("id").cloned() else {
             if let Some(b) = self.backends.get(&bid) {
-                b.send(&msg);
+                b.send(msg);
             }
             return;
         };
@@ -4541,11 +4592,10 @@ impl Daemon {
         let b = self.backends.get_mut(&bid).unwrap();
         if let Some(root) = workspace_root.as_ref() {
             if !b.can_query(root, needs_analysis) {
-                self.clients[&cid].query_stage(&msg, "workspace");
+                self.clients[&cid].query_stage(msg, "workspace");
                 b.pending_folder_ready.push_back(QueuedReadyMsg {
-                    client_id: cid,
+                    request,
                     workspace_root: root.clone(),
-                    msg,
                     needs_analysis,
                     retries_left,
                 });
@@ -4566,15 +4616,17 @@ impl Daemon {
         };
         // CLI columns count Unicode characters. Translate using the exact
         // text selected for this dispatch, including on ContentModified retries.
+        let mut msg = request.msg;
         let char_col = msg
             .as_object_mut()
             .and_then(|m| m.remove("jatoCharacterColumn"))
             .and_then(|n| n.as_u64())
             .and_then(|n| u32::try_from(n).ok());
-        let target_uri = msg
-            .pointer("/params/textDocument/uri")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let target_uri = request.expected_doc.map(|(uri, _)| uri).or_else(|| {
+            msg.pointer("/params/textDocument/uri")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
         let uri = target_uri.as_deref();
         if is_cli
             && let Some(col) = char_col
@@ -4770,8 +4822,9 @@ impl Daemon {
             }
         }
         b.retrying.retain(|_, req| !req.all_cancelled());
+        b.pending_init.retain(|q| !q.matches_id(cid, cancel_id));
         b.pending_folder_ready
-            .retain(|q| !(q.client_id == cid && q.msg.get("id") == Some(cancel_id)));
+            .retain(|q| !q.request.matches_id(cid, cancel_id));
         for backend_id in to_cancel_backend {
             b.send(&json!({
                 "jsonrpc": "2.0",
@@ -4799,7 +4852,9 @@ impl Daemon {
                 self.release_doc_holder(bid, cid, &uri);
             }
             if let Some(b) = self.backends.get_mut(&bid) {
-                b.pending_folder_ready.retain(|q| q.client_id != cid);
+                b.pending_init.retain(|q| q.client_id != cid);
+                b.pending_folder_ready
+                    .retain(|q| q.request.client_id != cid);
                 for req in b.in_flight.values_mut().chain(b.retrying.values_mut()) {
                     for w in &mut req.waiters {
                         if w.client_id == cid {
@@ -5079,9 +5134,9 @@ impl Daemon {
                 .get_mut(&bid)
                 .map(|b| b.pending_init.drain(..).collect::<Vec<_>>())
                 .unwrap_or_default();
-            for (cid, q) in pending {
-                if let Some(req_id) = q.get("id").cloned()
-                    && let Some(c) = self.clients.get(&cid)
+            for q in pending {
+                if let Some(req_id) = q.msg.get("id").cloned()
+                    && let Some(c) = self.clients.get(&q.client_id)
                 {
                     c.send(&json!({ "jsonrpc": "2.0", "id": req_id, "error": err }));
                 }
@@ -5139,10 +5194,9 @@ impl Daemon {
         }
 
         // Flush messages queued before backend initialization finished.
-        for (cid, queued) in pending {
-            if let Some(client) = self.clients.get(&cid) {
-                client.query_stage(&queued, "query");
-                self.dispatch_to_backend(bid, cid, queued);
+        for queued in pending {
+            if queued.resume(&self.clients) {
+                self.dispatch_to_backend(bid, queued);
             }
         }
     }
@@ -5160,9 +5214,8 @@ impl Daemon {
             }
         }
         for item in ready {
-            if let Some(client) = self.clients.get(&item.client_id) {
-                client.query_stage(&item.msg, "query");
-                self.send_request(bid, item.client_id, item.msg, item.retries_left);
+            if item.request.resume(&self.clients) {
+                self.send_request(bid, item.request, item.retries_left);
             }
         }
     }
@@ -5200,7 +5253,7 @@ impl Daemon {
             if let Some(col) = waiter.char_col {
                 msg["jatoCharacterColumn"] = json!(col);
             }
-            self.send_request(bid, waiter.client_id, msg, req.retries_left);
+            self.send_request(bid, ClientMessage::new(client, msg), req.retries_left);
         }
     }
 
@@ -5237,20 +5290,14 @@ impl Daemon {
                 }
             }
         }
-        for q in b.pending_folder_ready {
+        for q in b
+            .pending_folder_ready
+            .into_iter()
+            .map(|item| item.request)
+            .chain(b.pending_init)
+        {
             if let Some(req_id) = q.msg.get("id").cloned()
                 && let Some(c) = self.clients.get(&q.client_id)
-            {
-                c.send(&json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32603, "message": "rust-analyzer backend exited unexpectedly" }
-                }));
-            }
-        }
-        for (cid, q) in b.pending_init {
-            if let Some(req_id) = q.get("id").cloned()
-                && let Some(c) = self.clients.get(&cid)
             {
                 c.send(&json!({
                     "jsonrpc": "2.0",
@@ -5892,6 +5939,44 @@ mod tests {
             "file:///home/ben/src/olo-other/src/lib.rs",
             "file:///home/ben/src/olo"
         ));
+    }
+
+    #[test]
+    fn queued_reads_bind_only_the_callers_own_open_document() {
+        let uri = "file:///src/lib.rs";
+        let doc = ClientDoc {
+            disk_stamp: None,
+            language_id: "rust".to_owned(),
+            text: Arc::new("old".to_owned()),
+            digest: *blake3::hash(b"old").as_bytes(),
+            dirty: true,
+        };
+        let expected = Some((uri.to_owned(), doc.digest));
+        let docs = HashMap::from([(uri.to_owned(), doc)]);
+        let read =
+            json!({"id":"7","method":"textDocument/hover","params":{"textDocument":{"uri":uri}}});
+        let capture = |msg: &Value| ClientMessage::expected_doc(false, msg, &docs);
+        assert_eq!(capture(&read), expected);
+        assert_eq!(ClientMessage::expected_doc(true, &read, &docs), None);
+        assert_eq!(
+            ClientMessage::expected_doc(false, &read, &HashMap::new()),
+            None
+        );
+
+        let mut request = ClientMessage {
+            client_id: 1,
+            msg: read,
+            expected_doc: expected,
+        };
+        assert!(request.matches_id(1, &json!("7")));
+        assert!(!request.matches_id(2, &json!("7")));
+        assert!(!request.matches_id(1, &json!(7)));
+        request.msg["method"] = json!("workspace/executeCommand");
+        assert_eq!(capture(&request.msg), None);
+        request.msg["method"] = json!("textDocument/hover");
+        request.msg.as_object_mut().unwrap().remove("id");
+        assert_eq!(capture(&request.msg), None);
+        assert!(!request.matches_id(1, &Value::Null));
     }
 
     #[test]

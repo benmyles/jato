@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Check queued rust-analyzer reads against the requesting editor’s text after startup and workspace loading. Remove cancelled requests and messages from detached clients.
+
 - [x] Keep shared rust-analyzer queries on each editor’s own text. Discard stale reads across buffer switches and retry only safe reads whose positions still apply.
 
 - [x] Recover an earlier result of another Cargo command after eviction. Stop at the first available record for each command and verify it before reuse.

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Queued editor queries in 0.22.244
+
+Keep your cache and targets. When the shared rust-analyzer daemon next starts, it will check queued reads against the editor’s current text. If the document changed or closed while the query waited, the editor receives `ContentModified` (`-32801`).
+
 ## Shared rust-analyzer in 0.22.243
 
 Keep your cache and targets. The fix for editors with different unsaved copies takes effect when the shared daemon next starts. To switch sooner, wait until everyone has disconnected, run `jato rust-analyzer stop`, then reconnect. This command stops all backends on that daemon.
