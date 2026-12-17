@@ -1521,6 +1521,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 unlisted: Vec::new(),
                 state: None,
                 programs_in: None,
+                vouched: Default::default(),
                 mount: None,
                 predecessors: None,
                 recheck: None,

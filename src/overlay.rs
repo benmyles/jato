@@ -1315,6 +1315,7 @@ impl<'a> CompilerReads<'a> {
             unlisted: Vec::new(),
             state: None,
             programs_in: None,
+            vouched: Default::default(),
             mount: None,
         };
         let (child, session) = observe::spawn(cmd, cfg)?;

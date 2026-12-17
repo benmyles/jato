@@ -10082,6 +10082,385 @@ fn main() {
     }
 }
 
+/// Every freshness record Cargo keeps below `profile`, with whether a
+/// file its unit's compiler wrote is there too, in either layout.
+fn freshness_records(profile: &Path) -> Vec<(PathBuf, bool)> {
+    let entries = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|all| all.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    };
+    let marker = |path: &PathBuf| {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        name.starts_with("dep-") && !name.starts_with("dep-run-build-script")
+    };
+    let mut found = Vec::new();
+    // <profile>/build/<package>/<hash>/fingerprint, beside <hash>/out.
+    for package in entries(&profile.join("build")) {
+        for unit in entries(&package) {
+            let written = !entries(&unit.join("out")).is_empty();
+            for record in entries(&unit.join("fingerprint")) {
+                if marker(&record) {
+                    found.push((record, written));
+                }
+            }
+        }
+    }
+    // <profile>/.fingerprint/<package>-<hash>, and the hash in a name
+    // below <profile>/deps.
+    let compiled = entries(&profile.join("deps"));
+    for unit in entries(&profile.join(".fingerprint")) {
+        let name = unit.file_name().unwrap().to_str().unwrap().to_owned();
+        let hash = name.rsplit('-').next().unwrap().to_owned();
+        let written = compiled.iter().any(|file| {
+            let file = file.file_name().unwrap().to_str().unwrap();
+            file.split('.').next().unwrap().ends_with(&hash)
+        });
+        for record in entries(&unit) {
+            if marker(&record) {
+                found.push((record, written));
+            }
+        }
+    }
+    found
+}
+
+/// What Cargo keeps of a unit says the unit is as its sources are, by the
+/// time on the record, and it is worth that only beside what the unit's
+/// compiler wrote. A check that rested on Clippy's build has Clippy's
+/// compilations and Cargo's records of them in its own record. When a
+/// source changes, Clippy's compilations of it are out of date and are
+/// left out, and Cargo's records of them go with them. Kept, they are put
+/// back by every later check with the time of that check, after an edit
+/// Clippy never saw, and Clippy takes the crate for linted.
+#[test]
+fn a_freshness_record_is_kept_only_with_what_its_compiler_wrote() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['leaf']\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(
+        p.root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let leaf = p.root.join("leaf/src/lib.rs");
+    write(&leaf, "pub fn f() -> u64 { 1 }\n");
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",leaf::f());}"#,
+    );
+    let run = |args: &[&str]| {
+        let out = success(p.command().env("JATO_LOG", "debug").args(args));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let profile = p.root.join("target/debug");
+    let orphans = |when: &str, trace: &str| {
+        let records = freshness_records(&profile);
+        assert!(!records.is_empty(), "{when}: {trace}");
+        let alone: Vec<_> = records.iter().filter(|(_, written)| !written).collect();
+        assert!(alone.is_empty(), "{when}: {alone:?}\n{trace}");
+    };
+    run(&["clippy", "--workspace"]);
+    let rested = run(&["check", "--workspace"]);
+    assert!(rested.contains("another command's"), "{rested}");
+    orphans("a check after Clippy", &rested);
+
+    // Both commands compile the crate that changes, each for itself.
+    write(
+        &leaf,
+        "pub fn f() -> u64 { 1 }\npub fn bad(x: u32) -> bool { if x == 0 { return true; } else { return false; } }\n",
+    );
+    let edited = run(&["check", "--workspace"]);
+    assert!(
+        edited.contains("starting from an earlier build") || edited.contains("continuing in-place"),
+        "{edited}"
+    );
+    let stored = p.count("build_stored");
+    // The record of that check, put back where nothing is: all of it,
+    // and nothing that says more than is there.
+    fs::remove_dir_all(p.root.join("target")).unwrap();
+    let back = run(&["check", "--workspace"]);
+    assert!(back.contains("[cargo] hit:"), "{back}");
+    assert_eq!(p.count("build_stored"), stored, "{back}");
+    orphans("the edited check put back", &back);
+
+    // Clippy has not seen the edit, and says what it thinks of it.
+    let lints = run(&["clippy", "--workspace"]);
+    assert!(lints.contains("needless_return"), "{lints}");
+    orphans("Clippy after the edit", &lints);
+    let again = run(&["clippy", "--workspace"]);
+    assert!(again.contains("needless_return"), "{again}");
+}
+
+/// The workspace it was found in, made small: a build script starts two
+/// Cargos of its own in directories it makes in the target, and check,
+/// Clippy and a test build follow one another before and after an edit to
+/// what those Cargos build. Then a library gets something Clippy has an
+/// opinion about, and the check comes first. Clippy has not seen the edit
+/// and says so, as it does without Jato, and stops saying so when the
+/// library is mended. With a Cargo home of its own every one of these
+/// builds is recorded, which they were not where the stale answer showed:
+/// the test before this one is the one that fails without the change.
+#[test]
+fn a_check_never_makes_a_crate_look_linted_that_clippy_has_not_seen() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['inner','carried','leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncarried={path='carried'}\nleaf={path='leaf'}\n",
+    );
+    for name in ["inner", "carried", "leaf"] {
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+    }
+    write(
+        p.root.join("carried/build.rs"),
+        r#"use std::{env, fs, path::{Path, PathBuf}, process::Command};
+fn build(root: &Path, dir: &Path, host: &str) {
+    fs::create_dir_all(dir).unwrap();
+    let mut c = Command::new(env::var_os("CARGO").unwrap());
+    c.args(["build", "--release", "--locked", "--offline", "-p", "inner", "--bin", "inner", "--bin", "oa"])
+        .args(["--target", host, "--target-dir"]).arg(dir).current_dir(root);
+    for (k, _) in env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        if ["RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "RUSTC_WORKSPACE_WRAPPER"].contains(&k.as_str())
+            || k.starts_with("CLIPPY_") || k.starts_with("CARGO_PROFILE_")
+            || k.starts_with("CARGO_CFG_") || k.starts_with("CARGO_FEATURE_") { c.env_remove(&k); }
+    }
+    c.env("CARGO_ENCODED_RUSTFLAGS", "").env("CARGO_PROFILE_RELEASE_DEBUG", "0");
+    assert!(c.status().unwrap().success());
+}
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let host = env::var("TARGET").unwrap();
+    let profile = out.ancestors().find(|dir| dir.ends_with("debug")).unwrap().to_owned();
+    let target = profile.parent().unwrap().join("nested");
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).parent().unwrap().to_owned();
+    for p in ["inner", "Cargo.lock", "carried/build.rs"] {
+        println!("cargo:rerun-if-changed={}", root.join(p).display());
+    }
+    std::thread::scope(|s| {
+        for side in ["a", "b"] {
+            let (root, target, host) = (&root, &target, &host);
+            s.spawn(move || build(root, &target.join(side), host));
+        }
+    });
+    for side in ["a", "b"] {
+        let bin = target.join(side).join(&host).join("release/inner");
+        fs::write(out.join(format!("inner-{side}")), fs::read(&bin).unwrap()).unwrap();
+    }
+}"#,
+    );
+    write(
+        p.root.join("carried/src/lib.rs"),
+        r#"pub const A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inner-a")); pub fn size() -> usize { A.len() }"#,
+    );
+    let leaf = p.root.join("leaf/src/lib.rs");
+    write(&leaf, "pub fn f() -> u64 { 1 }\n");
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){ println!("carried {} {}", carried::size() > 0, leaf::f()); }"#,
+    );
+    write(
+        p.root.join("tests/t.rs"),
+        "#[test] fn t(){ assert!(carried::size() > 0); }",
+    );
+    let word = |word: &str| {
+        write(
+            p.root.join("inner/src/bin/inner.rs"),
+            &format!(r#"fn main(){{ println!("{word}"); }}"#),
+        );
+        write(
+            p.root.join("inner/src/bin/oa.rs"),
+            &format!(r#"fn main(){{ println!("oa {word}"); }}"#),
+        );
+    };
+    word("one");
+    success(
+        Command::new(env!("CARGO"))
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&p.root),
+    );
+    let run = |args: &[&str]| {
+        let out = success(p.command().env("JATO_LOG", "debug").args(args));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let round = || {
+        run(&["check", "--workspace"]);
+        let lints = run(&["clippy", "--workspace"]);
+        assert!(!lints.contains("needless_return"), "{lints}");
+        run(&["test", "--workspace", "--no-run"]);
+    };
+    round();
+    round();
+    // The build script's Cargos build their crate again, for each of
+    // the three commands.
+    word("two");
+    round();
+    write(
+        &leaf,
+        "pub fn f() -> u64 { 1 }\npub fn bad(x: u32) -> bool { if x == 0 { return true; } else { return false; } }\n",
+    );
+    let check = run(&["check", "--workspace"]);
+    let lints = run(&["clippy", "--workspace"]);
+    assert!(lints.contains("needless_return"), "{check}\n{lints}");
+    // Once more, as it stands: the warning is the build's, not one
+    // compilation's.
+    let again = run(&["clippy", "--workspace"]);
+    assert!(again.contains("needless_return"), "{again}");
+    // Mended, it is gone, whichever command sees the change first.
+    write(
+        &leaf,
+        "pub fn f() -> u64 { 1 }\npub fn good(x: u32) -> bool { x == 0 }\n",
+    );
+    run(&["test", "--workspace", "--no-run"]);
+    run(&["check", "--workspace"]);
+    let mended = run(&["clippy", "--workspace"]);
+    assert!(!mended.contains("needless_return"), "{mended}");
+}
+
+/// A check, a build, Clippy and a test build follow one another in one
+/// target. The first of them ran a build script that made a directory
+/// there for a Cargo of its own, and its record says the directory was not
+/// there. The directory is that script's doing, as what its Cargo compiled
+/// below it says, so the next command rests on the build in the target:
+/// Cargo keeps the script's run, and nothing is asked for again.
+#[test]
+fn commands_that_follow_one_another_rest_on_a_build_whose_script_made_a_directory() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    nested_project(
+        &p,
+        &p.root,
+        r#"use std::{fs, process::Command};
+fn main() {
+    let dir = "target/carried/host";
+    fs::create_dir_all(dir).unwrap();
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--release", "--locked", "-p", "inner", "--bin", "inner"])
+        .args(["--target-dir", dir])
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .status().unwrap();
+    assert!(status.success());
+    let result = Command::new(format!("{dir}/release/inner")).output().unwrap();
+    assert!(result.status.success());
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(result.stdout).unwrap());
+    println!("cargo:rerun-if-changed=inner");
+}"#,
+        &[("src/bin/inner.rs", r#"fn main(){print!("one");}"#)],
+    );
+    write(p.root.join("tests/built.rs"), "#[test] fn built(){}");
+    let run = |args: &[&str]| {
+        let (hits, misses) = (p.hits(), p.misses());
+        let out = success(p.command().env("JATO_LOG", "debug").args(args));
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        (trace, p.hits() - hits, p.misses() - misses)
+    };
+    let program = || success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+
+    let (first, ..) = run(&["check"]);
+    assert_eq!(p.count("build_stored"), 1, "{first}");
+
+    // The build finds the check's files as they were made, the script's
+    // directory among them. Its script is not run again, and the Cargo of
+    // that script is asked for nothing.
+    let (build, hits, _) = run(&["build"]);
+    assert!(
+        build.contains("resting on another command's build") && !build.contains("rechecking"),
+        "{build}"
+    );
+    assert_eq!(hits, 0, "{build}");
+    assert_eq!(p.count("build_stored"), 2, "{build}");
+    assert_eq!(program(), b"one");
+
+    // The check is still the build the target holds.
+    let (check, hits, misses) = run(&["check"]);
+    assert!(!check.contains("rechecking"), "{check}");
+    assert_eq!((hits, misses), (0, 0), "{check}");
+
+    // A test build rests on them too.
+    let (test, hits, _) = run(&["test", "--no-run"]);
+    assert!(
+        test.contains("resting on another command's build") && !test.contains("rechecking"),
+        "{test}"
+    );
+    assert_eq!(hits, 0, "{test}");
+
+    // Each again: nothing is compiled, and nothing is asked for.
+    for args in [&["check"][..], &["build"], &["test", "--no-run"]] {
+        let (again, hits, misses) = run(args);
+        assert!(!again.contains("rechecking"), "{args:?}\n{again}");
+        assert_eq!((hits, misses), (0, 0), "{args:?}\n{again}");
+    }
+
+    // The build's record is one to put back whole, in a target that never
+    // saw a check.
+    let stored = p.count("build_stored");
+    p.clean();
+    let hit = p.count("build_hit");
+    let (back, ..) = run(&["build"]);
+    assert_eq!(p.count("build_hit"), hit + 1, "{back}");
+    assert_eq!(program(), b"one");
+    assert_eq!(p.count("build_stored"), stored, "{back}");
+
+    // Clippy has a script of its own made from the same source. It runs
+    // for the first time and starts its Cargo in a directory that the
+    // build Clippy rests on answers for, file for file. That Cargo is
+    // asked for nothing again, so nothing of the other builds changes.
+    let (clippy, hits, _) = run(&["clippy"]);
+    assert!(
+        clippy.contains("resting on another command's build")
+            && !clippy.contains("rechecking")
+            && !clippy.contains("[cargo] not stored"),
+        "{clippy}"
+    );
+    assert_eq!(hits, 0, "{clippy}");
+    // The target was emptied and holds the build alone, so the test
+    // build gets its own compilations from the cache, once.
+    for round in 0..2 {
+        for args in [
+            &["check"][..],
+            &["build"],
+            &["clippy"],
+            &["test", "--no-run"],
+            &["clippy"],
+        ] {
+            let (again, hits, misses) = run(args);
+            assert!(
+                !again.contains("rechecking") && !again.contains("[cargo] not stored"),
+                "{args:?}\n{again}"
+            );
+            assert_eq!(misses, 0, "{args:?}\n{again}");
+            assert!(hits == 0 || round == 0, "{args:?}\n{again}");
+        }
+    }
+
+    // A change to the crate that Cargo builds which looks older than
+    // everything made from it. No build in the target answers for it any
+    // longer, and the script's Cargo is asked for its compilations again.
+    let source = p.root.join("inner/src/bin/inner.rs");
+    write(&source, r#"fn main(){print!("two");}"#);
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    let (edited, ..) = run(&["clippy"]);
+    let (built, ..) = run(&["build"]);
+    assert_eq!(program(), b"two", "{edited}\n{built}");
+}
+
 #[test]
 fn nested_cargo_can_read_text_with_a_fingerprint_name() {
     if !observes() {

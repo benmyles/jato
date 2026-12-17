@@ -1,5 +1,15 @@
 # Upgrading Jato
 
+## Freshness records and their compilations in 0.22.256
+
+Keep your cache and targets. Whole builds are recorded again once: a build recorded by an earlier version is not put back by this one. Compilations, build scripts and test runs recorded earlier are still found, so the first build after the upgrade runs Cargo and gets its compilers answered from the cache.
+
+This release fixes a wrong answer. In 0.22.255 and earlier `jato clippy` could print nothing for a crate with a new warning in it. It took a particular history in one target directory: `jato check` had rested on a build `jato clippy` made, a source changed, `jato check` ran again, and later Jato put that check back in part while Clippy’s own build of the edit was not recorded. The check’s record had dropped Clippy’s compilations and kept Cargo’s freshness records of them. Put back with a new time, they told Cargo that Clippy had compiled sources it had never seen. It showed in a workspace whose build script runs a Cargo of its own in the target directory, with `check`, `clippy` and `test` used in turn. The same could happen between any two commands that share a target, such as a test build and a check.
+
+After the upgrade nothing is needed. In a target that holds such a state, the first `jato clippy` finds no record it trusts, has Cargo look at every unit again and prints the warning. On the look-alike that showed the fault, 0.22.255 answered a stale `jato clippy` from its cache with no warnings; this release, on the same target and cache, checked eight crates and printed both.
+
+Commands that follow one another in a target whose build script made a directory there for a Cargo of its own now rest on each other. Before, Clippy after a check asked that Cargo for all of its compilations again, and where two such Cargos ran at once the build was often not recorded at all (`not stored: inconsistent observations`). On a workspace of 150 crates with such a script (64 cores, Btrfs, load 50 to 70), a repeated `jato clippy` with nothing changed took 0.07 s where it took 0.45 s to 0.9 s before, and check, build, Clippy and test run one after another through three edits took 89 s where 0.22.255 took 95 s and Cargo alone 36 s.
+
 ## Watching costs less in 0.22.255
 
 Keep your cache and targets. Nothing is recorded differently: a result stored by 0.22.254 is found by 0.22.255 and the other way round.

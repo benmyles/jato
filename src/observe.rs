@@ -1318,6 +1318,12 @@ pub struct Config {
     /// noted with the paths it used. For a build this is the target
     /// directory, and the programs are its build scripts.
     pub programs_in: Option<PathBuf>,
+    /// Freshness records below `programs_in` and outside Cargo's own
+    /// profiles, by their paths from there, that a recorded build vouches
+    /// for: every file of it is in its place and every input as it was.
+    /// A Cargo that a build script starts finds them as that build left
+    /// them and is not asked for their compilations again.
+    pub vouched: HashSet<PathBuf>,
     /// Optional canonical target bind-mount `(mountpoint, real_target)`.
     /// Paths under `mountpoint` reported by the child are translated back to
     /// `real_target` in the host namespace before recording.
@@ -3970,6 +3976,14 @@ mod imp {
                 // An inner Cargo has a separate target and may inherit a
                 // fresh marker even on the outer build's first invocation.
                 // Verify the executable identity again on the blocked call.
+                // A marker of the build this one rests on is no such thing:
+                // what its compilation examined is that build's to answer for.
+                if path
+                    .strip_prefix(target)
+                    .is_ok_and(|rel| config.vouched.contains(rel))
+                {
+                    return false;
+                }
                 if !crate::command::nested_marker(path, target)
                     || !running(tid)
                         .is_some_and(|exe| running(leader) == Some(exe) || self.been.contains(&exe))
@@ -5698,6 +5712,7 @@ mod tests {
             unlisted: Vec::new(),
             state: None,
             programs_in: None,
+            vouched: Default::default(),
             mount: None,
             recheck: None,
             predecessors: None,
@@ -5816,6 +5831,7 @@ os.rmdir(sess)
                 unlisted: Vec::new(),
                 state: Some(canon_state.clone()),
                 programs_in: None,
+                vouched: Default::default(),
                 mount: None,
                 recheck: None,
                 predecessors: None,
@@ -5915,6 +5931,7 @@ os.rmdir(sess)
             unlisted: Vec::new(),
             state: None,
             programs_in,
+            vouched: Default::default(),
             mount: None,
             recheck: None,
             predecessors: None,

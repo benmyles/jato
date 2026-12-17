@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- [x] Keep what Cargo keeps of a unit in a record only with what the unit’s compiler or script wrote. A check that had rested on Clippy’s build kept Cargo’s freshness records of Clippy’s compilations without the compilations and put them back later with a new time, and `jato clippy` said nothing about an edit that only the check had seen.
+
+- [x] Rest on another command’s build whose script made a directory in the target for a Cargo of its own, and answer for that Cargo’s freshness records. Clippy after a check is recorded where two such Cargos at once had left it unrecorded.
+
+- [ ] Translate the mount point in a compiler’s own dependency file. Under the target’s mount rustc writes `<cache>/mnt/target/…/out/NAME.d: …` where Cargo alone has the real target directory. Cargo reads only the sources after the colon, so nothing has gone wrong by it, but the file is not the one Cargo alone would leave, and it names the cache.
+
+- [ ] Show the stale Clippy answer end to end in the suite. With a Cargo home of its own every build of the look-alike is recorded, and the answer only showed where Clippy’s build after the edit was not. The suite fails without the fix by what the check’s record holds.
+
+- [ ] Find the builds that are never recorded in real workspaces. A command that follows another and has no record of its own has Cargo look at every one of its units again: with the fix alone, Clippy on 150 crates took 4 to 26 s with nothing changed while its build went unrecorded.
+
 - [x] Have watched programs tell of the calls that made them wait most: the names on the way to every library a compiler is given, the length asked of a file just opened, and Cargo’s repeated reads of a crate’s freshness record. A compilation with 150 libraries waits for 390 calls instead of 3,300.
 
 - [ ] Cut what a note costs. Each is three calls of its own before the one it tells of: the process’s number, a look at the socket, and the send. On the 159-crate chain a check from nothing sends 315,000 notes and still takes 9.6 s against Cargo’s 4.4 s. Measure a page the kernel empties in a forked process for the number, and memory shared with Jato in place of the socket.

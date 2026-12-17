@@ -66,9 +66,11 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// in the target list. Retire that list whenever whole records change.
 /// A compiler that lost a scratch directory race depends on the
 /// compiler that created and removed it in the same build.
+/// What Cargo keeps of a unit stays with what the unit's compiler wrote:
+/// records from before v50 can hold the one without the other.
 macro_rules! whole_build_version {
     () => {
-        "v49"
+        "v50"
     };
 }
 
@@ -1439,6 +1441,7 @@ impl Job {
             unlisted: self.facts.search.clone(),
             state: self.facts.incremental.clone(),
             programs_in: None,
+            vouched: Default::default(),
             mount: self
                 .mounted()
                 .map(|(real, mp)| (mp.to_owned(), real.to_owned())),
@@ -4181,6 +4184,60 @@ fn cargo_dep_marker(path: &Path) -> bool {
     cargo_dep_unit(path).is_some()
 }
 
+fn unit_hash(hash: &[u8]) -> bool {
+    hash.len() == 16 && hash.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// The unit a file is about that Cargo keeps for itself beside what the
+/// unit's compiler or build script wrote: its freshness record, and what
+/// a build script printed. By the unit's profile directory and its hash,
+/// in either layout.
+pub(crate) fn cargo_unit(path: &Path) -> Option<(&Path, &[u8])> {
+    let dir = path.parent()?;
+    let name = dir.file_name()?;
+    let above = dir.parent()?;
+    fn last(name: &OsStr) -> Option<&[u8]> {
+        name.as_bytes().rsplit(|c| *c == b'-').next()
+    }
+    let (profile, hash) = if above.file_name()? == ".fingerprint" {
+        (above.parent()?, last(name)?)
+    } else if name == "fingerprint" || (name == "run" && script_transcript(path).is_some()) {
+        let build = above.parent()?.parent()?;
+        if build.file_name()? != "build" {
+            return None;
+        }
+        (build.parent()?, above.file_name()?.as_bytes())
+    } else if above.file_name()? == "build" && script_transcript(path).is_some() {
+        (above.parent()?, last(name)?)
+    } else {
+        return None;
+    };
+    (unit_hash(hash) && crate::target_lock::profile(path) == Some(profile))
+        .then_some((profile, hash))
+}
+
+/// The units a file names that a compiler or a build script wrote: by a
+/// directory of the unit, or by the hash a compiler puts at the end of a
+/// name before what kind of file it is.
+fn units_named<'a>(path: &'a Path, mut found: impl FnMut((&'a Path, &'a [u8]))) {
+    let Some(profile) = crate::target_lock::profile(path) else {
+        return;
+    };
+    let Ok(below) = path.strip_prefix(profile) else {
+        return;
+    };
+    for name in below.components() {
+        let name = name.as_os_str().as_bytes();
+        let stem = name.split(|c| *c == b'.').next().unwrap_or(name);
+        if let Some(at) = stem.len().checked_sub(16)
+            && unit_hash(&stem[at..])
+            && (at == 0 || stem[at - 1] == b'-')
+        {
+            found((profile, &stem[at..]));
+        }
+    }
+}
+
 /// Only recognize Cargo's own top-level profile or target/triple/profile
 /// layout. A script can run another Cargo deeper inside this target.
 fn in_profile(rel: &Path) -> bool {
@@ -4976,6 +5033,31 @@ pub(crate) fn shared_guards(start: Option<&Start>, clippy_no_deps: bool) -> obse
             .map(Path::to_owned)
             .collect(),
     }
+}
+
+/// The freshness records that a Cargo started by a build script keeps
+/// below the target, where the build this one starts from vouches for
+/// them: all of its files are in their places, looked at under that
+/// Cargo's locks, every one of its inputs is as it was, and nothing of
+/// it is to be made again. Its record says what each of those
+/// compilations examined, and this build's record takes that in. Any
+/// other start leaves that Cargo to be asked for everything again.
+pub(crate) fn nested_guards(start: Option<&Start>) -> HashSet<PathBuf> {
+    start
+        .filter(|s| {
+            s.other
+                && s.replanned.is_empty()
+                && s.rerun.is_empty()
+                && s.placed.iter().all(|placed| *placed)
+                && s.again.iter().all(|again| !again)
+                && s.owed.iter().all(|owed| !owed)
+                && !inherited_fingerprints(&s.manifest)
+        })
+        .into_iter()
+        .flat_map(|s| &s.manifest.outputs)
+        .filter(|o| o.root == roots::TARGET && !in_profile(&o.path) && cargo_dep_marker(&o.path))
+        .map(|o| o.path.clone())
+        .collect()
 }
 
 /// Protect only the markers the final verification can also trust.
@@ -5812,6 +5894,43 @@ fn omissions(manifest: &Manifest, again: &[bool], scripts: &[bool], replanned: b
                     leave[output as usize] = true;
                     owed[output as usize] = false;
                 }
+            }
+        }
+    }
+    // What Cargo keeps of a unit says the unit is as its sources are, and
+    // it stays with what the unit's compiler wrote. Where that is another
+    // command's, is out of date and is left out, nobody makes it again in
+    // this build: put back, Cargo's record of it would get a time later
+    // than a change no compiler has seen. It is left out with the rest.
+    let mut left: HashSet<(&Path, &[u8])> = HashSet::new();
+    let mut there: HashSet<(&Path, &[u8])> = HashSet::new();
+    for (at, (part, again)) in manifest.parts.iter().zip(again).enumerate() {
+        let theirs = manifest.theirs.binary_search(&(at as u32)).is_ok();
+        let units = if *again && theirs {
+            &mut left
+        } else {
+            &mut there
+        };
+        for &output in &part.outputs {
+            let file = &manifest.outputs[output as usize];
+            if file.root == roots::TARGET {
+                units_named(&file.path, |unit| {
+                    units.insert(unit);
+                });
+            }
+        }
+    }
+    if !left.is_empty() {
+        for &at in &manifest.ours {
+            let file = &manifest.outputs[at as usize];
+            if !leave[at as usize]
+                && file.root == roots::TARGET
+                && let Some(unit) = cargo_unit(&file.path)
+                && left.contains(&unit)
+                && !there.contains(&unit)
+            {
+                leave[at as usize] = true;
+                owed[at as usize] = false;
             }
         }
     }
@@ -7527,13 +7646,32 @@ fn local_inputs_hold(
     store: &mut Store,
     manifest: &mut Manifest,
     here: &mut Here<'_>,
+    nested: Option<&crate::target_lock::NestedProfiles>,
 ) -> bool {
-    let existing = existing_script_paths(job, store, manifest, None, None);
+    let mut existing = existing_script_paths(job, store, manifest, nested, None);
+    if let Some(profiles) = nested {
+        existing_nested_roots(job, store, manifest, profiles, &mut existing);
+    }
     let holds = manifest.holds(here, store).is_ok();
     for (i, original) in existing {
         manifest.inputs[i].state = original;
     }
     holds
+}
+
+/// The locks of the Cargo a script of this build started in a directory
+/// the script made in the target. Another command may rest on the build
+/// where the directory is that script's doing: known as in the live
+/// check by what its Cargo compiled below it, under these locks, which
+/// the caller holds until it has seen every file of the build in place.
+/// A record that took a fingerprint from the target is never one.
+fn script_made_locks(job: &Job, manifest: &Manifest) -> Option<crate::target_lock::NestedProfiles> {
+    if inherited_fingerprints(manifest) {
+        return None;
+    }
+    nested_script_locks(job, manifest, Reuse::LiveScript)
+        .ok()
+        .flatten()
 }
 
 /// Check whether this target directory already holds another command's
@@ -7606,7 +7744,7 @@ fn rest_on_over_stale(
         {
             continue;
         }
-        if !local_inputs_hold(job, store, &mut manifest, here) {
+        if !local_inputs_hold(job, store, &mut manifest, here, None) {
             continue;
         }
         let placed: Vec<bool> = manifest
@@ -7747,8 +7885,12 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         if require_complete && inherited_fingerprints(&manifest) {
             continue;
         }
+        // A directory its script made for a Cargo of its own is there
+        // now. It counts as that script's doing only with every file of
+        // the build in its place, looked at under that Cargo's locks.
+        let made = script_made_locks(job, &manifest);
         if manifest.parts.iter().any(|p| p.selection)
-            || !local_inputs_hold(job, store, &mut manifest, &mut here)
+            || !local_inputs_hold(job, store, &mut manifest, &mut here, made.as_ref())
         {
             if (other_than.is_some() || (!job.verify_target_units() && !job.clippy_no_deps()))
                 && edited.len() < 4
@@ -7767,8 +7909,10 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
                     .is_some_and(|path| store.holds(output, &path, &job.roots))
             })
             .collect();
+        let whole = require_complete || made.is_some();
+        drop(made);
         let there = placed.iter().filter(|placed| **placed).count();
-        if there * 2 < placed.len() || (require_complete && there != placed.len()) {
+        if there * 2 < placed.len() || (whole && there != placed.len()) {
             continue;
         }
         // Prefer the up-to-date build in this target directory that covers the
@@ -9296,6 +9440,67 @@ fn record(
             } else if reran {
                 gone.extend(outputs.filter(|place| !written_now(place)));
             }
+        }
+        // What Cargo keeps of a unit is carried only where someone answers
+        // for the unit: Cargo, which looked into the unit's directory in
+        // this run, or a compiler or build script of the earlier build
+        // whose files are kept, and with them what it examined. A record
+        // nobody answers for would be put back with a new time after a
+        // change no compiler has seen, for the command whose unit it is
+        // to take for up to date.
+        {
+            let looked: HashSet<&Path> = report
+                .paths
+                .keys()
+                .filter_map(|path| path.parent())
+                .collect();
+            let stays = |at: u32| start.placed[at as usize] && !gone.contains(&start.place(at));
+            // The units someone of the earlier build wrote for, and those
+            // of them whose files stay.
+            let mut known: HashSet<(&Path, &[u8])> = HashSet::new();
+            let mut kept: HashSet<(&Path, &[u8])> = HashSet::new();
+            let mut note = |at: u32, stays: bool| {
+                let file = &base.outputs[at as usize];
+                if file.root == roots::TARGET {
+                    units_named(&file.path, |unit| {
+                        known.insert(unit);
+                        if stays {
+                            kept.insert(unit);
+                        }
+                    });
+                }
+            };
+            for part in &base.parts {
+                for &output in &part.outputs {
+                    note(output, stays(output));
+                }
+            }
+            // A build script that wrote nothing names no unit. What
+            // Cargo keeps of such a one is told from nobody's only while
+            // every script of the earlier build is still there or ran.
+            let mut every_script = true;
+            for (script, superseded) in base.scripts.iter().zip(&superseded_scripts) {
+                let there = !superseded && stays(script.program);
+                every_script &= there || ran.contains(&start.place(script.program));
+                for &output in &script.outputs {
+                    note(output, there && stays(output));
+                }
+            }
+            let mut nobodys = Vec::new();
+            for &at in &base.ours {
+                let file = &base.outputs[at as usize];
+                if file.root == roots::TARGET
+                    && start.placed[at as usize]
+                    && let Some(unit) = cargo_unit(&file.path)
+                    && !kept.contains(&unit)
+                    && (known.contains(&unit) || !every_script)
+                    && let Some(path) = roots.join(file.root, &file.path)
+                    && path.parent().is_some_and(|dir| !looked.contains(dir))
+                {
+                    nobodys.push((file.root, file.path.clone()));
+                }
+            }
+            gone.extend(nobodys);
         }
         if !gone.is_empty() {
             log(
@@ -14331,6 +14536,82 @@ mod tests {
         check.remaining = 4096;
         assert_eq!(check.matches(&store, &path, now, old), Err("changed_bytes"));
         assert_eq!(check.remaining, 0);
+    }
+
+    /// What Cargo keeps of a unit is told from what the unit's compiler
+    /// wrote, and both name the same unit, in either layout.
+    #[test]
+    fn what_cargo_keeps_of_a_unit_names_the_unit_its_compiler_wrote_for() {
+        let hash = b"0123abcd4567ef89";
+        let unit = |path: &'static str| cargo_unit(Path::new(path));
+        let named = |path: &'static str| {
+            let mut found = Vec::new();
+            units_named(Path::new(path), |unit| found.push(unit));
+            found
+        };
+        let debug = Path::new("debug");
+        let cross = Path::new("triple/release");
+        for kept in [
+            "debug/.fingerprint/leaf-0123abcd4567ef89/dep-lib-leaf",
+            "debug/.fingerprint/leaf-0123abcd4567ef89/lib-leaf.json",
+            "debug/.fingerprint/my-pkg-0123abcd4567ef89/invoked.timestamp",
+            "debug/build/leaf/0123abcd4567ef89/fingerprint/dep-lib-leaf",
+            "debug/build/my-pkg/0123abcd4567ef89/fingerprint/run-build-script-build-script-build",
+            "debug/build/my-pkg/0123abcd4567ef89/run/stdout",
+            "debug/build/my-pkg/0123abcd4567ef89/run/root-output",
+            "debug/build/my-pkg-0123abcd4567ef89/output",
+            "debug/build/my-pkg-0123abcd4567ef89/stderr",
+        ] {
+            assert_eq!(unit(kept), Some((debug, &hash[..])), "{kept}");
+        }
+        assert_eq!(
+            unit("triple/release/.fingerprint/leaf-0123abcd4567ef89/dep-lib-leaf"),
+            Some((cross, &hash[..]))
+        );
+        for other in [
+            // What a compiler or a script wrote.
+            "debug/deps/libleaf-0123abcd4567ef89.rmeta",
+            "debug/build/leaf/0123abcd4567ef89/out/libleaf-0123abcd4567ef89.rmeta",
+            "debug/build/my-pkg-0123abcd4567ef89/out/made.rs",
+            "debug/build/my-pkg-0123abcd4567ef89/build-script-build",
+            "debug/build/my-pkg/0123abcd4567ef89/run/made-by-the-script",
+            // No unit of Cargo's.
+            "debug/.fingerprint/leaf-0123abcd4567ef8/dep-lib-leaf",
+            "debug/.fingerprint/leaf-0123abcd4567ef8z/dep-lib-leaf",
+            "debug/other/0123abcd4567ef89/fingerprint/dep-lib-leaf",
+            "debug/app",
+            // A Cargo that a build script started, deeper in the target.
+            "nested/a/triple/release/.fingerprint/inner-0123abcd4567ef89/dep-bin-inner",
+            "nested/a/triple/release/build/inner/0123abcd4567ef89/fingerprint/dep-bin-inner",
+        ] {
+            assert_eq!(unit(other), None, "{other}");
+        }
+
+        assert_eq!(
+            named("debug/deps/libleaf-0123abcd4567ef89.rmeta"),
+            [(debug, &hash[..])]
+        );
+        assert_eq!(
+            named("debug/deps/leaf-0123abcd4567ef89.leaf.2f8a1c3b9d4e5f60-cgu.0.rcgu.o"),
+            [(debug, &hash[..])]
+        );
+        assert_eq!(
+            named("triple/release/build/leaf/0123abcd4567ef89/out/libleaf-0123abcd4567ef89.rlib"),
+            [(cross, &hash[..]), (cross, &hash[..])]
+        );
+        assert_eq!(
+            named("debug/build/my-pkg-0123abcd4567ef89/out/made.rs"),
+            [(debug, &hash[..])]
+        );
+        for none in [
+            "debug/app",
+            "debug/deps/libleaf.rlib",
+            "debug/deps/libleaf-0123abcd4567ef8.rmeta",
+            "debug/deps/libleaf0123abcd4567ef89.rmeta",
+            "nested/a/triple/release/deps/inner-0123abcd4567ef89",
+        ] {
+            assert_eq!(named(none), [], "{none}");
+        }
     }
 
     #[test]

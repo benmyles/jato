@@ -250,6 +250,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 programs_in: None,
                 predecessors: None,
                 recheck: None,
+                vouched: Default::default(),
                 mount: mounted.map(|(real, mp)| (mp.to_owned(), real.to_owned())),
             };
             let waited = place.as_ref().map_or(0, |p| p.waited.as_millis() as u64);
@@ -774,6 +775,7 @@ impl Server {
                     unlisted: Vec::new(),
                     state: None,
                     programs_in: None,
+                    vouched: Default::default(),
                     mount: None,
                     predecessors: None,
                     recheck: None,
@@ -3480,6 +3482,7 @@ fn supervise_once(
         // The build scripts Cargo runs are told apart, each with what it
         // and everything it starts examines and writes.
         programs_in: cargo_target.map(Path::to_owned),
+        vouched: command::nested_guards(start.as_ref()),
         mount: None,
         predecessors: Some(predecessors.clone()),
         recheck: if learning && let Some(names) = LEARN.get() {
