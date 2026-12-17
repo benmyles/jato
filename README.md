@@ -185,6 +185,8 @@ When tools replace files in a build script’s output directory, `generated outp
 
 If a build was not stored because a program examined a file before writing it, `jato why` shows who used the file (`owner`), its original size and its link counts before and after the write. The flags show whether the program probed the file, opened it for reading or tried to remove it. `capture` describes the first attempt to preserve the old digest. `proof=changed_bytes` means that Jato compared the digests and found a difference.
 
+For a target file that changed after a read, `owner=nested_cargo path_class=rustc_info` identifies a Cargo process started by a build script and a file named `.rustc_info.json`. `owner=mixed` means Jato could not attribute the access to a single owner. `proof=no_predecessor` means Jato lacked the original digest needed for comparison.
+
 For an external file opened for update, `old_bytes` gives its original size and `scope` identifies the recorder (`script`, `whole`, `compiler` or `tool`). `proof=final_budget` means the final read exceeded the space available to that recorder. `proof=stamp` means the file’s identity or metadata changed before that comparison.
 
 When a build script or one of its tools replaces a nested compiler input, `jato why` shows how the reader examined the path and who wrote it. `relation=same_child` means one invocation did both. With two tools, `order=prior` means the reader finished before the writer started. `order=overlap` means their observed event windows overlap. For a write by the script itself, `made` gives the write event. These numbers count events within the build.

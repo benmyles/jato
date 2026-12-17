@@ -4875,6 +4875,9 @@ pub fn spawn(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> 
 }
 
 #[cfg(test)]
+pub(crate) use tests::seen as test_access;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4938,7 +4941,7 @@ mod tests {
     }
 
     /// A path first used at `first`, found as a file or not there.
-    pub(super) fn seen(first: u64, there: bool) -> Access {
+    pub(crate) fn seen(first: u64, there: bool) -> Access {
         Access {
             kind: if there { Kind::File } else { Kind::Absent },
             replacement: None,

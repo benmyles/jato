@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Target file changes in 0.22.239
+
+Keep your cache and targets. When a program replaces a target file it read, `jato why` now shows who used the file, the kind of path and which check prevented recording. The reuse rules are unchanged.
+
 ## Populated targets in 0.22.238
 
 Keep your cache and targets. When an edit cannot continue in place, `jato why` and `JATO_LOG` now identify the failed stage and Jato’s next action. The `left_to_cargo` counters still count only delegated build commands. Verification and pre-launch decisions leave those totals unchanged.

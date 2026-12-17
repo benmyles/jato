@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.239
+
+Report why Jato could not verify a target file that a program read and replaced without a prior probe. Exercise a nested Cargo rewriting `.rustc_info.json` alone and after its parent script read it. Verify that an identical rewrite still records and replays. Distinguish a missing original digest from a byte mismatch.
+
+Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (516 unit, 629 Cargo, 40 fresh mount checks) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.238
 
 Report the final reason an edit could not continue from a populated target. Carry the failed check and redacted input or output fields through candidate selection. Verify that a usable older build or a different Cargo command suppresses the decline. Exercise verification and delegation for both builds and launches, preserving the existing counters.

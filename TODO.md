@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Explain why a read followed by a write in the target directory prevented recording. Distinguish a nested Cargo from a script that also read the file.
+
 - [x] Explain the final decision to verify or delegate an edited build. Keep paths out of the new fields and suppress declines when another recorded build works.
 
 - [x] Give final whole-build comparisons a separate 16 MiB reserve for unchanged external indexes. Verify script isolation, whole-read accounting and refusal on changes or exhaustion.

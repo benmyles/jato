@@ -6466,6 +6466,15 @@ fn script_transcript(path: &Path) -> Option<&'static str> {
     }
 }
 
+fn in_fingerprint_dir(path: &Path) -> bool {
+    path.parent().is_some_and(|dir| {
+        dir.ends_with("fingerprint")
+            || dir
+                .parent()
+                .is_some_and(|parent| parent.ends_with(".fingerprint"))
+    })
+}
+
 /// Only fixed labels are safe to keep in aggregate traces. Attribute the
 /// actual failed check, even when another build replaces the file later.
 fn output_mismatch_fields(manifest: &Manifest, failure: crate::cas::OutputMismatch) -> String {
@@ -6484,12 +6493,7 @@ fn output_mismatch_fields(manifest: &Manifest, failure: crate::cas::OutputMismat
         && let Some(kind) = script_transcript(&out.path)
     {
         kind
-    } else if out.path.parent().is_some_and(|dir| {
-        dir.ends_with("fingerprint")
-            || dir
-                .parent()
-                .is_some_and(|parent| parent.ends_with(".fingerprint"))
-    }) {
+    } else if in_fingerprint_dir(&out.path) {
         "fingerprint"
     } else {
         match crate::manifest::path_kind(&out.path) {
@@ -8714,6 +8718,39 @@ impl<'a> TargetRewrites<'a> {
         }
     }
 
+    /// Describe only the observed refusal. A nested Cargo can read any
+    /// filename as configuration, including its own compiler cache.
+    fn read_detail(
+        &self,
+        job: &Job,
+        rel: &Path,
+        a: &observe::Access,
+        proof: &'static str,
+    ) -> String {
+        let owner =
+            match a.replacement_owner(job.scope == Scope::Build, job.tool, &self.report.programs) {
+                "unknown" if a.stray => "stray",
+                owner => owner,
+            };
+        let class = if rel.ends_with(".rustc_info.json") {
+            "rustc_info"
+        } else if Manifest::is_build_script_out_path(rel) {
+            "script_out"
+        } else if in_fingerprint_dir(rel) {
+            "fingerprint"
+        } else {
+            "target_other"
+        };
+        format!(
+            " (owner={owner} path_class={class} read={} probe={} update={} removal={} capture={} proof={proof})",
+            u8::from(a.read),
+            u8::from(a.probed),
+            u8::from(a.updated),
+            u8::from(a.tried_removal),
+            a.capture_outcome(),
+        )
+    }
+
     /// The two names must be accounted for both before and after. Do
     /// not infer identity from a matching filename or an mtime.
     fn paired(&self, path: &Path, a: &observe::Access, now: Stamp, digest: Digest) -> bool {
@@ -9629,12 +9666,12 @@ fn record(
         if access.written
             && let Err(proof) = update
         {
-            let rewrite = if !prior_absence
+            let eligible = !prior_absence
                 && job.scope == Scope::Build
                 && root == roots::TARGET
                 && tool.is_none()
-                && (access.nested_cargo || access.tried_removal)
-            {
+                && (access.nested_cargo || access.tried_removal);
+            let rewrite = if eligible {
                 now.as_ref()
                     .map_err(|_| "verify_failed_or_budgeted")
                     .and_then(|m| {
@@ -9658,7 +9695,9 @@ fn record(
             } else {
                 Err("ownership_or_order")
             };
-            let identical = rewrite.is_ok();
+            // The probe branch consumes the result. A read without a
+            // preceding probe must still report the actual failed check.
+            let rewrite_failure = rewrite.as_ref().err().copied();
             if !prior_absence
                 && !(root == roots::TARGET
                     && !access.stray
@@ -9670,7 +9709,7 @@ fn record(
                             && access.by.as_slice() == [child.under]
                             && child.window.supplied_probe(access)
                     }))
-                && (identical
+                && (rewrite_failure.is_none()
                     || conditional
                     || (access.wrote != 0
                         && access.probed
@@ -9814,15 +9853,24 @@ fn record(
                     update_detail("links")
                 ));
             }
-            if access.read && !stale && !identical {
+            if access.read
+                && !stale
+                && let Some(reason) = rewrite_failure
+            {
                 timing.tool_decline = crate::stamps::Counter::tool_declined_read;
-                return Err(access.read_write_decline(
-                    &writer,
-                    path,
-                    &now,
-                    report,
-                    update_detail(proof),
-                ));
+                let detail = if root == roots::TARGET {
+                    let reason = if !eligible {
+                        "ineligible"
+                    } else if now.is_err() {
+                        "no_metadata"
+                    } else {
+                        reason
+                    };
+                    rewrites.read_detail(job, rel, access, reason)
+                } else {
+                    update_detail(proof)
+                };
+                return Err(access.read_write_decline(&writer, path, &now, report, detail));
             }
             if access.updated && !stale && now.as_ref().is_ok_and(|m| !m.is_dir()) {
                 timing.tool_decline = crate::stamps::Counter::tool_declined_update;
@@ -13831,6 +13879,94 @@ mod tests {
             sent.unwrap();
             assert!(out == smaller);
             assert!(kept == (extra == 0).then_some(smaller));
+        }
+    }
+
+    #[test]
+    fn target_read_refusals_keep_the_failed_rewrite_without_a_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let file = target.join("nested/.rustc_info.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"old").unwrap();
+        let old = fs::metadata(&file).unwrap();
+        let stamp = Stamp::of(&old);
+        let mut a = observe::test_access(1, true);
+        a.read = true;
+        a.stamp = Some(stamp);
+        a.mode = observe::file_mode(&old);
+        a.nested_cargo = true;
+        a.others = true;
+        a.by.push(1);
+        a.written = true;
+        a.created = true;
+        a.made = 2;
+        a.wrote = 1;
+        a.writer = Some("cargo build".into());
+        let mut report = Report::default();
+        report.programs.push(target.join("private-script"));
+        report.paths.insert(file.clone(), a);
+        let mut request = Request::current(OsStr::new("cargo"), &["build".into()]).unwrap();
+        request.cwd = tmp.path().to_owned();
+        let roots = Roots {
+            work: Some(roots::Root::at(request.cwd.clone())),
+            target: Some(roots::Root::at(target.clone())),
+        };
+        let job = Job::build(request, "cargo", roots, vec![]);
+        let mut store = Store::at(tmp.path().join("cache")).unwrap();
+        let ran = Ran {
+            code: 0,
+            success: true,
+            stdout: Some(vec![]),
+            stderr: Some(vec![]),
+            millis: 0,
+        };
+        let mut check = |report: &Report, proof: &str| {
+            let reason = record(
+                &job,
+                &mut store,
+                &[0; 32],
+                &ran,
+                report,
+                Recording::Build(&Parts::default()),
+                &mut RecordMetrics::new("record", Instant::now(), false),
+            )
+            .unwrap_err();
+            assert_eq!(
+                reason,
+                format!(
+                    "`cargo build` changed {}, which had been read (owner=nested_cargo path_class=rustc_info read=1 probe=0 update=0 removal=0 capture=no_attempt proof={proof})",
+                    file.display()
+                )
+            );
+        };
+        fs::write(&file, b"new").unwrap();
+        check(&report, "no_predecessor");
+        report
+            .predecessors
+            .insert(stamp, *blake3::hash(b"old").as_bytes());
+        check(&report, "changed_bytes");
+        fs::write(&file, b"longer").unwrap();
+        check(&report, "size_or_mode");
+        fs::remove_file(&file).unwrap();
+        check(&report, "no_metadata");
+
+        let mut script = report.paths[&file].clone();
+        script.nested_cargo = false;
+        script.updated = true;
+        let rewrites = TargetRewrites::new(&report);
+        for (rel, class) in [
+            ("debug/build/pkg-abc/out/private", "script_out"),
+            ("nested/debug/.fingerprint/pkg-abc/private", "fingerprint"),
+            ("debug/build/pkg/abc/fingerprint/private", "fingerprint"),
+            ("private", "target_other"),
+        ] {
+            assert_eq!(
+                rewrites.read_detail(&job, Path::new(rel), &script, "ineligible"),
+                format!(
+                    " (owner=script path_class={class} read=1 probe=0 update=1 removal=0 capture=no_attempt proof=ineligible)"
+                )
+            );
         }
     }
 

@@ -9196,6 +9196,65 @@ fn main() {
 }
 
 #[test]
+fn nested_cargo_reports_a_compiler_cache_read_before_replacement() {
+    if !observes() {
+        return;
+    }
+    // Unlike a --config lookup, Cargo opens this file without probing it
+    // first. Reading it in the parent script makes ownership ambiguous.
+    for (inspect, owner, proof) in [
+        (false, "nested_cargo", "size_or_mode"),
+        (true, "mixed", "ineligible"),
+    ] {
+        let p = Project::whole();
+        let info = p.root.join("target/inside/.rustc_info.json");
+        write(&info, "{}");
+        let manifest = p.root.join("Cargo.toml");
+        let app = fs::read_to_string(&manifest).unwrap();
+        write(manifest, &format!("{app}\n[workspace]\nmembers=['leaf']\n"));
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var_os("INSPECT_CACHE").is_some() {
+        assert_eq!(std::fs::read("target/inside/.rustc_info.json").unwrap(), b"{}");
+    }
+    let status = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--locked", "-p", "leaf", "--target-dir", "target/inside"])
+        .env("CARGO_CACHE_RUSTC_INFO", "1")
+        .status().unwrap();
+    assert!(status.success());
+}"#,
+        );
+        let mut cmd = p.command();
+        cmd.env_remove("INSPECT_CACHE");
+        if inspect {
+            cmd.env("INSPECT_CACHE", "1");
+        }
+        success(
+            cmd.env("JATO_CACHE_SCRIPTS", "0")
+                .args(["build", "-p", "app"]),
+        );
+        assert!(fs::metadata(&info).unwrap().len() > 2);
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        let prefix = format!(
+            "changed {}, which had been read (owner={owner} path_class=rustc_info read=1 probe=0 update=0 removal=0 capture=",
+            info.display()
+        );
+        assert!(
+            why.lines()
+                .any(|line| line.contains(&prefix) && line.contains(&format!(" proof={proof})"))),
+            "{why}"
+        );
+        assert_eq!(p.count("build_stored"), 0);
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            b"one:none\n"
+        );
+    }
+}
+
+#[test]
 fn nested_cargo_can_read_text_with_a_fingerprint_name() {
     if !observes() {
         return;
@@ -9611,6 +9670,7 @@ fn main() {
         build("first", b"first");
         build("cache", b"first");
         let recorded = build("cache", b"first");
+        assert!(p.count("build_stored") > 0, "{scripts}\n{recorded}");
         let hits = p.count("build_hit");
         let again = build("cache", b"first");
         assert_eq!(
