@@ -26,7 +26,15 @@
 
 - [x] Start from the recorded build in an empty target where a build script made a directory in the target for its own Cargo (`target/armadad`): leave out what that Cargo’s compilers wrote there. Give a build that is put back the inner profiles’ `.cargo-lock`.
 
-- [ ] Record the build in which a build script ran again in the target that holds its earlier run, after a change to a crate its own Cargo builds. It has `nothing to start from`, Cargo is asked for every compilation again, and it ends in `not stored: … removed …/out/<program>`: the script’s Cargo takes its previous program away before it links. The next command asks for everything again and is stored. Let such a build rest on the recorded build in that target, with the script run live. Never take away what the script examines: a first attempt removed a directory somebody had made beside the inner target.
+- [x] Go on from the build in the target when a build script has to run again there: for test builds, and where the script made a directory for its own Cargo. The directory is proven by what that Cargo compiled, and only for the script that runs again.
+
+- [ ] Store a build in which a script’s Cargo took its previous program away before linking (`not stored: … removed …/out/<program>`) where the build could not go on in place: an editing spell, a busy machine, a target whose build is not the recorded one.
+
+- [ ] Ask Cargo again only for what cannot be vouched for when a built target has `nothing to start from`. Today every compilation of the earlier selection is asked for again, which is a build from nothing wherever the cache does not hold them.
+
+- [ ] Let a script that runs again find the files it looked at and wrote outside its output directory, a wrapper beside its Cargo’s target for one, and that Cargo’s own records. Today they are taken away with everything else it wrote, and its Cargo asks for every inner crate again.
+
+- [ ] Prove an empty directory a build script made in its output directory. Nothing it wrote lies below it, so the same build again in that target has `nothing to start from`, and Cargo runs the script again.
 
 - [ ] Find what kept Olo’s suite from being checked where it stood on Dec 17 (0.22.250, `target/armadad now exists (of 1 recorded)`, 1,357 crates made again by two commands in a row, the first `proc-macro2`). Only the first line of `jato why` was kept; Olo keeps the whole report from its next publish on. A look-alike with Zig, cached compilations and an edit does not show it.
 

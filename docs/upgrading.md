@@ -1,5 +1,13 @@
 # Upgrading Jato
 
+## Build scripts that run again in a built target in 0.22.254
+
+Keep your cache and targets. When a build script has to run again in the target that holds its earlier run, `jato test` now goes on from the build in that target the way `jato build` does: `continuing in-place from recorded build`. Before, a test build was started from the record by putting its files back (`starting from an earlier build`). Where the script had written something in the target that the record took to be missing, that could not be done: the build had `nothing to start from`, and Cargo was asked for every compilation again, each answered from the cache where it was held.
+
+The same now holds, for `jato build` and `jato test`, where the script made a directory in the target for a Cargo of its own and a crate that Cargo builds has changed. Such a build was not stored (`removed …`, the inner Cargo’s previous program), and the command after it asked for everything once more.
+
+The script finds the directories it made and what it had looked at in its own output directory, as with Cargo alone. What else it wrote last time is taken away before it runs, as `jato build` has always done, so its Cargo is asked for the inner crates again and gets the unchanged ones back from the cache. A file no record wrote stays. A directory or file there that the script once looked for and did not find leaves the build to Cargo, as before.
+
 ## Directories a build script makes in the target in 0.22.253
 
 Keep your cache and targets. Where a build script makes a directory in the target and starts a Cargo of its own there, for example with `--target-dir target/tools/<triple>`, a build in an empty target now starts from a recorded one when sources have changed, as in a new worktree. The script runs again and its Cargo gets unchanged crates back from the cache. Before, such a build reported `nothing to start from: … a restored output would change a script input` and was made from nothing.

@@ -2544,7 +2544,16 @@ mod tests {
         assert_eq!(expire_analyzer(&cache, later), 0);
         assert!(dir.exists());
         drop(lock);
-        assert_eq!(expire_analyzer(&cache, later), 1);
+        // As above: the lock is free once nothing being started holds it.
+        let mut expired = 0;
+        for _ in 0..500 {
+            expired += expire_analyzer(&cache, later);
+            if expired == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(expired, 1);
     }
 
     #[test]

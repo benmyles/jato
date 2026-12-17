@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.254
+
+What 0.22.253 left open was the built target. In the look-alike of Olo’s workspace a change to a crate that the build script’s own Cargo builds had `nothing to start from` in two commands in a row. Each time Cargo was asked for every compilation of the earlier build again. The first build was not stored (`removed …/out/oa`), so the second repeated it. That is the shape of Olo’s report, where each of the two commands had 1,357 crates made again.
+
+Two things kept such a build from going on where it stood. `jato build` goes on from the build in the target when a script has to run again, but the directories the script had made for its Cargo were recorded as missing, and nothing said they were its own. A test build never went on in place with a script to run again at all, whatever the script: a plain script that reads one changed file had Cargo asked for everything.
+
+The live check already knew how to prove such a directory: by what the script’s Cargo compiled below it, held exactly as recorded, under that Cargo’s profile locks. The in-place continuation now uses the same proof, for the script that runs again and for no other, and a test build whose live check stops at a script that has to run again goes on in place like any other build. Nothing is taken from the target that an in-place continuation did not take before. The script finds its directories, its Cargo is asked for the inner crates again and gets the unchanged ones from the cache.
+
+In the look-alike the edit now costs one build: `jato test --no-run` says `continuing in-place from recorded build in 13 ms`, is stored after 1.1 s, and the next `jato test` puts the complete build back and runs its tests in 99 ms. `jato build` is stored after 0.8 s and put back in 22 ms. With 0.22.253 the first command there was not stored and the second asked for everything again. A directory the script looks for and that somebody made, or the script’s own file replaced by another, still leaves the build to Cargo.
+
+Two tests of a script that writes over a file it examined (`repeated_test_selection_keeps_real_compiler_probes_fresh`) now see the build go on in place where it was started from the record. Either way takes the same files from the target: what the script wrote and did not look at.
+
+Three unit tests asked for a lock the instant its holder let go: the compiler places’ statistics, a session’s publication lock and the analyzer targets’ expiry. A program another test is starting holds a copy of every open file until it runs, so on a busy machine each failed about one run in four. They wait for the lock now, as the fourth did in 0.22.253. Thirty unit runs in a row pass.
+
+Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (536 unit, 642 Cargo, 40 fresh mount checks + safe mounted Cargo and standalone controls) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.253
 
 Olo’s release run on 0.22.250 built its suite in an empty target in 1,831 s, and the next two commands in that target each had 1,357 crates made again, the first `proc-macro2`. Both said `target/armadad now exists (of 1 recorded)`. Its `armadad-carried` build script makes `target/armadad/<triple>`, writes two wrapper scripts there and starts a Cargo with that directory as its target. Only the first line of `jato why` was kept, so what kept the build from being checked where it stood is not known; Olo keeps the whole report from now on. A look-alike with Zig, cached compilations and an edit, run with the public 0.22.250 binary, checks the second command in place in 60 ms.

@@ -5441,6 +5441,27 @@ fn try_near(
                     let line = format!("live script continuation skipped reason={}", miss.reason);
                     job.explain(&line);
                     log(job.name(), line);
+                    // A script of the build this target holds has to run
+                    // again. Nothing of it may be put back before it has
+                    // run, and nothing it examines here may be taken away:
+                    // go on from the build where it stands, as a build
+                    // that is not checked unit by unit does.
+                    if miss.stage == "script"
+                        && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0")
+                    {
+                        match continue_live_edit(job, store, &mut manifest, &mut here, Reuse::Same)
+                        {
+                            Ok(start) => return Ok(Some(start)),
+                            Err(miss) => {
+                                let line = format!(
+                                    "in-place continuation skipped reason={} stage={}{}",
+                                    miss.reason, miss.stage, miss.fields
+                                );
+                                job.explain(&line);
+                                log(job.name(), line);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6554,14 +6575,31 @@ fn continue_live_edit(
     reuse: Reuse,
 ) -> std::result::Result<Start, ContinuationMiss> {
     let nested = nested_script_locks(job, manifest, reuse)?;
-    let existing = live_script_paths(job, store, manifest, nested.as_ref(), reuse, None);
+    let mut existing = live_script_paths(job, store, manifest, nested.as_ref(), reuse, None);
     if reuse == Reuse::LiveScript && existing.is_empty() {
         return Err(ContinuationMiss::new(
             "left_to_cargo_no_script_probe",
             "script_probe",
         ));
     }
-    let result = continue_checked(job, store, manifest, here, reuse, &existing);
+    // A script that runs again finds the directories it made for a Cargo
+    // of its own. They are known to be its doing as in the live check, by
+    // what that Cargo compiled below them under its locks, and they count
+    // only where a script does run again: see `continue_checked`.
+    let proven = existing.len();
+    let inner = if reuse == Reuse::Same && nested.is_none() {
+        nested_script_locks(job, manifest, Reuse::LiveScript)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if reuse == Reuse::Same
+        && let Some(profiles) = nested.as_ref().or(inner.as_ref())
+    {
+        existing_nested_roots(job, store, manifest, profiles, &mut existing);
+    }
+    let result = continue_checked(job, store, manifest, here, reuse, &mut existing, proven);
     if result.is_err() {
         for (i, original) in existing {
             manifest.inputs[i].state = original;
@@ -6689,7 +6727,8 @@ fn continue_checked(
     manifest: &mut Manifest,
     here: &mut Here<'_>,
     reuse: Reuse,
-    existing: &[(usize, State)],
+    existing: &mut Vec<(usize, State)>,
+    proven: usize,
 ) -> std::result::Result<Start, ContinuationMiss> {
     let other = reuse == Reuse::Other;
     let Some(target) = job.roots.path(roots::TARGET) else {
@@ -6820,6 +6859,25 @@ fn continue_checked(
             "omissions",
         ));
     }
+    // What follows `proven` are directories taken as they are for the
+    // script that made them, if that script runs again. For any other the
+    // recorded absence stands, and the build is checked as it was before
+    // those directories were looked at.
+    if existing.len() > proven {
+        let roots: Vec<(usize, State)> = existing.drain(proven..).collect();
+        for (i, original) in roots {
+            let index = i as u32;
+            if manifest.scripts.iter().any(|script| {
+                outputs.rerun.contains(&script.program)
+                    && script.inputs.binary_search(&index).is_ok()
+            }) {
+                existing.push((i, original));
+            } else {
+                manifest.inputs[i].state = original;
+            }
+        }
+    }
+    let existing = &existing[..];
     timing.next("profile_lock");
     let cargo_locks = match crate::target_lock::Profiles::manifest(manifest).lock(target) {
         Ok(locks) => locks,
@@ -15815,7 +15873,13 @@ mod tests {
         let first = session_publication_lock(&lock).unwrap();
         assert!(session_publication_lock(&lock).is_none());
         drop(first);
-        assert!(session_publication_lock(&lock).is_some());
+        // A program another test is starting holds a copy of every open
+        // file, this lock among them, until it runs.
+        let start = Instant::now();
+        while session_publication_lock(&lock).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!compiler_writing(root.path()));
         fs::create_dir(root.path().join("s-session-working")).unwrap();
         assert!(compiler_writing(root.path()));

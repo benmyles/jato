@@ -5446,6 +5446,102 @@ fn main() {
 }
 
 #[test]
+fn a_test_build_goes_on_in_place_when_its_build_script_runs_again() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env, fs, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let file = out.join("flag");
+    let dir = out.join("probe");
+    let existed = file.exists();
+    let created = fs::create_dir(&dir).is_ok();
+    fs::write(&file, "file").unwrap();
+    fs::write(dir.join("data"), "data").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=source");
+    println!("cargo:rustc-env=OBSERVED={}:{existed}:{created}",fs::read_to_string("source").unwrap());
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("result={}",env!("OBSERVED"));}
+#[test] fn report(){main();}"#,
+        );
+        let run = |expected: &str| {
+            let output = success(
+                p.command()
+                    .env("JATO_DIRECT_EXEC", "0")
+                    .env("JATO_DIRECT_TEST", "0")
+                    .env("JATO_CACHE_TESTS", "0")
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", "debug")
+                    .args(["test", "-p", "app", "--bin", "app", "--", "--nocapture"]),
+            );
+            let trace = String::from_utf8_lossy(&output.stderr).into_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(expected),
+                "scripts={scripts} expected {expected}, got {stdout}\n{trace}"
+            );
+            trace
+        };
+        let counts = || {
+            (
+                p.count("build_stored"),
+                p.count("build_hit"),
+                p.count("build_continued"),
+            )
+        };
+        write(p.root.join("source"), "one");
+        run("result=one:false:true");
+        run("result=one:false:true");
+        let before = counts();
+        // The script has to run again in the target that holds its
+        // earlier run. It finds what that run left, as with Cargo alone,
+        // and Cargo is asked for nothing else again.
+        write(p.root.join("source"), "two");
+        let edit = run("result=two:true:false");
+        let told = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(
+            edit.contains("continuing in-place from recorded build")
+                && !edit.contains("rechecking")
+                && !told.contains("nothing to start from"),
+            "scripts={scripts}\n{told}\n{edit}"
+        );
+        assert_eq!(
+            counts(),
+            (before.0 + 1, before.1, before.2 + 1),
+            "scripts={scripts}\n{edit}"
+        );
+        run("result=two:true:false");
+        assert_eq!(
+            counts(),
+            (before.0 + 1, before.1 + 1, before.2 + 1),
+            "scripts={scripts}"
+        );
+        // A file there that is not the one the script wrote is no part
+        // of the recorded build: that one is Cargo's to make.
+        let [flag] = &compiled_c(&p.root.join("target"), "flag")[..] else {
+            panic!("scripts={scripts}: one flag");
+        };
+        fs::remove_file(flag).unwrap();
+        write(flag, "other");
+        write(p.root.join("source"), "three");
+        let other = run("result=three:true:false");
+        assert!(
+            !other.contains("continuing in-place from recorded build"),
+            "scripts={scripts}\n{other}"
+        );
+    }
+}
+
+#[test]
 fn a_test_after_a_build_only_pass_keeps_a_custom_scripts_generated_headers() {
     if !observes() {
         return;
@@ -9816,7 +9912,7 @@ fn a_file_a_build_script_reads_by_its_checkouts_name_has_it_run_again() {
     }
 }
 #[test]
-fn a_directory_a_build_script_makes_for_its_own_cargo_lets_an_empty_target_start_from_the_record() {
+fn a_directory_a_build_script_makes_for_its_own_cargo_lets_builds_go_on_from_the_record() {
     if !observes() {
         return;
     }
@@ -9848,15 +9944,21 @@ fn main() {
         .args(["--target-dir", dir])
         .status().unwrap();
     assert!(status.success());
+    let found = if fs::metadata(format!("{dir}/found")).is_ok() { "?" } else { "" };
     let result = Command::new(format!("{dir}/release/inner")).output().unwrap();
     assert!(result.status.success());
     println!("cargo:rustc-env=CARRIED={}", String::from_utf8(result.stdout).unwrap());
+    println!("cargo:rustc-env=FOUND={found}");
     println!("cargo:rerun-if-changed=inner");
 }"#,
             &[
                 ("src/bin/inner.rs", &program("one")),
                 ("src/bin/other.rs", "fn main(){}"),
             ],
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}{}",env!("CARRIED"),env!("FOUND"));}"#,
         );
         write(p.root.join("tests/built.rs"), "#[test] fn built(){}");
         let run = |want: &[u8]| {
@@ -9935,7 +10037,7 @@ fn main() {
         p.clean();
         write(
             p.root.join("src/main.rs"),
-            r#"fn main(){print!("{}!",env!("CARRIED"));}"#,
+            r#"fn main(){print!("{}!{}",env!("CARRIED"),env!("FOUND"));}"#,
         );
         let outer = run(b"two!");
         assert!(
@@ -9944,16 +10046,39 @@ fn main() {
         );
         assert_eq!(counts(), (4, 3, 2), "{command:?}\n{outer}");
 
-        // In a target that holds the directory nothing is taken away for
-        // a start. The script Cargo runs again finds what is there, a
-        // file no record wrote included, and that file stays.
+        // In a target that holds the directory the build goes on where
+        // it stands. What the script's Cargo compiled there says the
+        // directory is that script's doing, so the script runs again and
+        // finds it. Cargo is asked for nothing it kept, a file no record
+        // wrote stays, and the build is recorded.
         let stray = made.join("host/note");
         write(&stray, "kept");
         write(p.root.join("inner/src/bin/inner.rs"), &program("three"));
         let live = run(b"three!");
-        assert_eq!(p.count("build_near"), 2, "{command:?}\n{live}");
+        let told = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(
+            live.contains("continuing in-place from recorded build")
+                && !live.contains("rechecking")
+                && !told.contains("not stored")
+                && !told.contains("nothing to start from"),
+            "{command:?}\n{told}\n{live}"
+        );
+        assert_eq!(counts(), (5, 3, 2), "{command:?}\n{live}");
         assert_eq!(fs::read_to_string(&stray).unwrap(), "kept");
         assert!(made.join("host/tool").is_file());
+        run(b"three!");
+        assert_eq!(counts(), (5, 4, 2), "{command:?}");
+
+        // A directory there that the script looked for and did not find
+        // is another matter: nothing says whose it is, and the build is
+        // Cargo's to make.
+        fs::create_dir(made.join("host/found")).unwrap();
+        write(p.root.join("inner/src/bin/inner.rs"), &program("four"));
+        let foreign = run(b"four!?");
+        assert!(
+            !foreign.contains("continuing in-place from recorded build"),
+            "{command:?}\n{foreign}"
+        );
     }
 }
 
@@ -21379,12 +21504,15 @@ fn main() {
     );
     run_tests("normal, supplied=false");
     let report = why();
+    // The script wrote over a file it had examined, so it runs again
+    // wherever a build starts from this one. The target holds that build:
+    // it goes on where it stands, and nothing is put back for the script.
     assert!(
-        report.contains("partial restore from this recipe"),
+        report.contains("continuing in-place from recorded build"),
         "{report}"
     );
     assert!(
-        report.contains("starting from an earlier build"),
+        !report.contains("starting from an earlier build"),
         "{report}"
     );
     assert!(report.contains("compilations to make again"), "{report}");

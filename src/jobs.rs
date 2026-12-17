@@ -1604,7 +1604,19 @@ mod tests {
             }
             drop(small);
         });
-        assert_eq!(stats(cache).waiting, Some(0));
+        // A program another test is starting holds a copy of every open
+        // file, the admission lock among them, until it runs. A busy pool
+        // has no sample.
+        let start = Instant::now();
+        let waiting = loop {
+            match stats(cache).waiting {
+                None if start.elapsed() < Duration::from_secs(10) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                waiting => break waiting,
+            }
+        };
+        assert_eq!(waiting, Some(0));
     }
 
     #[test]
