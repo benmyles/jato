@@ -445,6 +445,48 @@ impl Access {
         }
     }
 
+    /// A Cargo that one build script started wrote this file anew, whole
+    /// and under its one name, after it alone had read or asked about the
+    /// file that was there before.
+    pub(crate) fn rewritten_whole_by_nested_cargo(&self) -> bool {
+        self.nested_cargo
+            && self.kind == Kind::File
+            && self.link.is_none()
+            && self.origin.is_none()
+            && self.created
+            && !self.updated
+            && !self.exclusive_create
+            && !self.removed
+            && !self.appeared
+            && !self.tried_removal
+            && !self.executed
+            && !self.stray
+            && !self.own_read
+            && !self.own_wrote
+            && self.first < self.made
+            && self.by.as_slice() == [self.wrote]
+            && self.links == 1
+    }
+
+    /// One build script, with what it started, read this file and then
+    /// wrote to it under its one name. Nothing else of the build examined
+    /// it, and it was neither moved there nor run.
+    pub(crate) fn changed_outside_by_one_script(&self) -> bool {
+        self.kind == Kind::File
+            && self.read
+            && self.link.is_none()
+            && self.origin.is_none()
+            && !self.removed
+            && !self.appeared
+            && !self.executed
+            && !self.stray
+            && !self.own_read
+            && !self.own_wrote
+            && self.wrote != 0
+            && self.by.as_slice() == [self.wrote]
+            && self.links == 1
+    }
+
     pub(crate) fn capture_outcome(&self) -> &'static str {
         self.replacement
             .as_ref()

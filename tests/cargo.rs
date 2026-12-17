@@ -7529,28 +7529,39 @@ fn main() {
     run(true, base + 1);
     changed[0] = b'Z';
     assert_eq!(fs::read(&last).unwrap(), changed);
-    assert_eq!(p.count("build_stored"), before);
+    // The script changed an index it had read. It is the command that is
+    // run and not stored: the build is one to start from with that script
+    // run again, and is never put back whole.
+    assert_eq!(p.count("build_stored"), before + 1);
     let why = fs::read_to_string(&log).unwrap();
     // A detected stamp change stops the proof before comparing bytes.
     assert!(
-        why.lines().any(|line| line.contains("indexes/383")
+        why.lines().any(|line| line
+            .contains("a build script runs again wherever a build starts from this one")
+            && line.contains("indexes/383")
             && line.contains("(old_bytes=16384 scope=whole proof=stamp)")),
         "{why}"
     );
+    let hits = p.count("build_hit");
+    run(false, base + u32::from(b'Z' - b'A'));
+    assert_eq!(p.count("build_hit"), hits, "{}", p.stats());
     // The bound on a single initial read stays in effect. With no
     // initial digest, report the missing evidence.
+    let before = p.count("build_stored");
     fs::write(&last, vec![b'A'; 128 * 1024 + 1]).unwrap();
     p.clean();
     run(false, base);
-    assert_eq!(p.count("build_stored"), before);
+    assert_eq!(p.count("build_stored"), before + 1);
     let why = fs::read_to_string(log).unwrap();
     assert!(
-        why.lines().any(|line| line.contains("[cargo] not stored:")
+        why.lines().any(|line| line
+            .contains("a build script runs again wherever a build starts from this one")
             && line.contains("indexes/383")
             && line.contains("no initial digest")
             && line.contains("(old_bytes=131073 scope=whole proof=no_predecessor)")),
         "{why}"
     );
+    assert!(!why.contains("[cargo] not stored:"), "{why}");
 }
 
 fn update_index_project(files: usize) -> Project {
@@ -7646,7 +7657,7 @@ fn a_whole_build_can_finish_update_checks_after_the_shared_limit() {
 }
 
 #[test]
-fn whole_update_overflow_still_rejects_changed_and_linked_indexes() {
+fn whole_update_overflow_still_tells_changed_and_linked_indexes_apart() {
     if !observes() {
         return;
     }
@@ -7665,12 +7676,20 @@ fn whole_update_overflow_still_rejects_changed_and_linked_indexes() {
                     && writer_field(line, "overflow_bytes") > 0),
             "{why}"
         );
+        // A changed index has its script run again from the record. One
+        // with a second name keeps the build from being recorded.
+        let lead = if change {
+            "a build script runs again wherever a build starts from this one"
+        } else {
+            "[cargo] not stored:"
+        };
         assert!(
-            why.lines().any(|line| line.contains("indexes/129")
+            why.lines().any(|line| line.contains(lead)
+                && line.contains("indexes/129")
                 && line.contains(&format!("(old_bytes=131072 scope=whole proof={proof})"))),
             "{why}"
         );
-        assert_eq!(p.count("build_stored"), 0);
+        assert_eq!(p.count("build_stored"), u64::from(change), "{why}");
         if change {
             assert_eq!(fs::read(last).unwrap()[0], b'Z');
         }
@@ -7686,8 +7705,17 @@ fn an_external_update_reports_the_scope_that_exhausted_the_comparison_budget() {
         let p = update_index_project(files);
         let why = build_with_update_indexes(&p, scripts, false);
         let detail = format!("(old_bytes=131072 scope={scope} proof=final_budget)");
+        // Nothing is left to say the script did not change the index. The
+        // script is not stored. The build is, as one to start from with
+        // the script run again.
+        let lead = if scope == "whole" {
+            "[cargo] a build script runs again wherever a build starts from this one: "
+        } else {
+            "not stored: "
+        };
         assert!(
-            why.lines().any(|line| line.contains("indexes/")
+            why.lines().any(|line| line.contains(lead)
+                && line.contains("indexes/")
                 && line.contains(
                     "and opened it for update (could not confirm the file stayed unchanged)"
                 )
@@ -7699,14 +7727,17 @@ fn an_external_update_reports_the_scope_that_exhausted_the_comparison_budget() {
                 why.lines().any(
                     |line| line.contains("update checks reserved_bytes=33554432")
                         && writer_field(line, "overflow_bytes") == 16 << 20
-                        && writer_field(line, "declined_for_budget") == 1
+                        && writer_field(line, "declined_for_budget") >= 1
                 ),
                 "{why}"
             );
         } else {
             assert_eq!(p.count("script_stored"), 0, "{why}");
         }
-        assert_eq!(p.count("build_stored"), 0);
+        assert!(!why.contains("[cargo] not stored:"), "{why}");
+        assert_eq!(p.count("build_stored"), 1, "{why}");
+        let repeat = build_with_update_indexes(&p, scripts, false);
+        assert_eq!(p.count("build_hit"), 0, "{repeat}");
     }
 }
 
@@ -7769,13 +7800,17 @@ fn main() {
         run("no", "xx:xx");
         assert_eq!(p.count("build_stored"), 2);
         let stored = p.count("script_stored");
-        for (op, expected, last) in [("before", "aa:bb", "bb"), ("after", "aa:aa", "aac")] {
+        // A script that changes the index is not stored. The build is,
+        // as one to start from with the script run again.
+        for (op, expected, last, builds) in
+            [("before", "aa:bb", "bb", 3), ("after", "aa:aa", "aac", 4)]
+        {
             p.clean();
             write(&index, "aa");
             settle();
             run(op, expected);
             assert_eq!(fs::read_to_string(&index).unwrap(), last);
-            assert_eq!(p.count("build_stored"), 2);
+            assert_eq!(p.count("build_stored"), builds, "{scripts} {op}");
             assert_eq!(p.count("script_stored"), stored);
             assert_eq!(p.count("build_hit"), 1);
         }
@@ -7879,13 +7914,34 @@ fn main() {
             );
         }
         fs::remove_file(alias).unwrap();
+        // Written in place after the read, or with another file moved
+        // into its place, the index has the script run again from the
+        // record. The script itself is not stored.
         for action in ["update", "replace"] {
             p.clean();
             write(&index, "first");
             let stored = p.count("build_stored");
+            let scripts_stored = p.count("script_stored");
             run(action, "first");
             assert_eq!(fs::read_to_string(&index).unwrap(), "after");
-            assert_eq!(p.count("build_stored"), stored, "{scripts} {action}");
+            assert_eq!(p.count("build_stored"), stored + 1, "{scripts} {action}");
+            assert_eq!(
+                p.count("script_stored"),
+                scripts_stored,
+                "{scripts} {action}"
+            );
+            let why = fs::read_to_string(&log).unwrap();
+            assert!(
+                why.lines().any(|line| line
+                    .contains("a build script runs again wherever a build starts from this one")
+                    && line.contains("tool-index")),
+                "{scripts} {action}\n{why}"
+            );
+            // The next build is not that one put back: the script runs
+            // again and sees what the index holds now.
+            let hits = p.count("build_hit");
+            run(action, "after");
+            assert_eq!(p.count("build_hit"), hits, "{scripts} {action}");
         }
     }
 }
@@ -9259,13 +9315,22 @@ fn nested_cargo_reports_a_compiler_cache_read_before_replacement() {
             "changed {}, which had been read (owner={owner} path_class=rustc_info read=1 probe=0 update=0 removal=0 capture=",
             info.display()
         );
-        let refused = why
-            .lines()
-            .any(|line| line.contains(&prefix) && line.contains(&format!(" proof={proof})")));
+        let told = |lead: &str| {
+            why.lines().any(|line| {
+                line.contains(lead)
+                    && line.contains(&prefix)
+                    && line.contains(&format!(" proof={proof})"))
+            })
+        };
         // The Cargo alone read its file and wrote another: the build is
         // kept and its script runs again. A script that read the file as
         // well leaves nothing to say whose question the old bytes answered.
-        assert_eq!(refused, inspect, "{why}");
+        assert_eq!(told("not stored: "), inspect, "{why}");
+        assert_eq!(
+            told("a build script runs again wherever a build starts from this one: "),
+            !inspect,
+            "{why}"
+        );
         assert_eq!(p.count("build_stored"), u64::from(!inspect), "{why}");
         assert_eq!(
             success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
@@ -9352,10 +9417,7 @@ fn main() {
         let renewed = run(b"inner:two");
         assert_ne!(known(&info), first, "script cache {scripts}\n{renewed}");
         let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
-        assert!(
-            !why.contains("which had been read") && !why.contains("not stored"),
-            "script cache {scripts}\n{why}"
-        );
+        assert!(!why.contains("not stored"), "script cache {scripts}\n{why}");
         assert_eq!(
             p.count("build_stored"),
             2,
@@ -9390,9 +9452,12 @@ fn main() {
         let stored = p.count("build_stored");
         let foreign = run(b"inner:three");
         assert_eq!(known(&info), second, "script cache {scripts}\n{foreign}");
+        // The report says which file has the script run again, and why.
         let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
         assert!(
-            !why.contains("which had been read") && !why.contains("not stored"),
+            !why.contains("not stored")
+                && why.contains("a build script runs again wherever a build starts from this one")
+                && why.contains("inside/.rustc_info.json, which had been read (owner=nested_cargo"),
             "script cache {scripts}\n{why}"
         );
         assert_eq!(
@@ -9431,6 +9496,323 @@ fn main() {
         );
         let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
         assert!(!why.contains("not stored"), "script cache {scripts}\n{why}");
+    }
+}
+/// A workspace whose build script has a Cargo of its own build the crate
+/// `inner` into `target/inside` and then runs that program.
+fn nested_project(p: &Project, root: &Path, script: &str, inner: &[(&str, &str)]) {
+    let _ = p;
+    write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['inner']\n",
+    );
+    write(
+        root.join("inner/Cargo.toml"),
+        "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    for (name, text) in inner {
+        write(root.join("inner").join(name), text);
+    }
+    write(
+        root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("CARRIED"));}"#,
+    );
+    write(root.join("build.rs"), script);
+}
+
+#[test]
+fn a_nested_cargo_that_runs_its_own_script_again_leaves_the_build_recorded() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        nested_project(
+            &p,
+            &p.root,
+            r#"use std::process::Command;
+fn main() {
+    let asked = std::fs::read_to_string("asked").unwrap();
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--locked", "-p", "inner", "--target-dir", "target/inside"])
+        .env("INNER_AGAIN", &asked)
+        .status().unwrap();
+    assert!(status.success());
+    let result = Command::new("target/inside/debug/inner").output().unwrap();
+    assert!(result.status.success());
+    println!("cargo:rustc-env=CARRIED={}:{asked}", String::from_utf8(result.stdout).unwrap());
+    println!("cargo:rerun-if-changed=asked");
+}"#,
+            // The crate's own script runs again for what it is asked, and
+            // nothing it says changes the program.
+            &[
+                (
+                    "build.rs",
+                    r#"fn main() {
+    println!("cargo:rerun-if-env-changed=INNER_AGAIN");
+    println!("cargo:warning=asked {}", std::env::var("INNER_AGAIN").unwrap());
+}"#,
+                ),
+                ("src/main.rs", r#"fn main(){print!("inner");}"#),
+            ],
+        );
+        let asked = p.root.join("asked");
+        let run = |cache: &str, want: &[u8]| {
+            let out = success(
+                p.command()
+                    .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-p", "app"]),
+            );
+            let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+                want,
+                "script cache {scripts}\n{trace}"
+            );
+            trace
+        };
+        let why = || String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        // A target another cache's build left: this cache knows nothing of
+        // what the script's Cargo finds there.
+        write(&asked, "one");
+        run("earlier", b"inner:one");
+        // That Cargo asks about what it remembers of the crate's build
+        // script and of the crate, reads it, and writes it anew because
+        // the script ran again. Nothing says what the old bytes were read
+        // for. The build is one to start from, with the script run again.
+        write(&asked, "two");
+        let renewed = run("cache", b"inner:two");
+        let told = why();
+        assert!(
+            !told.contains("not stored")
+                && told.contains("a build script runs again wherever a build starts from this one")
+                && told.contains("before writing it (owner=nested_cargo probe=1 read=1"),
+            "script cache {scripts}\n{told}\n{renewed}"
+        );
+        assert_eq!(p.count("build_stored"), 1, "script cache {scripts}\n{told}");
+        // It is never put back whole. The build after it starts from it,
+        // finds the files its own, and is recorded as it is left.
+        let again = run("cache", b"inner:two");
+        let told = why();
+        assert!(
+            told.contains("needs its build script to run again") && !told.contains("not stored"),
+            "script cache {scripts}\n{told}\n{again}"
+        );
+        assert_eq!(p.count("build_hit"), 0, "script cache {scripts}\n{told}");
+        assert_eq!(p.count("build_stored"), 2, "script cache {scripts}\n{told}");
+        let settled = run("cache", b"inner:two");
+        assert_eq!(p.count("build_hit"), 1, "script cache {scripts}\n{settled}");
+        // The same change with a record to start from: the files are the
+        // record's own, and the build is one to put back whole at once.
+        write(&asked, "three");
+        let edit = run("cache", b"inner:three");
+        let told = why();
+        assert!(
+            !told.contains("not stored"),
+            "script cache {scripts}\n{told}\n{edit}"
+        );
+        assert_eq!(p.count("build_stored"), 3, "script cache {scripts}\n{told}");
+        let back = run("cache", b"inner:three");
+        assert_eq!(p.count("build_hit"), 2, "script cache {scripts}\n{back}");
+    }
+}
+
+#[test]
+fn an_edit_to_a_crate_a_build_scripts_cargo_builds_continues_from_the_record() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        // The program leaves a file beside what Cargo wrote, named for
+        // the version of it that ran.
+        let program = |word: &str| {
+            format!(
+                r#"fn main(){{std::fs::write("target/inside/note-{word}.txt","{word}").unwrap();print!("{word}");}}"#
+            )
+        };
+        let ready = |root: &Path, word: &str| {
+            nested_project(
+                &p,
+                root,
+                r#"use std::process::Command;
+fn main() {
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--locked", "-p", "inner", "--target-dir", "target/inside"])
+        .status().unwrap();
+    assert!(status.success());
+    let result = Command::new("target/inside/debug/inner").output().unwrap();
+    assert!(result.status.success());
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(result.stdout).unwrap());
+    println!("cargo:rerun-if-changed=inner");
+}"#,
+                &[("src/main.rs", &program(word))],
+            );
+        };
+        let run = |root: &Path, want: &[u8]| {
+            let out = success(
+                p.command_in(root)
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-p", "app"]),
+            );
+            let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                success(&mut Command::new(root.join("target/debug/app"))).stdout,
+                want,
+                "script cache {scripts}\n{trace}"
+            );
+            trace
+        };
+        let notes = |root: &Path| -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(root.join("target/inside"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("note-"))
+                .collect();
+            names.sort();
+            names
+        };
+        let why =
+            |root: &Path| String::from_utf8(success(p.command_in(root).arg("why")).stdout).unwrap();
+        ready(&p.root, "one");
+        run(&p.root, b"one");
+        assert_eq!(p.count("build_stored"), 1, "script cache {scripts}");
+        assert_eq!(notes(&p.root), ["note-one.txt"]);
+
+        // The script's Cargo reads the crate's source and asks about it by
+        // the name the checkout has. The script runs again for the change,
+        // in a directory that holds nothing of what it wrote before: the
+        // program it built and started is its own to make again.
+        write(p.root.join("inner/src/main.rs"), &program("two"));
+        let edit = run(&p.root, b"two");
+        let told = why(&p.root);
+        assert!(
+            !told.contains("not stored") && !told.contains("nothing to start from"),
+            "script cache {scripts}\n{told}\n{edit}"
+        );
+        assert_eq!(
+            p.count("build_continued"),
+            1,
+            "script cache {scripts}\n{told}"
+        );
+        assert_eq!(p.count("build_stored"), 2, "script cache {scripts}\n{told}");
+        assert_eq!(notes(&p.root), ["note-two.txt"], "script cache {scripts}");
+        let again = run(&p.root, b"two");
+        assert_eq!(p.count("build_hit"), 1, "script cache {scripts}\n{again}");
+
+        // In an empty target it is what was built, put back whole or
+        // with the script run again, and never made from nothing.
+        p.clean();
+        let back = run(&p.root, b"two");
+        assert_eq!(
+            p.count("build_hit") + p.count("build_near"),
+            2,
+            "script cache {scripts}\n{back}"
+        );
+        assert_eq!(notes(&p.root), ["note-two.txt"], "script cache {scripts}");
+        let near = p.count("build_near");
+
+        // Another checkout with another version of the crate starts from
+        // the record, wherever the first checkout's file is by then.
+        let second = p.temp.path().join("second/checkout");
+        ready(&second, "three");
+        fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+        write(p.root.join("inner/src/main.rs"), &program("gone"));
+        let other = run(&second, b"three");
+        let told = why(&second);
+        assert!(
+            !told.contains("not stored") && !told.contains("nothing to start from"),
+            "script cache {scripts}\n{told}\n{other}"
+        );
+        assert_eq!(
+            p.count("build_near"),
+            near + 1,
+            "script cache {scripts}\n{told}"
+        );
+        assert_eq!(notes(&second), ["note-three.txt"], "script cache {scripts}");
+    }
+}
+
+#[test]
+fn a_file_a_build_script_reads_by_its_checkouts_name_has_it_run_again() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        let ready = |root: &Path, number: &str| {
+            write(
+                root.join("Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+            );
+            // The path Cargo gives a build script names the checkout.
+            write(
+                root.join("build.rs"),
+                r#"fn main() {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let number = std::fs::read_to_string(format!("{dir}/number.txt")).unwrap();
+    println!("cargo:rustc-env=NUMBER={}", number.trim());
+    println!("cargo:rerun-if-changed=number.txt");
+}"#,
+            );
+            write(
+                root.join("src/main.rs"),
+                r#"fn main(){print!("{}",env!("NUMBER"));}"#,
+            );
+            write(root.join("number.txt"), number);
+        };
+        let run = |root: &Path, want: &[u8]| {
+            let out = success(
+                p.command_in(root)
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", "debug")
+                    .arg("build"),
+            );
+            let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                success(&mut Command::new(root.join("target/debug/app"))).stdout,
+                want,
+                "script cache {scripts}\n{trace}"
+            );
+            trace
+        };
+        ready(&p.root, "1");
+        run(&p.root, b"1");
+        // The file is kept under both names. A change is the script's to
+        // see under either, and nothing of Cargo's to plan with.
+        write(p.root.join("number.txt"), "2");
+        make_old(&p.root.join("number.txt"));
+        let edit = run(&p.root, b"2");
+        assert!(
+            !edit.contains("nothing to start from"),
+            "script cache {scripts}\n{edit}"
+        );
+        assert_eq!(
+            p.count("build_continued"),
+            1,
+            "script cache {scripts}\n{edit}"
+        );
+        assert_eq!(p.count("build_stored"), 2, "script cache {scripts}\n{edit}");
+        // Another checkout, once the first is gone, starts from its record.
+        let second = p.temp.path().join("second/checkout");
+        ready(&second, "2");
+        fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+        fs::remove_dir_all(&p.root).unwrap();
+        let other = run(&second, b"2");
+        assert!(
+            !other.contains("nothing to start from"),
+            "script cache {scripts}\n{other}"
+        );
+        let stats = success(p.command_in(&second).args(["stats", "--json"])).stdout;
+        let stats: Value = serde_json::from_slice(&stats).unwrap();
+        assert_eq!(
+            stats["counters"]["build_near"].as_u64(),
+            Some(1),
+            "script cache {scripts}\n{other}"
+        );
     }
 }
 #[test]
@@ -13920,13 +14302,27 @@ fn main() {
         write(&object, "modified");
         make_old(&object);
         // Force this script to run with a new cache and a real change.
+        // Its answer came from bytes no record vouches for: the build is
+        // one to start from with the script run again, never put back
+        // whole, and the script then sees what it wrote itself.
+        let kept = |trace: &str| {
+            !trace.contains("[cargo] not stored:")
+                && trace.contains("a build script runs again wherever a build starts from this one")
+                && trace.contains("prior.o before writing it (owner=script probe=1 read=1")
+        };
         let changed = build("different", b"modified");
-        assert!(changed.contains("[cargo] not stored:"), "{changed}");
+        assert!(kept(&changed), "{changed}");
+        let rerun = build("different", b"original");
+        assert!(
+            rerun.contains("prior.o needs its build script to run again"),
+            "{rerun}"
+        );
         write(&object, "modified");
         make_old(&object);
         let changed = build("cache", b"modified");
+        assert!(kept(&changed), "{changed}");
         assert_eq!(p.count("build_hit"), 1, "{changed}");
-        assert_eq!(p.count("build_stored"), 1, "{changed}");
+        assert_eq!(p.count("build_stored"), 2, "{changed}");
 
         // A digest alone cannot vouch for the old permissions or for a
         // second name that would still point at the old inode.
@@ -13935,7 +14331,7 @@ fn main() {
         mode.set_mode(mode.mode() ^ 0o100);
         fs::set_permissions(&object, mode).unwrap();
         let changed = build("mode", b"original");
-        assert!(changed.contains("[cargo] not stored:"), "{changed}");
+        assert!(kept(&changed), "{changed}");
         let alias = p.temp.path().join("alias");
         fs::hard_link(&object, &alias).unwrap();
         let linked = build("links", b"original");
@@ -14007,7 +14403,7 @@ fn main() {
     let dir = last.parent().unwrap();
     for (cache, count, size, refusal) in [
         ("cache", 3, 12 << 20, None),
-        ("bytes", 8, 16 << 20, Some("budget")),
+        ("bytes", 64, 16 << 20, Some("budget")),
         ("opens", 8192, 0, Some("output_attempt_limit")),
     ] {
         p.clean();
@@ -14050,7 +14446,7 @@ fn main() {
 }
 
 #[test]
-fn a_refused_archive_replacement_explains_the_observation_and_failed_proof() {
+fn an_archive_replacement_explains_the_observation_and_failed_proof() {
     if !observes() {
         return;
     }
@@ -14113,6 +14509,7 @@ fn main() {
     ] {
         p.clean();
         write(&archive, "old");
+        let before = p.count("build_stored");
         match kind {
             "large" => fs::File::options()
                 .write(true)
@@ -14141,10 +14538,29 @@ fn main() {
         );
         assert_eq!(fs::read(&archive).unwrap(), b"new");
         let detail = format!("libprobe.a before writing it (owner=script probe=1 {expected})");
-        for output in [out.stderr, p.run(&["why"]).stdout, p.run(&["stats"]).stdout] {
+        // An archive with a second name keeps the build from being
+        // recorded. Any other has its script run again from the record.
+        let (lead, reports) = if kind == "linked" {
+            (
+                "not ",
+                vec![out.stderr, p.run(&["why"]).stdout, p.run(&["stats"]).stdout],
+            )
+        } else {
+            (
+                "a build script runs again wherever a build starts from this one: ",
+                vec![out.stderr, p.run(&["why"]).stdout],
+            )
+        };
+        for output in reports {
             let text = String::from_utf8_lossy(&output);
-            assert!(text.contains(&detail), "{kind}: expected {detail}\n{text}");
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(lead) && line.contains(&detail)),
+                "{kind}: expected {lead}{detail}\n{text}"
+            );
         }
+        let stored = p.count("build_stored");
+        assert_eq!(stored - before, u64::from(kind != "linked"), "{kind}");
     }
 }
 
@@ -14162,7 +14578,7 @@ fn a_warm_assembler_output_is_verified_before_its_first_replacement() {
 fn main() {
     let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
     if out.join("0.pad").is_file() {
-        for i in 0..8 {
+        for i in 0..64 {
             let path=out.join(format!("{i}.pad"));
             let size=fs::metadata(&path).unwrap().len();
             fs::remove_file(&path).unwrap();
@@ -14187,8 +14603,9 @@ fn main() {
         );
         let run = || probe_build(&p, scripts, &args);
         let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
-        // With only the old files in OUT_DIR, the script spends all 128 MiB
-        // before cc starts. The assembler still needs the exact old object.
+        // With only the old files in OUT_DIR, the script spends the whole
+        // gibibyte before cc starts. The assembler still needs the exact
+        // old object.
         let original = saturate.then(|| {
             let target = p.root.join("target");
             let object = target.join(
@@ -14201,7 +14618,7 @@ fn main() {
             let dir = object.parent().unwrap();
             p.clean();
             fs::create_dir_all(dir).unwrap();
-            for i in 0..8 {
+            for i in 0..64 {
                 fs::File::create(dir.join(format!("{i}.pad")))
                     .unwrap()
                     .set_len(16 << 20)
@@ -14219,7 +14636,7 @@ fn main() {
             assert!(bytes == original);
             let reserve = bytes.len().div_ceil(4096) * 4096;
             let metrics = format!(
-                "attempts=9 charged_bytes=134217728 tool_bytes={reserve} compiler_bytes=0 other_bytes=134217728 large_bytes=134217728 reserve_bytes={reserve} reserve_limit_bytes=16777216 declined_bytes=0"
+                "attempts=65 charged_bytes=1073741824 tool_bytes={reserve} compiler_bytes=0 other_bytes=1073741824 large_bytes=1073741824 reserve_bytes={reserve} reserve_limit_bytes=16777216 declined_bytes=0"
             );
             let report = why();
             assert!(report.contains(&metrics), "expected {metrics}\n{report}");

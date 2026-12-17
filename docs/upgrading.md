@@ -1,5 +1,13 @@
 # Upgrading Jato
 
+## Build scripts that change what they examined in 0.22.252
+
+Keep your cache and targets. A build is now stored when one build script, or a program it started, changed a file that only it had examined: an object or archive in its output directory, what a Cargo it started remembers of a crate, or a tool’s own cache outside the workspace and target, such as Zig’s manifests under `~/.cache/zig/h`. Such a record is one to start from. The next build there runs that script once more and is then put back whole as usual. `jato why` reports `a build script runs again wherever a build starts from this one` with the file and the reason.
+
+Builds whose scripts read a workspace file by absolute path, or start a Cargo that builds a workspace crate, now start from the recorded build after an edit to that file or crate. Before, such an edit left nothing to start from. The script’s earlier output is removed before it runs again, so a Cargo it starts gets unchanged crates back from the cache instead of finding them in its target directory.
+
+The allowance for reading files that tools replace in build script output directories is 1 GiB per build, up from 128 MiB. The limits of 16 MiB per file and 8,192 opens stay.
+
 ## Installs and nested Cargo in 0.22.251
 
 Keep your cache and targets. `./scripts/install-bin` and `just install` now publish without the network. Before, each install refreshed the registry index, and every build running at that moment was left unrecorded.

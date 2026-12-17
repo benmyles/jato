@@ -10,7 +10,23 @@
 
 - [ ] Measure what a build that starts from a record with a replaced script input costs over one put back whole, on a workspace whose build script builds another target with Cargo.
 
-- [ ] Keep a build after an edit to a crate that a build script’s own Cargo builds in a populated target. The edit is left to Cargo, that Cargo removes its old program, and the build is not recorded (`removed …/out/inner`).
+- [x] Continue from the recorded build after an edit to a crate that a build script’s own Cargo builds, and after a change to a file a build script reads by an absolute path in the workspace. Attribute the copy of an input kept under the name it was opened by to the scripts that examined it. Treat a program a script made and started as that script’s output.
+
+- [x] Keep a build in which one build script changed something only it had examined: a file in its output directory replaced after it was examined, in any whole build; what a Cargo it started asked about and wrote anew; and a file outside the workspace and the target directory that it read and changed or could not be shown to have left alone. Say in `jato why` which file has the script run again. Keep refusing a second link, a second script, a stray and a file Cargo or its compilers examined.
+
+- [x] Let a build read up to 1 GiB of files that tools replace in build script output directories, with the limits of 16 MiB a file and 8,192 opens.
+
+- [ ] Put a continued build back whole in an empty target when the build script’s own Cargo found directories there that its earlier run had made (`examples`, `incremental`). Today that record is one to start from with the script run again.
+
+- [ ] Measure the edit loop of a large nested build now that the script’s earlier output is left out before it runs again: an edit inside a crate the nested Cargo builds, against the same edit left to Cargo in place.
+
+- [ ] Count the reads that objects a nested build replaces still need, and feed the stamp cache from the compilation that wrote them. Measure what a full Zig build asks of the 32 MiB allowance for files opened for update.
+
+- [ ] Keep a build made in a populated target that no record vouches for when a nested Cargo replaces its old program there (`removed …/out/inner`).
+
+- [ ] Reproduce a record that says a directory in the target was missing (`target/armadad now exists`) leaving nothing to start from in a target where another command made it.
+
+- [ ] Name in the miss report a keyed variable whose value is a path outside the workspace and the target, and say whether a result that is missing was evicted or never stored.
 
 - [x] Keep a compilation on its original paths when a relative link below the target leads above it. Exercise chained and dangling links, a library link in a searched directory and in `OUT_DIR`, an `--extern` path and a linked output directory. Retire older results that read such a link.
 

@@ -3938,9 +3938,11 @@ struct OutputSnapshots {
 }
 
 impl OutputSnapshots {
-    // Native builds can replace many large objects. Keep the same maximum
+    // A build script's own Cargo that builds again in a populated target
+    // replaces every object it has: one such build asked for 409 MB in
+    // 3,690 files, read at 0.2 to 1.9 GB a second. Keep the same maximum
     // number of stopped opens as the former 32 MiB budget at 4 KiB each.
-    const MAX_BYTES: u64 = 128 << 20;
+    const MAX_BYTES: u64 = 1 << 30;
     const MAX_ATTEMPTS: u64 = 8192;
     const PAGE: u64 = 4096;
     const RESERVE_BYTES: u64 = 16 << 20;
@@ -8568,18 +8570,21 @@ mod tests {
         let meta = fs::metadata(&object).unwrap();
         let stamp = Stamp::of(&meta);
 
-        // Reproduce the observed 477 attempts and 3,810 remaining bytes.
-        // The earlier charges are synthetic. Only the last object is read.
+        // Reproduce the observed 469 small opens and 3,810 remaining bytes
+        // under the present allowance. The earlier charges are synthetic.
+        // Only the last object is read.
         let out = &script.outputs;
         for _ in 0..469 {
             out.reserve(0, OutputScope::Other, false).unwrap();
         }
-        for _ in 0..7 {
+        let full = OutputSnapshots::MAX_BYTES / (16 << 20) - 1;
+        for _ in 0..full {
             out.reserve(16 << 20, OutputScope::Compiler, false).unwrap();
         }
         let last = (16 << 20) - 469 * 4096 - 3810;
         out.reserve(last, OutputScope::Tool, false).unwrap();
-        assert_eq!(out.usage(), (477, 134_213_918, 0));
+        let (attempts, used) = (469 + full + 1, OutputSnapshots::MAX_BYTES - 3810);
+        assert_eq!(out.usage(), (attempts, used, 0));
         for worker in [&script, &compiler] {
             assert_eq!(worker.capture(&roots, &object, stamp), Err("budget"));
         }
@@ -8592,21 +8597,22 @@ mod tests {
             ..stamp
         };
         assert_eq!(tool.capture(&roots, &object, large), Err("budget"));
-        assert_eq!(out.usage(), (477, 134_213_918, 0));
+        assert_eq!(out.usage(), (attempts, used, 0));
         let digest = Ok(*blake3::hash(&bytes).as_bytes());
         assert_eq!(tool.capture(&roots, &object, stamp), digest);
-        assert_eq!(out.usage(), (478, 134_213_918, 4096));
+        assert_eq!(out.usage(), (attempts + 1, used, 4096));
         // A settled stamp hit still costs nothing, including in a different scope.
         assert_eq!(script.capture(&roots, &object, stamp), digest);
-        assert_eq!(out.usage(), (478, 134_213_918, 4096));
+        assert_eq!(out.usage(), (attempts + 1, used, 4096));
         let metrics = script.output_metrics().unwrap();
         assert!(
             metrics.contains("reads=1 declined=4 unsettled=1 verified_bytes=2192 "),
             "{metrics}"
         );
-        let compiler_bytes = 7 * (16 << 20);
+        let compiler_bytes = full * (16 << 20);
         let expected = format!(
-            "attempts=478 charged_bytes=134213918 tool_bytes={} compiler_bytes={compiler_bytes} other_bytes={} large_bytes={} reserve_bytes=4096 reserve_limit_bytes=16777216 declined_bytes={}",
+            "attempts={} charged_bytes={used} tool_bytes={} compiler_bytes={compiler_bytes} other_bytes={} large_bytes={} reserve_bytes=4096 reserve_limit_bytes=16777216 declined_bytes={}",
+            attempts + 1,
             last + 4096,
             469 * 4096,
             compiler_bytes + last,
@@ -8644,12 +8650,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::at(tmp.path().join("cache")).unwrap();
         let probes = Predecessors::new(store.stamps());
-        for _ in 0..8190 {
+        let each = OutputSnapshots::MAX_BYTES / OutputSnapshots::MAX_ATTEMPTS;
+        let fill = |size| {
             probes
                 .outputs
-                .reserve(16384, OutputScope::Compiler, false)
-                .unwrap();
+                .reserve(size, OutputScope::Compiler, false)
+                .unwrap()
+        };
+        for _ in 0..OutputSnapshots::MAX_ATTEMPTS - 3 {
+            fill(each);
         }
+        fill(3 * each - 32768);
         // One open fits the regular pool. Just one more may use the reserve.
         // Both fail after reservation, so neither charge can be returned.
         let start = std::sync::Barrier::new(8);
@@ -8676,7 +8687,14 @@ mod tests {
             }
         });
         assert_eq!(opened.into_inner(), 2);
-        assert_eq!(probes.outputs.usage(), (8192, 128 << 20, 32768));
+        assert_eq!(
+            probes.outputs.usage(),
+            (
+                OutputSnapshots::MAX_ATTEMPTS,
+                OutputSnapshots::MAX_BYTES,
+                32768
+            )
+        );
         let metrics = probes.output_metrics().unwrap();
         assert!(metrics.contains("reads=0 declined=8 "), "{metrics}");
         assert!(metrics.contains("tool_bytes=65536 "), "{metrics}");
@@ -8772,7 +8790,8 @@ mod tests {
 
         // Each failed open spends its share too. A stale or missing
         // file cannot let many scripts exceed the shared read budget.
-        for _ in 0..7 {
+        let full = OutputSnapshots::MAX_BYTES / (16 << 20) - 1;
+        for _ in 0..full {
             worker
                 .outputs
                 .reserve(16 << 20, OutputScope::Other, false)
@@ -8783,11 +8802,12 @@ mod tests {
             .reserve((14 << 20) - 4096, OutputScope::Other, false)
             .unwrap();
         assert_eq!(worker.capture(&roots, &small, stamp), Err("open_or_stamp"));
-        assert_eq!(probes.outputs.usage(), (10, 128 << 20, 0));
+        let spent = (full + 3, OutputSnapshots::MAX_BYTES, 0);
+        assert_eq!(probes.outputs.usage(), spent);
         assert_eq!(probes.capture(&roots, &small, stamp), Err("budget"));
         // Only a previous verified digest may bypass exhaustion.
         assert_eq!(worker.capture(&roots, &object, stable), digest);
-        assert_eq!(probes.outputs.usage(), (10, 128 << 20, 0));
+        assert_eq!(probes.outputs.usage(), spent);
         assert_eq!(probes.cargo.load(Relaxed), 128 << 20);
         let line = probes.output_metrics().unwrap();
         assert!(
@@ -8795,10 +8815,8 @@ mod tests {
             "{line}"
         );
 
-        assert!(
-            line.contains("attempts=10 charged_bytes=134217728"),
-            "{line}"
-        );
+        let charged = format!("attempts={} charged_bytes={}", spent.0, spent.1);
+        assert!(line.contains(&charged), "{line}");
         let external = tmp.path().join("external");
         fs::create_dir(&external).unwrap();
         fs::write(external.join("header"), b"elsewhere").unwrap();

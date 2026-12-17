@@ -9306,6 +9306,10 @@ fn record(
     // and every place that program or what it started examined this time.
     let mut cargos: HashSet<Place> = HashSet::new();
     let mut examined_now: HashSet<Place> = HashSet::new();
+    // Files a build script replaced after it had examined them, which
+    // have it run again wherever a build starts from this record: how
+    // many, and what there is to say about the first.
+    let mut rerun_note: (usize, Option<String>) = (0, None);
     // Those its own program read or listed, those a program examined
     // that nobody can have run again, and for each build script, by its
     // number less one, the places it examined and wrote to.
@@ -9873,7 +9877,10 @@ fn record(
                     Err(proof) => {
                         // Keep the observations for the other units. Cargo has
                         // to run this script again, with the file it finds there.
-                        if job.test_build()
+                        // What a build script alone examined in a directory
+                        // for its own output and then replaced is no condition
+                        // this record could state, whichever command built.
+                        let script_out = job.scope == Scope::Build
                             && root == roots::TARGET
                             && access.kind == Kind::File
                             && access.link.is_none()
@@ -9882,21 +9889,19 @@ fn record(
                             && !access.stray
                             && access.by.as_slice() == [access.wrote]
                             && Manifest::is_build_script_out_path(rel)
-                            && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
-                            && let Some(did) =
-                                scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1))
-                        {
-                            own.insert(place.clone());
-                            did.0.push(place);
-                            manifest.inputs.push(Input {
-                                root,
-                                path: rel.to_owned(),
-                                link: None,
-                                state: State::Replaced,
+                            // A second name would still hold the old file.
+                            && (job.test_build() || access.links == 1);
+                        // A Cargo that one build script started asked about
+                        // a file of its own before it wrote it anew with
+                        // other bytes: what it remembers of a compilation or
+                        // of a script, when it made either again. The rule
+                        // is the one for a file it only read, further down.
+                        let nested = matches!(proof, "size_or_mode" | "changed_bytes")
+                            && eligible
+                            && access.rewritten_whole_by_nested_cargo()
+                            && now.as_ref().is_ok_and(|m| {
+                                m.is_file() && std::os::unix::fs::MetadataExt::nlink(m) == 1
                             });
-                            continue;
-                        }
-                        timing.tool_decline = crate::stamps::Counter::tool_declined_probe;
                         let owner = access.replacement_owner(
                             job.scope == Scope::Build,
                             job.tool,
@@ -9909,7 +9914,7 @@ fn record(
                             |_| "?".to_owned(),
                             |m| std::os::unix::fs::MetadataExt::nlink(m).to_string(),
                         );
-                        return Err(format!(
+                        let examined = format!(
                             "{} examined {} before writing it (owner={owner} probe={} read={} unlink_attempt={} old_bytes={old_bytes} links={}->{links} capture={} proof={proof})",
                             named(access.writer.as_deref()),
                             path.display(),
@@ -9918,7 +9923,26 @@ fn record(
                             u8::from(access.tried_removal),
                             access.links,
                             access.capture_outcome(),
-                        ));
+                        );
+                        if (script_out || nested)
+                            && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
+                            && let Some(did) =
+                                scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1))
+                        {
+                            own.insert(place.clone());
+                            did.0.push(place);
+                            manifest.inputs.push(Input {
+                                root,
+                                path: rel.to_owned(),
+                                link: None,
+                                state: State::Replaced,
+                            });
+                            rerun_note.0 += 1;
+                            rerun_note.1.get_or_insert(examined);
+                            continue;
+                        }
+                        timing.tool_decline = crate::stamps::Counter::tool_declined_probe;
+                        return Err(examined);
                     }
                 };
                 if matches!(state, State::Dir(..))
@@ -10003,28 +10027,27 @@ fn record(
                 // build, leave the file where it is, and have Cargo run that
                 // script again wherever a build starts from this record.
                 let place = (root, rel.to_owned());
-                if matches!(reason, "size_or_mode" | "changed_bytes")
+                let one_link = now
+                    .as_ref()
+                    .is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(m) == 1);
+                let nested = matches!(reason, "size_or_mode" | "changed_bytes")
                     && eligible
-                    && access.nested_cargo
-                    && access.kind == Kind::File
-                    && access.link.is_none()
-                    && access.origin.is_none()
-                    && access.created
-                    && !access.updated
-                    && !access.exclusive_create
-                    && !access.removed
-                    && !access.appeared
-                    && !access.tried_removal
-                    && !access.executed
-                    && !access.stray
-                    && !access.own_read
-                    && !access.own_wrote
-                    && access.first < access.made
-                    && access.by.as_slice() == [access.wrote]
-                    && access.links == 1
-                    && now
-                        .as_ref()
-                        .is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(m) == 1)
+                    && access.rewritten_whole_by_nested_cargo();
+                // What one build script and nothing else read outside the
+                // workspace and the target directory, and then changed or
+                // opened to change with nothing left to say it did not: a
+                // compiler's cache of its own, an index a tool keeps. That
+                // script is the command that changed something it had read.
+                // It runs again wherever a build starts from this record,
+                // and the rest of the build is kept.
+                let outside = job.scope == Scope::Build
+                    && root == roots::ABSOLUTE
+                    && tool.is_none()
+                    && !prior_absence
+                    && access.changed_outside_by_one_script()
+                    && !parts.is_some_and(|parts| parts.inputs.contains_key(&place));
+                if (nested || outside)
+                    && one_link
                     && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
                     && let Some(did) =
                         scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1))
@@ -10036,6 +10059,15 @@ fn record(
                         path: rel.to_owned(),
                         link: None,
                         state: State::Replaced,
+                    });
+                    rerun_note.0 += 1;
+                    rerun_note.1.get_or_insert_with(|| {
+                        let detail = if root == roots::TARGET {
+                            rewrites.read_detail(job, rel, access, reason)
+                        } else {
+                            update_detail(proof)
+                        };
+                        access.read_write_decline(&writer, path, &now, report, detail)
                     });
                     continue;
                 }
@@ -10302,30 +10334,36 @@ fn record(
         let only_asked = job.scope == Scope::Build
             && matches!(state, State::File(..))
             && !(access.others || access.read || access.executed);
-        if only_asked {
-            asked.insert((root, rel.to_owned()));
-        } else {
-            own.insert((root, rel.to_owned()));
+        // A file kept under the name it was opened by as well is the
+        // same file to whoever examined it: a change there has the same
+        // build scripts run again, and is as much Cargo's to plan with.
+        let original = both.then(|| (roots::ORIGINAL, path.to_owned()));
+        for place in std::iter::once((root, rel.to_owned())).chain(original) {
+            examined_now.insert(place.clone());
+            if only_asked {
+                asked.insert(place);
+                continue;
+            }
+            own.insert(place.clone());
             if job.scope == Scope::Build && !access.others {
-                cargos.insert((root, rel.to_owned()));
+                cargos.insert(place.clone());
             }
             // What Cargo itself reads in `.git` is never an input to Cargo;
             // only other programs (such as build scripts) that examined it
             // depend on it.
             if access.own_read && !git_cargo {
-                read_own.insert((root, rel.to_owned()));
+                read_own.insert(place.clone());
             }
             if access.stray {
-                strayed.insert((root, rel.to_owned()));
+                strayed.insert(place.clone());
             }
             for program in &access.by {
                 match scripts_did.get_mut((*program as usize).wrapping_sub(1)) {
-                    Some(did) => did.0.push((root, rel.to_owned())),
-                    None => drop(strayed.insert((root, rel.to_owned()))),
+                    Some(did) => did.0.push(place.clone()),
+                    None => drop(strayed.insert(place.clone())),
                 }
             }
         }
-        examined_now.insert((root, rel.to_owned()));
         if both {
             let mut original = state.clone();
             if root == roots::TARGET
@@ -11034,6 +11072,8 @@ fn record(
             // directory if all of its earlier outputs were left out before
             // Cargo ran; otherwise it ran where the earlier version had
             // written, and the build is not one to put back somewhere else.
+            // A program a build script made and started, as its own Cargo
+            // does, is one of that script's outputs and goes by the same.
             for (place, path) in &started {
                 let was = base
                     .outputs
@@ -11046,13 +11086,17 @@ fn record(
                             && store
                                 .digest_known(path, Stamp::of(&meta))
                                 .is_ok_and(|digest| digest == was.digest);
-                        let cleared = base
-                            .scripts
-                            .iter()
-                            .find(|s| s.program == prog_at)
-                            .is_some_and(|s| {
-                                s.outputs.iter().all(|&out| !start.placed[out as usize])
-                            });
+                        let left_out = |s: &crate::manifest::Script| {
+                            s.outputs.iter().all(|&out| !start.placed[out as usize])
+                        };
+                        let cleared = match base.scripts.iter().find(|s| s.program == prog_at) {
+                            Some(script) => left_out(script),
+                            None => {
+                                let mut made =
+                                    base.scripts.iter().filter(|s| s.outputs.contains(&prog_at));
+                                made.next().is_some_and(left_out) && made.all(left_out)
+                            }
+                        };
                         unchanged || cleared
                     }
                     // One the earlier build never had ran where none had.
@@ -12025,6 +12069,18 @@ fn record(
     }
     if !manifest.scripts.is_empty() {
         record_created_directories(&mut manifest, report);
+    }
+    if let (count, Some(first)) = rerun_note {
+        // The record is one to start from and is never put back whole.
+        let more = match count - 1 {
+            0 => String::new(),
+            n => format!(", and {n} more"),
+        };
+        let line = format!(
+            "a build script runs again wherever a build starts from this one: {first}{more}"
+        );
+        job.explain(&line);
+        log(job.name(), line);
     }
     let carried_cost = start.map_or(0, |start| {
         if start.prune_unused {
