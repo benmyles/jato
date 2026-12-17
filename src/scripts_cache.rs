@@ -158,7 +158,12 @@ pub struct ScriptRequest {
 
 #[derive(Default)]
 pub struct ScriptChildren {
-    pub parts: Vec<(Manifest, Roots, observe::ToolWindow)>,
+    pub parts: Vec<(
+        Manifest,
+        Roots,
+        observe::ToolWindow,
+        crate::command::ChildReads,
+    )>,
 }
 
 /// Environment variables included in a build script's recipe key.
@@ -616,7 +621,7 @@ pub fn record(
     // probe below, after mapping the compiler inputs to these roots.
     let mut link_probes = HashMap::new();
     let mut prior_files = HashSet::new();
-    for (index, (child_manifest, child_roots, window)) in children.parts.iter().enumerate() {
+    for (index, (child_manifest, child_roots, window, _)) in children.parts.iter().enumerate() {
         for out in &child_manifest.outputs {
             let Some(abs) = child_roots.join(out.root, &out.path) else {
                 return Err("child compiler output could not be located".into());
@@ -710,8 +715,8 @@ pub fn record(
             }
         }
     }
-    for (index, (child_manifest, child_roots, window)) in children.parts.iter().enumerate() {
-        for input in &child_manifest.inputs {
+    for (index, (child_manifest, child_roots, window, reads)) in children.parts.iter().enumerate() {
+        for (i, input) in child_manifest.inputs.iter().enumerate() {
             let Some(abs) = child_roots.join(input.root, &input.path) else {
                 return Err("child compiler input could not be located".into());
             };
@@ -758,7 +763,14 @@ pub fn record(
                     continue;
                 }
                 if matches!(input.state, State::File(..)) || input.state.absent() {
-                    if window.input_before_write(access, input.state.absent(), &abs, &req.binary)? {
+                    let read = crate::command::ChildRead::at(Some(reads), *window, i);
+                    if read.before_write(
+                        access,
+                        input.state.absent(),
+                        Some(&input.state),
+                        &abs,
+                        &req.binary,
+                    )? {
                         prior_absence.insert(place);
                     }
                     continue;

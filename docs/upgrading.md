@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Nested compiler inputs in 0.22.233
+
+Keep your cache and targets. New refusals for a replaced nested compiler input include the reader, writer and observed order. `access=cached` means the original access kind was unavailable on a cache hit. For a tool that wrote the file, `differing=1` means conflicting observations prevented reuse even if the file was missing at first or the output carried a condition. The recording rules are unchanged.
+
 ## Binary modules and included files in 0.22.232
 
 Keep your cache and targets. `jato run -q` can now recompile a binary after edits to its existing modules and included data. If the last direct edit used an older Jato, Cargo may rebuild the binary once before direct edits resume. Unchanged libraries can stay fresh.

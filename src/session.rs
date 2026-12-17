@@ -557,6 +557,11 @@ impl Server {
             },
             _ => Default::default(),
         };
+        let reads = command::ChildReads::capture(
+            job,
+            manifest,
+            observed.filter(|_| !cargo && (under != 0 || script.is_some())),
+        );
         if let Some((pid, _)) = script {
             let mut map = self
                 .script_children
@@ -565,7 +570,7 @@ impl Server {
             if let Some(children) = map.get_mut(&pid) {
                 children
                     .parts
-                    .push((manifest.clone(), job.roots.clone(), window));
+                    .push((manifest.clone(), job.roots.clone(), window, reads.clone()));
             }
         }
         self.used(
@@ -576,6 +581,7 @@ impl Server {
                 cargo,
                 under,
                 window,
+                child: Some(&reads),
             },
             observed,
         );
@@ -720,6 +726,7 @@ impl Server {
                     &manifest,
                     command::Contributor {
                         name: &crate::scripts_cache::script_label(&req),
+                        child: None,
                         cargo: false,
                         under,
                         window: observe::ToolWindow {

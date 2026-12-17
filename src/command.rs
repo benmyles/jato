@@ -2873,6 +2873,8 @@ struct Scripted {
     wrote: Vec<Place>,
     names: bool,
     window: observe::ToolWindow,
+    contributor: usize,
+    role: &'static str,
 }
 
 pub struct Contributor<'a> {
@@ -2880,6 +2882,165 @@ pub struct Contributor<'a> {
     pub cargo: bool,
     pub under: u16,
     pub window: observe::ToolWindow,
+    pub child: Option<&'a ChildReads>,
+}
+
+/// Live diagnostic evidence only. A stored file condition cannot tell a
+/// metadata probe from an open. Keep sparse input positions for the script
+/// recorder and the whole build without keeping the child's report alive.
+#[derive(Clone)]
+pub(crate) struct ChildReads {
+    role: &'static str,
+    live: Option<Vec<(usize, &'static str)>>,
+}
+
+impl ChildReads {
+    pub(crate) fn capture(job: &Job, manifest: &Manifest, observed: Option<&Report>) -> Self {
+        let live = observed.map(|report| {
+            let mut path = PathBuf::new();
+            let mut reads = Vec::new();
+            for (i, input) in manifest.inputs.iter().enumerate() {
+                if input.root == roots::TARGET
+                    && (input.state.is_file() || input.state.absent())
+                    && Manifest::is_build_script_out_path(&input.path)
+                    && job.roots.join_into(input.root, &input.path, &mut path)
+                    && let Some(a) = report.paths.get(&path)
+                {
+                    let kind = match (a.read, a.probed) {
+                        (true, true) => "read+probe",
+                        (true, false) => "read",
+                        (false, true) => "probe",
+                        _ if a.executed => "execute",
+                        _ if a.tried_removal => "unlink",
+                        _ => "other",
+                    };
+                    reads.push((i, kind));
+                }
+            }
+            reads
+        });
+        Self {
+            role: if job.tool { "tool" } else { "compiler" },
+            live,
+        }
+    }
+
+    fn kind(&self, index: usize) -> &'static str {
+        let Some(reads) = &self.live else {
+            return "cached";
+        };
+        reads
+            .binary_search_by_key(&index, |r| r.0)
+            .map_or("unknown", |i| reads[i].1)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ChildRead {
+    window: observe::ToolWindow,
+    role: &'static str,
+    kind: &'static str,
+}
+
+impl ChildRead {
+    pub(crate) fn at(
+        child: Option<&ChildReads>,
+        window: observe::ToolWindow,
+        index: usize,
+    ) -> Self {
+        Self {
+            window,
+            role: child.map_or("script", |c| c.role),
+            kind: child.map_or("cached", |c| c.kind(index)),
+        }
+    }
+
+    fn order(self, writer: observe::ToolWindow) -> &'static str {
+        let read = self.window;
+        if read.before == 0
+            || read.after < read.before
+            || writer.before == 0
+            || writer.after < writer.before
+        {
+            "unknown"
+        } else if writer.after_tool(read) {
+            "prior"
+        } else if read.after_tool(writer) {
+            "later"
+        } else {
+            "overlap"
+        }
+    }
+
+    pub(crate) fn before_write(
+        self,
+        access: &observe::Access,
+        missing: bool,
+        state: Option<&State>,
+        path: &Path,
+        script: &Path,
+    ) -> std::result::Result<bool, String> {
+        self.window.input_before_write(access, missing, path, script).map_err(|why| {
+            let made = access.made;
+            let order = self.order(observe::ToolWindow { before: made, after: made });
+            format!(
+                "{why} ({self} writer=script made={made} order={order} state={} missing={} write_link={})",
+                state.map_or("unknown", state_label), u8::from(missing), u8::from(access.link.is_some())
+            )
+        })
+    }
+}
+
+impl std::fmt::Display for ChildRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "reader={} access={} read_window={}..{}",
+            self.role, self.kind, self.window.before, self.window.after
+        )
+    }
+}
+
+struct FirstRead {
+    read: ChildRead,
+    under: u16,
+    contributor: usize,
+}
+
+impl FirstRead {
+    fn refusal(
+        &self,
+        writer: &Scripted,
+        state: &State,
+        missing: bool,
+        conditional: bool,
+        differing: bool,
+    ) -> String {
+        // Equal event counters do not identify a child. Two invocations
+        // can also run the same program under the same script.
+        let (relation, order) = if self.contributor == writer.contributor {
+            ("same_child", "within")
+        } else {
+            let relation = if self.under == writer.under {
+                "other_child"
+            } else {
+                "other_script"
+            };
+            (relation, self.read.order(writer.window))
+        };
+        format!(
+            "({} writer={} write_window={}..{} relation={relation} order={order} \
+             state={} missing={} conditional={} differing={})",
+            self.read,
+            writer.role,
+            writer.window.before,
+            writer.window.after,
+            state_label(state),
+            u8::from(missing),
+            u8::from(conditional),
+            u8::from(differing)
+        )
+    }
 }
 
 /// Index into the names of recorded commands. A conflict refers to
@@ -2960,7 +3121,7 @@ pub struct Parts {
     /// to, and whether what it wrote names where the build is.
     scripted: Vec<Scripted>,
     /// Earliest nested compiler to read or search for each generated file.
-    script_reads: HashMap<Place, (observe::ToolWindow, u16)>,
+    script_reads: HashMap<Place, FirstRead>,
     /// The numbers of the places examined by commands that neither Cargo
     /// started as compilers nor a build script started.
     strayed: HashSet<u32>,
@@ -3349,6 +3510,7 @@ impl Parts {
             cargo,
             under,
             window,
+            child,
         } = part;
         let contributor = self.contributors.len();
         self.contributors.push((self.numbers.len(), name.into()));
@@ -3383,7 +3545,7 @@ impl Parts {
         let apart = cargo && !manifest.outputs.is_empty();
         let mut examined = Vec::with_capacity(manifest.inputs.len());
         let mut listed = HashSet::new();
-        for input in &manifest.inputs {
+        for (index, input) in manifest.inputs.iter().enumerate() {
             if input.root == roots::ORIGINAL
                 && matches!(input.state, State::Dir(None, _))
                 && from.path(roots::TARGET) == to.path(roots::TARGET)
@@ -3466,12 +3628,14 @@ impl Parts {
                 && (input.state.is_file() || input.state.absent())
                 && Manifest::is_build_script_out_path(&at.1)
             {
-                let first = self
-                    .script_reads
-                    .entry(at.clone())
-                    .or_insert((window, under));
-                if window.before < first.0.before {
-                    *first = (window, under);
+                let read = || FirstRead {
+                    read: ChildRead::at(child, window, index),
+                    under,
+                    contributor,
+                };
+                let first = self.script_reads.entry(at.clone()).or_insert_with(read);
+                if window.before < first.read.window.before {
+                    *first = read();
                 }
             }
             let next = self.numbers.len() as u32;
@@ -3639,6 +3803,8 @@ impl Parts {
                 wrote,
                 names,
                 window,
+                contributor,
+                role: child.map_or("script", |c| c.role),
             });
         } else {
             self.unplaced |= names;
@@ -9372,10 +9538,10 @@ fn record(
             && !parts.removed.contains(&place)
             && let Some((None, State::File(_, mode, 1))) = parts.inputs.get(&place)
             && *mode == access.mode
-            && let Some((read, script)) = parts.script_reads.get(&place)
-            && *script == child.under
-            && read.before == child.window.before
-            && read.after == child.window.after
+            && let Some(first) = parts.script_reads.get(&place)
+            && first.under == child.under
+            && first.read.window.before == child.window.before
+            && first.read.window.after == child.window.after
         {
             continue;
         }
@@ -9390,13 +9556,17 @@ fn record(
             && let Some(parts) = parts
             && !parts.script_reads.is_empty()
             && let place = (root, rel.to_owned())
-            && let Some((window, script)) = parts.script_reads.get(&place)
+            && let Some(first) = parts.script_reads.get(&place)
         {
-            let missing = parts
-                .inputs
-                .get(&place)
-                .is_some_and(|(link, state)| link.is_none() && state.absent());
-            prior_absence |= window.input_before_write(access, missing, path, program(*script))?;
+            let input = parts.inputs.get(&place);
+            let missing = input.is_some_and(|(link, state)| link.is_none() && state.absent());
+            prior_absence |= first.read.before_write(
+                access,
+                missing,
+                input.map(|(_, state)| state),
+                path,
+                program(first.under),
+            )?;
         }
         if prior_absence {
             let place = (root, rel.to_owned());
@@ -10265,10 +10435,10 @@ fn record(
                 if link.is_none()
                     && state.absent()
                     && let Some(writer) = script_outputs.get(place)
-                    && let Some((read, script)) = parts.script_reads.get(place)
-                    && *script == writer.under
-                    && read.before == writer.window.before
-                    && read.after == writer.window.after
+                    && let Some(first) = parts.script_reads.get(place)
+                    && first.under == writer.under
+                    && first.read.window.before == writer.window.before
+                    && first.read.window.after == writer.window.after
                 {
                     continue;
                 }
@@ -10281,22 +10451,29 @@ fn record(
             // Do not treat that search as a read of a generated file.
             let mut prior_absence = false;
             if let Some(writer) = script_outputs.get(place)
-                && let Some((read, script)) = parts.script_reads.get(place)
-                && !read.after_tool(writer.window)
+                && let Some(first) = parts.script_reads.get(place)
+                && !first.read.window.after_tool(writer.window)
             {
-                if state.absent() && link.is_none() && !parts.differing.contains_key(place) {
+                let missing = state.absent() && link.is_none();
+                let differing = parts.differing.contains_key(place);
+                if missing && !differing {
                     prior_absence = true;
-                } else if !conditional_outputs.contains(place)
-                    || parts.differing.contains_key(place)
-                {
+                } else if !conditional_outputs.contains(place) || differing {
                     return Err(format!(
-                        "`{}` replaced a nested compiler input at {}",
-                        program(*script).display(),
+                        "`{}` replaced a nested compiler input at {} {}",
+                        program(first.under).display(),
                         roots
                             .join(place.0, &place.1)
                             .as_deref()
                             .unwrap_or(&place.1)
-                            .display()
+                            .display(),
+                        first.refusal(
+                            writer,
+                            state,
+                            missing,
+                            conditional_outputs.contains(place),
+                            differing
+                        )
                     ));
                 }
             }
@@ -13871,6 +14048,7 @@ mod tests {
                 &roots,
                 &roots,
                 Contributor {
+                    child: None,
                     name: "script",
                     cargo: false,
                     under: 1,
@@ -13891,6 +14069,7 @@ mod tests {
                 &roots,
                 &roots,
                 Contributor {
+                    child: None,
                     name: "rustc",
                     cargo: true,
                     under: 0,
@@ -13918,6 +14097,7 @@ mod tests {
                 &roots,
                 &roots,
                 Contributor {
+                    child: None,
                     name: "rustc",
                     cargo: true,
                     under: 0,
@@ -13947,6 +14127,7 @@ mod tests {
             &roots,
             &roots,
             Contributor {
+                child: None,
                 name: "script",
                 cargo: false,
                 under: 2,
@@ -13957,6 +14138,53 @@ mod tests {
             },
         );
         assert!(supplied.differing.contains_key(&at));
+    }
+
+    #[test]
+    fn nested_input_diagnostics_tell_identity_from_window_order() {
+        use observe::ToolWindow;
+        let window = ToolWindow {
+            before: 3,
+            after: 8,
+        };
+        let child = ChildReads {
+            role: "tool",
+            live: Some(vec![(2, "probe"), (4, "read")]),
+        };
+        let read = FirstRead {
+            read: ChildRead::at(Some(&child), window, 2),
+            under: 1,
+            contributor: 3,
+        };
+        let mut writer = Scripted {
+            window,
+            under: 1,
+            contributor: 3,
+            role: "tool",
+            numbers: Vec::new(),
+            wrote: Vec::new(),
+            names: false,
+        };
+        let detail = |w: &Scripted| read.refusal(w, &State::RequiresAbsence, true, true, true);
+        assert_eq!(
+            detail(&writer),
+            "(reader=tool access=probe read_window=3..8 writer=tool write_window=3..8 relation=same_child order=within state=required_absence missing=1 conditional=1 differing=1)"
+        );
+        writer.contributor += 1;
+        assert!(detail(&writer).contains("relation=other_child order=overlap"));
+        writer.under += 1;
+        writer.window = ToolWindow {
+            before: 8,
+            after: 13,
+        };
+        assert!(detail(&writer).contains("relation=other_script order=overlap"));
+        writer.window.before = 9;
+        assert!(detail(&writer).contains("order=prior"));
+        writer.window.after = 0;
+        assert!(detail(&writer).contains("order=unknown"));
+        assert_eq!(child.kind(4), "read");
+        assert_eq!(child.kind(3), "unknown");
+        assert_eq!(ChildRead::at(None, window, 0).kind, "cached");
     }
 
     #[test]
@@ -13998,6 +14226,7 @@ mod tests {
                 &roots,
                 &roots,
                 Contributor {
+                    child: None,
                     name: "script",
                     cargo: false,
                     under: 1,
@@ -14014,6 +14243,7 @@ mod tests {
                 &roots,
                 &roots,
                 Contributor {
+                    child: None,
                     name: "script",
                     cargo: false,
                     under: second,

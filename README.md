@@ -181,6 +181,8 @@ If a build was not stored because a program examined a file before writing it, `
 
 For an external file opened for update, `old_bytes` gives its original size and `scope` identifies the recorder (`script`, `whole`, `compiler` or `tool`). `proof=final_budget` means the shared read allowance could not cover the final comparison. `proof=stamp` means the file’s identity or metadata changed before that comparison.
 
+When a build script or one of its tools replaces a nested compiler input, `jato why` shows how the reader examined the path and who wrote it. `relation=same_child` means one invocation did both. With two tools, `order=prior` means the reader finished before the writer started. `order=overlap` means their observed event windows overlap. For a write by the script itself, `made` gives the write event. These numbers count events within the build.
+
 If two commands in one build see conflicting inputs, `jato why` names the path, the first command recorded for it and the command that reported the conflict. The two states describe how Jato saw the path. For example, `file -> file` can mean that the contents changed. Commands can finish recording in a different order from when they ran.
 
 If a build takes a long time to return after Cargo finishes, check `jato why` for time waiting to retire old objects and time spent removing files after releasing the index lock. Concurrent operations can overlap, so the totals can exceed wall time.

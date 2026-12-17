@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.233
+
+Explain why replacing a nested compiler input prevented recording. Keep the access kind for observed generated files during the build. Distinguish tools by invocation even when their event windows coincide. Exercise probes, reads, overlapping tools and writes by the parent script. Check that searches for missing files and identical rewrites can still be replayed.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 503 unit tests, 614 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-17 · Jato 0.22.232
 
 Extend quiet direct runs to edits in existing modules and included data. Check up to 64 changed files against one compiler’s observed inputs, linked plan and recorded dep-info. Compare the full edit again after compilation and recheck inputs on fallback. Bind the target’s edit hint to the unit, paths and contents. Exercise backdated partial reverts, shared inputs, edits during linking and Cargo rebuilding just the selected binary on both target layouts.

@@ -12544,6 +12544,178 @@ fn main() {
 }
 
 #[test]
+fn nested_input_refusals_distinguish_script_writes_and_compiler_windows() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let tools = p.temp.path().join("tools");
+    let nasm = tools.join("nasm");
+    write(
+        &nasm,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    probe) if [ -f "$2" ]; then echo found; fi ;;
+    read) read -r line < "$2" ;;
+    same) test -f "$2"; echo old > "$2" ;;
+    change) test -f "$2"; echo new > "$2" ;;
+    write) echo new > "$2" ;;
+    wait)
+        exec 7<started 8<gate
+        flock -x 7
+        flock -x 8
+        echo new > "$2" ;;
+esac
+"#,
+    );
+    fs::set_permissions(&nasm, fs::Permissions::from_mode(0o755)).unwrap();
+    let search = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&search))).unwrap();
+    for file in ["started", "gate"] {
+        write(p.root.join(file), "");
+    }
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env,fs,path::PathBuf,process::Command,time::{Duration,Instant}};
+fn main() {
+    let file = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("libnested.a");
+    let case = env::var("NESTED_CASE").unwrap();
+    let tool = |op: &str| {
+        let mut cmd = Command::new("nasm");
+        cmd.arg(op).arg(&file).arg(&case);
+        cmd
+    };
+    let run = |op| assert!(tool(op).status().unwrap().success());
+    match case.as_str() {
+        "seed" => fs::write(file, "old\n").unwrap(),
+        "probe" | "absent" => { run("probe"); run("write"); }
+        "prior" => { run("read"); run("write"); }
+        "parent" => { run("read"); fs::write(file, "new\n").unwrap(); }
+        "conflict" => { run("change"); run("read"); }
+        "same" => run("same"),
+        "overlap" => {
+            // Make the writer start first and finish last. The reader
+            // completes against the old file before the writer truncates it.
+            let gate = fs::File::open("gate").unwrap();
+            gate.lock().unwrap();
+            let started = fs::File::open("started").unwrap();
+            let mut writer = tool("wait").spawn().unwrap();
+            let stop = Instant::now() + Duration::from_secs(30);
+            while started.try_lock().is_ok() {
+                started.unlock().unwrap();
+                assert!(writer.try_wait().unwrap().is_none() && Instant::now() < stop);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            run("read");
+            drop(gate);
+            assert!(writer.wait().unwrap().success());
+        }
+        _ => unreachable!()
+    }
+    println!("cargo:rerun-if-env-changed=NESTED_CASE");
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+    );
+    let build = |case: &str, cache: &str| {
+        success(
+            p.command()
+                .env("PATH", &path)
+                .env("NESTED_CASE", case)
+                .env("JATO_JOBS", "4")
+                .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                .env("JATO_NEAR", "0")
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_LOG", "debug")
+                .args(["build", "-q"]),
+        )
+    };
+    build("seed", "seed");
+    let target = p.root.join("target");
+    let archive = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|p| p.ends_with("libnested.a"))
+            .unwrap(),
+    );
+    for (case, access, detail) in [
+        (
+            "probe",
+            "probe",
+            "relation=other_child order=prior state=file missing=0 conditional=0 differing=0",
+        ),
+        (
+            "prior",
+            "read",
+            "relation=other_child order=prior state=file missing=0 conditional=0 differing=0",
+        ),
+        (
+            "overlap",
+            "read",
+            "relation=other_child order=overlap state=file missing=0 conditional=0 differing=0",
+        ),
+        (
+            "conflict",
+            "probe",
+            "relation=same_child order=within state=file missing=0 conditional=1 differing=1",
+        ),
+        (
+            "parent",
+            "read",
+            "order=prior state=file missing=0 write_link=0",
+        ),
+    ] {
+        p.clean();
+        write(&archive, "old\n");
+        let result = build(case, "cache");
+        let prefix = format!(
+            "replaced a nested compiler input at {} (reader=tool access={access}",
+            archive.display()
+        );
+        for output in [
+            result.stderr,
+            p.run(&["why"]).stdout,
+            p.run(&["stats"]).stdout,
+        ] {
+            let text = String::from_utf8_lossy(&output);
+            assert!(
+                text.lines().any(|line| line.contains(&prefix)
+                    && line.contains("read_window=")
+                    && line.contains(if case == "parent" {
+                        "writer=script made="
+                    } else {
+                        "writer=tool write_window="
+                    })
+                    && line.contains(detail)),
+                "{case}: {text}"
+            );
+        }
+        assert_eq!(p.count("build_stored"), 0);
+        assert_eq!(fs::read(&archive).unwrap(), b"new\n");
+    }
+    for case in ["same", "absent"] {
+        let stored = p.count("build_stored");
+        let hits = p.count("build_hit");
+        for repeat in 0..2 {
+            p.clean();
+            if case == "same" {
+                write(&archive, "old\n");
+            }
+            let out = build(case, "cache");
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(p.count("build_stored"), stored + 1, "{case}: {log}");
+            assert_eq!(p.count("build_hit"), hits + repeat, "{case}: {log}");
+            assert_eq!(
+                fs::read_to_string(&archive).unwrap(),
+                if case == "same" { "old\n" } else { "new\n" }
+            );
+        }
+    }
+}
+
+#[test]
 fn a_source_replaced_after_a_nested_compile_cannot_become_an_output_only() {
     if !observes() {
         return;
