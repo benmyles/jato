@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Support consecutive quiet runs after editing modules and included data used by one binary. Check partial undos, the 64-file limit, changed dependencies and a second edit during linking.
+
 - [x] Exchange both executable names on Linux after a direct run edit. Test nonrecursive cleanup, a missing destination, verified library links and a stale search directory across consecutive edits.
 
 - [x] Explain refusals for external files opened for update. Include the original size, recording scope and failed check. Exercise the shared read limit in both script and whole-build recording.

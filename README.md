@@ -84,9 +84,9 @@ jato run
 
 `jato run` can launch an up-to-date binary directly. Your program runs every time. To run every test even if Jato has a saved result, use `JATO_CACHE_TESTS=0 jato test`.
 
-If you edit only the binary’s root source file, a quiet run from the workspace root can recompile it directly. This works for `src/main.rs`, `src/bin/tool.rs`, `src/bin/tool/main.rs` and custom `[[bin]]` paths inside the package. In a package with several binaries, use `jato run -q -p app --bin tool` or set `default-run` in `Cargo.toml`.
+A quiet run from the workspace root can recompile a binary directly after you edit its source, existing modules or files it includes with `include_str!` or `include_bytes!`. This works for `src/main.rs`, `src/bin/tool.rs`, `src/bin/tool/main.rs` and custom `[[bin]]` paths inside the package. In a package with several binaries, use `jato run -q -p app --bin tool` or set `default-run` in `Cargo.toml`.
 
-Jato needs a recorded native dev build in the same target directory with verified local libraries. Cargo handles ambiguous selections, changes to other inputs, new modules, build scripts, procedural macros and custom runners. You can keep editing between runs. A repeat without an edit lets Cargo warm the cache again.
+Jato needs a recorded native dev build in the same target directory with verified local libraries. You can edit or undo changes across up to 64 files inside the package that only this binary used. Jato compares each edit with the recorded build. Cargo handles shared inputs, added or removed dependencies, ambiguous selections, build scripts, procedural macros and custom runners. A repeat without an edit lets Cargo warm the cache again.
 
 Between direct edits, Jato keeps the compiler’s library links only when every name and destination still matches the verified build. On Linux it can exchange each executable with its staged replacement, updating the public binary last. Filesystems without exchange support use ordinary rename.
 

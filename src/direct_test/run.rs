@@ -12,6 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::time::Instant;
 
 const HINT: &str = ".jato-run-v1";
+const HINT_TAG: &[u8; 4] = b"JAR2";
 const PROFILE: &str = "debug";
 const DIAGNOSTICS: &[&str] = &[
     "--error-format=json",
@@ -502,15 +503,67 @@ fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Always compare with the original sealed build. Consecutive saves can
+/// edit another module, or undo just one of several outstanding edits.
+fn changes<'a>(
+    job: &Job,
+    store: &mut Store,
+    m: &'a Manifest,
+    plan: &BuildPlan,
+) -> Result<(usize, BTreeMap<&'a Path, Digest>)> {
+    let work = job.roots.path(roots::WORK).context("no workspace")?;
+    let package = plan.package_manifest.parent().context("no package")?;
+    let (part, differences) =
+        command::edited_part(job, store, m).context("not a single compiler edit")?;
+    let mut changed = BTreeMap::new();
+    for d in differences {
+        let input = &m.inputs[d.input as usize];
+        let path = input.path.as_path();
+        let full = work.join(path);
+        let digest = d.contents.context("not a content edit")?;
+        ensure!(
+            normal_relative(path)
+                && path.starts_with(package)
+                && full.canonicalize()?.as_os_str() == full.as_os_str()
+                && plan.sources.iter().any(|s| {
+                    s.rel_path.as_os_str() == path.as_os_str()
+                        && s.digest != digest
+                        && matches!(input.state, State::File(original, _, 1) if original == s.digest)
+                })
+                && changed.insert(path, digest).is_none(),
+            "unverified binary input {}",
+            path.display()
+        );
+    }
+    Ok((part, changed))
+}
+
+fn edit_digest(binding: &Binding, changes: &BTreeMap<&Path, Digest>) -> Digest {
+    let mut hash = blake3::Hasher::new_derive_key("jato direct run edits v2");
+    command::field(&mut hash, &binding.plan);
+    command::field(&mut hash, &binding.unit);
+    for (path, digest) in changes {
+        command::field(&mut hash, path.as_os_str().as_bytes());
+        command::field(&mut hash, digest);
+    }
+    *hash.finalize().as_bytes()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Dependencies {
+    files: HashSet<PathBuf>,
+    normalized: Vec<u8>,
+}
+
 /// Strip the output names (the temporary directory differs) and compare
 /// everything else, including environment dependencies. This is only a
 /// veto on publication. It can never prove a reusable compiler result.
-fn deps(path: &Path, work: &Path, source: &Path) -> Result<Vec<u8>> {
+fn deps(path: &Path, work: &Path, source: &Path) -> Result<Dependencies> {
     let bytes = bounded_read(path, 64 * 1024)?;
-    let deps = parse_depfile_sources(path, work)?;
+    let deps = crate::diag::read_depfile(bytes.as_slice(), work)?;
     ensure!(
-        deps.files.len() == 1
-            && deps.files.contains(source)
+        deps.files.contains(source)
+            && deps.routes.is_empty()
             && CompilerInputs::default()
                 .guard_sources(&deps, work)
                 .is_some(),
@@ -518,7 +571,7 @@ fn deps(path: &Path, work: &Path, source: &Path) -> Result<Vec<u8>> {
     );
     let mut normalized = Vec::new();
     for line in bytes.split(|&b| b == b'\n') {
-        let rest = if line.starts_with(b"#") {
+        let rest = if line.starts_with(b"#") || line.ends_with(b":") {
             line
         } else {
             memchr::memmem::find(line, b": ").map_or(line, |i| &line[i..])
@@ -526,15 +579,18 @@ fn deps(path: &Path, work: &Path, source: &Path) -> Result<Vec<u8>> {
         normalized.extend_from_slice(rest);
         normalized.push(b'\n');
     }
-    Ok(normalized)
+    Ok(Dependencies {
+        files: deps.files,
+        normalized,
+    })
 }
 
 /// No positive freshness information lives in this file. While Cargo's
 /// marker is missing we may replace these two names again, but we must
-/// relink even if the executable is byte-identical. An unchanged source
+/// relink even if the executable is byte-identical. An unchanged edit set
 /// goes back to observed Cargo to warm the ordinary whole-build record.
-fn hint(build: &Digest, source: &Digest, binary: &Digest) -> Vec<u8> {
-    [b"JAR1".as_slice(), build, source, binary].concat()
+fn hint(build: &Digest, edits: &Digest, binary: &Digest) -> Vec<u8> {
+    [HINT_TAG.as_slice(), build, edits, binary].concat()
 }
 
 // An exchange leaves the old destination in our stage. A directory
@@ -601,7 +657,7 @@ impl Drop for Stage<'_> {
 }
 
 impl Files {
-    fn verify(&self, job: &Job, store: &mut Store, m: &Manifest, source: &Digest) -> Result<bool> {
+    fn verify(&self, job: &Job, store: &mut Store, m: &Manifest, edits: &Digest) -> Result<bool> {
         let target = job.roots.path(roots::TARGET).unwrap();
         ensure!(
             m.target_outputs_avoid_symlinks(target) && m.removals_hold(&job.roots),
@@ -624,7 +680,8 @@ impl Files {
         let previous = match bounded_read(&target.join(HINT), 100) {
             Ok(bytes) => {
                 ensure!(
-                    bytes.len() == 100 && bytes.starts_with(b"JAR1"),
+                    bytes.len() == 100
+                        && (bytes.starts_with(HINT_TAG) || first && bytes.starts_with(b"JAR1")),
                     "unrecognized hint"
                 );
                 Some(bytes)
@@ -641,7 +698,7 @@ impl Files {
             let previous = previous.context("missing edit hint")?;
             let key = m.verified_key.context("unverified build")?;
             ensure!(
-                previous[4..36] == key && previous[36..68] != *source,
+                previous[4..36] == key && previous[36..68] != *edits,
                 "different build or no further edit"
             );
             let (a, b) = (
@@ -680,7 +737,7 @@ impl Files {
         target: &Path,
         m: &Manifest,
         stage: &Stage<'_>,
-        source: &Digest,
+        edits: &Digest,
         first: bool,
     ) -> Result<()> {
         let raw = &m.outputs[self.raw];
@@ -697,11 +754,7 @@ impl Files {
             "unexpected compiler output"
         );
         let digest = scan::digest_file(&file, &[])?.0;
-        let data = hint(
-            &m.verified_key.context("unverified build")?,
-            source,
-            &digest,
-        );
+        let data = hint(&m.verified_key.context("unverified build")?, edits, &digest);
         let hint_file = staged.join(".hint");
         File::create_new(&hint_file)?.write_all(&data)?;
         let uplift = staged.join(".uplift");
@@ -817,24 +870,19 @@ pub(crate) fn edit(
         crate::session::direct_display(work, args, true).context("unsupported display")?;
     let plan = load_plan(store, &job.roots, t)?;
     let profiles = Profiles::manifest(&m).lock_existing(target)?;
-    let part = command::edited_part(job, store, &m, &plan.crate_root)
-        .context("not a sole binary root edit")?;
+    let binding = t.run_unit.as_ref().context("missing unit")?;
+    let (part, changed) = changes(job, store, &m, &plan)?;
     let files = files(&m, part, &plan, t, &ready, store)?;
-    let source = work.join(&plan.crate_root);
-    let digest = digest_file_fast(&source, store.stamps()).context("missing source")?;
-    ensure!(
-        plan.sources.iter().any(|s| s.rel_path == plan.crate_root
-            && s.digest != digest
-            && m.parts[part].inputs.iter().any(|&i| {
-                let input = &m.inputs[i as usize];
-                input.root == roots::WORK
-                    && input.path == s.rel_path
-                    && matches!(input.state, State::File(original,_,_) if original==s.digest)
-            })),
-        "no source edit"
-    );
+    let digest = edit_digest(binding, &changed);
     let first = files.verify(job, store, &m, &digest)?;
+    let source = work.join(&plan.crate_root);
     let recorded = deps(&target.join(&m.outputs[files.dep].path), work, &source)?;
+    ensure!(
+        changed
+            .keys()
+            .all(|p| recorded.files.contains(&work.join(p))),
+        "edited file outside recorded dep-info"
+    );
 
     let name = blake3::derive_key(
         "jato direct run incremental v1",
@@ -863,12 +911,12 @@ pub(crate) fn edit(
         &store.dir,
         &stage.path,
         &search,
-        t.run_unit.as_ref().unwrap().incremental,
+        binding.incremental,
     )?;
     let verifying = Instant::now();
     ensure!(
-        digest_file_fast(&source, store.stamps()) == Some(digest),
-        "source changed during compile"
+        changes(job, store, &m, &plan)? == (part, changed),
+        "binary inputs changed during compile"
     );
     if !success {
         ensure!(
@@ -889,8 +937,7 @@ pub(crate) fn edit(
         "compiler outputs or dependencies changed"
     );
     ensure!(
-        command::edited_part(job, store, &m, &plan.crate_root) == Some(part)
-            && files.verify(job, store, &m, &digest)? == first,
+        files.verify(job, store, &m, &digest)? == first,
         "build changed during compile"
     );
     let swapping = Instant::now();
@@ -994,7 +1041,33 @@ mod tests {
     }
 
     #[test]
-    fn single_source_dep_info_ignores_output_paths_only() {
+    fn edit_hint_binds_the_unit_and_each_edited_path_and_digest() {
+        let mut unit = Binding {
+            plan: [1; 16],
+            unit: [2; 32],
+            invocation: [3; 32],
+            incremental: true,
+        };
+        let a = (Path::new("src/a"), [4; 32]);
+        let b = (Path::new("src/b"), [4; 32]);
+        let both = BTreeMap::from([a, b]);
+        let digest = edit_digest(&unit, &both);
+        assert_eq!(digest, edit_digest(&unit, &BTreeMap::from([b, a])));
+        assert_ne!(digest, edit_digest(&unit, &BTreeMap::from([a])));
+        assert_ne!(
+            edit_digest(&unit, &BTreeMap::from([a])),
+            edit_digest(&unit, &BTreeMap::from([b]))
+        );
+        assert_ne!(
+            digest,
+            edit_digest(&unit, &BTreeMap::from([(a.0, [5; 32]), b]))
+        );
+        unit.unit[0] ^= 1;
+        assert_ne!(digest, edit_digest(&unit, &both));
+    }
+
+    #[test]
+    fn run_dep_info_ignores_output_paths_only() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let source = root.join("main.rs");
@@ -1008,7 +1081,12 @@ mod tests {
         let old = check("a/app", "").unwrap();
         assert_eq!(old, check("b/app", "").unwrap());
         assert_ne!(old, check("b/app", "# env-dep:NEW=1\n").unwrap());
-        assert!(check("b/app", "more:\n").is_err());
+        let added = check("b/app", "more:\n").unwrap();
+        assert_ne!(old, added);
+        assert!(added.files.contains(&root.join("more")));
         assert!(check("b/app", "missing:\n").is_err());
+        std::os::unix::fs::symlink("more", root.join("alias")).unwrap();
+        assert!(check("b/app", "alias:\n").is_err());
+        assert!(check("b/app", &" ".repeat(64 * 1024)).is_err());
     }
 }

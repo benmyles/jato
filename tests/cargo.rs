@@ -26662,6 +26662,307 @@ fn direct_run_consecutive_edits_leave_only_the_binary_stale_for_cargo() {
     assert_eq!(fs::metadata(leaf).unwrap().modified().unwrap(), stamp);
 }
 
+fn multi_file_app() -> Project {
+    let p = Project::whole();
+    let src = p.root.join("src");
+    write(
+        src.join("main.rs"),
+        r#"mod helper;
+mod sub;
+fn main() {
+    assert_eq!(leaf::value(), "one:none");
+    println!("{}{} {} {}", helper::V, sub::V, include_str!("text file"), sub::inner::BYTE);
+}"#,
+    );
+    write(src.join("helper.rs"), "pub const V:u8=1;");
+    write(src.join("sub/mod.rs"), "pub mod inner; pub const V:u8=1;");
+    write(
+        src.join("sub/inner.rs"),
+        r#"pub const BYTE:u8 = include_bytes!("blob")[0];"#,
+    );
+    write(src.join("text file"), "a");
+    write(src.join("sub/blob"), "a");
+    p
+}
+
+fn backdate_edit(p: &Project, name: &str, contents: &str) {
+    let path = p.root.join("src").join(name);
+    write(&path, contents);
+    make_old(&path);
+}
+
+fn check_edited_app(p: &Project, expected: &[u8], direct: bool) -> String {
+    let (out, log) = edited_run(p, EDIT_RUN);
+    assert!(out.status.success(), "{out:?}\n{log}");
+    assert_eq!(out.stdout, expected, "{out:?}\n{log}");
+    assert_eq!(log.contains(DIRECT_EDIT), direct, "{log}");
+    let exe = p.root.join("target/debug/app");
+    assert_eq!(success(&mut Command::new(exe)).stdout, expected);
+    log
+}
+
+#[test]
+fn direct_run_tracks_backdated_module_edits_and_partial_undos() {
+    if !observes() {
+        return;
+    }
+    let p = multi_file_app();
+    assert_eq!(p.run(EDIT_RUN).stdout, b"11 a 97\n");
+    let marker = run_marker(&p, "dep-bin-app");
+    let before = (p.count("build_miss"), p.misses());
+    for (name, contents, expected) in [
+        ("helper.rs", "pub const V:u8=2;", "21 a 97\n"),
+        (
+            "sub/mod.rs",
+            "pub mod inner; pub const V:u8=3;",
+            "23 a 97\n",
+        ),
+        ("helper.rs", "pub const V:u8=1;", "13 a 97\n"),
+    ] {
+        backdate_edit(&p, name, contents);
+        let log = check_edited_app(&p, expected.as_bytes(), true);
+        assert!(
+            !marker.exists() && !log.contains("Cargo ran cargo_ms="),
+            "{log}"
+        );
+    }
+    assert_eq!(before, (p.count("build_miss"), p.misses()));
+    backdate_edit(&p, "sub/mod.rs", "pub mod inner; pub const V:u8=1;");
+    check_edited_app(&p, b"11 a 97\n", false);
+    assert!(marker.is_file());
+}
+
+#[test]
+fn direct_run_distinguishes_equal_includes_and_only_invalidates_the_chosen_bin() {
+    if !observes() {
+        return;
+    }
+    let p = multi_file_app();
+    let manifest = p.root.join("Cargo.toml");
+    write(
+        &manifest,
+        &fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("[package]", "[package]\ndefault-run='app'"),
+    );
+    write(
+        p.root.join("src/bin/spare.rs"),
+        r#"fn main(){println!("spare");}"#,
+    );
+    assert_eq!(p.run(EDIT_RUN).stdout, b"11 a 97\n");
+    let marker = run_marker(&p, "dep-bin-app");
+    let hint = p.root.join("target/.jato-run-v1");
+    backdate_edit(&p, "text file", "b");
+    check_edited_app(&p, b"11 b 97\n", true);
+    let first = fs::read(&hint).unwrap();
+    assert_eq!((&first[..4], first.len()), (&b"JAR2"[..], 100));
+    backdate_edit(&p, "text file", "a");
+    backdate_edit(&p, "sub/blob", "b");
+    check_edited_app(&p, b"11 a 98\n", true);
+    assert_ne!(&first[36..68], &fs::read(&hint).unwrap()[36..68]);
+    backdate_edit(&p, "text file", "c");
+    check_edited_app(&p, b"11 c 98\n", true);
+    assert!(!marker.exists());
+    backdate_edit(&p, "sub/blob", "a");
+    backdate_edit(&p, "text file", "a");
+    let result = success(p.command_with(env!("CARGO").as_ref(), &p.root).args([
+        "build",
+        "-q",
+        "-p",
+        "app",
+        "--message-format=json",
+    ]));
+    let mut artifacts = run_artifacts(&String::from_utf8(result.stdout).unwrap());
+    artifacts.sort();
+    assert_eq!(
+        artifacts,
+        [
+            ("app".into(), false),
+            ("leaf".into(), true),
+            ("spare".into(), true)
+        ]
+    );
+    assert!(marker.is_file());
+    for (name, expected) in [("app", "11 a 97\n"), ("spare", "spare\n")] {
+        let exe = p.root.join("target/debug").join(name);
+        assert_eq!(success(&mut Command::new(exe)).stdout, expected.as_bytes());
+    }
+}
+
+#[test]
+fn direct_run_module_errors_preserve_outputs_and_repeat_warms_with_cargo() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = multi_file_app();
+    p.run(EDIT_RUN);
+    let marker = run_marker(&p, "dep-bin-app");
+    let exe = p.root.join("target/debug/app");
+    let state = || [&marker, &exe].map(|f| (fs::metadata(f).unwrap().ino(), fs::read(f).unwrap()));
+    let original = state();
+    backdate_edit(&p, "helper.rs", "pub const V:u8=false;");
+    backdate_edit(&p, "text file", "value");
+    let (out, log) = edited_run(&p, EDIT_RUN);
+    assert_eq!(out.status.code(), Some(101), "{out:?}\n{log}");
+    assert!(log.contains("[direct-run] compiler error"), "{log}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("src/helper.rs"));
+    assert_eq!(state(), original);
+    backdate_edit(&p, "helper.rs", "pub const V:u8=4;");
+    check_edited_app(&p, b"41 value 97\n", true);
+    assert!(!marker.exists());
+    check_edited_app(&p, b"41 value 97\n", false);
+    assert!(marker.is_file());
+    let log = check_edited_app(&p, b"41 value 97\n", false);
+    assert!(log.contains("verified live binary"), "{log}");
+}
+
+#[test]
+fn direct_run_defers_shared_or_aliased_data_and_removed_dependencies() {
+    if !observes() {
+        return;
+    }
+    for kind in ["library", "sibling", "hardlink", "symlink", "removed"] {
+        let p = multi_file_app();
+        let src = p.root.join("src");
+        let data = src.join("text file");
+        match kind {
+            "library" => write(
+                src.join("lib.rs"),
+                r#"pub const TEXT:&str=include_str!("text file");"#,
+            ),
+            "sibling" => {
+                let manifest = p.root.join("Cargo.toml");
+                let text = fs::read_to_string(&manifest)
+                    .unwrap()
+                    .replace("[package]", "[package]\ndefault-run='app'");
+                write(
+                    &manifest,
+                    &format!("{text}\n[[bin]]\nname='other'\npath='src/other.rs'\n"),
+                );
+                write(
+                    src.join("other.rs"),
+                    r#"fn main(){println!("{}",include_str!("text file"));}"#,
+                );
+            }
+            "hardlink" => fs::hard_link(&data, src.join("other")).unwrap(),
+            "symlink" => {
+                fs::rename(&data, src.join("other")).unwrap();
+                std::os::unix::fs::symlink("other", &data).unwrap();
+            }
+            _ => (),
+        }
+        assert_eq!(p.run(EDIT_RUN).stdout, b"11 a 97\n");
+        backdate_edit(&p, "helper.rs", "pub const V:u8=5;");
+        if kind == "removed" {
+            backdate_edit(&p, "sub/inner.rs", "pub const BYTE:u8=3;");
+            let log = check_edited_app(&p, b"51 a 3\n", false);
+            assert!(
+                log.contains("compiler outputs or dependencies changed"),
+                "{log}"
+            );
+        } else {
+            backdate_edit(&p, "text file", "updated");
+            check_edited_app(&p, b"51 updated 97\n", false);
+        }
+    }
+}
+
+#[test]
+fn direct_run_rechecks_multi_file_edits_when_the_hint_or_binary_changes() {
+    if !observes() {
+        return;
+    }
+    for kind in ["old", "build", "binary"] {
+        let p = multi_file_app();
+        p.run(EDIT_RUN);
+        let hint = p.root.join("target/.jato-run-v1");
+        backdate_edit(&p, "sub/blob", "b");
+        check_edited_app(&p, b"11 a 98\n", true);
+        let mut bytes = fs::read(&hint).unwrap();
+        match kind {
+            "old" => bytes[..4].copy_from_slice(b"JAR1"),
+            "build" => bytes[4] ^= 1,
+            _ => write(p.root.join("target/debug/app"), "replaced"),
+        }
+        fs::write(&hint, bytes).unwrap();
+        backdate_edit(&p, "text file", "new");
+        check_edited_app(&p, b"11 new 98\n", false);
+    }
+}
+
+#[test]
+fn direct_run_rechecks_a_second_input_changed_during_linking() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = multi_file_app();
+    // Edit the second input after rustc read it, without a timing race.
+    let tools = p.temp.path().join("tools");
+    let cc = tools.join("cc");
+    write(
+        &cc,
+        r#"#!/bin/sh
+case "$*" in
+    *"/.jato-run-"*) printf later > "src/text file" ;;
+esac
+exec /usr/bin/cc "$@"
+"#,
+    );
+    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
+    let search = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&search))).unwrap();
+    let log = p.temp.path().join("direct.log");
+    let run = || {
+        success(
+            p.command()
+                .env("PATH", &path)
+                .env("JATO_LOG", &log)
+                .args(EDIT_RUN),
+        )
+    };
+    assert_eq!(run().stdout, b"11 a 97\n");
+    backdate_edit(&p, "helper.rs", "pub const V:u8=7;");
+    let out = run();
+    let text = fs::read_to_string(log).unwrap();
+    assert!(
+        text.contains("binary inputs changed during compile") && !text.contains(DIRECT_EDIT),
+        "{text}"
+    );
+    assert_eq!(out.stdout, b"71 later 97\n", "{text}");
+    let exe = p.root.join("target/debug/app");
+    assert_eq!(success(&mut Command::new(exe)).stdout, out.stdout);
+}
+
+#[test]
+fn direct_run_never_truncates_a_large_changed_input_set() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let mut expression = String::from("0u32");
+    for i in 0..65 {
+        let name = format!("file{i}");
+        fs::write(p.root.join("src").join(&name), [1]).unwrap();
+        expression.push_str(&format!(r#" + u32::from(include_bytes!("{name}")[0])"#));
+    }
+    write(
+        p.root.join("src/main.rs"),
+        &format!(
+            r#"fn main(){{assert_eq!(leaf::value(),"one:none");println!("{{}}",{expression});}}"#
+        ),
+    );
+    assert_eq!(p.run(EDIT_RUN).stdout, b"65\n");
+    for i in 0..64 {
+        backdate_edit(&p, &format!("file{i}"), "\x02");
+    }
+    check_edited_app(&p, b"129\n", true);
+    backdate_edit(&p, "file64", "\x02");
+    check_edited_app(&p, b"130\n", false);
+}
+
 #[test]
 fn direct_run_selects_the_recorded_package_local_binary_root() {
     if !observes() {

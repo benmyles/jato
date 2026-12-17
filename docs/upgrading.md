@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Binary modules and included files in 0.22.232
+
+Keep your cache and targets. `jato run -q` can now recompile a binary after edits to its existing modules and included data. If the last direct edit used an older Jato, Cargo may rebuild the binary once before direct edits resume. Unchanged libraries can stay fresh.
+
 ## Repeated binary edits in 0.22.231
 
 Keep your cache and targets. Quiet direct runs now check the entire library search directory before reusing its links. On Linux, Jato uses atomic file exchanges where available. If an unexpected directory or link appears in the temporary stage, Jato leaves it in place and reports the stage path in `JATO_LOG`.

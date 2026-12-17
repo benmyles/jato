@@ -2364,17 +2364,19 @@ pub(crate) fn run_base(
     };
     let stderr = job.roots.unmark(stderr)?;
     let ready = crate::direct_exec::load(store, &manifest, &job.roots, &stderr)?;
+    // A direct compilation may defer to Cargo precisely because another
+    // source changed during the attempt. Recheck it on continuation too.
+    cache.seen = Default::default();
     Some((manifest, ready))
 }
 
-/// The sole changed input must belong exclusively to a single compiler.
-/// A change that needs Cargo to select targets again is never a leaf edit.
+/// Collect the entire edit against the sealed build on each pass.
 pub(crate) fn edited_part(
     job: &Job,
     store: &mut Store,
     manifest: &Manifest,
-    source: &Path,
-) -> Option<usize> {
+) -> Option<(usize, Vec<Difference>)> {
+    const MAX_EDITS: usize = 64;
     let mut here = Here::new(
         &job.roots,
         &job.request.env,
@@ -2383,26 +2385,9 @@ pub(crate) fn edited_part(
         job.facts.ansi,
     );
     let differences = manifest
-        .differences_with_seen(&mut here, store, 1, false)
+        .differences_with_seen(&mut here, store, MAX_EDITS, false)
         .ok()?;
-    let [edit] = differences.as_slice() else {
-        return None;
-    };
-    let input = &manifest.inputs[edit.input as usize];
-    if input.root != roots::WORK
-        || input.path != source
-        || input.link.is_some()
-        || !input.state.is_file()
-    {
-        return None;
-    }
-    let stale = manifest
-        .stale_for_selection(&differences, false, false)
-        .ok()?;
-    if !stale.replanned.is_empty() || stale.again.iter().filter(|d| **d).count() != 1 {
-        return None;
-    }
-    stale.again.iter().position(|&d| d)
+    Some((manifest.sole_edited_part(&differences)?, differences))
 }
 
 /// Whether the target already holds most of what this command last

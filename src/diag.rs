@@ -8172,7 +8172,7 @@ pub(crate) struct Depfile {
     pub(crate) location_dependent: bool,
     // Coverage uses canonical paths. Before storing an answer, guard
     // each noncanonical spelling that led to one of them as well.
-    routes: Vec<(PathBuf, PathBuf)>,
+    pub(crate) routes: Vec<(PathBuf, PathBuf)>,
     unresolved: bool,
 }
 
@@ -8254,9 +8254,13 @@ fn depfile_path(raw: &[u8], workspace_root: &Path) -> PathBuf {
 }
 
 pub(crate) fn parse_depfile_sources(depfile: &Path, workspace_root: &Path) -> io::Result<Depfile> {
+    read_depfile(BufReader::new(File::open(depfile)?), workspace_root)
+}
+
+pub(crate) fn read_depfile(reader: impl BufRead, workspace_root: &Path) -> io::Result<Depfile> {
     let mut deps = Depfile::default();
     let mut remaining = MAX_SOURCE_ROUTE_BYTES;
-    for line in BufReader::new(File::open(depfile)?).split(b'\n') {
+    for line in reader.split(b'\n') {
         let line = line?;
         if let Some(env) = line.strip_prefix(b"# env-dep:") {
             // An edit can introduce a checkout dependency after the

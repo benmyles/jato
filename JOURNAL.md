@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.232
+
+Extend quiet direct runs to edits in existing modules and included data. Check up to 64 changed files against one compiler’s observed inputs, linked plan and recorded dep-info. Compare the full edit again after compilation and recheck inputs on fallback. Bind the target’s edit hint to the unit, paths and contents. Exercise backdated partial reverts, shared inputs, edits during linking and Cargo rebuilding just the selected binary on both target layouts.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 502 unit tests, 613 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.231
 
 On Linux, exchange the two executable names after a direct edit, publishing the public binary last. Clean up only known regular files and the empty stage directory. Keep the compiler’s library links when the entire directory matches the verified dependency set.

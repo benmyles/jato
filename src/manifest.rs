@@ -481,7 +481,7 @@ pub struct Difference {
     pub input: u32,
     /// Digest in the input's own namespace. The last comparison need
     /// not retain the full table of examined paths to carry this forward.
-    contents: Option<Digest>,
+    pub(crate) contents: Option<Digest>,
     /// It is still a directory, with other entries.
     pub entries: bool,
 }
@@ -2920,6 +2920,28 @@ impl Manifest {
         self.stale_for_selection(differences, elsewhere, false)
     }
 
+    /// Cargo can also have probed a file that no compiler actually read.
+    /// Require every change to be a content edit owned by the same unit.
+    pub(crate) fn sole_edited_part(&self, differences: &[Difference]) -> Option<usize> {
+        let stale = self.stale_for_selection(differences, false, false).ok()?;
+        let part = stale.again.iter().position(|&d| d)?;
+        if !stale.replanned.is_empty()
+            || stale.again[part + 1..].contains(&true)
+            || stale.scripts.contains(&true)
+            || differences.iter().any(|d| {
+                let input = &self.inputs[d.input as usize];
+                d.contents.is_none()
+                    || input.root != WORK
+                    || input.link.is_some()
+                    || !matches!(input.state, State::File(_, _, 1))
+                    || self.parts[part].inputs.binary_search(&d.input).is_err()
+            })
+        {
+            return None;
+        }
+        Some(part)
+    }
+
     pub(crate) fn stale_for_selection(
         &self,
         differences: &[Difference],
@@ -4727,6 +4749,12 @@ mod tests {
         // A file only Cargo asked about holds something else: nobody
         // read it.
         assert_eq!(again(&[other(4)]), Ok(vec![false, false]));
+        assert_eq!(m.sole_edited_part(&[]), None);
+        assert_eq!(m.sole_edited_part(&[other(1)]), Some(0));
+        assert_eq!(m.sole_edited_part(&[other(2)]), Some(1));
+        assert_eq!(m.sole_edited_part(&[other(1), other(4)]), None);
+        assert_eq!(m.sole_edited_part(&[other(3)]), None);
+        assert_eq!(m.sole_edited_part(&[gone(2)]), None);
         // What the build itself read, and a file Cargo asked about that
         // is gone.
         assert_eq!(again(&[other(2), other(0)]), Err(0));
