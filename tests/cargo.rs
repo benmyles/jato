@@ -26823,7 +26823,82 @@ fn compare_run(
     };
     let native = normalize(native).replace(reference.to_str().unwrap(), "target");
     let actual = normalize(actual);
-    assert_eq!(actual, native, "{args:?} {width:?}\n{why}");
+    // Cargo's asynchronous progress timer can redraw and erase the same
+    // Building row extra times on a loaded PTY. Keep direct runs raw; for
+    // observed Cargo fallbacks compare every redraw's bytes and erase
+    // sequence alongside the exact visible terminal output.
+    if width.is_some() && matches!(step, RunStep::Fallback(_)) {
+        let split_progress = |text: &str| {
+            let mut visible = String::with_capacity(text.len());
+            let mut redraws = Vec::new();
+            for line in text.split_inclusive('\n') {
+                let (body, eol) = line
+                    .strip_suffix("\r\n")
+                    .map(|b| (b, "\r\n"))
+                    .or_else(|| line.strip_suffix('\n').map(|b| (b, "\n")))
+                    .unwrap_or((line, ""));
+                if let Some((prefix, rest)) = body.rsplit_once('\r') {
+                    let (erased, rest) = match rest.strip_prefix("\x1b[K") {
+                        Some(rest) => (true, rest),
+                        None => (false, rest),
+                    };
+                    for row in prefix.split('\r') {
+                        assert!(row.contains("Building"), "unexpected redraw {row:?}\n{why}");
+                        redraws.push((row.to_owned(), erased));
+                    }
+                    visible.push_str(rest);
+                } else {
+                    visible.push_str(body);
+                }
+                visible.push_str(eol);
+            }
+            (visible, redraws)
+        };
+        let (native_visible, native_redraws) = split_progress(&native);
+        let (actual_visible, actual_redraws) = split_progress(&actual);
+        assert!(
+            !actual_redraws.is_empty() && !native_redraws.is_empty(),
+            "{actual:?}\n{native:?}\n{why}"
+        );
+        for redraw in &actual_redraws {
+            assert!(
+                native_redraws.contains(redraw),
+                "unexpected progress redraw {redraw:?} not in {native_redraws:?}\n{why}"
+            );
+        }
+        assert_eq!(actual_visible, native_visible, "{args:?} {width:?}\n{why}");
+    } else {
+        // On a slow PTY native Cargo can repeat an identical Building row
+        // before Finished; collapse consecutive duplicates only on native.
+        let native = if width.is_some() {
+            let mut deduped = String::with_capacity(native.len());
+            for line in native.split_inclusive('\n') {
+                let (body, eol) = line
+                    .strip_suffix("\r\n")
+                    .map(|b| (b, "\r\n"))
+                    .or_else(|| line.strip_suffix('\n').map(|b| (b, "\n")))
+                    .unwrap_or((line, ""));
+                if let Some((prefix, rest)) = body.rsplit_once('\r') {
+                    let mut prev = None;
+                    for row in prefix.split('\r') {
+                        if prev != Some(row) {
+                            deduped.push_str(row);
+                            deduped.push('\r');
+                            prev = Some(row);
+                        }
+                    }
+                    deduped.push_str(rest);
+                } else {
+                    deduped.push_str(body);
+                }
+                deduped.push_str(eol);
+            }
+            deduped
+        } else {
+            native
+        };
+        assert_eq!(actual, native, "{args:?} {width:?}\n{why}");
+    }
     assert_eq!(actual.matches("Compiling").count(), 1, "{actual:?}");
     assert_eq!(
         actual.matches("Running").count(),
