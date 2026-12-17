@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.249
+
+Reproduced the `rav1d` recording refusal with a cached script that replaced an archive in `OUT_DIR`. Keep the old file as a script input and bind a later compiler’s read to the restored output. Verify the file across staging and reject conflicting writers or overlapping reads. Live `rav1d` verification awaits deployment.
+
+All 112 focused checks passed, with 14 unit and 14 Cargo tests each on default, `JATO_NOTES=0`, `JATO_STORAGE=packed` and Rust 1.89.0. The build replayed with the original file in place. Changing its contents, permissions or link count prevented replay. Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (533 unit, 635 Cargo, 40 fresh mount checks + safe mounted Cargo and standalone controls) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.248
 
 Check a relative `--out-dir` against the target after joining it to the compiler’s working directory. Keep paths literal when the suffix contains `..`. A parent in the configured target itself still permits a mount.

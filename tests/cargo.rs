@@ -13022,6 +13022,127 @@ fn a_restored_script_supplies_its_generated_source_to_a_later_cargo_compiler() {
 }
 
 #[test]
+fn a_cached_script_replaces_a_verified_file_before_the_compiler_reads_it() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"use std::{env,fs,os::unix::fs::MetadataExt,path::PathBuf};
+fn main() {
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("libstub.a");
+    let data = match fs::metadata(&path) {
+        Ok(m) => format!("{}:{}:{}", m.len(), m.mode() & 0o777, m.nlink()),
+        Err(_) => "missing".to_owned(),
+    };
+    let _ = fs::remove_file(&path);
+    fs::write(path, data).unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub fn value() -> &'static str {
+    std::str::from_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/libstub.a"))).unwrap()
+}"#,
+    );
+    let target = p.root.join("target");
+    let build = |package: &str| {
+        let result = success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_SEED", "0")
+                .env("JATO_NEAR", "0")
+                .env("JATO_LOG", "debug")
+                .args(["build", "-p", package]),
+        );
+        String::from_utf8(result.stderr).unwrap()
+    };
+    // Locate Cargo's OUT_DIR, then seed only the dependency's script
+    // with a pre-existing file. The application needs a new whole record.
+    build("leaf");
+    let archive = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|p| p.ends_with("libstub.a"))
+            .unwrap(),
+    );
+    let prepare = |contents: &str, mode, linked| {
+        p.clean();
+        write(&archive, contents);
+        fs::set_permissions(&archive, fs::Permissions::from_mode(mode)).unwrap();
+        if linked {
+            fs::hard_link(&archive, p.root.join("second-link")).unwrap();
+        }
+    };
+    prepare("old", 0o644, false);
+    let scripts = p.count("script_stored");
+    let seed = build("leaf");
+    assert_eq!(p.count("script_stored"), scripts + 1, "{seed}");
+    let app = |expected: &str| {
+        let trace = build("app");
+        assert_eq!(fs::read_to_string(&archive).unwrap(), expected, "{trace}");
+        let exe = success(&mut Command::new(target.join("debug/app")));
+        assert_eq!(exe.stdout, format!("{expected}\n").as_bytes(), "{trace}");
+        trace
+    };
+    prepare("old", 0o644, false);
+    let scripts = p.count("script_hit");
+    let stored = p.count("build_stored");
+    let first = app("3:420:1");
+    assert_eq!(p.count("script_hit"), scripts + 1, "{first}");
+    assert_eq!(p.count("build_stored"), stored + 1, "{first}");
+    prepare("old", 0o644, false);
+    let hits = p.count("build_hit");
+    let restored = app("3:420:1");
+    assert_eq!(p.count("build_hit"), hits + 1, "{restored}");
+    for (data, mode, linked, expected) in [
+        ("new", 0o644, false, "3:420:1"),
+        ("old", 0o600, false, "3:384:1"),
+        ("old", 0o644, true, "3:420:2"),
+    ] {
+        prepare(data, mode, linked);
+        let hits = p.count("build_hit");
+        let scripts = p.count("script_hit");
+        let changed = app(expected);
+        assert_eq!(p.count("build_hit"), hits, "{changed}");
+        assert_eq!(p.count("script_hit"), scripts, "{changed}");
+    }
+
+    // Force a second script to run after leaf's compiler. The
+    // executable still sees the bytes rustc read, but those are no
+    // longer the bytes the whole build would put back.
+    prepare("old", 0o644, false);
+    let manifest = p.root.join("Cargo.toml");
+    write(
+        &manifest,
+        &format!(
+            "{}[build-dependencies]\nleaf={{path='leaf'}}\n",
+            fs::read_to_string(&manifest).unwrap()
+        ),
+    );
+    write(
+        p.root.join("build.rs"),
+        &format!(
+            r#"fn main() {{
+    assert_eq!(leaf::value(), "3:420:1");
+    std::fs::write({archive:?}, "changed").unwrap();
+}}"#
+        ),
+    );
+    let scripts = p.count("script_hit");
+    let stored = p.count("build_stored");
+    let trace = build("app");
+    assert_eq!(p.count("script_hit"), scripts + 1, "{trace}");
+    assert_eq!(p.count("build_stored"), stored, "{trace}");
+    assert_eq!(fs::read(&archive).unwrap(), b"changed", "{trace}");
+    let exe = success(&mut Command::new(target.join("debug/app")));
+    assert_eq!(exe.stdout, b"3:420:1\n", "{trace}");
+}
+
+#[test]
 fn a_compiler_reading_a_generated_source_keeps_the_scripts_initial_probe() {
     if !observes() {
         return;

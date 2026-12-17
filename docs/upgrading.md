@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Cached script replacements in 0.22.249
+
+Keep your cache and targets. Jato can now record a whole build when a cached script replaces an archive in `OUT_DIR` and rustc later reads the verified replacement. Jato still checks the original file before replay.
+
 ## Relative compiler output directories in 0.22.248
 
 Keep your cache and targets. If a standalone Linux compilation with a relative output directory such as `--out-dir target/../dest` left the executable in the wrong place, rerun it after upgrading. Jato now keeps the compiler’s original output and incremental paths together.

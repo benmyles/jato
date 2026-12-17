@@ -3073,6 +3073,32 @@ fn state_label(state: &State) -> &'static str {
     }
 }
 
+/// The old file belongs to a cached script. The compiler read the
+/// replacement, which must still be the file staged by the whole build.
+struct RestoredFile<'a> {
+    number: u32,
+    place: &'a Place,
+    path: PathBuf,
+    stamp: Stamp,
+}
+
+fn restored_file_stamp(path: &Path, output: &Output) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    (meta.is_file()
+        && meta.nlink() == 1
+        && meta.len() == output.size
+        && u32::from(observe::file_mode(&meta)) == output.mode & 0o7777)
+        .then(|| Stamp::of(&meta))
+}
+
+fn replacement_matches(output: &Output, digest: &Digest, mode: u16) -> bool {
+    output.needs_single_link()
+        && output.encoding == Encoding::Raw
+        && output.digest == *digest
+        && output.mode & 0o7777 == u32::from(mode)
+}
+
 /// What the compiler commands inside a build relied on and wrote, gathered
 /// from their own records as each one finishes.
 #[derive(Default)]
@@ -3090,9 +3116,8 @@ pub struct Parts {
     script_objects: HashSet<Digest>,
     removed: BTreeSet<Place>,
     conditional_outputs: HashSet<Place>,
-    /// A script restored both an initial absence probe and the file
-    /// it then made. Keep the script's condition even when a later
-    /// compiler reads exactly that file.
+    /// A script hit verified an absence or an old file and restored a
+    /// new file there. Only later Cargo compilers can use that output.
     restored_probes: HashMap<Place, observe::ToolWindow>,
     /// Only one part may have listed this directory. Keep the exact
     /// names it excluded and guarded as its own regular files.
@@ -3506,6 +3531,79 @@ impl Parts {
             })
     }
 
+    /// An earlier compiler may already have recorded the old bytes
+    /// before the script hit was merged. Check the earliest start as
+    /// well as the individual reads, and bracket staging with a stamp.
+    fn restored_files(
+        &self,
+        roots: &Roots,
+        report: &Report,
+    ) -> Result<Vec<RestoredFile<'_>>, String> {
+        let mut files = Vec::new();
+        for (place, writer) in &self.restored_probes {
+            let number = self.numbers[place];
+            let Some(&before) = self.compiler_reads.get(&number) else {
+                continue;
+            };
+            let (link, state) = &self.inputs[place];
+            if *state == State::RequiresAbsence {
+                continue;
+            }
+            let path = roots.join(place.0, &place.1).ok_or("missing output root")?;
+            let output = &self.outputs[place];
+            let stamp = restored_file_stamp(&path, output)
+                .ok_or_else(|| format!("a restored script output changed at {}", path.display()))?;
+            // Cargo can canonicalize the name in rustc's dep-info.
+            // Only its own readlink of this exact regular file after
+            // the restore can be accounted for by the replacement.
+            let cargo_probe = report.paths.get(&path).is_none_or(|a| {
+                a.first > writer.after
+                    && a.probed
+                    && a.link_only
+                    && !a.others
+                    && !a.stray
+                    && !a.written
+                    && !a.tried_removal
+                    && !a.removed
+                    && a.kind == Kind::File
+                    && a.link.is_none()
+                    && a.origin.is_none()
+                    && a.links == 1
+                    && u32::from(a.mode) == output.mode & 0o7777
+                    && a.stamp == Some(stamp)
+            });
+            if before <= writer.after
+                || link.is_some()
+                || !matches!(state, State::File(_, _, 1))
+                || self.differing.contains_key(place)
+                || self.strayed.contains(&number)
+                || !cargo_probe
+                || report.cargo_links.contains(&path)
+            {
+                return Err(format!(
+                    "could not verify the restored script output at {}",
+                    path.display()
+                ));
+            }
+            files.push(RestoredFile {
+                number,
+                place,
+                stamp,
+                path,
+            });
+        }
+        if let Err(rel) = crate::target_cleanup::check_parents(
+            roots.path(roots::TARGET),
+            files.iter().map(|f| f.place.1.as_path()),
+        ) {
+            return Err(format!(
+                "unsafe parent of a restored script output at {}",
+                rel.display()
+            ));
+        }
+        Ok(files)
+    }
+
     /// Take in the record of one command. Its paths are relative to the
     /// roots of that command and are restated for the build's. `cargo`
     /// says whether Cargo started the command itself.
@@ -3617,7 +3715,8 @@ impl Parts {
                     && input.root == roots::TARGET
                     && at.0 == roots::TARGET
                     && input.link.is_none()
-                    && input.state == State::RequiresAbsence
+                    && (input.state == State::RequiresAbsence
+                        || (child.is_none() && matches!(input.state, State::File(_, _, 1))))
                     && !self.removed.contains(&at)
                     && window.before != 0
                     && window.before <= window.after
@@ -3679,25 +3778,36 @@ impl Parts {
                 },
                 None => None,
             };
-            // The unit still reads the file (the number above). Its
-            // bytes came from a completed script hit, not from before
-            // the build. Only the script's absence probe is an input.
+            // Keep the script's original condition. The compiler's
+            // number above still binds its read to the script output.
             if apart
                 && under == 0
-                && input.root == roots::TARGET
                 && at.0 == roots::TARGET
-                && link.is_none()
-                && let State::File(digest, mode, 1) = &input.state
                 && let Some(writer) = self.restored_probes.get(&at)
-                && window.after_tool(*writer)
-                && matches!(self.inputs.get(&at), Some((None, State::RequiresAbsence)))
-                && let Some(output) = self.outputs.get(&at)
-                && output.needs_single_link()
-                && output.encoding == Encoding::Raw
-                && output.digest == *digest
-                && output.mode & 0o7777 == u32::from(*mode)
             {
-                continue;
+                if input.root == roots::TARGET
+                    && link.is_none()
+                    && let State::File(digest, mode, 1) = &input.state
+                    && window.after_tool(*writer)
+                    && !self.differing.contains_key(&at)
+                    && matches!(
+                        self.inputs.get(&at),
+                        Some((None, State::RequiresAbsence | State::File(_, _, 1)))
+                    )
+                    && let Some(output) = self.outputs.get(&at)
+                    && replacement_matches(output, digest, *mode)
+                {
+                    continue;
+                }
+                // Even a read equal to the predecessor must not merge
+                // away a disagreement with the restored file.
+                if matches!(self.inputs.get(&at), Some((None, State::File(..)))) {
+                    self.differing.entry(at.clone()).or_insert(Disagreement {
+                        contributor,
+                        before: "restored",
+                        after: state_label(&input.state),
+                    });
+                }
             }
             let value = (link, input.state.clone());
             match self.inputs.get_mut(&at) {
@@ -3780,7 +3890,9 @@ impl Parts {
                         && !self.restored_probes.is_empty()
                     {
                         let place = (old.root, old.path);
-                        if self.restored_probes.remove(&place).is_some() {
+                        // Retain the original window so final verification
+                        // also sees the conflict if recorders finish out of order.
+                        if self.restored_probes.contains_key(&place) {
                             self.differing.entry(place).or_insert(Disagreement {
                                 contributor,
                                 before: "restored",
@@ -3819,7 +3931,7 @@ impl Parts {
         for (root, path) in &manifest.removed {
             match place(*root, path) {
                 Some(at) => {
-                    if self.restored_probes.remove(&at).is_some() {
+                    if self.restored_probes.contains_key(&at) {
                         self.differing.entry(at.clone()).or_insert(Disagreement {
                             contributor,
                             before: "restored",
@@ -11192,6 +11304,10 @@ fn record(
             _ => (),
         }
     }
+    let restored_files = match parts {
+        Some(parts) => parts.restored_files(roots, report)?,
+        None => Vec::new(),
+    };
     timing.next("output_lookup");
     let mut staged: Vec<Staged> = Vec::with_capacity(outputs.len());
     let spellings: Vec<u8> = roots.spellings().iter().map(|(id, _)| *id).collect();
@@ -11452,13 +11568,39 @@ fn record(
             }
         };
         for (place, number) in &parts.numbers {
-            // For a verified replacement only Part::reads should refer
-            // to this path. The input predates the compiler.
+            // For a live replacement the script already has its own
+            // input. A script hit still needs its original input slot.
             if !replacements.is_empty() && replacements.contains_key(number) {
                 continue;
             }
             let slot = &mut position[*number as usize];
             add_input(slot, place);
+        }
+        // Keep the predecessor for the script. Check the file across
+        // staging and verify the staged bytes against the compiler's
+        // read below, just as for a live replacement.
+        for RestoredFile {
+            number,
+            place,
+            path,
+            stamp,
+        } in restored_files
+        {
+            let output = &parts.outputs[place];
+            if !input_at(place).is_some_and(|i| {
+                let input = &manifest.inputs[i as usize];
+                input.link.is_none() && input.state == parts.inputs[place].1
+            }) || restored_file_stamp(&path, output) != Some(stamp)
+            {
+                return Err(format!(
+                    "a restored script replacement changed at {}",
+                    path.display()
+                ));
+            }
+            replacements.insert(
+                number,
+                (place, output.digest, (output.mode & 0o7777) as u16),
+            );
         }
         // Unit inputs include intermediate artifacts that are deliberately
         // absent from the whole build's external input list. Keep their
@@ -11514,6 +11656,7 @@ fn record(
         {
             let inputs = examined
                 .iter()
+                .filter(|n| replacements.is_empty() || !replacements.contains_key(*n))
                 .flat_map(|n| position[*n as usize].iter().copied());
             let inputs = ordered(inputs.collect());
             let outputs = ordered(wrote.iter().filter_map(output_at).collect());
@@ -11815,11 +11958,7 @@ fn record(
         }
         for (number, (place, digest, mode)) in replacements {
             if !produced[number as usize].is_some_and(|at| {
-                let out = &manifest.outputs[at as usize];
-                out.needs_single_link()
-                    && out.encoding == Encoding::Raw
-                    && out.digest == digest
-                    && out.mode & 0o7777 == u32::from(mode)
+                replacement_matches(&manifest.outputs[at as usize], &digest, mode)
             }) {
                 return Err(format!(
                     "a compiler read a different replacement at {}",
@@ -14294,7 +14433,7 @@ mod tests {
             joined(&hit, 5, State::File([1; 32], 0o600, 1), None),
             joined(&hit, 5, State::File([1; 32], 0o644, 2), None),
             joined(&hit, 5, exact.clone(), Some(b"alias".to_vec())),
-            joined(&tool, 5, exact, None),
+            joined(&tool, 5, exact.clone(), None),
         ] {
             assert!(mismatch.differing.contains_key(&at));
         }
@@ -14314,6 +14453,155 @@ mod tests {
             },
         );
         assert!(supplied.differing.contains_key(&at));
+
+        // A script hit may replace a real file, too. Its original
+        // input and the compiler's edge to the new output must coexist.
+        let original = State::File([3; 32], 0o600, 1);
+        hit.inputs[0].state = original.clone();
+        let path = roots.join(at.0, &at.1).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"y").unwrap();
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        let report = Report::default();
+        let supplied = joined(&hit, 5, exact.clone(), None);
+        let number = supplied.numbers[&at];
+        assert_eq!(supplied.inputs[&at], (None, original.clone()));
+        assert_eq!(supplied.units[0].examined, [number]);
+        assert_eq!(supplied.scripted[0].numbers, [number]);
+        assert_eq!(supplied.compiler_reads[&number], 5);
+        assert!(supplied.differing.is_empty());
+        assert_eq!(supplied.restored_files(&roots, &report).unwrap().len(), 1);
+
+        let mut marked = hit.clone();
+        marked.outputs[0].encoding = Encoding::Text;
+        let mut alias = hit.clone();
+        alias.inputs[0].link = Some(b"alias".to_vec());
+        let mut links = hit.clone();
+        links.inputs[0].state = State::File([3; 32], 0o600, 2);
+        let mut unguarded = hit.clone();
+        unguarded.outputs[0] = output.clone();
+        for mismatch in [
+            joined(&hit, 0, exact.clone(), None),
+            joined(&hit, 3, exact.clone(), None),
+            joined(&hit, 4, exact.clone(), None),
+            joined(&hit, 5, original, None),
+            joined(&hit, 5, State::File([2; 32], 0o644, 1), None),
+            joined(&hit, 5, State::File([1; 32], 0o600, 1), None),
+            joined(&hit, 5, State::File([1; 32], 0o644, 2), None),
+            joined(&hit, 5, exact.clone(), Some(b"alias".to_vec())),
+            joined(&marked, 5, exact.clone(), None),
+            joined(&alias, 5, exact.clone(), None),
+            joined(&links, 5, exact.clone(), None),
+            joined(&unguarded, 5, exact.clone(), None),
+        ] {
+            assert!(mismatch.differing.contains_key(&at));
+        }
+
+        // The old input can already have been merged by a compiler
+        // before we see the script. Equal bytes do not prove order.
+        let mut late = Parts::default();
+        earlier.inputs[0] = hit.inputs[0].clone();
+        late.add(
+            &earlier,
+            &roots,
+            &roots,
+            Contributor {
+                child: None,
+                name: "rustc",
+                cargo: true,
+                under: 0,
+                window: ToolWindow {
+                    before: 2,
+                    after: 3,
+                },
+            },
+        );
+        late.add(
+            &hit,
+            &roots,
+            &roots,
+            Contributor {
+                child: None,
+                name: "script",
+                cargo: false,
+                under: 1,
+                window: ToolWindow {
+                    before: 1,
+                    after: 4,
+                },
+            },
+        );
+        assert!(late.differing.is_empty());
+        assert!(late.restored_files(&roots, &report).is_err());
+
+        // Even an identical second writer invalidates the proof.
+        let tool = ChildReads {
+            role: "tool",
+            live: None,
+        };
+        for (name, cargo, under, child) in [
+            ("script", false, 2, None),
+            ("tool", false, 1, Some(&tool)),
+            ("rustc", true, 0, None),
+        ] {
+            let mut parts = joined(&hit, 5, exact.clone(), None);
+            let mut second = Manifest::default();
+            second.outputs.push(hit.outputs[0].clone());
+            parts.add(
+                &second,
+                &roots,
+                &roots,
+                Contributor {
+                    child,
+                    name,
+                    cargo,
+                    under,
+                    window: ToolWindow {
+                        before: 6,
+                        after: 7,
+                    },
+                },
+            );
+            assert!(parts.differing.contains_key(&at));
+            assert!(parts.restored_files(&roots, &report).is_err());
+        }
+    }
+
+    #[test]
+    fn restored_script_replacements_require_the_staged_bytes_mode_and_single_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("libstub.a");
+        let other = tmp.path().join("other");
+        fs::write(&path, b"abc").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let digest = *blake3::hash(b"abc").as_bytes();
+        let mut out = Output {
+            root: roots::TARGET,
+            path: "debug/build/a/out/libstub.a".into(),
+            digest,
+            size: 3,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        out.require_single_link();
+        let stamp = restored_file_stamp(&path, &out).unwrap();
+        assert!(replacement_matches(&out, &digest, 0o644));
+        assert!(!replacement_matches(&out, &digest, 0o600));
+        fs::write(&other, b"def").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert_ne!(restored_file_stamp(&path, &out), Some(stamp));
+        out.digest = *blake3::hash(&fs::read(&path).unwrap()).as_bytes();
+        assert!(!replacement_matches(&out, &digest, 0o644));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(restored_file_stamp(&path, &out).is_none());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        assert!(restored_file_stamp(&path, &out).is_none());
+        fs::remove_file(&path).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(restored_file_stamp(&path, &out).is_none());
     }
 
     #[test]

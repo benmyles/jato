@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Keep a cached build script’s original file check when a later compiler reads its replacement. Reject overlapping reads, second writers and changes during staging.
+
 - [x] Check relative compiler output paths before choosing a target alias. Exercise parent steps through symlinks and a safe mounted standalone compilation.
 
 - [x] Track extra rust-analyzer folders by their original URIs. Check shared workspaces, moved links, removals on wake and cancellation before loading.
