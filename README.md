@@ -189,4 +189,6 @@ If two commands in one build see conflicting inputs, `jato why` names the path, 
 
 If a build takes a long time to return after Cargo finishes, check `jato why` for time waiting to retire old objects and time spent removing files after releasing the index lock. Concurrent operations can overlap, so the totals can exceed wall time.
 
-For a busy cache, compare `churn` in two readings of `jato stats --json`. `recipe_misses_1h` counts empty local lookups within an hour of a recorded eviction for that command. `reasked_1h` counts exact results recorded again within an hour. Both use bounded histories.
+Once the cache is within its size limit, Jato can spare results smaller than 64 KiB while it searches for larger entries to free extra space. If the oldest entries are all small, Jato remembers where that run ends and rechecks the first 4,096 before seeking ahead.
+
+For a busy cache, compare the cumulative `churn` counters in two readings of `jato stats --json`. `recipe_misses_1h` counts empty local lookups within an hour of a recorded eviction for that command. `reasked_1h` counts exact results recorded again within an hour. Both use bounded histories.

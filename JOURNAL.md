@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.236
+
+Once the cache meets its hard limit, spare small results while the search for larger candidates can advance. Recheck the oldest 4,096 rows before using a saved position in a run of compact entries. Exercise shared objects, rollback, clock changes, explicit GC and filesystem headroom.
+
+In each deterministic MDBX fixture, four trim cycles at the same limit reclaimed 896 MiB of simulated object data in total. With compact entries already skipped during optional trimming, the saved position reduced rows scanned per GiB reclaimed from 177,016 to 47,059 with 16,384 compact entries and from 288,108 to 65,783 with 24,576. Small evictions fell from 385 and 769 to one each.
+
+Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (513 unit, 622 Cargo, 40 fresh mount checks) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.235
 
 Run clean binary edits directly at normal verbosity. Verify the recorded package, profile, colours and progress row before using them. Print the announcement only after publishing the executable. Let Cargo report warnings and failures. Compare pipes and terminals against Cargo 1.89.0 and 1.100.1, including quoted arguments, concurrent edits and a failed write after publication.

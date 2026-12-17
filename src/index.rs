@@ -1291,6 +1291,10 @@ pub fn touch_entry(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest, new_used: 
         Some(v) if v.len() == 80 => u64::from_le_bytes(v[72..80].try_into().unwrap()),
         _ => entry_stored_bytes(rw, tables, row.id)?,
     };
+    // Moving a large row forward cannot put it inside a compact prefix.
+    if new_used < old_used {
+        check_compact_prefix(rw, tables, &lru_idx_key(new_used, row.id), stored_bytes)?;
+    }
     rw.del(tables.entries_by_lru, &old_lru_key)?;
     rw.put(
         tables.entries_by_lru,
@@ -1337,6 +1341,9 @@ pub(crate) fn refresh_record(
     }
     row.meta_len = meta_len;
     row.cost_ms = cost_ms as i64;
+    if build {
+        check_compact_prefix(rw, tables, &lru, bytes)?;
+    }
     rw.put(tables.entries, key, &row.encode())?;
     rw.put(
         tables.entries_by_lru,
@@ -1673,9 +1680,11 @@ pub fn set_entry_lru_bytes(
     cost_ms: u64,
     stored_bytes: u64,
 ) -> Result<()> {
+    let lru = lru_idx_key(used, entry_id);
+    check_compact_prefix(rw, tables, &lru, stored_bytes)?;
     rw.put(
         tables.entries_by_lru,
-        &lru_idx_key(used, entry_id),
+        &lru,
         &lru_idx_val(key, recipe, cost_ms as i64, stored_bytes),
     )
 }
@@ -2267,11 +2276,56 @@ impl PendingLinks {
 
 const EVICT_BATCH: usize = 64;
 const EVICT_UNLINKS: u64 = 64;
+const COMPACT: u64 = 64 << 10;
+const COMPACT_PREFIX: &[u8] = b"capacity_compact_prefix";
+const PREFIX_LIFETIME_US: i64 = 86_400_000_000;
+
+fn compact_lru(row: &[u8]) -> bool {
+    row.len() == 80 && u64::from_le_bytes(row[72..80].try_into().unwrap()) < COMPACT
+}
+
+// An optional seek position across trims, independent of the cursor for a
+// pending trim. Only a run of known compact rows can establish this hint.
+// A backdated insertion or a larger metadata charge can break that run.
+fn check_compact_prefix(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    key: &[u8; 16],
+    bytes: u64,
+) -> Result<()> {
+    if bytes >= COMPACT
+        && let Some(saved) = rw.get(tables.settings, COMPACT_PREFIX)?
+        && saved.get(..16).is_some_and(|end| key.as_slice() <= end)
+    {
+        rw.del(tables.settings, COMPACT_PREFIX)?;
+    }
+    Ok(())
+}
+
+fn compact_prefix(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    limit: u64,
+    now_us: i64,
+) -> Result<Option<[u8; 16]>> {
+    let Some(saved) = rw.get(tables.settings, COMPACT_PREFIX)? else {
+        return Ok(None);
+    };
+    if saved.len() == 32
+        && saved[16..24] == limit.to_le_bytes()
+        && (0..PREFIX_LIFETIME_US)
+            .contains(&now_us.saturating_sub(i64::from_le_bytes(saved[24..].try_into().unwrap())))
+    {
+        return Ok(Some(saved[..16].try_into().unwrap()));
+    }
+    rw.del(tables.settings, COMPACT_PREFIX)?;
+    Ok(None)
+}
 
 #[cfg(test)]
 fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(Digest, Digest)>> {
     Ok(
-        scan_eviction_batch(rw, tables, now_us, &mut Removals::default())?
+        scan_eviction_batch(rw, tables, now_us, &mut Removals::default(), &mut None)?
             .into_iter()
             .map(|row| (row.key, row.recipe))
             .collect(),
@@ -2282,6 +2336,7 @@ struct EvictionCandidate {
     key: Digest,
     recipe: Digest,
     extra: bool,
+    compact: bool,
 }
 
 // Score the oldest window in place. Only the selected entries need
@@ -2291,10 +2346,10 @@ fn scan_eviction_batch(
     tables: &Tables,
     now_us: i64,
     stats: &mut Removals,
+    prefix: &mut Option<[u8; 16]>,
 ) -> Result<Vec<EvictionCandidate>> {
     const EVICT_WINDOW: usize = 2048;
     const MAX_WINDOW: usize = 4 * EVICT_WINDOW;
-    const COMPACT: u64 = 64 << 10;
     // Maximum cost-density protection bonus (+24 hours) for compact, high-value
     // shared crates, tiny C/asm tool objects, and whole-build manifests.
     const MAX_DENSITY_BONUS_US: i64 = 86_400_000_000;
@@ -2307,9 +2362,12 @@ fn scan_eviction_batch(
     let mut batch = BinaryHeap::<(i64, u64, &[u8], bool)>::with_capacity(EVICT_BATCH);
     let mut examined: usize = 0;
     let resume = stats.evict_next.take();
+    let saved = prefix.take();
+    let mut contiguous = true;
     let mut extra_lists = EVICT_BATCH;
     let mut item = cur.first()?;
     while let Some((k, v)) = item {
+        contiguous = contiguous && k.len() == 16 && compact_lru(v);
         if k.len() == 16 && (v.len() == 72 || v.len() == 80) {
             let entry_used =
                 u64::from_be_bytes(k[0..8].try_into().unwrap()).min(i64::MAX as u64) as i64;
@@ -2384,6 +2442,9 @@ fn scan_eviction_batch(
                 *worst = (score, id, v, examined >= EVICT_WINDOW);
             }
             examined += 1;
+            if contiguous && examined > MAX_WINDOW / 2 {
+                *prefix = Some(k.try_into().unwrap());
+            }
             if examined.is_multiple_of(EVICT_WINDOW) {
                 // A burst of small recordings can crowd every large
                 // object out of the first window. Keep scoring when at
@@ -2391,10 +2452,7 @@ fn scan_eviction_batch(
                 // to three more windows and the same 64 removals.
                 if batch
                     .iter()
-                    .filter(|(_, _, row, _)| {
-                        row.len() == 80
-                            && u64::from_le_bytes(row[72..80].try_into().unwrap()) < COMPACT
-                    })
+                    .filter(|(_, _, row, _)| compact_lru(row))
                     .nth(EVICT_BATCH / 8 - 1)
                     .is_none()
                 {
@@ -2410,14 +2468,32 @@ fn scan_eviction_batch(
                     break;
                 }
                 if examined == MAX_WINDOW / 2
-                    && let Some(next) = resume
+                    && contiguous
+                    && let Some(end) = saved
+                    && end.as_slice() > k
+                    && rw
+                        .get(tables.entries_by_lru, &end)?
+                        .is_some_and(compact_lru)
+                {
+                    *prefix = Some(end);
+                }
+                if examined == MAX_WINDOW / 2
+                    && let Some(next) = resume.or(*prefix)
                     && next.as_slice() > k
                 {
                     // Always score the oldest two windows first. A saved
                     // position is only a hint for the remaining two. Never
                     // revisit a row in this batch, even if other writers
                     // have touched or removed entries since the last scan.
+                    // NEXT may have passed a large or unknown row. Only
+                    // extend a prefix when the entire gap was compact.
+                    contiguous = prefix.is_some_and(|end| {
+                        u128::from_be_bytes(next) <= u128::from_be_bytes(end).saturating_add(1)
+                    });
                     item = cur.set_range(&next)?;
+                    if item.is_none() {
+                        *prefix = None;
+                    }
                     stats.evict_resumed += 1;
                     continue;
                 }
@@ -2434,6 +2510,9 @@ fn scan_eviction_batch(
         }
         item = cur.next()?;
     }
+    if item.is_none() && contiguous {
+        *prefix = None;
+    }
     stats.evict_rows += examined as u64;
     stats.evict_extra_rows += examined.saturating_sub(EVICT_WINDOW) as u64;
     stats.evict_extended += u64::from(examined > EVICT_WINDOW);
@@ -2444,6 +2523,7 @@ fn scan_eviction_batch(
             key: v[..32].try_into().unwrap(),
             recipe: v[32..64].try_into().unwrap(),
             extra,
+            compact: compact_lru(v),
         })
         .collect())
 }
@@ -2467,6 +2547,7 @@ pub fn evict_entries(
     let mut result = Removals::default();
     let mut used = usage_rw(rw, tables)?;
     let pending = get_u64_setting_rw(rw, tables, PENDING)?;
+    let saved = compact_prefix(rw, tables, effective_limit, now_us)?;
     let continuing = pending == Some(effective_limit) && effective_target < effective_limit;
     if used <= effective_limit && (!continuing || used <= effective_target) {
         if pending.is_some() {
@@ -2511,14 +2592,27 @@ pub fn evict_entries(
             .and_then(|k| k.try_into().ok());
     }
     let before = used;
+    let mut prefix = saved;
     while used > effective_target {
-        let window = scan_eviction_batch(rw, tables, now_us, &mut result)?;
+        let previous = result.evict_next;
+        let window = if cushion == 0 {
+            scan_eviction_batch(rw, tables, now_us, &mut result, &mut None)?
+        } else {
+            scan_eviction_batch(rw, tables, now_us, &mut result, &mut prefix)?
+        };
+        // A saturated scan has somewhere to continue. Once the hard
+        // limit holds, avoid spending the optional batch on tiny rows.
+        // At EOF or without forward progress take the ordinary victims.
+        let advancing = result.evict_next > previous;
         let mut removed_any = false;
-        for EvictionCandidate { key, recipe, extra } in window {
-            put_reason(rw, tables, &recipe, now_us, CAPACITY_REASON)?;
-            if result.remove(rw, tables, dir, &key, |_| false)? {
-                result.evict_extra_entries += u64::from(extra);
-                put_evicted_key(rw, tables, &key, now_us)?;
+        for candidate in window {
+            if advancing && used <= effective_limit && candidate.compact {
+                continue;
+            }
+            put_reason(rw, tables, &candidate.recipe, now_us, CAPACITY_REASON)?;
+            if result.remove(rw, tables, dir, &candidate.key, |_| false)? {
+                result.evict_extra_entries += u64::from(candidate.extra);
+                put_evicted_key(rw, tables, &candidate.key, now_us)?;
                 removed_any = true;
             }
             used = usage_rw(rw, tables)?;
@@ -2565,6 +2659,17 @@ pub fn evict_entries(
         rw.put(tables.settings, NEXT, &next)?;
     } else if pending.is_some() {
         rw.del(tables.settings, NEXT)?;
+    }
+    if prefix != saved {
+        if let Some(end) = prefix {
+            let mut value = [0; 32];
+            value[..16].copy_from_slice(&end);
+            value[16..24].copy_from_slice(&effective_limit.to_le_bytes());
+            value[24..].copy_from_slice(&now_us.to_le_bytes());
+            rw.put(tables.settings, COMPACT_PREFIX, &value)?;
+        } else {
+            rw.del(tables.settings, COMPACT_PREFIX)?;
+        }
     }
     if result.entries > 0 {
         add_counter(rw, tables, b"evicted", result.entries as i64)?;
@@ -3249,70 +3354,342 @@ mod tests {
         Ok(())
     }
 
+    fn trim_key(n: u64) -> Digest {
+        *blake3::hash(&n.to_be_bytes()).as_bytes()
+    }
+
+    // Exercise real index rows, references and charges without writing the payloads.
+    fn charge_entries(
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        dir: &Path,
+        ids: std::ops::Range<u64>,
+        used: i64,
+        bytes: u64,
+    ) -> Result<()> {
+        let charge = (ids.end - ids.start) * (ENTRY_OVERHEAD + bytes);
+        for n in ids {
+            let key = trim_key(n);
+            let id = insert_entry(rw, tables, &key, &key, used, 10, &[], &[])?;
+            if bytes > 0 {
+                let mut new = NewObjects::default();
+                new.insert(rw, tables, &key, bytes, bytes, false)?;
+                let links = new.link_entry_outputs(rw, tables, id, &key)?.unwrap();
+                assert_eq!(
+                    links
+                        .trim_recipe_variants(rw, tables, dir, &key, 1, None)?
+                        .entries,
+                    0
+                );
+                set_entry_lru_bytes(rw, tables, id, &key, &key, used, 10, bytes)?;
+            }
+        }
+        add_counter(rw, tables, b"bytes", charge as i64)?;
+        Ok(())
+    }
+
     #[test]
     fn a_long_run_of_compact_entries_cannot_starve_later_eviction_candidates() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         let (env, tables) = open_index(dir)?;
         let mut rw = env.begin_rw()?;
-        let key = |n: u64| *blake3::hash(&n.to_be_bytes()).as_bytes();
-        // The average charge warrants looking further, but the first
-        // scan of 8,192 entries cannot see any of the cheap large files.
-        let small = 12_800;
-        let large = 32;
-        let bytes = 32 << 20;
-        for n in 0..small + large {
-            let digest = key(n);
-            let used = if n < small { 1 } else { 2 };
-            let id = insert_entry(&mut rw, &tables, &digest, &digest, used, 10, &[], &[])?;
-            if n >= small {
-                let mut new = NewObjects::default();
-                new.insert(&mut rw, &tables, &digest, bytes, bytes, false)?;
-                let links = new
-                    .link_entry_outputs(&mut rw, &tables, id, &digest)?
-                    .unwrap();
-                assert_eq!(
-                    links
-                        .trim_recipe_variants(&mut rw, &tables, dir, &digest, 1, None)?
-                        .entries,
-                    0
-                );
-                set_entry_lru_bytes(&mut rw, &tables, id, &digest, &digest, used, 10, bytes)?;
-            }
-        }
-        let total = (small + large) * ENTRY_OVERHEAD + large * bytes;
-        add_counter(&mut rw, &tables, b"bytes", total as i64)?;
+        charge_entries(&mut rw, &tables, dir, 0..12_800, 1, 0)?;
+        charge_entries(&mut rw, &tables, dir, 12_800..12_832, 2, 32 << 20)?;
+        let total = usage_rw(&rw, &tables)?;
         let limit = total - 1;
         let target = total - (1 << 20);
-        let mut count = 0;
-        let mut scanned = 0;
-        let mut rounds = 0;
-        let mut resumes = 0;
-        loop {
+        let mut previous = None;
+        // One mandatory removal, one strictly advancing search, one large victim.
+        for (round, expected) in [1, 0, 1].into_iter().enumerate() {
             let trim = evict_entries(&mut rw, &tables, dir, limit, target, 100_000_000, true)?;
-            assert!(trim.entries > 0 && trim.entries <= 64);
+            assert_eq!(trim.entries, expected);
+            assert_eq!(trim.pending, round < 2);
+            assert_eq!(trim.evict_resumed, u64::from(round > 0));
             assert!(trim.evict_rows <= 8192);
-            count += trim.entries;
-            scanned += trim.evict_rows;
-            resumes += trim.evict_resumed;
-            rounds += 1;
+            assert!(usage_rw(&rw, &tables)? <= limit);
             assert_eq!(
                 rw.exists(tables.settings, b"capacity_trim_next")?,
                 trim.pending
             );
-            if !trim.pending {
-                break;
+            if trim.pending {
+                assert!(trim.evict_next > previous);
+                previous = trim.evict_next;
+                rw.commit()?;
+                rw = env.begin_rw()?;
             }
-            // Another writer resumes the same capacity trim.
-            rw.commit()?;
-            rw = env.begin_rw()?;
         }
-        assert_eq!((rounds, resumes), (3, 2));
-        assert!(scanned <= 3 * 8192);
         assert!(usage_rw(&rw, &tables)? <= target);
-        assert!(count <= 129, "removed {count} entries to recover one MiB");
-        assert!(rw.exists(tables.entries, &key(200))?);
-        assert!(!rw.exists(tables.entries, &key(small))?);
+        assert!(!rw.exists(tables.entries, &trim_key(0))?);
+        assert!(rw.exists(tables.entries, &trim_key(1))?);
+        assert!(!rw.exists(tables.entries, &trim_key(12_800))?);
+        assert_eq!(get_counter_rw(&rw, &tables, b"evicted")?, 2);
+        assert!(!take_evicted_key_within(
+            &mut rw,
+            &tables,
+            &trim_key(1),
+            100_000_001,
+            5
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_trims_can_seek_past_a_verified_compact_prefix() -> Result<()> {
+        fn exercise(small: u64, keep_hint: bool) -> Result<(u64, u64, u64)> {
+            let tmp = tempfile::tempdir()?;
+            let dir = tmp.path();
+            let (env, tables) = open_index(dir)?;
+            let mut rw = env.begin_rw()?;
+            let large = 32 << 20;
+            charge_entries(&mut rw, &tables, dir, 0..small, 1, 0)?;
+            charge_entries(&mut rw, &tables, dir, small..small + 64, 2, large)?;
+            let limit = usage_rw(&rw, &tables)? - 1;
+            let target = limit - limit / 10;
+            let mut scanned = 0;
+            let mut tiny = 0;
+            let mut reclaimed = 0;
+            for round in 0..4 {
+                let now = 100_000_000 + round as i64;
+                if round > 0 {
+                    // Replace seven evicted objects and overshoot by another 4 MiB.
+                    let start = small + 64 + 7 * (round - 1);
+                    charge_entries(&mut rw, &tables, dir, start..start + 6, now, large)?;
+                    charge_entries(
+                        &mut rw,
+                        &tables,
+                        dir,
+                        start + 6..start + 7,
+                        now,
+                        large + (4 << 20),
+                    )?;
+                }
+                let before = usage_rw(&rw, &tables)?;
+                assert!(before > limit);
+                let mut previous = None;
+                loop {
+                    if !keep_hint {
+                        // Keep NEXT and all other policy identical.
+                        rw.del(tables.settings, COMPACT_PREFIX)?;
+                    }
+                    let trim = evict_entries(&mut rw, &tables, dir, limit, target, now, false)?;
+                    assert!(usage_rw(&rw, &tables)? <= limit);
+                    assert!(trim.evict_rows <= 8192 * trim.entries.div_ceil(64).max(1));
+                    assert!(trim.entries > 0 || trim.evict_next > previous);
+                    previous = trim.evict_next;
+                    scanned += trim.evict_rows;
+                    tiny += trim.entries - trim.unlinks;
+                    if round > 0 && keep_hint {
+                        assert_eq!(trim.evict_resumed, 1);
+                        assert!(trim.evict_rows <= 4096 + 65);
+                        assert!(!trim.pending);
+                    }
+                    rw.commit()?;
+                    rw = env.begin_rw()?;
+                    if !trim.pending {
+                        break;
+                    }
+                }
+                let after = usage_rw(&rw, &tables)?;
+                assert!(after <= target);
+                assert_eq!((before - after) / large, 7);
+                reclaimed += before - after;
+            }
+            Ok((scanned, tiny, reclaimed))
+        }
+        for small in [16_384, 24_576] {
+            let skip = exercise(small, false)?;
+            let seek = exercise(small, true)?;
+            eprintln!("compact={small} (rows, tiny, bytes) skip={skip:?} seek={seek:?}");
+            assert!(seek.0 * skip.2 < skip.0 * seek.2);
+            assert_eq!(seek.1, 1);
+            assert!(seek.1 < skip.1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_compact_prefix_must_still_match_the_limit_clock_and_index() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let mut rw = env.begin_rw()?;
+        let now = 100_000_000;
+        charge_entries(&mut rw, &tables, dir, 0..10_000, 1, 0)?;
+        charge_entries(&mut rw, &tables, dir, 10_000..10_032, 2, 32 << 20)?;
+        let limit = usage_rw(&rw, &tables)? - 1;
+        let target = limit - (1 << 20);
+        let trim = |rw: &mut RwTxn<'_>| evict_entries(rw, &tables, dir, limit, target, now, false);
+        assert!(trim(&mut rw)?.pending);
+        assert!(!trim(&mut rw)?.pending);
+        let end = lru_idx_key(1, 10_000);
+        assert_eq!(compact_prefix(&mut rw, &tables, limit, now)?, Some(end));
+        rw.commit()?;
+
+        // Each dropped transaction must also roll back its hint changes.
+        for (budget, time) in [
+            (limit + 1, now),
+            (limit, now - 1),
+            (limit, now + PREFIX_LIFETIME_US),
+        ] {
+            let mut rw = env.begin_rw()?;
+            assert!(rw.exists(tables.settings, COMPACT_PREFIX)?);
+            assert_eq!(
+                evict_entries(&mut rw, &tables, dir, budget, target, time, false)?.evict_rows,
+                0
+            );
+            assert!(!rw.exists(tables.settings, COMPACT_PREFIX)?);
+        }
+        for change in ["touch", "insert", "refresh"] {
+            let mut rw = env.begin_rw()?;
+            assert!(rw.exists(tables.settings, COMPACT_PREFIX)?);
+            match change {
+                "touch" => touch_entry(&mut rw, &tables, &trim_key(10_001), 0)?,
+                "insert" => charge_entries(&mut rw, &tables, dir, 12_000..12_001, 0, COMPACT)?,
+                _ => refresh_record(
+                    &mut rw,
+                    &tables,
+                    &trim_key(6000),
+                    &[],
+                    &vec![0; COMPACT as usize],
+                    10,
+                    true,
+                )?,
+            }
+            assert!(!rw.exists(tables.settings, COMPACT_PREFIX)?);
+        }
+        for change in ["moved", "large", "legacy", "behind"] {
+            let mut rw = env.begin_rw()?;
+            let mut prefix = compact_prefix(&mut rw, &tables, limit, now)?;
+            let value = lru_idx_val(&trim_key(3), &trim_key(3), 10, COMPACT);
+            match change {
+                "moved" => touch_entry(&mut rw, &tables, &trim_key(9999), now)?,
+                "large" => rw.put(tables.entries_by_lru, &lru_idx_key(1, 4), &value)?,
+                "legacy" => rw.put(tables.entries_by_lru, &lru_idx_key(1, 4), &value[..72])?,
+                _ => prefix = Some(lru_idx_key(1, 10)),
+            }
+            let mut stats = Removals::default();
+            let batch = scan_eviction_batch(&rw, &tables, now, &mut stats, &mut prefix)?;
+            assert_eq!(stats.evict_resumed, 0);
+            assert_eq!(stats.evict_rows, 8192);
+            assert!(batch.iter().all(|row| row.key != trim_key(10_001)));
+            if matches!(change, "large" | "legacy") {
+                assert!(prefix.is_none());
+            } else {
+                assert_eq!(prefix, Some(lru_idx_key(1, 8193)));
+            }
+        }
+        // GC with this same limit still uses the original scan, even
+        // when an ordinary publication could seek to the large entries.
+        let mut rw = env.begin_rw()?;
+        charge_entries(
+            &mut rw,
+            &tables,
+            dir,
+            12_000..12_001,
+            now,
+            (32 << 20) + ENTRY_OVERHEAD,
+        )?;
+        let gc = evict_entries(&mut rw, &tables, dir, limit, limit, now, false)?;
+        assert_eq!((gc.entries, gc.evict_resumed, gc.pending), (1, 0, false));
+        assert_eq!(usage_rw(&rw, &tables)?, limit - ENTRY_OVERHEAD + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_skips_require_progress_and_account_for_shared_objects() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let mut rw = env.begin_rw()?;
+        let now = 100_000_000;
+        charge_entries(&mut rw, &tables, dir, 0..8300, 1, 0)?;
+        let small = usage_rw(&rw, &tables)?;
+        rw.commit()?;
+        {
+            let mut rw = env.begin_rw()?;
+            let trim = evict_entries(&mut rw, &tables, dir, small - 1, small / 2, now, false)?;
+            assert_eq!((trim.entries, trim.evict_rows), (64, 2048));
+            assert!(trim.evict_next.is_none());
+        }
+        let mut rw = env.begin_rw()?;
+        // The first large victim shares every byte with a fresh entry.
+        // A 72-byte legacy row after the first tiny victim has no size tag.
+        charge_entries(&mut rw, &tables, dir, 8300..8301, 0, 1 << 30)?;
+        let legacy = lru_idx_val(&trim_key(1), &trim_key(1), 10, 0);
+        rw.put(tables.entries_by_lru, &lru_idx_key(1, 2), &legacy[..72])?;
+        let shared = trim_key(8300);
+        let fresh = trim_key(8301);
+        let id = insert_entry(&mut rw, &tables, &fresh, &fresh, now, 10, &[], &[])?;
+        let links = NewObjects::default()
+            .link_entry_outputs(&mut rw, &tables, id, &shared)?
+            .unwrap();
+        assert_eq!(
+            links
+                .trim_recipe_variants(&mut rw, &tables, dir, &fresh, 1, None)?
+                .entries,
+            0
+        );
+        set_entry_lru_bytes(&mut rw, &tables, id, &fresh, &fresh, now, 10, 1 << 30)?;
+        add_counter(&mut rw, &tables, b"bytes", ENTRY_OVERHEAD as i64)?;
+        let limit = usage_rw(&rw, &tables)? - 2 * ENTRY_OVERHEAD;
+        let target = limit - (1 << 20);
+        let trim = evict_entries(&mut rw, &tables, dir, limit, target, now, false)?;
+        assert_eq!((trim.entries, trim.unlinks, trim.evict_rows), (3, 0, 8192));
+        assert!(trim.pending && trim.evict_next.is_some());
+        assert_eq!(usage_rw(&rw, &tables)?, limit - ENTRY_OVERHEAD);
+        assert!(!rw.exists(tables.entries, &shared)?);
+        assert!(!rw.exists(tables.entries, &trim_key(0))?);
+        assert!(!rw.exists(tables.entries, &trim_key(1))?);
+        assert!(rw.exists(tables.entries, &trim_key(2))?);
+        assert!(rw.exists(tables.entries, &fresh)?);
+        // No more forward cursor at EOF. Resume normal eviction to
+        // build the cushion even when every remaining old row is small.
+        let trim = evict_entries(&mut rw, &tables, dir, limit, target, now, false)?;
+        assert_eq!((trim.entries, trim.evict_resumed), (64, 1));
+        assert!(trim.evict_next.is_none());
+        assert!(rw.exists(tables.entries, &fresh)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_headroom_deficit_still_trims_through_compact_rows() -> Result<()> {
+        // Use the actual publisher with an isolated free-space requirement.
+        const RESERVE: &str = "1000000TiB";
+        if std::env::var("JATO_MIN_FREE").as_deref() != Ok(RESERVE) {
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "index::tests::a_headroom_deficit_still_trims_through_compact_rows",
+                ])
+                .env("JATO_MIN_FREE", RESERVE)
+                .output()?;
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let mut store = crate::cas::Store::at(dir.to_owned())?;
+        store.set_budget(Some(4 << 30))?;
+        let (env, tables) = open_index(dir)?;
+        let mut rw = env.begin_rw()?;
+        charge_entries(&mut rw, &tables, dir, 0..10_000, 1, 0)?;
+        charge_entries(&mut rw, &tables, dir, 10_000..10_064, 2, 32 << 20)?;
+        rw.commit()?;
+        let detail = crate::command::encode_detail(0, &[], &[]);
+        let manifest = crate::manifest::Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .commit("compiler", &[42; 32], &manifest, &detail, 1, &mut [])?
+                .is_some()
+        );
+        let stats = store.stats(false)?;
+        assert!(stats.stored_bytes <= 1 << 30);
+        assert!(stats.object_stored_bytes >= 31 * (32 << 20));
         Ok(())
     }
 
@@ -3351,7 +3728,7 @@ mod tests {
                 evict_next: Some(hint),
                 ..Default::default()
             };
-            let batch = scan_eviction_batch(&rw, &tables, 100_000_000, &mut stats)?;
+            let batch = scan_eviction_batch(&rw, &tables, 100_000_000, &mut stats, &mut None)?;
             assert_eq!(batch.len(), EVICT_BATCH);
             assert!(batch.iter().any(|row| row.key == old));
             assert!(!batch.iter().any(|row| row.key == fresh));
@@ -3424,7 +3801,7 @@ mod tests {
         first.insert(0, last);
         assert_eq!(batch(&rw)?, first);
         let mut stats = Removals::default();
-        let scanned = scan_eviction_batch(&rw, &tables, 100_000_000, &mut stats)?;
+        let scanned = scan_eviction_batch(&rw, &tables, 100_000_000, &mut stats, &mut None)?;
         assert!(scanned[0].extra);
         assert!(scanned[1..].iter().all(|row| !row.extra));
         assert_eq!(
@@ -3450,7 +3827,7 @@ mod tests {
         assert_eq!(&chosen[57..], &first[2..9]);
         assert!(!chosen.contains(&last));
         let mut stats = Removals::default();
-        let scanned = scan_eviction_batch(&rw, &tables, 100_000_000, &mut stats)?;
+        let scanned = scan_eviction_batch(&rw, &tables, 100_000_000, &mut stats, &mut None)?;
         assert_eq!(scanned.iter().filter(|row| row.extra).count(), 57);
         assert_eq!(
             (

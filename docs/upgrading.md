@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Cache trimming in 0.22.236
+
+Keep your cache, targets and current size limit. Jato can now skip a run of small entries during repeated trims at the same limit. Older versions ignore the optional seek position. Filesystem headroom and explicit `jato gc` requests still take priority.
+
 ## Normal runs in 0.22.235
 
 Keep your cache and targets. Clean binary edits can now run directly with `jato run` or `jato run -p app`. If the previous build was quiet or the terminal layout changed, Cargo may run once to supply the current progress and colour settings. No flag changes are needed.
