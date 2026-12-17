@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Editor workspace folders in 0.22.247
+
+Keep your cache and targets. When the shared rust-analyzer daemon next starts, removing an extra folder will release the workspace it originally registered, even if the folder was a symlink that moved. Your primary workspace stays attached.
+
 ## Editor diagnostics in 0.22.246
 
 Keep your cache and targets. When the shared rust-analyzer daemon next starts, it will discard late diagnostics and clears from another editor’s version of an open file. Workspace subscribers without an open copy receive updates for an open file only when its text matches the file on disk.

@@ -177,6 +177,8 @@ When staging files for a direct check or test, Jato copies files through 64 KiB 
 
 Set your editor’s language server command to `jato rust-analyzer` to share it with `jato def`, `jato refs`, `jato hover` and `jato symbols`.
 
+If you add several member folders from the same Cargo workspace, Jato loads that workspace once. Removing the last of those folders ends your editor’s subscription to that extra workspace. Other editors keep theirs.
+
 If two editors have different unsaved versions of a file, each editor gets hover and document symbol results for its own text. A cached symbol lookup can finish without interrupting a query on the other version.
 
 Jato sends diagnostics and clears to editors whose open text matches the version rust-analyzer checked. Each editor sees its own document version. After a switch between different buffers or a reopen, Jato drops unversioned updates for the open file because they may refer to earlier text.

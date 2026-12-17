@@ -23021,7 +23021,7 @@ def handle_request(msg):
         if startup == "reload" and n == 1:
             send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": False}})
             send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": True}})
-        send({"jsonrpc": "2.0", "id": rid, "result": []})
+        send({"jsonrpc": "2.0", "id": rid, "result": params.get("locations", [])})
         return
     if method == "shutdown":
         send({"jsonrpc": "2.0", "id": rid, "result": None})
@@ -23422,15 +23422,20 @@ fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
             self.wait_id(&id)
         }
         fn init(&mut self, root: &Path) {
+            self.init_with_folders(root, &[]);
+        }
+        fn init_with_folders(&mut self, root: &Path, extras: &[Value]) {
             let uri = format!("file://{}", root.display());
             let name = root.file_name().unwrap().to_string_lossy().into_owned();
+            let mut folders = vec![json!({ "uri": uri, "name": name })];
+            folders.extend_from_slice(extras);
             let r = self.req(
                 json!(1),
                 "initialize",
                 json!({
                     "processId": std::process::id(),
                     "rootUri": uri,
-                    "workspaceFolders": [{ "uri": uri, "name": name }],
+                    "workspaceFolders": folders,
                     "capabilities": {}
                 }),
             );
@@ -23525,6 +23530,123 @@ fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
         ]));
         serde_json::from_slice(&out.stdout).unwrap()
     };
+
+    // Hold the backend at initialize so the dormant client's first
+    // removal and a whole add/remove burst precede the folder flush.
+    {
+        use std::os::unix::fs::symlink;
+        let cache = base.join("folder-cache");
+        let _stop = StopGuard(jato.to_owned(), vec![cache.clone()]);
+        let log = base.join("folders");
+        let gate = fs::File::create(log.with_extension("init")).unwrap();
+        gate.lock().unwrap();
+        let extra = base.join("extra");
+        write(
+            extra.join("Cargo.toml"),
+            "[workspace]\nmembers=['one','two']\n",
+        );
+        for member in ["one", "two"] {
+            write(
+                extra.join(member).join("Cargo.toml"),
+                &format!("[package]\nname='{member}'\nversion='0.1.0'\n"),
+            );
+        }
+        let link = base.join("alias");
+        symlink(extra.join("two"), &link).unwrap();
+        let folder = |p: &Path| json!({"uri":format!("file://{}",p.display()),"name":"member"});
+        let first = folder(&extra.join("one"));
+        let second = folder(&link);
+        let spawn = |extras: &[Value]| {
+            let mut c = Client::spawn(jato, &wt1, &cache, &chaos_bin, &log, "0");
+            c.init_with_folders(&wt1, extras);
+            c
+        };
+        let mut a = spawn(&[first.clone(), second.clone(), folder(&wt2)]);
+        let mut b = spawn(&[]);
+        let change = |c: &mut Client, added: &[Value], removed: &[Value]| {
+            c.send(
+                &json!({"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders",
+                "params":{"event":{"added":added,"removed":removed}}}),
+            );
+            // A duplicate initialize is answered locally after the change.
+            assert_eq!(
+                c.req(json!(99), "initialize", json!({}))["error"]["code"],
+                -32600
+            );
+        };
+        assert_eq!(ra_status(&cache)["clients_active"], 0);
+        change(&mut a, &[], &[folder(&wt2)]);
+        change(&mut b, &[first.clone(), folder(&wt3)], &[]);
+        let queued = ra_status(&cache);
+        let roots = queued["backends"][0]["workspaces"].as_array().unwrap();
+        assert!(
+            roots.contains(&json!(extra)) && roots.contains(&json!(wt3)),
+            "{queued}"
+        );
+        assert!(!roots.contains(&json!(wt2)), "{queued}");
+        change(&mut b, &[], &[folder(&wt3)]);
+        drop(gate);
+        let stats = |c: &mut Client| c.req(json!(98), "chaos/stats", json!({}))["result"].clone();
+        let sent = stats(&mut a);
+        assert_eq!(sent["pid"], stats(&mut b)["pid"]);
+        assert_eq!(sent["counts"]["didChangeWorkspaceFolders"], 1);
+        assert_eq!(
+            sent["folders"],
+            json!([folder(&extra)["uri"], folder(&wt1)["uri"]])
+        );
+
+        // Result filtering and pushed diagnostics must both change as
+        // soon as a client releases its last alias, before backend unload.
+        let uri = format!("file://{}/two/src/lib.rs", extra.display());
+        let primary = json!({"uri":format!("file://{}/src/lib.rs",wt1.display())});
+        let locations = json!([primary, {"uri":uri}]);
+        let check = |a: &mut Client, b: &mut Client, sees_a: bool, sees_b: bool| {
+            a.send(&json!({"jsonrpc":"2.0","method":"chaos/push",
+                "params":{"uri":uri,"diagnostics":[{"message":"member"}]}}));
+            for (c, sees_extra) in [(a, sees_a), (b, sees_b)] {
+                let mut count = 0;
+                loop {
+                    let m = c.recv().unwrap();
+                    if m["method"] == "chaos/afterPush" {
+                        break;
+                    }
+                    if m["method"] == "textDocument/publishDiagnostics" {
+                        assert_eq!(m["params"]["uri"], uri);
+                        count += 1;
+                    }
+                }
+                assert_eq!(count, usize::from(sees_extra));
+                let r = c.req(
+                    json!(97),
+                    "textDocument/references",
+                    json!({"locations":locations}),
+                );
+                assert_eq!(
+                    r["result"],
+                    if sees_extra {
+                        locations.clone()
+                    } else {
+                        json!([primary])
+                    }
+                );
+            }
+        };
+        check(&mut a, &mut b, true, true);
+        change(&mut a, &[], &[first.clone(), folder(&wt1)]);
+        check(&mut a, &mut b, true, true);
+        fs::remove_file(&link).unwrap();
+        symlink(&wt3, &link).unwrap();
+        change(&mut a, &[], &[second]);
+        check(&mut a, &mut b, false, true);
+        change(&mut a, std::slice::from_ref(&first), &[]);
+        change(&mut b, &[], std::slice::from_ref(&first));
+        check(&mut a, &mut b, true, false);
+        change(&mut a, &[], &[first]);
+        check(&mut a, &mut b, false, false);
+        assert_eq!(stats(&mut a)["folders"], sent["folders"]);
+        a.close();
+        b.close();
+    }
 
     // Gate the real initialize response and workspace quiescence separately.
     // The daemon handles duplicate initialize locally, giving each client

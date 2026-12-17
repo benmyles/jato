@@ -2455,6 +2455,48 @@ impl Drop for ClientWriter {
     }
 }
 
+fn folder_root(path: PathBuf) -> PathBuf {
+    let path = fs::canonicalize(&path).unwrap_or(path);
+    roots::workspace_above(&path)
+        .map(|root| fs::canonicalize(&root).unwrap_or(root))
+        .unwrap_or(path)
+}
+
+#[derive(Default)]
+struct ExtraFolders {
+    // Keep the registration even if its symlink later disappears or moves.
+    // Several member URIs can subscribe one client to the same workspace.
+    aliases: HashMap<String, PathBuf>,
+    roots: HashMap<PathBuf, String>,
+}
+
+impl ExtraFolders {
+    fn update(&mut self, primary: &Path, removed: &[Value], added: &[Value]) {
+        for folder in removed {
+            if let Some(uri) = folder.get("uri").and_then(Value::as_str) {
+                // Unknown registrations own nothing. Resolving them now could
+                // remove a different alias or even a different workspace.
+                self.aliases.remove(uri);
+            }
+        }
+        for folder in added {
+            if let Some(uri) = folder.get("uri").and_then(Value::as_str)
+                && let Some(path) = uri_to_path(uri)
+            {
+                self.aliases.insert(uri.to_owned(), folder_root(path));
+            }
+        }
+        self.roots.clear();
+        for root in self.aliases.values() {
+            if root != primary {
+                self.roots
+                    .entry(root.clone())
+                    .or_insert_with(|| path_to_uri(root));
+            }
+        }
+    }
+}
+
 struct ClientState {
     id: ClientId,
     pid: u32,
@@ -2464,7 +2506,7 @@ struct ClientState {
     tx: ClientWriter,
     workspace_root: Option<PathBuf>,
     workspace_uri: Option<String>,
-    extra_folders: HashMap<PathBuf, String>,
+    extra_folders: ExtraFolders,
     backend_key: Option<BackendKey>,
     backend_id: Option<BackendId>,
     init_options: Value,
@@ -2498,7 +2540,7 @@ impl ClientState {
     }
 
     fn owns_folder(&self, path: &Path) -> bool {
-        self.workspace_root.as_deref() == Some(path) || self.extra_folders.contains_key(path)
+        self.workspace_root.as_deref() == Some(path) || self.extra_folders.roots.contains_key(path)
     }
 
     fn matches_uri(&self, uri: &str) -> bool {
@@ -2509,9 +2551,22 @@ impl ClientState {
                 .is_some_and(|root| uri_in_root(uri, root))
             || self
                 .extra_folders
+                .roots
                 .values()
                 .any(|root| uri_in_root(uri, root))
     }
+}
+
+fn active_roots(clients: &HashMap<ClientId, ClientState>, bid: BackendId) -> HashSet<&Path> {
+    let mut roots = HashSet::new();
+    for client in clients
+        .values()
+        .filter(|c| c.active && c.backend_id == Some(bid))
+    {
+        roots.extend(client.workspace_root.as_deref());
+        roots.extend(client.extra_folders.roots.keys().map(PathBuf::as_path));
+    }
+    roots
 }
 
 struct BackendDoc {
@@ -2758,11 +2813,17 @@ impl BackendState {
         }
     }
 
+    // A pending addition blocks CLI analysis, but if it loses its last
+    // owner before dispatch the backend will never send a new idle status.
+    fn is_quiescent(&self) -> bool {
+        self.quiescent && self.pending_added_folders.is_empty()
+    }
+
     fn can_query(&self, root: &Path, needs_analysis: bool) -> bool {
         if needs_analysis {
             // An empty result during a workspace reload can look like a
             // successful search. The CLI deadline bounds this wait.
-            self.quiescent
+            self.is_quiescent()
                 && (self.analysis_error.is_some()
                     || self.loaded_folders.get(root).is_some_and(|f| f.ready))
         } else {
@@ -3158,7 +3219,7 @@ impl Daemon {
                 tx: out_tx,
                 workspace_root: None,
                 workspace_uri: None,
-                extra_folders: HashMap::new(),
+                extra_folders: ExtraFolders::default(),
                 backend_key: None,
                 backend_id: None,
                 init_options: Value::Object(Map::new()),
@@ -3235,7 +3296,7 @@ impl Daemon {
                 ra_bin: b.key.ra_bin.clone(),
                 target_dir: b.target_dir.clone(),
                 rss_bytes: b.rss_bytes,
-                quiescent: b.quiescent,
+                quiescent: b.is_quiescent(),
                 waiting_diagnostics,
                 waiting_navigation,
                 analysis_error: b.analysis_error.clone(),
@@ -3364,9 +3425,9 @@ impl Daemon {
             return;
         }
 
-        // Update client's open document shadow state before forwarding so
-        // hibernation/wake and multi-client refcounting always stay accurate.
-        self.update_client_doc_shadow(cid, method.as_deref(), &msg);
+        // Apply folder removals and document changes before a dormant
+        // client can reattach its workspaces and replay its buffers.
+        self.update_client_shadow(cid, method.as_deref(), &msg);
 
         // `didClose` on a dormant client needs no backend wake.
         if method.as_deref() == Some("textDocument/didClose")
@@ -3388,6 +3449,11 @@ impl Daemon {
             }
             return;
         };
+
+        // Only the daemon's batched, deduplicated roots reach the backend.
+        if method.as_deref() == Some("workspace/didChangeWorkspaceFolders") {
+            return;
+        }
 
         // When waking a dormant client, `replay_client_docs` has already synced
         // the up-to-date `didOpen`/`didChange` buffer to the backend — do not
@@ -3452,10 +3518,7 @@ impl Daemon {
             })
             .unwrap_or_else(|| cwd.clone());
 
-        let canon_root = fs::canonicalize(&raw_root).unwrap_or(raw_root);
-        let workspace_root = roots::workspace_above(&canon_root)
-            .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
-            .unwrap_or(canon_root);
+        let workspace_root = folder_root(raw_root);
         let workspace_uri = path_to_uri(&workspace_root);
 
         let (ra_bin, rustc_bin) = match self.resolve_toolchain(&workspace_root, &overrides) {
@@ -3508,20 +3571,11 @@ impl Daemon {
             .unwrap_or(false);
         let lazy = overrides.lazy.unwrap_or(self.cfg.lazy);
 
-        let mut extra_folders = HashMap::new();
-        if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array) {
-            for f in folders.iter().skip(1) {
-                if let Some(p) = f.get("uri").and_then(Value::as_str).and_then(uri_to_path) {
-                    let canon = fs::canonicalize(&p).unwrap_or(p);
-                    let root = roots::workspace_above(&canon)
-                        .and_then(|r| fs::canonicalize(&r).ok().or(Some(r)))
-                        .unwrap_or(canon);
-                    if root != workspace_root {
-                        let uri = path_to_uri(&root);
-                        extra_folders.insert(root, uri);
-                    }
-                }
-            }
+        let mut extra_folders = ExtraFolders::default();
+        if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array)
+            && let Some((_, extras)) = folders.split_first()
+        {
+            extra_folders.update(&workspace_root, &[], extras);
         }
 
         let is_cli = self.clients.get(&cid).is_some_and(|c| c.is_cli);
@@ -3625,11 +3679,35 @@ impl Daemon {
         }
     }
 
-    fn update_client_doc_shadow(&mut self, cid: ClientId, method: Option<&str>, msg: &Value) {
+    fn update_client_shadow(&mut self, cid: ClientId, method: Option<&str>, msg: &Value) {
         let Some(c) = self.clients.get_mut(&cid) else {
             return;
         };
         match method {
+            Some("workspace/didChangeWorkspaceFolders") => {
+                let Some(primary) = c.workspace_root.as_deref() else {
+                    return;
+                };
+                // Start the idle grace period at removal, even if the
+                // client's last other activity was much earlier.
+                if c.active
+                    && let Some(b) = c.backend_id.and_then(|id| self.backends.get_mut(&id))
+                {
+                    for root in c.extra_folders.roots.keys() {
+                        if let Some(folder) = b.loaded_folders.get_mut(root) {
+                            folder.last_active = c.last_activity;
+                        }
+                    }
+                }
+                let folders = |key: &str| {
+                    msg["params"]["event"][key]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                };
+                c.extra_folders
+                    .update(primary, folders("removed"), folders("added"));
+            }
             Some("textDocument/didOpen") => {
                 if let (Some(uri), Some(text)) = (
                     msg.pointer("/params/textDocument/uri")
@@ -3704,40 +3782,39 @@ impl Daemon {
     }
 
     fn ensure_client_active(&mut self, cid: ClientId) -> Option<(BackendId, bool)> {
-        let (key, ws_root, ws_uri, extra_folders, init_opts, overrides, was_active, existing_bid) = {
-            let c = self.clients.get(&cid)?;
-            (
-                c.backend_key.clone()?,
-                c.workspace_root.clone()?,
-                c.workspace_uri.clone()?,
-                c.extra_folders.clone(),
-                c.init_options.clone(),
-                c.overrides.clone(),
-                c.active,
-                c.backend_id,
-            )
-        };
-        if was_active
-            && let Some(bid) = existing_bid
-            && self.backends.contains_key(&bid)
+        let c = self.clients.get(&cid)?;
+        let primary = c.workspace_root.as_ref()?;
+        if c.active
+            && let Some(bid) = c.backend_id
+            && let Some(b) = self.backends.get_mut(&bid)
         {
-            if let Some(b) = self.backends.get_mut(&bid) {
-                let now = Instant::now();
-                b.last_activity = now;
-                if let Some(f) = b.loaded_folders.get_mut(&ws_root) {
+            let now = Instant::now();
+            b.last_activity = now;
+            if let Some(f) = b.loaded_folders.get_mut(primary) {
+                f.last_active = now;
+            }
+            let mut missing = Vec::new();
+            for (root, uri) in &c.extra_folders.roots {
+                if let Some(f) = b.loaded_folders.get_mut(root) {
                     f.last_active = now;
+                } else {
+                    missing.push((root.clone(), uri.clone()));
                 }
-                for ef in extra_folders.keys() {
-                    if let Some(f) = b.loaded_folders.get_mut(ef) {
-                        f.last_active = now;
-                    }
-                }
+            }
+            if !missing.is_empty() {
+                self.queue_backend_folders(bid, missing);
             }
             return Some((bid, false));
         }
 
         // Reuse a compatible backend for this repo group, or shard/spawn a new one.
-        let is_cli = self.clients.get(&cid).is_some_and(|c| c.is_cli);
+        let key = c.backend_key.clone()?;
+        let ws_root = primary.clone();
+        let ws_uri = c.workspace_uri.clone()?;
+        let extra_folders = c.extra_folders.roots.clone();
+        let init_opts = c.init_options.clone();
+        let overrides = c.overrides.clone();
+        let is_cli = c.is_cli;
         let max_worktrees = overrides.max_worktrees.unwrap_or(self.cfg.max_worktrees);
         let (bid, spawned) = if let Some(bid) =
             self.find_compatible_backend(&key, &ws_root, is_cli, max_worktrees)
@@ -3804,7 +3881,6 @@ impl Daemon {
                     );
                     b.pending_added_folders.push((path, uri));
                     b.generation += 1;
-                    b.mark_loading();
                     b.last_activity = now;
                     added_any = true;
                 }
@@ -3834,20 +3910,29 @@ impl Daemon {
             return;
         }
         let now = Instant::now();
-        let added: Vec<Value> = b
-            .pending_added_folders
-            .drain(..)
-            .map(|(p, u)| {
-                if let Some(f) = b.loaded_folders.get_mut(&p) {
-                    f.registration = Registration::Added;
-                    f.added_at = now;
-                    f.saw_busy = false;
-                    f.ready = false;
-                }
-                let name = p.file_name().and_then(OsStr::to_str).unwrap_or("workspace");
-                json!({ "uri": u, "name": name })
-            })
-            .collect();
+        let owned = active_roots(&self.clients, bid);
+        let mut added = Vec::new();
+        for (path, uri) in b.pending_added_folders.drain(..) {
+            if !owned.contains(path.as_path()) {
+                b.loaded_folders.remove(&path);
+                continue;
+            }
+            if let Some(f) = b.loaded_folders.get_mut(&path) {
+                f.registration = Registration::Added;
+                f.added_at = now;
+                f.saw_busy = false;
+                f.ready = false;
+                let name = path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .unwrap_or("workspace");
+                added.push(json!({ "uri": uri, "name": name }));
+            }
+        }
+        if added.is_empty() {
+            self.flush_ready_queue(bid);
+            return;
+        }
         b.mark_loading();
         b.send(&json!({
             "jsonrpc": "2.0",
@@ -4420,43 +4505,6 @@ impl Daemon {
                 }
                 return;
             }
-            Some("workspace/didChangeWorkspaceFolders") => {
-                // Never allow a single client to unload a folder still used by
-                // other clients on the same shared backend; track per-client
-                // extra folders and only add new folders safely.
-                if let Some(removed) = msg
-                    .pointer("/params/event/removed")
-                    .and_then(Value::as_array)
-                    && let Some(c) = self.clients.get_mut(&cid)
-                {
-                    for f in removed {
-                        if let Some(p) = f.get("uri").and_then(Value::as_str).and_then(uri_to_path)
-                        {
-                            let canon = fs::canonicalize(&p).unwrap_or(p);
-                            c.extra_folders.remove(&canon);
-                        }
-                    }
-                }
-                if let Some(added) = msg.pointer("/params/event/added").and_then(Value::as_array) {
-                    let mut to_add = Vec::new();
-                    for f in added {
-                        let Some(uri) = f.get("uri").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let Some(p) = uri_to_path(uri) else {
-                            continue;
-                        };
-                        let canon = fs::canonicalize(&p).unwrap_or(p);
-                        let norm_uri = path_to_uri(&canon);
-                        if let Some(c) = self.clients.get_mut(&cid) {
-                            c.extra_folders.insert(canon.clone(), norm_uri.clone());
-                        }
-                        to_add.push((canon, norm_uri));
-                    }
-                    self.queue_backend_folders(bid, to_add);
-                }
-                return;
-            }
             Some("textDocument/didSave") => {
                 if let Some(uri) = msg
                     .pointer("/params/textDocument/uri")
@@ -5016,7 +5064,7 @@ impl Daemon {
                 });
                 let reloaded = needs_workspace_analysis(&req.method)
                     && (req.analysis_generation != b.analysis_generation
-                        || !b.quiescent
+                        || !b.is_quiescent()
                         || b.analysis_error.is_some());
                 if reloaded || changed_origin || changed_buffer || req.method == "workspace/symbol"
                 {
@@ -5559,19 +5607,7 @@ impl Daemon {
             if b.has_pending_work() {
                 continue;
             }
-            let mut active_ws: HashSet<&Path> = HashSet::new();
-            for c in self
-                .clients
-                .values()
-                .filter(|c| c.active && c.backend_id == Some(bid))
-            {
-                if let Some(ws) = c.workspace_root.as_deref() {
-                    active_ws.insert(ws);
-                }
-                for ef in c.extra_folders.keys() {
-                    active_ws.insert(ef.as_path());
-                }
-            }
+            let active_ws = active_roots(&self.clients, bid);
 
             if active_ws.is_empty() {
                 if b.pid == 0 {
@@ -6417,8 +6453,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn backend_sharding_caps_worktrees_and_cli_unifies_check_on_save() {
+    fn test_daemon() -> (Daemon, BackendKey) {
         let cfg = DaemonConfig {
             cache_dir: PathBuf::from("/tmp/jato-cache-shard-test"),
             target_root: PathBuf::from("/tmp/jato-cache-shard-test-ra-targets"),
@@ -6439,7 +6474,7 @@ mod tests {
             check_via_jato: true,
         };
         let (tx, _rx) = mpsc::channel();
-        let mut daemon = Daemon::new(cfg, tx);
+        let daemon = Daemon::new(cfg, tx);
         let key_editor = BackendKey {
             caps_path: PathBuf::from("caps-test.json"),
             group: PathBuf::from("/repo/.git"),
@@ -6448,65 +6483,211 @@ mod tests {
             settings_hash: [1u8; 32],
             shard: 0,
         };
+        (daemon, key_editor)
+    }
+
+    fn make_backend(
+        id: BackendId,
+        key: BackendKey,
+        folders: &[&str],
+        last_activity: Instant,
+    ) -> BackendState {
+        let (out_tx, _out_rx) = mpsc::channel();
+        let mut loaded_folders = HashMap::new();
+        for f in folders {
+            loaded_folders.insert(
+                PathBuf::from(f),
+                FolderState {
+                    uri: format!("file://{f}"),
+                    added_at: last_activity,
+                    registration: Registration::Added,
+                    saw_busy: false,
+                    ready: true,
+                    last_active: last_activity,
+                },
+            );
+        }
+        BackendState {
+            id,
+            key,
+            child: None,
+            pid: 40 + id as u32,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            setup_handle: None,
+            tx: out_tx,
+            target_dir: None,
+            ra_settings: json!({}),
+            cache_backed: true,
+            check_via_jato: true,
+            seeded_files: 0,
+            cli_warmed: false,
+            init_result: None,
+            ready: true,
+            quiescent: true,
+            analysis_generation: 1,
+            analysis_error: None,
+            generation: 1,
+            loaded_folders,
+            pending_added_folders: Vec::new(),
+            folder_flush_scheduled: false,
+            open_docs: HashMap::new(),
+            doc_revisions: HashMap::new(),
+            next_req_id: 2,
+            next_retry_token: 1,
+            in_flight: HashMap::new(),
+            retrying: HashMap::new(),
+            syntax_cache: HashMap::new(),
+            syntax_cache_order: VecDeque::new(),
+            pending_raw: VecDeque::new(),
+            pending_init: VecDeque::new(),
+            pending_folder_ready: VecDeque::new(),
+            last_activity,
+            rss_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn workspace_folder_aliases_use_registration_time_roots() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().canonicalize().unwrap();
+        let extra = primary.join("other");
+        let member = extra.join("one");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(extra.join("Cargo.toml"), "[workspace]").unwrap();
+        fs::write(member.join("Cargo.toml"), "[package]").unwrap();
+        let link = primary.join("member link");
+        symlink(&member, &link).unwrap();
+
+        let mut folders = ExtraFolders::default();
+        let aliases = [
+            json!({"uri":path_to_uri(&member)}),
+            json!({"uri":path_to_uri(&link)}),
+        ];
+        let pinned = json!({"uri":path_to_uri(&primary)});
+        folders.update(&primary, &[], &aliases);
+        assert_eq!(folders.roots.len(), 1);
+        assert!(folders.roots.contains_key(&extra));
+        folders.update(&primary, &aliases[..1], std::slice::from_ref(&pinned));
+        assert_eq!(folders.roots.len(), 1);
+        assert!(folders.roots.contains_key(&extra));
+
+        fs::remove_file(&link).unwrap();
+        symlink(&primary, &link).unwrap();
+        folders.update(&primary, &aliases[1..], &[]);
+        assert!(folders.roots.is_empty());
+        fs::remove_file(&link).unwrap();
+        symlink(&member, &link).unwrap();
+        folders.update(&primary, &[pinned], &aliases[1..]);
+        assert!(folders.roots.contains_key(&extra));
+        fs::remove_file(&link).unwrap();
+        folders.update(&primary, &aliases[1..], &[]);
+        assert!(folders.roots.is_empty());
+    }
+
+    #[test]
+    fn workspace_folder_batches_and_idle_cleanup_check_live_owners() {
+        let (mut daemon, key) = test_daemon();
+        let primary = Path::new("/repo/wt1");
+        let mut backend = make_backend(1, key.clone(), &["/repo/wt1"], Instant::now());
+        let (tx, rx) = mpsc::channel();
+        backend.tx = tx;
+        // Drain manually, independently of the coalescing timer.
+        backend.ready = false;
+        daemon.backends.insert(1, backend);
+        let _peers = [1, 2].map(|cid| {
+            let (stream, peer) = UnixStream::pair().unwrap();
+            daemon.on_new_client(
+                0,
+                primary.to_owned(),
+                ClientEnvOverrides::default(),
+                false,
+                stream,
+            );
+            let c = daemon.clients.get_mut(&cid).unwrap();
+            c.workspace_root = Some(primary.to_owned());
+            c.workspace_uri = Some(path_to_uri(primary));
+            c.backend_key = Some(key.clone());
+            c.backend_id = Some(1);
+            c.active = true;
+            peer
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let extra = tmp.path().canonicalize().unwrap();
+        fs::write(extra.join("Cargo.toml"), "[workspace]").unwrap();
+        let uri = path_to_uri(&extra);
+        let event = |action: &str| {
+            let mut msg = json!({"method":"workspace/didChangeWorkspaceFolders",
+                "params":{"event":{"added":[],"removed":[]}}});
+            msg["params"]["event"][action] = json!([{"uri":uri}]);
+            msg
+        };
+        let next_event = || {
+            let frame = rx.try_recv().unwrap();
+            read_lsp_message(&mut frame.as_slice()).unwrap().unwrap()["params"]["event"].clone()
+        };
+
+        daemon.on_client_message(1, event("added"));
+        assert!(!daemon.backends[&1].can_query(primary, true));
+        daemon.on_client_message(1, event("removed"));
+        daemon.backends.get_mut(&1).unwrap().ready = true;
+        daemon.flush_added_folders(1);
+        assert!(!daemon.backends[&1].loaded_folders.contains_key(&extra));
+        assert!(daemon.backends[&1].can_query(primary, true));
+        assert!(rx.try_recv().is_err());
+
+        daemon.backends.get_mut(&1).unwrap().ready = false;
+        daemon.on_client_message(1, event("added"));
+        daemon.on_client_message(2, event("added"));
+        daemon.on_client_message(1, event("removed"));
+        daemon.backends.get_mut(&1).unwrap().ready = true;
+        daemon.flush_added_folders(1);
+        assert_eq!(next_event()["added"][0]["uri"], uri);
+        let age = |daemon: &mut Daemon| {
+            let folder = daemon
+                .backends
+                .get_mut(&1)
+                .unwrap()
+                .loaded_folders
+                .get_mut(&extra)
+                .unwrap();
+            folder.last_active = Instant::now() - ORPHAN_BACKEND_GRACE - Duration::from_secs(1);
+        };
+        age(&mut daemon);
+        daemon.on_tick();
+        assert!(daemon.backends[&1].loaded_folders.contains_key(&extra));
+        daemon.on_client_message(2, event("removed"));
+        daemon.on_tick();
+        assert!(rx.try_recv().is_err());
+        age(&mut daemon);
+        daemon.on_tick();
+        assert_eq!(next_event()["removed"][0]["uri"], uri);
+        assert!(!daemon.backends[&1].loaded_folders.contains_key(&extra));
+        assert!(daemon.backends[&1].loaded_folders.contains_key(primary));
+
+        // A hibernated client keeps its registrations, but a removal on
+        // wake must take effect before it can enqueue the old root again.
+        daemon.backends.get_mut(&1).unwrap().ready = false;
+        daemon.on_client_message(1, event("added"));
+        daemon.detach_client_from_backend(1, true);
+        daemon.backends.get_mut(&1).unwrap().ready = true;
+        daemon.flush_added_folders(1);
+        assert!(daemon.clients[&1].owns_folder(&extra));
+        assert!(!daemon.backends[&1].loaded_folders.contains_key(&extra));
+        daemon.on_client_message(1, event("removed"));
+        assert!(daemon.clients[&1].active);
+        assert!(!daemon.clients[&1].owns_folder(&extra));
+        assert!(daemon.backends[&1].pending_added_folders.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn backend_sharding_caps_worktrees_and_cli_unifies_check_on_save() {
+        let (mut daemon, key_editor) = test_daemon();
         let key_cli = BackendKey {
             settings_hash: [2u8; 32],
             ..key_editor.clone()
         };
-        let make_backend =
-            |id: BackendId, key: BackendKey, folders: &[&str], last_activity: Instant| {
-                let (out_tx, _out_rx) = mpsc::channel();
-                let mut loaded_folders = HashMap::new();
-                for f in folders {
-                    loaded_folders.insert(
-                        PathBuf::from(f),
-                        FolderState {
-                            uri: format!("file://{f}"),
-                            added_at: last_activity,
-                            registration: Registration::Added,
-                            saw_busy: false,
-                            ready: true,
-                            last_active: last_activity,
-                        },
-                    );
-                }
-                BackendState {
-                    id,
-                    key,
-                    child: None,
-                    pid: 40 + id as u32,
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                    setup_handle: None,
-                    tx: out_tx,
-                    target_dir: None,
-                    ra_settings: json!({}),
-                    cache_backed: true,
-                    check_via_jato: true,
-                    seeded_files: 0,
-                    cli_warmed: false,
-                    init_result: None,
-                    ready: true,
-                    quiescent: true,
-                    analysis_generation: 1,
-                    analysis_error: None,
-                    generation: 1,
-                    loaded_folders,
-                    pending_added_folders: Vec::new(),
-                    folder_flush_scheduled: false,
-                    open_docs: HashMap::new(),
-                    doc_revisions: HashMap::new(),
-                    next_req_id: 2,
-                    next_retry_token: 1,
-                    in_flight: HashMap::new(),
-                    retrying: HashMap::new(),
-                    syntax_cache: HashMap::new(),
-                    syntax_cache_order: VecDeque::new(),
-                    pending_raw: VecDeque::new(),
-                    pending_init: VecDeque::new(),
-                    pending_folder_ready: VecDeque::new(),
-                    last_activity,
-                    rss_bytes: 0,
-                }
-            };
         let now = Instant::now();
         daemon
             .backends

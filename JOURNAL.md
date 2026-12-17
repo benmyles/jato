@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.247
+
+Track each editor’s original folder URIs and their Cargo workspace roots. Apply removals before waking the editor and check active owners before sending a batch. Cancelling the entire batch lets queued queries resume without waiting for a reload.
+
+All 112 focused checks passed, with 21 unit and 7 Cargo tests each on default, `JATO_NOTES=0`, `JATO_STORAGE=packed` and Rust 1.89.0. Tests covered shared roots, moved and deleted symlinks, diagnostic and reference filtering, and unload after the idle grace period. Real rust-analyzer 1.100.1 published E0499 in every mode. Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (531 unit, 633 Cargo, 40 fresh mount checks + safe mounted Cargo control) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.246
 
 Keep rust-analyzer document versions increasing across closes and reopens. Translate current diagnostics and clears to each matching editor’s version. Drop stale updates and suppress unversioned pushes after a buffer switch or reopen.

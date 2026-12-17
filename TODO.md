@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Track extra rust-analyzer folders by their original URIs. Check shared workspaces, moved links, removals on wake and cancellation before loading.
+
 - [x] Route shared rust-analyzer diagnostics and clears by buffer text and document version. Check late updates after editor switches and reopens.
 
 - [x] Keep parent traversals in compiler arguments on their original paths. Verify native archive selection, old cache entries and a safe mounted build.
