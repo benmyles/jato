@@ -18,6 +18,8 @@ If you’ve edited a crate, Jato can restore the parts that still match and let 
 
 If an object is missing before that restore starts, Jato checks for another usable build of the same command.
 
+On Linux, Jato keeps the compiler’s original paths when a target-relative argument contains `..`. A search such as `-Lnative=/work/target/../native` then finds the same libraries as plain Cargo, even with target mounting enabled.
+
 When you switch Cargo commands in one target directory, Jato can keep verified files from the previous command. If its latest cache entry was evicted, Jato checks the target’s recent history for an earlier result that still matches.
 
 When a check of the existing target fails, `jato why` identifies Cargo’s saved build-script output as `script_stdout`, `script_stderr`, `script_root` or `script_timestamp`. `output_change=marked_contents` means the file still differed after substituting paths for the current checkout.

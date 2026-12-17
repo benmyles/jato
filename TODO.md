@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Keep parent traversals in compiler arguments on their original paths. Verify native archive selection, old cache entries and a safe mounted build.
+
 - [x] Check queued rust-analyzer reads against the requesting editor’s text after startup and workspace loading. Remove cancelled requests and messages from detached clients.
 
 - [x] Keep shared rust-analyzer queries on each editor’s own text. Discard stale reads across buffer switches and retry only safe reads whose positions still apply.

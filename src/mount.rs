@@ -15,7 +15,8 @@
 //! automatically to the existing `/proc/self/cwd` and descriptor-alias paths.
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -300,107 +301,155 @@ mod imp {
 pub use imp::attach_files;
 pub use imp::{Plan, attach, available, enter_for_exec};
 
-/// Replace a leading `real_target` path prefix (at a component boundary) in
-/// `path_bytes` with `mountpoint`.
-fn replace_prefix(path_bytes: &[u8], real_target: &[u8], mountpoint: &[u8]) -> Option<Vec<u8>> {
-    let real = real_target.strip_suffix(b"/").unwrap_or(real_target);
-    let mp = mountpoint.strip_suffix(b"/").unwrap_or(mountpoint);
-    if real.is_empty() || !path_bytes.starts_with(real) {
-        return None;
+/// The path at the end of an argument that can be redirected to a target
+/// alias. Keep this grammar identical for preflight and actual rewriting.
+fn arg_path<'a>(prev: Option<&OsStr>, arg: &'a OsStr) -> Option<&'a [u8]> {
+    let bytes = arg.as_bytes();
+    let prev = prev.map(OsStr::as_bytes);
+    if let Some(path) = bytes
+        .strip_prefix(b"--out-dir=")
+        .or_else(|| bytes.strip_prefix(b"-Cincremental="))
+        .or_else(|| bytes.strip_prefix(b"--codegen=incremental="))
+    {
+        return Some(path);
     }
-    let rest = &path_bytes[real.len()..];
-    if !rest.is_empty() && rest[0] != b'/' {
-        return None;
+    if prev == Some(b"--out-dir") {
+        return Some(bytes);
     }
-    let mut out = Vec::with_capacity(mp.len() + rest.len());
-    out.extend_from_slice(mp);
-    out.extend_from_slice(rest);
-    Some(out)
+    if matches!(prev, Some(b"-C" | b"--codegen")) {
+        return bytes.strip_prefix(b"incremental=");
+    }
+    if let Some(value) = bytes
+        .strip_prefix(b"--extern=")
+        .or_else(|| (prev == Some(b"--extern")).then_some(bytes))
+    {
+        return Some(&value[memchr::memchr(b'=', value)? + 1..]);
+    }
+    let search = bytes
+        .strip_prefix(b"-L")
+        .or_else(|| (prev == Some(b"-L")).then_some(bytes))?;
+    for kind in [
+        &b"dependency="[..],
+        b"crate=",
+        b"native=",
+        b"framework=",
+        b"all=",
+    ] {
+        if let Some(path) = search.strip_prefix(kind) {
+            return Some(path);
+        }
+    }
+    Some(search)
 }
 
-/// Rewrite a rustc target-directory argument (or value following `--out-dir`,
-/// `--extern`, or `-L`) to point at `mountpoint` instead of `real_target`.
-///
-/// `prev` is the immediately preceding argument, if any.
+fn has_parent(path: &Path) -> bool {
+    path.components().any(|c| c == Component::ParentDir)
+}
+
+/// The parent of the bind mount is in the cache. Keep the entire invocation
+/// on its original paths if an argument might walk there. Even "dir/.."
+/// cannot be folded away, since dir may be missing or a symlink.
+pub fn target_arg_has_parent_dir(args: &[OsString], real_target: &Path) -> bool {
+    args.iter().enumerate().any(|(i, arg)| {
+        let prev = i.checked_sub(1).map(|p| args[p].as_os_str());
+        arg_path(prev, arg).is_some_and(|path| {
+            Path::new(OsStr::from_bytes(path))
+                .strip_prefix(real_target)
+                .is_ok_and(has_parent)
+        })
+    })
+}
+
+/// Translate only paths that cannot walk out through the mount's parent.
+pub fn unmount_path(path: &Path, mountpoint: &Path, real_target: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(mountpoint).ok()?;
+    (!has_parent(rest)).then(|| real_target.join(rest))
+}
+
+/// Replace a leading target at a component boundary, retaining the exact
+/// spelling of the suffix and the option preceding it.
 pub fn rewrite_arg(
     prev: Option<&OsStr>,
     arg: &OsStr,
     real_target: &Path,
     mountpoint: &Path,
 ) -> Option<OsString> {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let path = arg_path(prev, arg)?;
     let real = real_target.as_os_str().as_bytes();
+    let real = real.strip_suffix(b"/").unwrap_or(real);
+    let rest = path.strip_prefix(real)?;
+    if real.is_empty()
+        || (!rest.is_empty() && rest[0] != b'/')
+        || has_parent(Path::new(OsStr::from_bytes(rest)))
+    {
+        return None;
+    }
     let mp = mountpoint.as_os_str().as_bytes();
-    let bytes = arg.as_bytes();
-    let prev_b = prev.map(OsStr::as_bytes);
-
-    let rewrite_at = |prefix_len: usize| -> Option<OsString> {
-        let replaced = replace_prefix(&bytes[prefix_len..], real, mp)?;
-        let mut out = Vec::with_capacity(prefix_len + replaced.len());
-        out.extend_from_slice(&bytes[..prefix_len]);
-        out.extend_from_slice(&replaced);
-        Some(OsString::from_vec(out))
-    };
-
-    if bytes.starts_with(b"--out-dir=") {
-        return rewrite_at(b"--out-dir=".len());
-    }
-    if bytes.starts_with(b"-Cincremental=") {
-        return rewrite_at(b"-Cincremental=".len());
-    }
-    if bytes.starts_with(b"--codegen=incremental=") {
-        return rewrite_at(b"--codegen=incremental=".len());
-    }
-    if bytes.starts_with(b"--extern=") {
-        let rest = &bytes[b"--extern=".len()..];
-        let eq = memchr::memchr(b'=', rest)?;
-        return rewrite_at(b"--extern=".len() + eq + 1);
-    }
-    if bytes.starts_with(b"-L") && bytes.len() > 2 {
-        let rest = &bytes[2..];
-        for kind in [
-            &b"dependency="[..],
-            b"crate=",
-            b"native=",
-            b"framework=",
-            b"all=",
-        ] {
-            if rest.starts_with(kind) {
-                return rewrite_at(2 + kind.len());
-            }
-        }
-        return rewrite_at(2);
-    }
-    if prev_b == Some(b"--out-dir") {
-        return rewrite_at(0);
-    }
-    if matches!(prev_b, Some(b"-C" | b"--codegen")) && bytes.starts_with(b"incremental=") {
-        return rewrite_at(b"incremental=".len());
-    }
-    if prev_b == Some(b"--extern") {
-        let eq = memchr::memchr(b'=', bytes)?;
-        return rewrite_at(eq + 1);
-    }
-    if prev_b == Some(b"-L") {
-        for kind in [
-            &b"dependency="[..],
-            b"crate=",
-            b"native=",
-            b"framework=",
-            b"all=",
-        ] {
-            if bytes.starts_with(kind) {
-                return rewrite_at(kind.len());
-            }
-        }
-        return rewrite_at(0);
-    }
-    None
+    let mp = mp.strip_suffix(b"/").unwrap_or(mp);
+    let prefix = &arg.as_bytes()[..arg.len() - path.len()];
+    Some(OsString::from_vec([prefix, mp, rest].concat()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_in_any_target_argument_disables_aliasing_for_the_unit() {
+        let real = Path::new("/work/base/../target");
+        let mp = Path::new("/cache/mnt/target");
+        let mut flags = vec![
+            "--out-dir=".to_string(),
+            "--out-dir ".to_string(),
+            "--extern=foo=".to_string(),
+            "--extern foo=".to_string(),
+            "-Cincremental=".to_string(),
+            "-C incremental=".to_string(),
+            "--codegen=incremental=".to_string(),
+            "--codegen incremental=".to_string(),
+        ];
+        for kind in ["", "native=", "crate=", "dependency=", "framework=", "all="] {
+            flags.push(format!("-L{kind}"));
+            flags.push(format!("-L {kind}"));
+        }
+        for flag in flags {
+            for (suffix, parent, alias) in [
+                ("/debug/lib..rlib", false, true),
+                ("/../native", true, false),
+                ("/sub//../file", true, false),
+                ("/dir/..", true, false),
+                ("2/../other", false, false),
+            ] {
+                let original = format!("{flag}{}{suffix}", real.display());
+                let args: Vec<OsString> = original.split(' ').map(Into::into).collect();
+                assert_eq!(target_arg_has_parent_dir(&args, real), parent, "{original}");
+                let prev = (args.len() == 2).then(|| args[0].as_os_str());
+                let got = rewrite_arg(prev, args.last().unwrap(), real, mp);
+                assert_eq!(got.is_some(), alias, "{original}");
+            }
+        }
+        assert!(!target_arg_has_parent_dir(
+            &["/work/base/../target/../src.rs".into()],
+            real
+        ));
+    }
+
+    #[test]
+    fn mounted_inputs_cannot_walk_back_out_of_the_target() {
+        let target = Path::new("/work/base/../target");
+        let mp = Path::new("/cache/mnt/target");
+        assert_eq!(
+            unmount_path(&mp.join("debug/a"), mp, target),
+            Some(target.join("debug/a"))
+        );
+        for path in ["../native", "sub/../native", "../target"] {
+            assert_eq!(unmount_path(&mp.join(path), mp, target), None);
+        }
+        assert_eq!(
+            unmount_path(Path::new("/cache/mnt/target2/debug"), mp, target),
+            None
+        );
+    }
 
     #[test]
     fn rewrites_target_dir_flags_without_touching_unrelated_paths() {

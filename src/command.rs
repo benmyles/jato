@@ -775,7 +775,11 @@ impl Job {
             && !facts.keeps_real_paths
             && cfg!(target_os = "linux")
             && env::var_os("JATO_REMAP").is_none_or(|v| v != "0")
-            && (roots.work.is_some() || roots.target.is_some());
+            && (roots.work.is_some() || roots.target.is_some())
+            // Decide before aliasing out-dir or choosing a saved-state recipe.
+            && !roots.path(roots::TARGET).is_some_and(|target| {
+                crate::mount::target_arg_has_parent_dir(&request.args, target)
+            });
         let mut job = Self {
             path: path_dirs(&request.cwd, &request.env),
             request,
@@ -2777,9 +2781,9 @@ fn reported_artifacts(
         .filter_map(|message| {
             let path = Path::new(message["artifact"].as_str()?);
             if let Some((real, mp)) = mounted
-                && let Ok(rest) = path.strip_prefix(mp)
+                && let Some(original) = crate::mount::unmount_path(path, mp, real)
             {
-                return Some(real.join(rest));
+                return Some(original);
             }
             if let (Ok(rest), Some(target)) = (path.strip_prefix(HELD_ALIAS), target) {
                 return Some(target.join(rest));
@@ -15443,9 +15447,46 @@ mod tests {
     }
 
     #[test]
+    fn a_target_parent_keeps_out_dir_and_incremental_literal_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("target");
+        let mut job = Job::unit(
+            Request {
+                program: "rustc".into(),
+                args: vec![
+                    "--crate-name".into(),
+                    "app".into(),
+                    "src/main.rs".into(),
+                    "--out-dir".into(),
+                    target.join("debug/deps").into(),
+                    "-C".into(),
+                    format!("incremental={}/debug/incremental", target.display()).into(),
+                    "-L".into(),
+                    format!("native={}/../native", target.display()).into(),
+                ],
+                cwd: root.to_owned(),
+                env: Env::default(),
+                spare: true,
+            },
+            Some(&target),
+        );
+        assert_eq!(job.roots.path(roots::TARGET), Some(target.as_path()));
+        job.enable_mount(&root.join("cache"));
+        assert!(!job.remap);
+        assert!(job.held().is_none() && job.mounted().is_none() && !job.state_travels());
+        assert_eq!(&job.argv()[1..], job.request.args);
+        let literal = job.recipe();
+        job.remap = true;
+        assert_ne!(literal, job.recipe());
+    }
+
+    #[test]
     fn reported_artifacts_translates_mounted_target_paths() {
         let stderr = concat!(
             r#"{"$message_type":"artifact","artifact":"/cache/mnt/target/debug/deps/libfoo.d","emit":"dep-info"}"#,
+            "\n",
+            r#"{"$message_type":"artifact","artifact":"/cache/mnt/target/../libbad.d","emit":"dep-info"}"#,
             "\n",
             r#"{"$message_type":"artifact","artifact":"/proc/self/fd/219/debug/deps/libbar.d","emit":"dep-info"}"#,
             "\n",
@@ -15464,6 +15505,7 @@ mod tests {
             got,
             vec![
                 PathBuf::from("/work/ws/target/debug/deps/libfoo.d"),
+                PathBuf::from("/cache/mnt/target/../libbad.d"),
                 PathBuf::from("/work/ws/target/debug/deps/libbar.d"),
                 PathBuf::from("/work/ws/target/debug/deps/libbaz.d"),
             ]

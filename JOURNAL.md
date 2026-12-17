@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.245
+
+Keep a compilation on its original paths when a target argument walks through a parent directory. Separate old results with parent steps in target-relative inputs. The observer had translated the mounted path back to the project even when the linker read a different archive.
+
+In three empty-target upgrade checks, the old builds returned 22 from a decoy, 44 from a fallback search and 22 from a build script’s search. All three returned the expected 11 after the fix. All 104 focused checks passed, with 15 unit and 11 Cargo tests each on default, `JATO_NOTES=0`, `JATO_STORAGE=packed` and Rust 1.89.0. All four mount controls passed. A safe Cargo compilation read a file visible only through the target bind mount. Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (528 unit, 633 Cargo, 40 fresh mount checks + safe mounted Cargo control) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.244
 
 Keep the requesting editor’s original text digest through both rust-analyzer queues. Reject stale reads before lookup or dispatch. During startup, cancel requests by client and ID and drop messages from detached clients.

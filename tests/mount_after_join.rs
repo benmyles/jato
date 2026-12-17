@@ -37,6 +37,41 @@ fn main() {
         );
     }
     println!("mount after joining worker threads passed in 40 fresh processes");
+
+    // The parent's spelling belongs to the configured target itself. This
+    // safe compilation must still mount it. An unmounted compiler cannot
+    // see the sentinel through the private alias.
+    let cache = dir.path().join("cache");
+    let alias = mount::available(&cache).unwrap().join("sentinel");
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname='mounted'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/lib.rs"),
+        r#"const _: &[u8; 2] = include_bytes!(env!("MOUNT_SENTINEL"));"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_jato"))
+        .current_dir(&workspace)
+        .env("CARGO_HOME", dir.path().join("cargo"))
+        .env("CARGO_TARGET_DIR", workspace.join("../target"))
+        .env("JATO_CACHE_DIR", &cache)
+        .env("JATO_WHOLE_BUILDS", "0")
+        .env("JATO_BUSY", "0")
+        .env("MOUNT_SENTINEL", &alias)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .args(["build", "--offline"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!alias.exists());
+    println!("safe Cargo unit compiled through the target bind mount");
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -146,6 +146,7 @@ impl Project {
             .env_remove("JATO_DIRECT_TEST")
             .env("JATO_LOAD_AWARE", "0")
             .env_remove("CI")
+            .env_remove("CARGO_PROFILE_DEV_INCREMENTAL")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("NO_COLOR")
             .env_remove("CLICOLOR")
@@ -15137,6 +15138,138 @@ fn a_compiler_that_gives_up_what_it_inherits_is_told_its_real_directory() {
 }
 
 #[test]
+fn a_native_search_through_the_target_parent_links_the_real_archive() {
+    if !observes() {
+        return;
+    }
+    let archive = |dir: &Path, value| {
+        let source = dir.join("pick.c");
+        let object = dir.join("pick.o");
+        write(&source, &format!("int pick(void) {{ return {value}; }}"));
+        success(
+            Command::new("cc")
+                .arg("-c")
+                .arg(&source)
+                .arg("-o")
+                .arg(&object),
+        );
+        success(
+            Command::new("ar")
+                .arg("crs")
+                .arg(dir.join("libpick.a"))
+                .arg(object),
+        );
+    };
+    for (mode, whole) in [
+        (None, false),
+        (Some("0"), false),
+        (Some("1"), false),
+        (Some("1"), true),
+    ] {
+        let p = Project {
+            whole,
+            ..Project::new()
+        };
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"
+            #[link(name="pick",kind="static")]
+            extern "C" { fn pick() -> i32; }
+            fn main() { println!("{}", unsafe { pick() }); }
+        "#,
+        );
+        let target = p.root.join("target");
+        let real = p.root.join("native");
+        let decoy = p.temp.path().join("cache/mnt/native");
+        archive(&real, 11);
+        archive(&decoy, 22);
+        if whole {
+            write(
+                p.root.join("build.rs"),
+                &format!(
+                    r#"fn main() {{
+                println!("cargo:rustc-link-search=native={}/../native");
+                println!("cargo:rerun-if-changed=build.rs");
+            }}"#,
+                    target.display()
+                ),
+            );
+        }
+        let build = |suffix: &str, expected| {
+            let flag = format!("-Lnative={}", target.join(suffix).display());
+            let mut cmd = match mode {
+                None => p.command_with(env!("CARGO").as_ref(), &p.root),
+                Some(mount) => {
+                    let mut cmd = p.command();
+                    cmd.env("JATO_MOUNT", mount);
+                    cmd
+                }
+            };
+            cmd.env("CARGO_INCREMENTAL", "1").arg("build");
+            if !whole {
+                cmd.env("CARGO_ENCODED_RUSTFLAGS", &flag).arg("-vv");
+            }
+            let out = success(&mut cmd);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !whole {
+                assert!(
+                    stderr
+                        .lines()
+                        .any(|line| line.contains("--crate-name app ") && line.contains(&flag)),
+                    "{stderr}"
+                );
+            }
+            let binary = target.join("debug/app");
+            assert_eq!(
+                success(&mut Command::new(binary)).stdout,
+                format!("{expected}\n").as_bytes(),
+                "{mode:?} whole={whole} {flag}\n{stderr}"
+            );
+        };
+
+        build("../native", 11);
+        if mode.is_none() {
+            continue;
+        }
+        let empty = || {
+            p.clean();
+            fs::create_dir_all(&target).unwrap();
+        };
+        let counter = if whole { "build_hit" } else { "hit" };
+        let hits = p.count(counter);
+        empty();
+        archive(&decoy, 99);
+        build("../native", 11);
+        assert!(
+            p.count(counter) > hits,
+            "{mode:?} whole={whole} {}",
+            p.stats()
+        );
+
+        empty();
+        archive(&real, 33);
+        make_old(&real.join("libpick.a"));
+        build("../native", 33);
+        empty();
+        build("../native", 33);
+
+        if mode == Some("1") && !whole {
+            // Lexically cancelling sub/.. would select 99. The kernel
+            // follows the link first and then goes up to the workspace.
+            empty();
+            archive(&target.join("native"), 99);
+            fs::create_dir(p.root.join("sub")).unwrap();
+            std::os::unix::fs::symlink(p.root.join("sub"), target.join("sub")).unwrap();
+            build("sub/../native", 33);
+        }
+    }
+}
+
+#[test]
 fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
     if !observes() {
         return;
@@ -15183,6 +15316,7 @@ fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
             .env("TERM", "xterm-256color")
             .env_remove("CI")
             .env_remove("RUST_TEST_THREADS")
+            .env_remove("CARGO_PROFILE_DEV_INCREMENTAL")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_BUILD_BUILD_DIR")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")

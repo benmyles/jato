@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Native library searches in 0.22.245
+
+Keep your cache. Jato skips older results with `..` in target-relative inputs. If a previous Linux build used a search such as `-Lnative=/work/target/../native` and Cargo still considers the binary fresh, run `cargo clean -p <package>` for the affected package and rebuild it.
+
 ## Queued editor queries in 0.22.244
 
 Keep your cache and targets. When the shared rust-analyzer daemon next starts, it will check queued reads against the editor’s current text. If the document changed or closed while the query waited, the editor receives `ContentModified` (`-32801`).

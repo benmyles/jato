@@ -2172,9 +2172,9 @@ mod imp {
 
         fn recorded_path(&self, path: &Path) -> Option<PathBuf> {
             if let Some((mp, real)) = &self.config.mount
-                && let Ok(rest) = path.strip_prefix(mp)
+                && let Some(original) = crate::mount::unmount_path(path, mp, real)
             {
-                return Some(real.join(rest));
+                return Some(original);
             }
             self.config.roots.target_spelling(path)
         }
