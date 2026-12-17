@@ -4,7 +4,7 @@
 //! a file's digest, a directory, the names in a directory, or nothing. It
 //! also lists the environment variables, program lookups and directories the
 //! result is tied to. A result is reused only when all of it holds again.
-use crate::cas::Store;
+use crate::cas::{Store, UpdateScope};
 use crate::observe::{Kind, ListedEntry, Stamp, kind_of, listing_digest};
 use crate::roots::{Roots, Surroundings, WORK};
 use crate::scan::Digest;
@@ -242,6 +242,7 @@ impl State {
     /// An index opened read-write can remain unchanged on a tool cache
     /// hit. Keep the digest and permission check as inputs of the script.
     pub(crate) fn unchanged_update(
+        scope: UpdateScope,
         report: &crate::observe::Report,
         access: &crate::observe::Access,
         path: &Path,
@@ -280,6 +281,7 @@ impl State {
             return Err("access");
         }
         report.update_budget.as_ref().ok_or("no_budget")?.verify(
+            scope,
             store.stamps(),
             path,
             stamp,

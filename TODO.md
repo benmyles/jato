@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Give final whole-build comparisons a separate 16 MiB reserve for unchanged external indexes. Verify script isolation, whole-read accounting and refusal on changes or exhaustion.
+
 - [x] Spare compact entries during optional cache trimming when the scan can advance. Compare repeated trims with and without a saved position and check hard limits, headroom and explicit GC.
 
 - [x] Support direct edits with plain `jato run`. Check Cargo’s terminal progress, argument quoting, warning summaries and failure status. Show each announcement once, including when Cargo takes over.

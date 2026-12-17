@@ -3961,28 +3961,36 @@ impl OutputSnapshots {
     }
 }
 
-/// Script and whole-build reports share one allowance for reading
-/// files opened for update. A path can appear in many script reports
-/// but is checked only once in the final build. A script that cannot
-/// be recorded may never need its own check.
+#[derive(Clone, Copy)]
+pub(crate) enum UpdateScope {
+    Script,
+    Whole,
+}
+
+/// A path can appear in many script reports but is checked only once
+/// in the final build. Only that final comparison can use the reserve
+/// after the shared allowance runs low.
 #[derive(Debug)]
 pub(crate) struct UpdateBudget {
     #[cfg(target_os = "linux")]
     first: Mutex<HashMap<Stamp, Digest>>,
     shared: std::sync::atomic::AtomicUsize,
     remaining: std::sync::atomic::AtomicUsize,
+    overflow: std::sync::atomic::AtomicUsize,
     declined: std::sync::atomic::AtomicUsize,
 }
 
 impl UpdateBudget {
     const LIMIT: usize = 32 << 20;
+    const OVERFLOW: usize = 16 << 20;
     // Prepay both comparisons for small files, preserving the one-page
     // minimum per stopped open. For larger files charge each read just
     // before it starts, including attempts that fail.
     const PREPAID: u64 = 4096;
 
-    fn claim(&self, stamp: Stamp, initial: bool) -> Option<()> {
-        if !initial && stamp.size <= Self::PREPAID {
+    // None denotes the initial read while the opener is stopped.
+    fn claim(&self, stamp: Stamp, comparison: Option<UpdateScope>) -> Option<()> {
+        if comparison.is_some() && stamp.size <= Self::PREPAID {
             return Some(());
         }
         let reads = if stamp.size <= Self::PREPAID { 3 } else { 1 };
@@ -3990,26 +3998,32 @@ impl UpdateBudget {
             .ok()?
             .checked_mul(reads)?
             .max(4096);
-        self.reserve(charge)
+        self.reserve(charge, comparison)
     }
 
-    fn reserve(&self, charge: usize) -> Option<()> {
-        if reserve_snapshot(&self.remaining, charge).is_none() {
-            self.declined
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return None;
+    fn reserve(&self, charge: usize, comparison: Option<UpdateScope>) -> Option<()> {
+        // Never split an attempted read between pools. A smaller read
+        // can still use the remainder of the shared allowance.
+        if reserve_snapshot(&self.remaining, charge).is_some()
+            || (matches!(comparison, Some(UpdateScope::Whole))
+                && reserve_snapshot(&self.overflow, charge).is_some())
+        {
+            return Some(());
         }
-        Some(())
+        self.declined
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        None
     }
 
     pub(crate) fn verify(
         &self,
+        scope: UpdateScope,
         stamps: &StampCache,
         path: &Path,
         stamp: Stamp,
         before: Digest,
     ) -> Result<(), &'static str> {
-        self.claim(stamp, false).ok_or("final_budget")?;
+        self.claim(stamp, Some(scope)).ok_or("final_budget")?;
         let after = after_update(stamps, path, stamp).ok_or("open_or_stamp")?;
         if after != before {
             return Err("changed_bytes");
@@ -4020,11 +4034,15 @@ impl UpdateBudget {
     pub(crate) fn metrics(&self) -> Option<String> {
         use std::sync::atomic::Ordering::Relaxed;
         let reserved = Self::LIMIT - self.remaining.load(Relaxed);
+        let overflow = Self::OVERFLOW - self.overflow.load(Relaxed);
         let declined = self.declined.load(Relaxed);
         let shared = self.shared.load(Relaxed);
-        (reserved != 0 || declined != 0).then(|| format!(
-            "update checks reserved_bytes={reserved} limit_bytes={} declined_for_budget={declined} shared_initial={shared}",Self::LIMIT
-        ))
+        (reserved != 0 || overflow != 0 || declined != 0).then(|| {
+            format!(
+                "update checks reserved_bytes={reserved} limit_bytes={} declined_for_budget={declined} shared_initial={shared} overflow_bytes={overflow} overflow_limit_bytes={}",
+                Self::LIMIT, Self::OVERFLOW
+            )
+        })
     }
 }
 
@@ -4066,6 +4084,7 @@ impl Predecessors {
                 first: Mutex::default(),
                 shared: std::sync::atomic::AtomicUsize::new(0),
                 remaining: std::sync::atomic::AtomicUsize::new(UpdateBudget::LIMIT),
+                overflow: std::sync::atomic::AtomicUsize::new(UpdateBudget::OVERFLOW),
                 declined: std::sync::atomic::AtomicUsize::new(0),
             }),
             // A native library can have hundreds of object files.
@@ -4250,7 +4269,7 @@ impl Predecessors {
         };
         if let Some(digest) = first {
             // Keep the bound on stopped opens even without a byte read.
-            self.updates.reserve(4096)?;
+            self.updates.reserve(4096, None)?;
             let meta = open_for_snapshot(path)?.metadata().ok()?;
             if !meta.is_file() || Stamp::of(&meta) != stamp {
                 return None;
@@ -4260,7 +4279,7 @@ impl Predecessors {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(digest);
         }
-        self.updates.claim(stamp, true)?;
+        self.updates.claim(stamp, None)?;
         let digest = hash_snapshot(&self.stamps, open_for_snapshot(path)?, stamp)?;
         if share {
             self.updates.first.lock().ok()?.insert(stamp, digest);
@@ -8583,19 +8602,29 @@ mod tests {
         assert_eq!(worker.capture_update(&roots, &path, stamp), Some(digest));
         assert_eq!(probes.updates.remaining.load(Relaxed), 2 * 8192);
         assert_eq!(
-            worker.updates.verify(store.stamps(), &path, stamp, [0; 32]),
+            worker
+                .updates
+                .verify(UpdateScope::Script, store.stamps(), &path, stamp, [0; 32]),
             Err("changed_bytes")
         );
         assert_eq!(
-            probes.updates.verify(store.stamps(), &path, stamp, digest),
+            probes
+                .updates
+                .verify(UpdateScope::Whole, store.stamps(), &path, stamp, digest),
             Ok(())
         );
         assert_eq!(worker.updates.remaining.load(Relaxed), 0);
         assert_eq!(
-            worker.updates.verify(store.stamps(), &path, stamp, digest),
+            worker
+                .updates
+                .verify(UpdateScope::Script, store.stamps(), &path, stamp, digest),
             Err("final_budget")
         );
         assert_eq!(probes.capture_update(&roots, &path, stamp), None);
+        assert_eq!(
+            worker.updates.overflow.load(Relaxed),
+            UpdateBudget::OVERFLOW
+        );
         assert!(
             probes
                 .updates
@@ -8603,6 +8632,85 @@ mod tests {
                 .unwrap()
                 .contains("declined_for_budget=2")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn whole_update_reserve_never_splits_a_read() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("store")).unwrap();
+        let budget = Predecessors::new(store.stamps()).updates;
+        let index = Stamp {
+            size: 19_105,
+            ..Stamp::default()
+        };
+        let whole = Some(UpdateScope::Whole);
+        // The last comparison needs 2,467 bytes more than the shared
+        // remainder. Charge the entire read to the reserve.
+        budget.remaining.store(16_638, Relaxed);
+        assert_eq!(budget.claim(index, whole), Some(()));
+        assert_eq!(
+            budget.metrics().unwrap(),
+            "update checks reserved_bytes=33537794 limit_bytes=33554432 declined_for_budget=0 shared_initial=0 overflow_bytes=19105 overflow_limit_bytes=16777216"
+        );
+        assert_eq!(budget.claim(index, None), None);
+        assert_eq!(budget.claim(index, Some(UpdateScope::Script)), None);
+        assert_eq!(budget.declined.load(Relaxed), 2);
+        assert_eq!(
+            budget.overflow.load(Relaxed),
+            UpdateBudget::OVERFLOW - 19_105
+        );
+        // Enough combined space is insufficient. Neither pool loses
+        // bytes and the failed comparison is counted just once.
+        budget.overflow.store(2467, Relaxed);
+        assert_eq!(budget.claim(index, whole), None);
+        assert_eq!(budget.declined.load(Relaxed), 3);
+        assert_eq!(budget.remaining.load(Relaxed), 16_638);
+        assert_eq!(budget.overflow.load(Relaxed), 2467);
+        // A prepaid page needs no further reservation at either scope.
+        let page = Stamp {
+            size: UpdateBudget::PREPAID,
+            ..index
+        };
+        assert_eq!(budget.claim(page, None), Some(()));
+        assert_eq!(budget.claim(page, Some(UpdateScope::Script)), Some(()));
+        assert_eq!(budget.claim(page, whole), Some(()));
+        assert_eq!(budget.remaining.load(Relaxed), 16_638 - 3 * 4096);
+        assert_eq!(budget.overflow.load(Relaxed), 2467);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn whole_update_reserve_charges_failed_content_and_identity_checks() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("store")).unwrap();
+        let probes = Predecessors::new(store.stamps());
+        let path = tmp.path().join("index");
+        let other = tmp.path().join("other");
+        fs::write(&path, [1; 8192]).unwrap();
+        fs::write(&other, [1; 8192]).unwrap();
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        probes.updates.remaining.store(0, Relaxed);
+        let worker = probes.clone();
+        let check = |byte| {
+            worker.updates.verify(
+                UpdateScope::Whole,
+                store.stamps(),
+                &path,
+                stamp,
+                *blake3::hash(&[byte; 8192]).as_bytes(),
+            )
+        };
+        assert_eq!(check(0), Err("changed_bytes"));
+        fs::rename(&other, &path).unwrap();
+        assert_eq!(check(1), Err("open_or_stamp"));
+        assert_eq!(
+            probes.updates.overflow.load(Relaxed),
+            UpdateBudget::OVERFLOW - 2 * 8192
+        );
+        assert_eq!(probes.updates.declined.load(Relaxed), 0);
     }
 
     #[cfg(target_os = "linux")]
@@ -8645,14 +8753,18 @@ mod tests {
         );
         assert_eq!(worker.updates.remaining.load(Relaxed), 8192);
         assert_eq!(
-            worker.updates.verify(store.stamps(), &index, stamp, digest),
+            worker
+                .updates
+                .verify(UpdateScope::Script, store.stamps(), &index, stamp, digest),
             Ok(())
         );
         assert_eq!(worker.updates.remaining.load(Relaxed), 0);
         assert_eq!(worker.capture_update(&roots, &index, stamp), None);
         let fresh = Predecessors::new(store.stamps());
         assert_eq!(
-            fresh.updates.verify(store.stamps(), &alias, stamp, digest),
+            fresh
+                .updates
+                .verify(UpdateScope::Whole, store.stamps(), &alias, stamp, digest),
             Err("open_or_stamp")
         );
         fresh.updates.remaining.store(4096, Relaxed);

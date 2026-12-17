@@ -4,7 +4,7 @@
 //! command wrote and what it printed, and it may stand in for a later run of
 //! the same command line when everything the earlier run looked at is as it
 //! was. What it looked at is observed, not inferred from its arguments.
-use crate::cas::{RecordIndex, Staged, Store, TestSelection};
+use crate::cas::{RecordIndex, Staged, Store, TestSelection, UpdateScope};
 use crate::facts::{Facts, keyed};
 use crate::manifest::{
     Difference, Encoding, Env, Here, Input, Manifest, Output, Part, Place, Script, Stale, State,
@@ -9600,7 +9600,7 @@ fn record(
             && tool.is_none()
             && !made.contains(&(root, rel.to_owned()))
         {
-            State::unchanged_update(report, access, path, &now, store)
+            State::unchanged_update(UpdateScope::Whole, report, access, path, &now, store)
         } else {
             Err("ownership_or_order")
         };

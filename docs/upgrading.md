@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## External index checks in 0.22.237
+
+Keep your cache and targets. Whole builds can use an extra 16 MiB for final comparisons of external files larger than 4 KiB opened for update. Initial reads and script checks still share the original 32 MiB allowance. `jato why` shows the extra usage as `overflow_bytes`.
+
 ## Cache trimming in 0.22.236
 
 Keep your cache, targets and current size limit. Jato can now skip a run of small entries during repeated trims at the same limit. Older versions ignore the optional seek position. Filesystem headroom and explicit `jato gc` requests still take priority.

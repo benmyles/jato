@@ -11,7 +11,7 @@
 //! are cached and replayed (restoring `OUT_DIR` outputs, Cargo stdout
 //! directives, and stderr) across clean builds, checkouts, and config changes,
 //! while attributing all inputs and outputs to the enclosing whole build.
-use crate::cas::{CommitOutcome, Placing, RecordIndex, Staged, Store};
+use crate::cas::{CommitOutcome, Placing, RecordIndex, Staged, Store, UpdateScope};
 use crate::command::{
     self, Outcome, Ran, decode_detail, encode_detail, exit_code, field, harmless_socket, log,
     own_environment, umask,
@@ -944,7 +944,7 @@ pub fn record(
             // Only accept an unchanged file. A script scope attributes
             // its children to the script when the parent absorbs it.
             let update = if root != roots::TARGET && !prior_absence.contains(&place) {
-                State::unchanged_update(report, access, path, &now, store)
+                State::unchanged_update(UpdateScope::Script, report, access, path, &now, store)
             } else {
                 Err("ownership_or_order")
             };

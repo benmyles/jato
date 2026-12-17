@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.237
+
+Reserve 16 MiB per build for final whole-build comparisons of external files larger than 4 KiB. Keep initial reads and script checks within the shared 32 MiB. Reproduce a 19,105-byte comparison with 16,638 bytes left and charge the entire read to the reserve. Cargo fixtures restored builds with 129 unchanged 128 KiB indexes, or 96 with script caching. Changed bytes, replaced files, extra links and exhausted budgets still prevented reuse.
+
+Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (515 unit, 624 Cargo, 40 fresh mount checks) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.236
 
 Once the cache meets its hard limit, spare small results while the search for larger candidates can advance. Recheck the oldest 4,096 rows before using a saved position in a run of compact entries. Exercise shared objects, rollback, clock changes, explicit GC and filesystem headroom.

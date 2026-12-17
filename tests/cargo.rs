@@ -7535,43 +7535,138 @@ fn main() {
     );
 }
 
-#[test]
-fn an_external_update_reports_the_scope_that_exhausted_the_comparison_budget() {
-    if !observes() {
-        return;
-    }
+fn update_index_project(files: usize) -> Project {
     let p = Project::whole();
     let indexes = p.temp.path().join("indexes");
     fs::create_dir(&indexes).unwrap();
-    // Each initial snapshot fits. The 32 MiB allowance cannot also pay
-    // for all 129 final reads, even without a second script comparison.
-    for i in 0..129 {
-        fs::File::create(indexes.join(i.to_string()))
+    // Keep the last index last in the recorder's path order too.
+    for i in 0..files {
+        fs::File::create(indexes.join(format!("{i:03}")))
             .unwrap()
             .set_len(128 << 10)
             .unwrap();
     }
     write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}", env!("TOTAL")); }"#,
+    );
+    write(
         p.root.join("build.rs"),
-        r#"use std::{env,fs,path::PathBuf};
+        &r#"use std::{env,fs,io::{Read,Seek,Write},path::PathBuf};
 fn main() {
     let dir = PathBuf::from(env::var_os("INDEXES").unwrap());
-    for i in 0..129 {
-        fs::OpenOptions::new().read(true).write(true).open(dir.join(i.to_string())).unwrap();
+    let mut total = 0;
+    for i in 0..COUNT {
+        let path = dir.join(format!("{i:03}"));
+        let mut f = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+        let mut byte = [0];
+        f.read_exact(&mut byte).unwrap();
+        total += u32::from(byte[0]);
+        if i + 1 == COUNT && env::var_os("CHANGE_LAST_INDEX").is_some() {
+            f.rewind().unwrap();
+            f.write_all(b"Z").unwrap();
+        }
     }
-}"#,
+    println!("cargo:rerun-if-env-changed=CHANGE_LAST_INDEX");
+    println!("cargo:rustc-env=TOTAL={total}");
+}"#
+        .replace("COUNT", &files.to_string()),
     );
-    for (scripts, scope) in [("0", "whole"), ("1", "script")] {
-        p.clean();
-        let output = success(
-            p.command()
-                .env("JATO_LOG", "debug")
-                .env("JATO_CACHE_SCRIPTS", scripts)
-                .env("JATO_SEED", "0")
-                .env("INDEXES", &indexes)
-                .args(["build", "-p", "app"]),
+    p
+}
+
+fn build_with_update_indexes(p: &Project, scripts: &str, change: bool) -> String {
+    let mut cmd = p.command();
+    cmd.env("JATO_LOG", "debug")
+        .env("JATO_CACHE_SCRIPTS", scripts)
+        .env("JATO_SEED", "0")
+        .env("INDEXES", p.temp.path().join("indexes"))
+        .env_remove("CHANGE_LAST_INDEX")
+        .args(["build", "-p", "app"]);
+    if change {
+        cmd.env("CHANGE_LAST_INDEX", "1");
+    }
+    let output = success(&mut cmd);
+    let app = success(&mut Command::new(p.root.join("target/debug/app")));
+    assert_eq!(app.stdout, b"0");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn a_whole_build_can_finish_update_checks_after_the_shared_limit() {
+    if !observes() {
+        return;
+    }
+    // 256 reads fit in the shared pool. A script comparison adds one
+    // read per index before the whole build sees it.
+    for (scripts, files, extra) in [("0", 129, 2), ("1", 96, 32)] {
+        let p = update_index_project(files);
+        let why = build_with_update_indexes(&p, scripts, false);
+        let metrics = why
+            .lines()
+            .find(|l| l.contains("update checks reserved_bytes="))
+            .unwrap_or_else(|| panic!("{why}"));
+        assert_eq!(writer_field(metrics, "reserved_bytes"), 32 << 20, "{why}");
+        assert_eq!(writer_field(metrics, "limit_bytes"), 32 << 20, "{why}");
+        assert_eq!(
+            writer_field(metrics, "overflow_bytes"),
+            extra * (128 << 10),
+            "{why}"
         );
-        let why = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            writer_field(metrics, "overflow_limit_bytes"),
+            16 << 20,
+            "{why}"
+        );
+        assert_eq!(writer_field(metrics, "declined_for_budget"), 0, "{why}");
+        assert_eq!(p.count("script_stored"), u64::from(scripts == "1"), "{why}");
+        assert_eq!(p.count("build_stored"), 1, "{why}");
+        p.clean();
+        let repeat = build_with_update_indexes(&p, scripts, false);
+        assert_eq!(p.count("build_hit"), 1, "{repeat}");
+    }
+}
+
+#[test]
+fn whole_update_overflow_still_rejects_changed_and_linked_indexes() {
+    if !observes() {
+        return;
+    }
+    for (change, proof) in [(true, "stamp"), (false, "links")] {
+        let p = update_index_project(130);
+        let last = p.temp.path().join("indexes/129");
+        if !change {
+            fs::hard_link(&last, p.temp.path().join("alias")).unwrap();
+        }
+        let why = build_with_update_indexes(&p, "0", change);
+        // The earlier comparisons reached the reserve. The last file
+        // still has to pass the stamp and link checks before hashing.
+        assert!(
+            why.lines()
+                .any(|line| line.contains("update checks reserved_bytes=")
+                    && writer_field(line, "overflow_bytes") > 0),
+            "{why}"
+        );
+        assert!(
+            why.lines().any(|line| line.contains("indexes/129")
+                && line.contains(&format!("(old_bytes=131072 scope=whole proof={proof})"))),
+            "{why}"
+        );
+        assert_eq!(p.count("build_stored"), 0);
+        if change {
+            assert_eq!(fs::read(last).unwrap()[0], b'Z');
+        }
+    }
+}
+
+#[test]
+fn an_external_update_reports_the_scope_that_exhausted_the_comparison_budget() {
+    if !observes() {
+        return;
+    }
+    for (scripts, scope, files) in [("0", "whole", 193), ("1", "script", 129)] {
+        let p = update_index_project(files);
+        let why = build_with_update_indexes(&p, scripts, false);
         let detail = format!("(old_bytes=131072 scope={scope} proof=final_budget)");
         assert!(
             why.lines().any(|line| line.contains("indexes/")
@@ -7581,6 +7676,18 @@ fn main() {
                 && line.contains(&detail)),
             "{why}"
         );
+        if scope == "whole" {
+            assert!(
+                why.lines().any(
+                    |line| line.contains("update checks reserved_bytes=33554432")
+                        && writer_field(line, "overflow_bytes") == 16 << 20
+                        && writer_field(line, "declined_for_budget") == 1
+                ),
+                "{why}"
+            );
+        } else {
+            assert_eq!(p.count("script_stored"), 0, "{why}");
+        }
         assert_eq!(p.count("build_stored"), 0);
     }
 }

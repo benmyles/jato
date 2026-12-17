@@ -5157,7 +5157,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn an_external_update_reports_only_the_failed_check() {
-        use crate::cas::{Predecessors, Store};
+        use crate::cas::{Predecessors, Store, UpdateScope};
         use crate::manifest::State;
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::at(tmp.path().join("store")).unwrap();
@@ -5177,7 +5177,9 @@ mod tests {
             update_budget: Some(Predecessors::new(store.stamps()).updates),
             ..Report::default()
         };
-        let check = |r: &Report, a: &Access| State::unchanged_update(r, a, &path, &now, &store);
+        let check = |r: &Report, a: &Access| {
+            State::unchanged_update(UpdateScope::Whole, r, a, &path, &now, &store)
+        };
         assert_eq!(check(&report, &access), Err("no_predecessor"));
         report.predecessors.insert(stamp, [0; 32]);
         access.own_wrote = true;
