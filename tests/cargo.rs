@@ -9816,6 +9816,148 @@ fn a_file_a_build_script_reads_by_its_checkouts_name_has_it_run_again() {
     }
 }
 #[test]
+fn a_directory_a_build_script_makes_for_its_own_cargo_lets_an_empty_target_start_from_the_record() {
+    if !observes() {
+        return;
+    }
+    for (command, scripts) in [
+        (&["build", "--workspace"][..], "0"),
+        (&["test", "--workspace", "--no-run"][..], "1"),
+    ] {
+        let p = Project::whole();
+        let program = |word: &str| format!(r#"fn main(){{print!("{word}");}}"#);
+        // The script makes a directory beside Cargo's profiles, keeps a
+        // tool there, and has a Cargo of its own build two programs into
+        // it, of which it runs one.
+        nested_project(
+            &p,
+            &p.root,
+            r#"use std::{fs, process::Command};
+fn main() {
+    let dir = "target/carried/host";
+    fs::create_dir_all(dir).unwrap();
+    let tool = format!("{dir}/tool");
+    let text = "exec true\n";
+    if fs::read_to_string(&tool).ok().as_deref() != Some(text) {
+        let new = format!("{tool}.{}.new", std::process::id());
+        fs::write(&new, text).unwrap();
+        fs::rename(&new, &tool).unwrap();
+    }
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--release", "--locked", "-p", "inner", "--bin", "inner", "--bin", "other"])
+        .args(["--target-dir", dir])
+        .status().unwrap();
+    assert!(status.success());
+    let result = Command::new(format!("{dir}/release/inner")).output().unwrap();
+    assert!(result.status.success());
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(result.stdout).unwrap());
+    println!("cargo:rerun-if-changed=inner");
+}"#,
+            &[
+                ("src/bin/inner.rs", &program("one")),
+                ("src/bin/other.rs", "fn main(){}"),
+            ],
+        );
+        write(p.root.join("tests/built.rs"), "#[test] fn built(){}");
+        let run = |want: &[u8]| {
+            let out = success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", "debug")
+                    .args(command),
+            );
+            let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+                want,
+                "{command:?}\n{trace}"
+            );
+            trace
+        };
+        let counts = || {
+            (
+                p.count("build_stored"),
+                p.count("build_hit"),
+                p.count("build_near"),
+            )
+        };
+        let made = p.root.join("target/carried");
+        let lock = made.join("host/release/.cargo-lock");
+        run(b"one");
+        assert_eq!(counts(), (1, 0, 0), "{command:?}");
+        assert!(lock.is_file());
+
+        // Put back whole, the script's Cargo has its lock again: a profile
+        // without one would be left to Cargo with all that follows.
+        p.clean();
+        run(b"one");
+        assert_eq!(counts(), (1, 1, 0), "{command:?}");
+        assert!(lock.is_file());
+
+        // The same build again finds the directory its script made. The
+        // files are checked where they are, Cargo keeps the script's run,
+        // and nothing is made again.
+        let again = run(b"one");
+        assert!(
+            again.contains("verified the current build") && !again.contains("starting from"),
+            "{command:?}\n{again}"
+        );
+        assert_eq!(counts(), (2, 1, 0), "{command:?}\n{again}");
+        run(b"one");
+        assert_eq!(counts(), (2, 2, 0), "{command:?}");
+
+        // A change to the crate the script's Cargo builds, in an empty
+        // target as a new worktree has it. The build starts from the
+        // record: the script runs again where it finds nothing, as it did
+        // when the record was made, and what its Cargo's compilers wrote
+        // below the directory is left out for them to make again.
+        write(p.root.join("inner/src/bin/inner.rs"), &program("two"));
+        p.clean();
+        let edit = run(b"two");
+        let told = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(
+            edit.contains("with a build script to run again")
+                && !told.contains("not stored")
+                && !told.contains("nothing to start from"),
+            "{command:?}\n{told}\n{edit}"
+        );
+        assert_eq!(counts(), (3, 2, 1), "{command:?}\n{edit}");
+        assert!(lock.is_file());
+
+        // That record is one to put back whole.
+        p.clean();
+        run(b"two");
+        assert_eq!(counts(), (3, 3, 1), "{command:?}");
+
+        // A change the script never looks at starts from a record too.
+        // The script still runs again: nothing its Cargo made may be put
+        // back before it has made the directory.
+        p.clean();
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}!",env!("CARRIED"));}"#,
+        );
+        let outer = run(b"two!");
+        assert!(
+            outer.contains("with a build script to run again"),
+            "{command:?}\n{outer}"
+        );
+        assert_eq!(counts(), (4, 3, 2), "{command:?}\n{outer}");
+
+        // In a target that holds the directory nothing is taken away for
+        // a start. The script Cargo runs again finds what is there, a
+        // file no record wrote included, and that file stays.
+        let stray = made.join("host/note");
+        write(&stray, "kept");
+        write(p.root.join("inner/src/bin/inner.rs"), &program("three"));
+        let live = run(b"three!");
+        assert_eq!(p.count("build_near"), 2, "{command:?}\n{live}");
+        assert_eq!(fs::read_to_string(&stray).unwrap(), "kept");
+        assert!(made.join("host/tool").is_file());
+    }
+}
+
+#[test]
 fn nested_cargo_can_read_text_with_a_fingerprint_name() {
     if !observes() {
         return;

@@ -2516,7 +2516,17 @@ mod tests {
         let now = SystemTime::now() + Duration::from_secs(8 * 86_400);
         assert_eq!(expire_analyzer(&cache, now), 0);
         drop(locks);
-        assert_eq!(expire_analyzer(&cache, now), 4);
+        // A program another test is starting holds a copy of every open
+        // file, these locks among them, until it runs.
+        let mut expired = 0;
+        for _ in 0..500 {
+            expired += expire_analyzer(&cache, now);
+            if expired == 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(expired, 4);
     }
 
     #[test]

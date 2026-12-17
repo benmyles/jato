@@ -1,5 +1,13 @@
 # Upgrading Jato
 
+## Directories a build script makes in the target in 0.22.253
+
+Keep your cache and targets. Where a build script makes a directory in the target and starts a Cargo of its own there, for example with `--target-dir target/tools/<triple>`, a build in an empty target now starts from a recorded one when sources have changed, as in a new worktree. The script runs again and its Cargo gets unchanged crates back from the cache. Before, such a build reported `nothing to start from: … a restored output would change a script input` and was made from nothing.
+
+A build that is put back now gets the empty `.cargo-lock` that Cargo keeps in each profile of such an inner target. Without it the next command in that target could not be checked where it stood: `jato build` left the target to Cargo, and `jato test` had Cargo run the build script again and did not store the first build after it.
+
+In a target that already holds the directory nothing changes: the script Cargo runs again finds what is there, as it does with Cargo alone. After a change to a crate the inner Cargo builds, a build there still has `nothing to start from`. Cargo is asked for every compilation again, each answered from the cache where it is held, and the first such build is not stored (`removed …`, the inner Cargo’s previous program).
+
 ## Build scripts that change what they examined in 0.22.252
 
 Keep your cache and targets. A build is now stored when one build script, or a program it started, changed a file that only it had examined: an object or archive in its output directory, what a Cargo it started remembers of a crate, or a tool’s own cache outside the workspace and target, such as Zig’s manifests under `~/.cache/zig/h`. Such a record is one to start from. The next build there runs that script once more and is then put back whole as usual. `jato why` reports `a build script runs again wherever a build starts from this one` with the file and the reason.

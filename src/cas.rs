@@ -5826,6 +5826,19 @@ impl Store {
                 self.remember_output(stamp, &manifest.outputs[at]);
             }
         }
+        // No record holds the lock file Cargo keeps in a profile, and a
+        // Cargo that a build script started has profiles of its own.
+        if tree && let Some(target) = target_root {
+            crate::target_lock::make_nested_locks(
+                target,
+                manifest
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, out)| out.root == crate::roots::TARGET && !left(*i))
+                    .map(|(_, out)| out.path.as_path()),
+            );
+        }
         // Which results were used lately decides what is evicted. Five minutes
         // keeps hot shared dependencies fresh even under high churn while
         // keeping repeated reuses read-only.

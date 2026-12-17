@@ -186,6 +186,43 @@ impl NestedProfiles {
     }
 }
 
+/// A Cargo that a build script started, with a target directory inside
+/// this one, keeps a lock file in each of its profiles. No record holds
+/// one, and a profile without its lock is left to Cargo altogether. Where
+/// a build was put back, give each such profile the empty lock that Cargo
+/// would make there at once. Nothing is made where no file was put back.
+pub(crate) fn make_nested_locks<'a>(target: &Path, outputs: impl Iterator<Item = &'a Path>) {
+    let mut profiles = BTreeSet::new();
+    for path in outputs {
+        if let Some((dir, _)) = crate::command::cargo_dep_unit(path)
+            && profile(path).is_none()
+            && dir.components().count() > 2
+            && !profiles.contains(dir)
+        {
+            if profiles.len() == 32 {
+                return;
+            }
+            profiles.insert(dir.to_owned());
+        }
+    }
+    if profiles.is_empty() {
+        return;
+    }
+    let Ok(root) = crate::target_cleanup::Target::open(target) else {
+        return;
+    };
+    for profile in profiles {
+        // A missing profile had everything left out. A link is not ours.
+        if let Ok(dir) = root.directory(&target.join(profile)) {
+            let _ = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(dir.anchored().join(".cargo-lock"));
+        }
+    }
+}
+
 impl Profiles {
     /// An in-place hit needs intact profiles. Never repair the profile or
     /// create a lock file in a target we are only trying to verify.
@@ -470,5 +507,53 @@ mod tests {
         let profiles = Profiles::new(std::iter::once(Path::new("triple/debug/deps/libx.rmeta")));
         assert!(profiles.lock(&target).is_err());
         assert!(!foreign.join("debug").exists());
+    }
+
+    #[test]
+    fn a_nested_profile_that_was_put_back_gets_the_lock_cargo_makes() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let foreign = temp.path().join("foreign");
+        let marker = |profile: &str, name: &str| {
+            PathBuf::from(format!(
+                "{profile}/.fingerprint/{name}-0123456789abcdef/dep-bin-{name}"
+            ))
+        };
+        let nested = marker("tools/inner/release", "inner");
+        let cross = marker("tools/inner/triple/release", "inner");
+        let outer = marker("debug", "app");
+        let left_out = marker("tools/other/release", "other");
+        let linked = marker("tools/linked/release", "linked");
+        for dir in ["tools/inner/release", "tools/inner/triple/release", "debug"] {
+            fs::create_dir_all(target.join(dir)).unwrap();
+        }
+        fs::create_dir_all(foreign.join("release")).unwrap();
+        symlink(&foreign, target.join("tools/linked")).unwrap();
+        let make = || {
+            let paths = [&nested, &cross, &outer, &left_out, &linked];
+            make_nested_locks(&target, paths.into_iter().map(|path| path.as_path()));
+        };
+        make();
+        let lock = target.join("tools/inner/release/.cargo-lock");
+        assert_eq!(fs::read(&lock).unwrap(), b"");
+        assert!(
+            target
+                .join("tools/inner/triple/release/.cargo-lock")
+                .is_file()
+        );
+        // Cargo's own profiles have a lock of Jato's taking, nothing is made
+        // where nothing was put back, and a link leads nowhere.
+        assert!(!target.join("debug/.cargo-lock").exists());
+        assert!(!target.join("tools/other").exists());
+        assert!(!foreign.join("release/.cargo-lock").exists());
+        let profiles = BTreeSet::from([
+            PathBuf::from("tools/inner/release"),
+            PathBuf::from("tools/inner/triple/release"),
+        ]);
+        drop(NestedProfiles::lock(&target, profiles).unwrap());
+        // A lock that is there is left as it is.
+        fs::write(&lock, "theirs").unwrap();
+        make();
+        assert_eq!(fs::read(&lock).unwrap(), b"theirs");
     }
 }

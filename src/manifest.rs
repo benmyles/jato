@@ -3173,6 +3173,8 @@ impl Manifest {
             return Err((0, "a build script changed"));
         }
         let mut guarded = Vec::new();
+        // What a compiler wrote below a place a script found missing.
+        let mut below: Vec<(u32, u32)> = Vec::new();
         for (i, input) in self.inputs.iter().enumerate() {
             if input.root != crate::roots::TARGET
                 || !(input.state == State::RequiresAbsence
@@ -3199,13 +3201,23 @@ impl Manifest {
                 {
                     continue;
                 }
-                if self.own.binary_search(&at).is_err()
-                    || !self.scripts.iter().any(|s| {
-                        s.inputs.binary_search(&at).is_ok()
-                            && s.outputs.binary_search(&(n as u32)).is_ok()
-                    })
-                {
-                    return Err((at, "a restored output would change a script input"));
+                let refused = Err((at, "a restored output would change a script input"));
+                if self.own.binary_search(&at).is_err() {
+                    return refused;
+                }
+                let n = n as u32;
+                let (mut examined, mut wrote) = (false, false);
+                for script in &self.scripts {
+                    if script.inputs.binary_search(&at).is_ok() {
+                        examined = true;
+                        wrote |= script.outputs.binary_search(&n).is_ok();
+                    }
+                }
+                if !examined {
+                    return refused;
+                }
+                if !wrote {
+                    below.push((at, n));
                 }
                 covered = true;
             }
@@ -3217,12 +3229,43 @@ impl Manifest {
                 });
             }
         }
-        if guarded.is_empty() {
+        if guarded.is_empty() && below.is_empty() {
             return Ok(current);
         }
-        guarded.extend_from_slice(differences);
-        self.stale_for_selection(&guarded, elsewhere, seed)
-            .map_err(|(at, e)| (at, e.why))
+        let mut stale = if guarded.is_empty() {
+            current
+        } else {
+            guarded.extend_from_slice(differences);
+            self.stale_for_selection(&guarded, elsewhere, seed)
+                .map_err(|(at, e)| (at, e.why))?
+        };
+        // A compiler the script started, or its own Cargo, wrote there:
+        // the directory is the script's to make before any of it. Such a
+        // compilation is left out with what the script wrote and made
+        // again when the script runs. Anything else there stays refused.
+        if !below.is_empty() {
+            let mut maker = vec![u32::MAX; self.outputs.len()];
+            for (part, made) in self.parts.iter().enumerate() {
+                for &out in &made.outputs {
+                    maker[out as usize] = part as u32;
+                }
+            }
+            let mut more = false;
+            for &(at, out) in &below {
+                let part = maker[out as usize];
+                if part == u32::MAX {
+                    return Err((at, "a restored output would change a script input"));
+                }
+                if !stale.again[part as usize] {
+                    stale.again[part as usize] = true;
+                    more = true;
+                }
+            }
+            if more {
+                self.invalidate_consumers(&mut stale);
+            }
+        }
+        Ok(stale)
     }
 
     /// When one local compiler file is missing, Cargo can regenerate its

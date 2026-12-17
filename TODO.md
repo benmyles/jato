@@ -24,7 +24,15 @@
 
 - [ ] Keep a build made in a populated target that no record vouches for when a nested Cargo replaces its old program there (`removed …/out/inner`).
 
-- [ ] Reproduce a record that says a directory in the target was missing (`target/armadad now exists`) leaving nothing to start from in a target where another command made it.
+- [x] Start from the recorded build in an empty target where a build script made a directory in the target for its own Cargo (`target/armadad`): leave out what that Cargo’s compilers wrote there. Give a build that is put back the inner profiles’ `.cargo-lock`.
+
+- [ ] Record the build in which a build script ran again in the target that holds its earlier run, after a change to a crate its own Cargo builds. It has `nothing to start from`, Cargo is asked for every compilation again, and it ends in `not stored: … removed …/out/<program>`: the script’s Cargo takes its previous program away before it links. The next command asks for everything again and is stored. Let such a build rest on the recorded build in that target, with the script run live. Never take away what the script examines: a first attempt removed a directory somebody had made beside the inner target.
+
+- [ ] Find what kept Olo’s suite from being checked where it stood on Dec 17 (0.22.250, `target/armadad now exists (of 1 recorded)`, 1,357 crates made again by two commands in a row, the first `proc-macro2`). Only the first line of `jato why` was kept; Olo keeps the whole report from its next publish on. A look-alike with Zig, cached compilations and an edit does not show it.
+
+- [ ] Say in the first line of a miss that the build in the target could not be checked in place and how many units Cargo was asked for again, with the stage that failed. Today that is further down in `jato why`.
+
+- [ ] Find why compilations miss the cache when Cargo is asked for a script again right after a build was put back (4 of 12 in the look-alike, a `.d` file of another size).
 
 - [ ] Name in the miss report a keyed variable whose value is a path outside the workspace and the target, and say whether a result that is missing was evicted or never stored.
 
