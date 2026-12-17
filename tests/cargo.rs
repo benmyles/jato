@@ -9259,12 +9259,14 @@ fn nested_cargo_reports_a_compiler_cache_read_before_replacement() {
             "changed {}, which had been read (owner={owner} path_class=rustc_info read=1 probe=0 update=0 removal=0 capture=",
             info.display()
         );
-        assert!(
-            why.lines()
-                .any(|line| line.contains(&prefix) && line.contains(&format!(" proof={proof})"))),
-            "{why}"
-        );
-        assert_eq!(p.count("build_stored"), 0);
+        let refused = why
+            .lines()
+            .any(|line| line.contains(&prefix) && line.contains(&format!(" proof={proof})")));
+        // The Cargo alone read its file and wrote another: the build is
+        // kept and its script runs again. A script that read the file as
+        // well leaves nothing to say whose question the old bytes answered.
+        assert_eq!(refused, inspect, "{why}");
+        assert_eq!(p.count("build_stored"), u64::from(!inspect), "{why}");
         assert_eq!(
             success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
             b"one:none\n"
@@ -9272,6 +9274,165 @@ fn nested_cargo_reports_a_compiler_cache_read_before_replacement() {
     }
 }
 
+#[test]
+fn a_nested_cargo_that_renews_its_compiler_cache_leaves_the_build_recorded() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        // The compiler's wrapper is part of what Cargo knows a compiler
+        // by. A new Jato at the same path is another one to every Cargo.
+        let wrapper = p.temp.path().join("jato");
+        fs::copy(env!("CARGO_BIN_EXE_jato"), &wrapper).unwrap();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['inner']\n",
+        );
+        write(
+            p.root.join("inner/Cargo.toml"),
+            "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("inner/src/main.rs"),
+            r#"fn main(){print!("inner");}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}",env!("CARRIED"));}"#,
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"use std::process::Command;
+fn main() {
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--locked", "-p", "inner", "--target-dir", "target/inside"])
+        .env("CARGO_CACHE_RUSTC_INFO", "1")
+        .status().unwrap();
+    assert!(status.success());
+    let result = Command::new("target/inside/debug/inner").output().unwrap();
+    assert!(result.status.success());
+    let asked = std::fs::read_to_string("asked").unwrap();
+    println!("cargo:rustc-env=CARRIED={}:{asked}", String::from_utf8(result.stdout).unwrap());
+    println!("cargo:rerun-if-changed=asked");
+}"#,
+        );
+        // What the script is asked for changes. What its Cargo builds does not.
+        let asked = p.root.join("asked");
+        write(&asked, "one");
+        let info = p.root.join("target/inside/.rustc_info.json");
+        let known = |path: &Path| -> Value {
+            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["rustc_fingerprint"]
+                .clone()
+        };
+        let run = |want: &[u8]| {
+            let out = success(
+                p.command_with(&wrapper, &p.root)
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-p", "app"]),
+            );
+            let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+                want,
+                "script cache {scripts}\n{trace}"
+            );
+            trace
+        };
+        run(b"inner:one");
+        assert_eq!(p.count("build_stored"), 1, "script cache {scripts}");
+        let first = known(&info);
+
+        // The same bytes in a new file, as an installation leaves them.
+        let next = p.temp.path().join("jato.next");
+        fs::copy(env!("CARGO_BIN_EXE_jato"), &next).unwrap();
+        fs::rename(&next, &wrapper).unwrap();
+        write(&asked, "two");
+        let renewed = run(b"inner:two");
+        assert_ne!(known(&info), first, "script cache {scripts}\n{renewed}");
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(
+            !why.contains("which had been read") && !why.contains("not stored"),
+            "script cache {scripts}\n{why}"
+        );
+        assert_eq!(
+            p.count("build_stored"),
+            2,
+            "script cache {scripts}\n{renewed}\n{why}"
+        );
+        let second = known(&info);
+
+        // The file was this build's own from the recorded build it started
+        // from, and is again as this one left it. The record is put back
+        // whole, with the file as the new wrapper's Cargo wrote it.
+        let hits = p.count("build_hit");
+        let again = run(b"inner:two");
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "script cache {scripts}\n{again}"
+        );
+        fs::remove_file(&info).unwrap();
+        let back = run(b"inner:two");
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 2,
+            "script cache {scripts}\n{back}"
+        );
+        assert_eq!(known(&info), second, "script cache {scripts}\n{back}");
+
+        // A file there that no recorded build left: nothing says what its
+        // old bytes were read for. The build is kept as one to start from
+        // with that script run again, and is never put back whole.
+        write(&info, "{}");
+        write(&asked, "three");
+        let stored = p.count("build_stored");
+        let foreign = run(b"inner:three");
+        assert_eq!(known(&info), second, "script cache {scripts}\n{foreign}");
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(
+            !why.contains("which had been read") && !why.contains("not stored"),
+            "script cache {scripts}\n{why}"
+        );
+        assert_eq!(
+            p.count("build_stored"),
+            stored + 1,
+            "script cache {scripts}\n{foreign}\n{why}"
+        );
+        let hits = p.count("build_hit");
+        let rerun = run(b"inner:three");
+        assert_eq!(
+            p.count("build_hit"),
+            hits,
+            "script cache {scripts}\n{rerun}"
+        );
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(
+            why.contains("inside/.rustc_info.json needs its build script to run again"),
+            "script cache {scripts}\n{why}"
+        );
+        let settled = run(b"inner:three");
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "script cache {scripts}\n{rerun}\n{settled}"
+        );
+
+        // An edit after it starts from what was recorded.
+        write(&asked, "four");
+        let stored = p.count("build_stored");
+        let edit = run(b"inner:four");
+        assert_eq!(known(&info), second, "script cache {scripts}\n{edit}");
+        assert_eq!(
+            p.count("build_stored"),
+            stored + 1,
+            "script cache {scripts}\n{edit}"
+        );
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(!why.contains("not stored"), "script cache {scripts}\n{why}");
+    }
+}
 #[test]
 fn nested_cargo_can_read_text_with_a_fingerprint_name() {
     if !observes() {

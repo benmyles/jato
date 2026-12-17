@@ -9994,6 +9994,51 @@ fn record(
                 && !stale
                 && let Some(reason) = rewrite_failure
             {
+                // A Cargo that one build script started read a file in the
+                // target directory and then wrote it anew with other bytes:
+                // its saved compiler answers, when the compiler or the wrapper
+                // in front of it is another file than last time. Nothing
+                // observed says what the old bytes were read for, so they are
+                // no condition this record could state. Keep the rest of the
+                // build, leave the file where it is, and have Cargo run that
+                // script again wherever a build starts from this record.
+                let place = (root, rel.to_owned());
+                if matches!(reason, "size_or_mode" | "changed_bytes")
+                    && eligible
+                    && access.nested_cargo
+                    && access.kind == Kind::File
+                    && access.link.is_none()
+                    && access.origin.is_none()
+                    && access.created
+                    && !access.updated
+                    && !access.exclusive_create
+                    && !access.removed
+                    && !access.appeared
+                    && !access.tried_removal
+                    && !access.executed
+                    && !access.stray
+                    && !access.own_read
+                    && !access.own_wrote
+                    && access.first < access.made
+                    && access.by.as_slice() == [access.wrote]
+                    && access.links == 1
+                    && now
+                        .as_ref()
+                        .is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(m) == 1)
+                    && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
+                    && let Some(did) =
+                        scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1))
+                {
+                    own.insert(place.clone());
+                    did.0.push(place);
+                    manifest.inputs.push(Input {
+                        root,
+                        path: rel.to_owned(),
+                        link: None,
+                        state: State::Replaced,
+                    });
+                    continue;
+                }
                 timing.tool_decline = crate::stamps::Counter::tool_declined_read;
                 let detail = if root == roots::TARGET {
                     let reason = if !eligible {
@@ -14085,8 +14130,8 @@ mod tests {
             stderr: Some(vec![]),
             millis: 0,
         };
-        let mut check = |report: &Report, proof: &str| {
-            let reason = record(
+        let mut run = |report: &Report| {
+            record(
                 &job,
                 &mut store,
                 &[0; 32],
@@ -14095,7 +14140,8 @@ mod tests {
                 Recording::Build(&Parts::default()),
                 &mut RecordMetrics::new("record", Instant::now(), false),
             )
-            .unwrap_err();
+        };
+        let refused = |reason: String, proof: &str| {
             assert_eq!(
                 reason,
                 format!(
@@ -14105,15 +14151,34 @@ mod tests {
             );
         };
         fs::write(&file, b"new").unwrap();
-        check(&report, "no_predecessor");
+        refused(run(&report).unwrap_err(), "no_predecessor");
         report
             .predecessors
             .insert(stamp, *blake3::hash(b"old").as_bytes());
-        check(&report, "changed_bytes");
-        fs::write(&file, b"longer").unwrap();
-        check(&report, "size_or_mode");
+        // One script's Cargo wrote other bytes over the file it had read.
+        // The build is kept, the file is no output of it, and the script
+        // has to run again wherever a build starts from the record.
+        let at = Path::new("nested/.rustc_info.json");
+        for bytes in [b"new".as_slice(), b"longer"] {
+            fs::write(&file, bytes).unwrap();
+            let manifest = run(&report).unwrap();
+            assert!(manifest.inputs.iter().any(|input| {
+                input.root == roots::TARGET && input.path == at && input.state == State::Replaced
+            }));
+            assert!(manifest.output_at(roots::TARGET, at).is_none());
+        }
+        // A second script at the same file leaves nobody to run again.
+        report.programs.push(target.join("other-script"));
+        report.paths.get_mut(&file).unwrap().by.push(2);
+        let reason = run(&report).unwrap_err();
+        report.paths.get_mut(&file).unwrap().by.pop();
+        assert!(
+            reason.contains("which had been read (owner=")
+                && reason.ends_with(" proof=ownership_or_order)"),
+            "{reason}"
+        );
         fs::remove_file(&file).unwrap();
-        check(&report, "no_metadata");
+        refused(run(&report).unwrap_err(), "no_metadata");
 
         let mut script = report.paths[&file].clone();
         script.nested_cargo = false;

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- [x] Publish an installed Jato without the network, so that an install no longer rewrites the registry index’s settings under running builds and leaves them unrecorded.
+
+- [x] Keep a build in which a Cargo that a build script started read a file in the target directory and wrote it anew with other bytes. Leave the file in place and have that script run again where a build starts from the record. Exercise a replaced Jato, an edit and a repeat after it, and a script that read the file itself.
+
+- [ ] Measure how many builds a day another program’s refresh of the registry index leaves unrecorded, now that Jato’s own installs no longer cause it. Decide then whether a file only Cargo read may be rewritten with the same bytes while a build runs.
+
+- [ ] Measure what a build that starts from a record with a replaced script input costs over one put back whole, on a workspace whose build script builds another target with Cargo.
+
+- [ ] Keep a build after an edit to a crate that a build script’s own Cargo builds in a populated target. The edit is left to Cargo, that Cargo removes its old program, and the build is not recorded (`removed …/out/inner`).
+
 - [x] Keep a compilation on its original paths when a relative link below the target leads above it. Exercise chained and dangling links, a library link in a searched directory and in `OUT_DIR`, an `--extern` path and a linked output directory. Retire older results that read such a link.
 
 - [ ] Measure the listing of searched and written target directories before each compilation in a target with tens of thousands of files in `deps`. Check whether one listing can serve all the compilers of a build.

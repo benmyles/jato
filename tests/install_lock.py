@@ -17,12 +17,20 @@ prefix = tmp / "installed"
 old = prefix / "bin/jato"
 old.parent.mkdir(parents=True)
 shutil.copy2(binary, old)
+# Every Cargo the installer starts is recorded with its arguments.
+recorder = tmp / "recorder"
+recorder.mkdir()
+calls = tmp / "cargo-calls"
+(recorder / "cargo").write_text(
+    f'#!/bin/sh\nprintf \'%s\\n\' "$*" >> "{calls}"\nexec "{cargo}" "$@"\n')
+(recorder / "cargo").chmod(0o755)
 env = dict(os.environ, HOME=str(home), CARGO_HOME=str(tmp / "cargo"),
            CARGO_INSTALL_ROOT=str(prefix), CARGO=str(cargo), CARGO_NET_OFFLINE="true",
            PATH=str(cargo.parent) + os.pathsep + os.environ["PATH"],
            JATO_BUSY="0", JATO_EDIT_WINDOW="0", JATO_KEEP_FOR="0", JATO_TOOLS="1")
 for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "JATO_SESSION", "JATO_DISABLE"):
     env.pop(key, None)
+recorded = {"PATH": str(recorder) + os.pathsep + env["PATH"]}
 
 # The fixtures expose the exact lifecycle phase, independent of compile time.
 pause = '''
@@ -145,7 +153,7 @@ try:
         # Neither command is still holding install.lock.
         fcntl.lockf(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.lockf(gate, fcntl.LOCK_SH)
-        install = start("install", [installer], replacement)
+        install = start("install", [installer], replacement, **recorded)
         log = tmp / "install.log"
         wait_for(install, "install", (tmp / "install.ready").exists)
         assert "proceeding" not in log.read_text()
@@ -155,6 +163,10 @@ try:
 
     finish(install, "install")
     assert (tmp / "install.ready").read_text().splitlines() == ["ready"], log.read_text()
+    # Publication must not refresh the registry index: that rewrites a file
+    # every running build has read, and none of them could be recorded.
+    published = [line for line in calls.read_text().splitlines() if line.startswith("install ")]
+    assert published and all("--offline" in line.split() for line in published), published
     assert image.exists() and not image.samefile(old)
     fresh = start("fresh", [old, "build"], subject)
     finish(fresh, "fresh")
@@ -204,15 +216,17 @@ try:
     young.mkdir()
     (young / "lease").touch()
     (young / "jato").touch()
-    finish(start("again", [installer], replacement, CARGO_TARGET_DIR=None), "again")
+    finish(start("again", [installer], replacement, CARGO_TARGET_DIR=None, **recorded), "again")
     assert not image.parent.exists() and (young / "jato").exists()
 
     (replacement / "src/main.rs").write_text('compile_error!("install failed");')
-    failed = start("failed", [installer], replacement)
+    failed = start("failed", [installer], replacement, **recorded)
     assert failed.wait(timeout=90) != 0
     assert "proceeding" not in (tmp / "failed.log").read_text()
     assert subprocess.check_output([old], text=True).strip() == "replacement image"
     check_tracking()
+    published = [line for line in calls.read_text().splitlines() if line.startswith("install ")]
+    assert len(published) == 2 and all("--offline" in line.split() for line in published), published
 finally:
     for name in ("build", "test", "install"):
         (tmp / f"{name}.go").touch()

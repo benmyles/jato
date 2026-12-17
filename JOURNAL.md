@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.251
+
+Two builds that were running when 0.22.250 was installed at 06:11:22 UTC were left unrecorded: `~/.cargo/registry/index/index.crates.io-…/config.json` had changed while they ran, and the file’s time was the install’s to the second. One was a six-minute Olo test build. A build that ended three minutes after the 05:00 install said the same. `cargo install` looks the locked versions up for yanks and writes that file again each time. With `--offline`, the same prebuilt target installed the same binary and left the file alone. The installer now publishes that way: its own build has just fetched every locked crate. The installer test records the arguments of each Cargo the installer starts.
+
+Four more of the day’s unrecorded Olo builds were each the first after an install to run a build script that builds another target with Cargo, at 00:20, 02:01, 05:03 and 06:18 UTC: `changed target/armadad/aarch64-unknown-linux-musl/.rustc_info.json, which had been read (owner=nested_cargo path_class=rustc_info … proof=size_or_mode)`. Cargo knows a compiler by its wrapper’s path, size and times as well as by its own, so a new Jato makes every Cargo discard its saved compiler answers and write the file again. A copy of the same Jato binary moved over the old one reproduced it in a small project: the script’s Cargo wrote a new fingerprint and the outer build was refused.
+
+Keep such a build. Only one script’s Cargo may have touched the file, reading it before it wrote it anew, with nothing removed, linked, updated in place or executed. Where the file is one the recorded build this one started from made, the two are one build and the record holds the file as it was left. Otherwise the file stays where it is, is no output, and the record says its script has to run again, as test builds already say of a probed file in `OUT_DIR`. No recipe changes and older records keep their meaning.
+
+By hand on the fixed binary: the build after a replaced Jato continued in place from the recorded one and was stored, its repeat was put back whole, the same again with the file deleted brought back the new fingerprint, and an empty target started from the earlier build with the script run again. With `{}` written over the file by hand, the build was stored, its repeat said the file `needs its build script to run again` and continued in place, and the one after was put back whole. A script that read the file itself is still refused, and so is a second script at the same file.
+
+An edit to the crate the inner Cargo builds, in a populated inner target, is still unrecorded (`removed …/out/inner`). It did not appear in the retained reports and stays an open item.
+
+Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (535 unit, 637 Cargo, 40 fresh mount checks + safe mounted Cargo and standalone controls) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.250
 
 On 0.22.249 a search through `target/native-link`, a link to `../native`, linked 22 from a decoy beside the cache mount where plain Cargo and an unmounted build linked 11. A real search directory holding a relative library link did the same, and linked 44 from a fallback search when there was no decoy. A chained link, a dangling link, an `--extern` path, a link a build script made in `OUT_DIR` and a linked standalone `--out-dir` failed the same way. The chained case recorded only `alias -> native-link`, with no `..` anywhere.

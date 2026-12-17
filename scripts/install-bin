@@ -39,7 +39,10 @@ def publish():
     # Cargo owns the lock until it finishes publication, including if the
     # invoking terminal or just process exits. Its children cannot retain it.
     os.set_inheritable(fd, True)
-    os.execvp("cargo", ["cargo", "install", "--locked", "--path", ".", "--force"])
+    # The build above fetched every locked crate. Without the network Cargo
+    # skips its check for yanked versions, which rewrites the registry
+    # index's settings under every build that is reading them.
+    os.execvp("cargo", ["cargo", "install", "--locked", "--offline", "--path", ".", "--force"])
 
 
 def prune(images):

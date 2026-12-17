@@ -76,7 +76,7 @@ cargo install --locked --git https://github.com/benmyles/jato
 
 [Linux binaries](https://github.com/benmyles/jato/releases/latest) are available for x86_64 and ARM64 with glibc 2.35 or newer. Verify the archive against `SHA256SUMS`, then put the `jato` executable on your `PATH`.
 
-For a shared Linux account, run `./scripts/install-bin` or `just install` in a Jato checkout. The installer builds first, then lets Cargo publish the new version. Running builds and tests keep their own Jato executable. New commands pick up the update. See [shared-account upgrades](docs/upgrading.md#shared-account-upgrades-in-022220) to keep one version across a sequence of commands.
+For a shared Linux account, run `./scripts/install-bin` or `just install` in a Jato checkout. The installer builds first, then lets Cargo publish the new version without the network, so that the registry index stays as it is under builds that are running. Running builds and tests keep their own Jato executable. New commands pick up the update. See [shared-account upgrades](docs/upgrading.md#shared-account-upgrades-in-022220) to keep one version across a sequence of commands.
 
 See the [upgrade notes](docs/upgrading.md) for changes that may require repeating a check.
 
@@ -206,6 +206,8 @@ When tools replace files in a build script’s output directory, `generated outp
 If a build was not stored because a program examined a file before writing it, `jato why` shows who used the file (`owner`), its original size and its link counts before and after the write. The flags show whether the program probed the file, opened it for reading or tried to remove it. `capture` describes the first attempt to preserve the old digest. `proof=changed_bytes` means that Jato compared the digests and found a difference.
 
 For a target file that changed after a read, `owner=nested_cargo path_class=rustc_info` identifies a Cargo process started by a build script and a file named `.rustc_info.json`. `owner=mixed` means Jato could not attribute the access to a single owner. `proof=no_predecessor` means Jato lacked the original digest needed for comparison.
+
+When that Cargo alone read such a file and then wrote other bytes to it, the build is stored all the same. Cargo does this to `.rustc_info.json` in its target directory after the compiler or Jato itself was replaced. Where the file came from the recorded build this one started from, the record holds the new file like any other the build made. Where it did not, Jato leaves the file in place and records that the build script has to run again: `jato why` then says the file `needs its build script to run again`, and the record is one to start a later build from, never one to put back whole.
 
 For an external file opened for update, `old_bytes` gives its original size and `scope` identifies the recorder (`script`, `whole`, `compiler` or `tool`). `proof=final_budget` means the final read exceeded the space available to that recorder. `proof=stamp` means the file’s identity or metadata changed before that comparison.
 

@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Installs and nested Cargo in 0.22.251
+
+Keep your cache and targets. `./scripts/install-bin` and `just install` now publish without the network. Before, each install refreshed the registry index, and every build running at that moment was left unrecorded.
+
+A new Jato or a new compiler makes each Cargo write `.rustc_info.json` again. Where a build script starts a Cargo with a target directory inside yours, the first build after an upgrade used to go unrecorded for that reason. It is now stored. Where that file was not left by a recorded build, the next build there runs that build script once more.
+
 ## Links out of the target in 0.22.250
 
 Keep your cache. Jato skips older results that read a relative symbolic link below the target directory and makes them again once. If a previous Linux build searched through such a link, for example `-Lnative=/work/target/native-link` where the link names `../native`, or linked a library that a build script linked into `OUT_DIR` from outside the target, and Cargo still considers the binary fresh, run `cargo clean -p <package>` for the affected package and rebuild it.
