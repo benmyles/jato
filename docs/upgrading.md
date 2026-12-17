@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Normal runs in 0.22.235
+
+Keep your cache and targets. Clean binary edits can now run directly with `jato run` or `jato run -p app`. If the previous build was quiet or the terminal layout changed, Cargo may run once to supply the current progress and colour settings. No flag changes are needed.
+
 ## Focused test fallbacks in 0.22.234
 
 Keep your cache and targets. `jato stats` now breaks down the DirectTest totals for `upstream_plan` and `guard`. In `jato stats --json`, look under `counters` for `dt_upstream_*` and `dt_guard_*`. Older versions contributed only to the totals. Compare changes between two readings after upgrading to see how often each reason occurs.

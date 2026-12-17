@@ -84,7 +84,9 @@ jato run
 
 `jato run` can launch an up-to-date binary directly. Your program runs every time. To run every test even if Jato has a saved result, use `JATO_CACHE_TESTS=0 jato test`.
 
-A quiet run from the workspace root can recompile a binary directly after you edit its source, existing modules or files it includes with `include_str!` or `include_bytes!`. This works for `src/main.rs`, `src/bin/tool.rs`, `src/bin/tool/main.rs` and custom `[[bin]]` paths inside the package. In a package with several binaries, use `jato run -q -p app --bin tool` or set `default-run` in `Cargo.toml`.
+From the workspace root, `jato run` and `jato run -q` can recompile a binary directly after you edit its source, existing modules or files it includes with `include_str!` or `include_bytes!`. This works for `src/main.rs`, `src/bin/tool.rs`, `src/bin/tool/main.rs` and custom `[[bin]]` paths inside the package. In a package with several binaries, use `jato run -p app --bin tool` or set `default-run` in `Cargo.toml`.
+
+At normal verbosity, Jato shows `Compiling`, `Finished` and `Running` together once it has verified and published the edited program. Cargo takes over if the edit produces a diagnostic or Jato cannot reproduce Cargo’s display for the current terminal or pipe.
 
 Jato needs a recorded native dev build in the same target directory with verified local libraries. You can edit or undo changes across up to 64 files inside the package that only this binary used. Jato compares each edit with the recorded build. Cargo handles shared inputs, added or removed dependencies, ambiguous selections, build scripts, procedural macros and custom runners. A repeat without an edit lets Cargo warm the cache again.
 

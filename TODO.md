@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Support direct edits with plain `jato run`. Check Cargo’s terminal progress, argument quoting, warning summaries and failure status. Show each announcement once, including when Cargo takes over.
+
 - [x] Break down DirectTest dependency and guard failures in `jato stats`. Report the same reason in `jato why` and `JATO_LOG` without exposing input paths. Check that a direct hit leaves all fallback counts unchanged.
 
 - [x] Explain nested compiler input replacements in logs, `jato why` and `jato stats`. Distinguish probes, reads, separate tool invocations and writes by the parent script.

@@ -3,7 +3,7 @@
 //! launched by the process that just compiled it.
 use super::*;
 use crate::command::{self, LookupCache};
-use crate::direct_exec::{self, ResolvedBinary};
+use crate::direct_exec::{self, ResolvedBinary, run_output};
 use crate::manifest::{Encoding, Manifest};
 use crate::target_cleanup::{Directory, Target};
 use crate::target_lock::{CargoLocks, Profiles};
@@ -64,7 +64,6 @@ impl Binding {
 }
 
 pub(crate) fn eligible(args: &[OsString], at: usize) -> bool {
-    let mut quiet = false;
     let mut value = false;
     for (i, arg) in args.iter().enumerate() {
         if i == at {
@@ -76,7 +75,7 @@ pub(crate) fn eligible(args: &[OsString], at: usize) -> bool {
         }
         match arg.to_str() {
             Some("--") => break,
-            Some("-q" | "--quiet") => quiet = true,
+            Some("-q" | "--quiet") => {}
             Some("-p" | "--package" | "--bin" | "--color") => value = true,
             Some(s)
                 if s.starts_with("--bin=")
@@ -85,8 +84,7 @@ pub(crate) fn eligible(args: &[OsString], at: usize) -> bool {
             _ => return false,
         }
     }
-    quiet
-        && !value
+    !value
         && env::var_os("JATO_RECIPES").is_none()
         && !["JATO_NEAR", "JATO_RECORD_EDITS"]
             .iter()
@@ -94,7 +92,7 @@ pub(crate) fn eligible(args: &[OsString], at: usize) -> bool {
         && direct_exec::can_run_binary(args, at).unwrap_or(false)
 }
 
-fn standard_compiler(cwd: &Path, plan: &BuildPlan) -> Result<()> {
+fn standard_compiler(cwd: &Path, plan: &BuildPlan, quiet: bool) -> Result<()> {
     for (k, v) in env::vars_os() {
         let k = k.as_bytes();
         if !v.is_empty()
@@ -118,6 +116,10 @@ fn standard_compiler(cwd: &Path, plan: &BuildPlan) -> Result<()> {
     for dir in crate::cargo_config_dirs(cwd) {
         if let Some((_, text)) = crate::read_cargo_config(&dir)? {
             let config = text.parse::<toml::Table>()?;
+            ensure!(
+                quiet || !config.contains_key("term"),
+                "custom terminal settings"
+            );
             ensure!(
                 !["build", "target", "profile", "unstable", "include"]
                     .iter()
@@ -282,7 +284,7 @@ fn local_root(t: &ExecTarget, plan: &BuildPlan, roots: &Roots) -> bool {
             .is_ok_and(|m| m.is_file() && m.nlink() == 1)
 }
 
-fn load_plan(store: &Store, roots: &Roots, t: &ExecTarget) -> Result<BuildPlan> {
+fn load_plan(store: &Store, roots: &Roots, t: &ExecTarget, quiet: bool) -> Result<BuildPlan> {
     let work = roots.path(roots::WORK).context("no workspace")?;
     let target = roots.path(roots::TARGET).context("no target")?;
     let binding = t.run_unit.as_ref().context("no local compiler binding")?;
@@ -319,7 +321,7 @@ fn load_plan(store: &Store, roots: &Roots, t: &ExecTarget) -> Result<BuildPlan> 
             && now_secs().saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS,
         "linked plan changed"
     );
-    standard_compiler(work, &plan)?;
+    standard_compiler(work, &plan, quiet)?;
     ensure!(
         check_plan_guards(&plan, work, store.stamps(), false, &mut Default::default()).is_ok(),
         "compiler guard changed"
@@ -424,7 +426,7 @@ fn files(
                 && other.manifest_dir_rel == t.manifest_dir_rel,
             "unrelated executable"
         );
-        let sibling = load_plan(store, &ready.roots, other)?;
+        let sibling = load_plan(store, &ready.roots, other, true)?;
         let raw = output(m, &sibling.primary_artifact_rel)?;
         let i = m
             .parts
@@ -775,13 +777,56 @@ impl Files {
     }
 }
 
+// Cargo requests this empty inventory even when all dependencies were
+// used. It carries no diagnostic. Leave any named dependency to Cargo.
+const EMPTY_EXTERNS: &[u8] =
+    br#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#;
+
+fn clean_artifacts(stderr: &[u8], stage: &Stage<'_>, mut silent: bool) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Artifact<'a> {
+        #[serde(rename = "$message_type")]
+        kind: &'a str,
+        artifact: PathBuf,
+        emit: &'a str,
+    }
+    let mut dep = false;
+    let mut link = false;
+    for line in stderr.split_inclusive(|b| *b == b'\n') {
+        if silent && dep && !link && line.strip_suffix(b"\n") == Some(EMPTY_EXTERNS) {
+            silent = false;
+            continue;
+        }
+        let Ok(msg) = serde_json::from_slice::<Artifact<'_>>(line) else {
+            return false;
+        };
+        let name = match msg.emit {
+            "dep-info" if !dep => {
+                dep = true;
+                stage.dep
+            }
+            "link" if !link => {
+                link = true;
+                stage.raw
+            }
+            _ => return false,
+        };
+        if msg.kind != "artifact" || msg.artifact != stage.path.join(name) {
+            return false;
+        }
+    }
+    dep && link
+}
+
 fn compile(
     plan: &BuildPlan,
     job: &Job,
     cache: &Path,
-    staged: &Path,
+    stage: &Stage<'_>,
     search: &Path,
     incremental: bool,
+    quiet: bool,
 ) -> Result<(bool, CompilerText)> {
     let roots = &job.roots;
     let work = roots.path(roots::WORK).unwrap();
@@ -814,7 +859,7 @@ fn compile(
         .arg(dep)
         .arg(format!("--emit={}", plan.emit_arg))
         .arg("--out-dir")
-        .arg(staged)
+        .arg(&stage.path)
         .args(DIAGNOSTICS);
     // Rustc alone owns these sessions. No transplant to or from Cargo's
     // incremental directory, no direct unit cache and no observation.
@@ -831,6 +876,21 @@ fn compile(
         output.stdout.is_empty() && output.status.code().is_some(),
         "unexpected compiler exit"
     );
+    // read_compiler_text intentionally suppresses some summaries. A
+    // normal launch must let Cargo render *all* diagnostics itself.
+    if !quiet {
+        ensure!(
+            output.status.success()
+                && clean_artifacts(
+                    &output.stderr,
+                    stage,
+                    plan.args
+                        .iter()
+                        .any(|a| a == b"--json=unused-externs-silent")
+                ),
+            "compiler output needs Cargo"
+        );
+    }
     let messages = read_compiler_text(&output.stderr[..], work, |_| {})?;
     Ok((output.status.success(), messages))
 }
@@ -851,24 +911,42 @@ pub(crate) fn edit(
         env::current_dir()? == work && target.canonicalize()? == target,
         "non-local run"
     );
-    let (m, ready) = command::run_base(job, store, recipe, lookup).context("no local launch")?;
-    ensure!(
-        m.scripts.is_empty()
-            && m.theirs.is_empty()
-            && m.parts.len() <= 128
-            && m.placed(&job.roots).is_ok()
-            && ready.same_settings()
-            && ready.targets.len() <= m.parts.len()
-            && ready.diagnostics.is_empty(),
-        "not a clean local build"
-    );
-    let binary =
-        direct_exec::resolve_binary(args, at, &ready, Some(&m))?.context("ambiguous run")?;
+    let (m, ready, selection) =
+        command::run_base(job, store, recipe, lookup, |m, ready, stderr| {
+            ensure!(
+                m.scripts.is_empty()
+                    && m.theirs.is_empty()
+                    && m.parts.len() <= 128
+                    && m.placed(&job.roots).is_ok()
+                    && ready.same_settings()
+                    && ready.targets.len() <= m.parts.len()
+                    && ready.diagnostics.is_empty(),
+                "not a clean local build"
+            );
+            let binary =
+                direct_exec::resolve_binary(args, at, ready, Some(m))?.context("ambiguous run")?;
+            let template = if binary.display.quiet {
+                ensure!(
+                    args.iter()
+                        .take_while(|s| *s != "--")
+                        .any(|a| a == "-q" || a == "--quiet"),
+                    "configured quiet run"
+                );
+                None
+            } else {
+                Some(
+                    run_output::template(&binary, m, ready, stderr)
+                        .context("unsupported run transcript")?,
+                )
+            };
+            Ok::<_, anyhow::Error>((binary, template))
+        })
+        .context("no local launch")?;
+    let (mut binary, template) = selection?;
     let t = &binary.target;
-    ensure!(binary.quiet && t.kind == "bin", "not a quiet native binary");
-    let display =
-        crate::session::direct_display(work, args, true).context("unsupported display")?;
-    let plan = load_plan(store, &job.roots, t)?;
+    ensure!(t.kind == "bin", "not a native binary");
+    let display = binary.display;
+    let plan = load_plan(store, &job.roots, t, display.quiet)?;
     let profiles = Profiles::manifest(&m).lock_existing(target)?;
     let binding = t.run_unit.as_ref().context("missing unit")?;
     let (part, changed) = changes(job, store, &m, &plan)?;
@@ -909,9 +987,10 @@ pub(crate) fn edit(
         &plan,
         job,
         &store.dir,
-        &stage.path,
+        &stage,
         &search,
         binding.incremental,
+        display.quiet,
     )?;
     let verifying = Instant::now();
     ensure!(
@@ -941,6 +1020,13 @@ pub(crate) fn edit(
         "build changed during compile"
     );
     let swapping = Instant::now();
+    if let Some(template) = template {
+        binary.announcement = Some(
+            template
+                .finish(live.start.elapsed())
+                .context("unsupported duration or terminal change")?,
+        );
+    }
     files.publish(target, &m, &stage, &digest, first)?;
     let done = Instant::now();
     let ms = |from: Instant, to: Instant| to.duration_since(from).as_secs_f64() * 1000.0;
@@ -962,13 +1048,50 @@ pub(crate) fn edit(
         "cargo",
         "compiled the edited binary directly, left Cargo's unit stale",
     );
-    io::stderr().write_all(&display.render(&text.rendered))?;
+    if display.quiet {
+        io::stderr().write_all(&display.render(&text.rendered))?;
+    }
     Ok(Some((binary, profiles)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_two_staged_artifact_messages_are_silent() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let stage = Stage::new(tmp.path(), OsStr::new("app"), OsStr::new("app.d"))?;
+        let line = |name: &str, emit: &str| {
+            serde_json::json!({
+                "$message_type": "artifact", "artifact":stage.path.join(name), "emit": emit,
+            })
+            .to_string()
+        };
+        let dep = line("app.d", "dep-info");
+        let link = line("app", "link");
+        let pair = format!("{dep}\n{link}\n");
+        let clean = |text: &str| clean_artifacts(text.as_bytes(), &stage, true);
+        assert!(clean(&pair));
+        let empty = std::str::from_utf8(EMPTY_EXTERNS).unwrap();
+        let silent = format!("{dep}\n{empty}\n{link}\n");
+        assert!(clean(&silent));
+        assert!(!clean_artifacts(silent.as_bytes(), &stage, false));
+        assert!(!clean(&silent.replace("[]", r#"["leaf"]"#)));
+        assert!(!clean(&silent.replace(empty, &format!("{empty}\n{empty}"))));
+        for extra in [
+            &link,
+            r#"{"$message_type":"future_incompat"}"#,
+            r#"{"$message_type":"diagnostic","level":"warning","message":"1 warning emitted"}"#,
+            r#"{"$message_type":"other"}"#,
+            "wrapper text",
+        ] {
+            assert!(!clean(&format!("{pair}{extra}\n")));
+        }
+        assert!(!clean(&dep));
+        assert!(!clean(&pair.replace("app.d", "other.d")));
+        Ok(())
+    }
 
     #[test]
     fn a_missing_executable_uses_rename_in_the_pinned_parent() -> io::Result<()> {

@@ -1500,13 +1500,18 @@ fn locate(request: &Request) -> Result<(CargoDirs, Vec<usize>)> {
     Ok((CargoDirs { work, target }, skipped))
 }
 
-/// A terminal pair for a child's diagnostics, so Cargo behaves as it does
-/// when run directly: colours, progress and a width for the compiler.
-fn terminal() -> Option<(OwnedFd, OwnedFd)> {
+pub(crate) fn terminal_size() -> Option<libc::winsize> {
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     if unsafe { libc::ioctl(2, libc::TIOCGWINSZ, &raw mut size) } != 0 {
         return None;
     }
+    Some(size)
+}
+
+/// A terminal pair for a child's diagnostics, so Cargo behaves as it does
+/// when run directly: colours, progress and a width for the compiler.
+fn terminal() -> Option<(OwnedFd, OwnedFd)> {
+    let size = terminal_size()?;
     let (mut master, mut slave) = (0, 0);
     let made = unsafe {
         libc::openpty(
@@ -3498,7 +3503,8 @@ fn supervise_once(
     // Discarded passes cannot publish stale JSON. A failed prebuild
     // must also show the complete output even when it cannot be cached.
     // Spill only large streams to private, automatically removed files.
-    let spool = || tempfile::spooled_tempfile_in(64 << 10, &store.dir);
+    const MEMORY: u64 = 64 << 10;
+    let spool = || tempfile::spooled_tempfile_in(MEMORY as usize, &store.dir);
     let mut pending = (!whole || verify_units).then(spool);
     let mut diagnostics = spool();
     let cargo_started = Instant::now();
@@ -3772,6 +3778,25 @@ fn supervise_once(
             io::copy(&mut diagnostics, &mut io::stderr())?;
         }
     }
+    // A successful run prebuild may do its own launch. Keep exactly
+    // what ProgressOnly withheld, including warnings, the progress row
+    // before Finished and its erase sequence. If it spilled, leave the
+    // announcement to Cargo. Never put this tail in a launch record.
+    let run_tail = if for_run
+        && ran.success
+        && !whole
+        && !job.request.args.iter().any(|a| a == "-q" || a == "--quiet")
+        && cargo_display(&job).is_some_and(|display| !display.quiet)
+    {
+        let mut bytes = Vec::new();
+        if matches!(diagnostics.stream_position()?, 1..=MEMORY) {
+            diagnostics.rewind()?;
+            io::copy(&mut diagnostics, &mut bytes)?;
+        }
+        Some(bytes)
+    } else {
+        None
+    };
     drop(diagnostics);
     drop(pending);
     after.mark("verify");
@@ -3831,7 +3856,11 @@ fn supervise_once(
         log(name, line);
     }
     after.mark("publish_build");
-    let ready_exec = parts.ready_exec.take();
+    let mut ready_exec = parts.ready_exec.take();
+    if let (Some(exec), Some(tail)) = (&mut ready_exec, run_tail) {
+        exec.diagnostics = tail.into();
+        exec.run_tail = true;
+    }
     drop(parts);
     // Verification and publication are complete. The sweep takes its own
     // nonblocking profile locks. Holding ours would make every profile

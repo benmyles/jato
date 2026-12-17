@@ -2343,12 +2343,13 @@ fn build_manifest(
 
 /// An edit can use only this target's last observed build of the command.
 /// The history selects a candidate, never the launch or a freshness proof.
-pub(crate) fn run_base(
+pub(crate) fn run_base<T>(
     job: &Job,
     store: &Store,
     recipe: &Digest,
     cache: &mut LookupCache,
-) -> Option<(Manifest, crate::direct_exec::ReadyExec)> {
+    select: impl FnOnce(&Manifest, &crate::direct_exec::ReadyExec, &[u8]) -> T,
+) -> Option<(Manifest, crate::direct_exec::ReadyExec, T)> {
     let (local, key) = builds_here(&job.roots).pop()?;
     if &local != recipe || store.built_elsewhere(&key, &job.roots) {
         return None;
@@ -2364,10 +2365,13 @@ pub(crate) fn run_base(
     };
     let stderr = job.roots.unmark(stderr)?;
     let ready = crate::direct_exec::load(store, &manifest, &job.roots, &stderr)?;
+    // The launch's diagnostics omit progress and Finished. Inspect the
+    // verified original here while its unmarked bytes are still borrowed.
+    let selected = select(&manifest, &ready, &stderr);
     // A direct compilation may defer to Cargo precisely because another
     // source changed during the attempt. Recheck it on continuation too.
     cache.seen = Default::default();
-    Some((manifest, ready))
+    Some((manifest, ready, selected))
 }
 
 /// Collect the entire edit against the sealed build on each pass.

@@ -26,6 +26,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
+pub(crate) mod run_output;
+
 /// Key prefix inside `index-v3.mdbx`'s `check_plans` sub-DB, disjoint from
 /// `diag.rs`'s `SCOPE_WORKSPACE = 0` and `SCOPE_REPO = 1`.
 const SCOPE_EXEC: u8 = 2;
@@ -95,6 +97,9 @@ pub struct ReadyExec {
     // Derived from the verified build's output in this checkout.
     // Never serialize a second copy or carry it into another build.
     pub diagnostics: std::sync::Arc<[u8]>,
+    // For this observed run only, diagnostics include the deferred
+    // Finished status. Progress was shown already.
+    pub(crate) run_tail: bool,
 }
 
 fn cargo_settings() -> Option<Digest> {
@@ -267,6 +272,7 @@ pub(crate) fn load_with_paths(
             targets: stored.targets,
             stderr_executables: stored.stderr_executables,
             diagnostics: crate::session::launch_diagnostics(stderr).into(),
+            run_tail: false,
         },
         stored.applied_paths,
     ))
@@ -895,6 +901,7 @@ pub fn finalize(
         targets: merged,
         stderr_executables,
         diagnostics: crate::session::launch_diagnostics(stderr).into(),
+        run_tail: false,
     })
 }
 
@@ -1330,7 +1337,8 @@ pub(crate) fn can_run_binary(args: &[OsString], at: usize) -> Result<bool> {
 pub(crate) struct ResolvedBinary {
     pub target: ExecTarget,
     pub exe_path: PathBuf,
-    pub quiet: bool,
+    pub display: crate::session::CargoDisplay,
+    pub(crate) announcement: Option<Vec<u8>>,
     diagnostics: std::sync::Arc<[u8]>,
     pub program_args: Vec<OsString>,
     pub cwd: PathBuf,
@@ -1420,10 +1428,11 @@ pub(crate) fn resolve_binary(
     let Some(display) = crate::session::direct_display(&cwd, args, parsed.quiet) else {
         return Ok(None);
     };
-    Ok(Some(ResolvedBinary {
+    let mut binary = ResolvedBinary {
         target: target.clone(),
         exe_path,
-        quiet: display.quiet,
+        display,
+        announcement: None,
         diagnostics: match display.render(&ready.diagnostics) {
             std::borrow::Cow::Borrowed(_) => ready.diagnostics.clone(),
             std::borrow::Cow::Owned(plain) => plain.into(),
@@ -1432,7 +1441,14 @@ pub(crate) fn resolve_binary(
         cwd,
         work_dir: work_dir.to_path_buf(),
         runtime_env,
-    }))
+    };
+    if ready.run_tail {
+        let Some(bytes) = run_output::observed(&binary, &ready.diagnostics) else {
+            return Ok(None);
+        };
+        binary.announcement = Some(bytes);
+    }
+    Ok(Some(binary))
 }
 
 pub(crate) fn exec_resolved_binary(
@@ -1442,8 +1458,12 @@ pub(crate) fn exec_resolved_binary(
     use anyhow::Context;
     use std::os::unix::process::CommandExt;
 
-    io::stderr().write_all(&resolved.diagnostics)?;
-    if !resolved.quiet {
+    if let Some(bytes) = &resolved.announcement {
+        io::stderr().write_all(bytes)?;
+    } else {
+        io::stderr().write_all(&resolved.diagnostics)?;
+    }
+    if !resolved.display.quiet && resolved.announcement.is_none() {
         let mut shown = display_rel(&resolved.exe_path, &resolved.cwd, &resolved.work_dir);
         for a in &resolved.program_args {
             shown.push(' ');

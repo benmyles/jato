@@ -26748,6 +26748,273 @@ fn run_artifacts(text: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
+enum RunStep {
+    Seed,
+    Direct,
+    Fallback(i32),
+}
+
+// Use the same checkout but independent Cargo and Jato targets. Compare
+// even the terminal redraws. Only the target prefix and time may differ.
+fn compare_run(
+    p: &Project,
+    args: &[&str],
+    width: Option<u16>,
+    source: &str,
+    step: RunStep,
+) -> String {
+    let expected = match step {
+        RunStep::Fallback(code) => code,
+        _ => 0,
+    };
+    write(p.root.join("src/main.rs"), source);
+    let reference = p.temp.path().join("reference target $!");
+    let log = p.temp.path().join("run.log");
+    let run = |cmd: &mut Command| {
+        cmd.args(args);
+        match width {
+            Some(cols) => {
+                let (ok, text) = on_terminal(cmd, cols);
+                assert_eq!(ok, expected == 0, "{}", String::from_utf8_lossy(&text));
+                text
+            }
+            None => {
+                let out = output_retry_etxtbsy(cmd);
+                assert_eq!(out.status.code(), Some(expected), "{out:?}");
+                assert_eq!(
+                    out.stdout,
+                    if expected == 0 {
+                        b"ok\n".as_slice()
+                    } else {
+                        b""
+                    },
+                    "{out:?}"
+                );
+                out.stderr
+            }
+        }
+    };
+    let native = run(p
+        .command_with(env!("CARGO").as_ref(), &p.root)
+        .env("CARGO_TARGET_DIR", &reference));
+    make_old(&p.root.join("src/main.rs"));
+    write(&log, "");
+    let actual = run(p.command().env("JATO_LOG", &log));
+    let why = fs::read_to_string(log).unwrap();
+    if matches!(step, RunStep::Seed) {
+        return why;
+    }
+    let normalize = |bytes: Vec<u8>| {
+        let mut out = String::from_utf8(bytes).unwrap();
+        if expected == 0 {
+            let start = out
+                .find(" target(s) in ")
+                .unwrap_or_else(|| panic!("{out:?}\n{why}"))
+                + " target(s) in ".len();
+            let end = start + out[start..].find('s').unwrap();
+            let elapsed = &out[start..end];
+            assert!(
+                elapsed.parse::<f64>().is_ok() && elapsed.split_once('.').unwrap().1.len() == 2,
+                "{out:?}"
+            );
+            out.replace_range(start..end, "<time>");
+        }
+        out
+    };
+    let native = normalize(native).replace(reference.to_str().unwrap(), "target");
+    let actual = normalize(actual);
+    assert_eq!(actual, native, "{args:?} {width:?}\n{why}");
+    assert_eq!(actual.matches("Compiling").count(), 1, "{actual:?}");
+    assert_eq!(
+        actual.matches("Running").count(),
+        usize::from(expected == 0),
+        "{actual:?}"
+    );
+    assert_eq!(
+        why.contains(DIRECT_EDIT),
+        matches!(step, RunStep::Direct),
+        "{actual:?}\n{why}"
+    );
+    why
+}
+
+fn run_fixture() -> Project {
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.4.2'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n[[bin]]\nname='probe-bin'\npath='src/main.rs'\n",
+    );
+    p
+}
+
+const OK_RUN: &str = r#"fn main(){assert_eq!(leaf::value(),"one:none"); println!("ok");}"#;
+
+#[test]
+fn nonquiet_direct_run_matches_warm_cargo_on_pipes_and_terminals() {
+    if !observes() {
+        return;
+    }
+    for (width, color) in [
+        (None, None),
+        (None, Some("always")),
+        (Some(80), None),
+        (Some(120), Some("never")),
+        (Some(100), Some("always")),
+        (Some(120), Some("auto")),
+    ] {
+        let p = run_fixture();
+        let mut args = vec!["run"];
+        if width.is_some() {
+            args.extend(["-p", "app"]);
+        }
+        if let Some(c) = color {
+            args.extend(["--color", c]);
+        }
+        args.extend([
+            "--", "plain", "a b", "", "a'b", "x!y", "a:b", "$x", "--opt=1",
+        ]);
+        compare_run(&p, &args, width, OK_RUN, RunStep::Seed);
+        let edited = r#"fn main(){
+            assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(),["plain","a b","","a'b","x!y","a:b","$x","--opt=1"]);
+            assert_eq!(leaf::value(),"one:none"); println!("ok");
+        }"#;
+        compare_run(&p, &args, width, edited, RunStep::Direct);
+    }
+}
+
+#[test]
+fn nonquiet_direct_run_leaves_diagnostics_and_failures_to_cargo() {
+    if !observes() {
+        return;
+    }
+    for width in [None, Some(120)] {
+        let p = run_fixture();
+        let args = ["run", "-p", "app", "--", "x y", ""];
+        compare_run(&p, &args, width, OK_RUN, RunStep::Seed);
+        let log = compare_run(
+            &p,
+            &args,
+            width,
+            r#"fn main(){let _:u8 = "x";}"#,
+            RunStep::Fallback(101),
+        );
+        assert!(log.contains("compiler output needs Cargo"), "{log}");
+        // Re-establish a clean observed build after a failed prebuild.
+        let p = run_fixture();
+        compare_run(&p, &args, width, OK_RUN, RunStep::Seed);
+        let log = compare_run(
+            &p,
+            &args,
+            width,
+            r#"fn main(){let unused=1; println!("ok");}"#,
+            RunStep::Fallback(0),
+        );
+        assert!(log.contains("compiler output needs Cargo"), "{log}");
+    }
+}
+
+#[test]
+fn nonquiet_direct_run_defers_a_quiet_seed_or_changed_dependencies() {
+    if !observes() {
+        return;
+    }
+    let p = run_fixture();
+    let args = ["run", "-p", "app"];
+    p.run(EDIT_RUN);
+    // The cold native reference must have a fresh library as well.
+    success(
+        p.command_with(env!("CARGO").as_ref(), &p.root)
+            .env(
+                "CARGO_TARGET_DIR",
+                p.temp.path().join("reference target $!"),
+            )
+            .args(args),
+    );
+    let log = compare_run(&p, &args, None, OK_RUN, RunStep::Fallback(0));
+    assert!(log.contains("unsupported run transcript"), "{log}");
+    write(p.root.join("src/extra"), "ok");
+    let log = compare_run(
+        &p,
+        &args,
+        None,
+        r#"fn main(){assert_eq!(leaf::value(),"one:none");println!("{}",include_str!("extra"));}"#,
+        RunStep::Fallback(0),
+    );
+    assert!(
+        log.contains("compiler outputs or dependencies changed"),
+        "{log}"
+    );
+}
+
+#[test]
+fn nonquiet_direct_run_does_not_assume_default_terminal_settings() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let args = ["run", "-p", "app"];
+    p.run(&args);
+    for (n, (name, value)) in [
+        ("TERM", "dumb"),
+        ("NO_COLOR", "1"),
+        ("CARGO_TERM_HYPERLINKS", "false"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        backdate_edit(&p, "main.rs", &format!("{OK_RUN} // {n}"));
+        let file = p.temp.path().join("terminal.log");
+        write(&file, "");
+        let out = success(
+            p.command()
+                .env("JATO_LOG", &file)
+                .env(name, value)
+                .args(args),
+        );
+        let why = fs::read_to_string(&file).unwrap();
+        assert!(!why.contains(DIRECT_EDIT), "{why}");
+        assert_eq!(out.stdout, b"ok\n");
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(text.matches("Running").count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn nonquiet_direct_run_stderr_failure_after_publication_is_terminal() {
+    if !observes() || !Path::new("/dev/full").exists() {
+        return;
+    }
+    let p = Project::whole();
+    p.run(&["run"]);
+    let marker = run_marker(&p, "dep-bin-app");
+    let before = p.count("build_miss");
+    let log = p.temp.path().join("write-error.log");
+    backdate_edit(&p, "main.rs", OK_RUN);
+    let result = p
+        .command()
+        .env("JATO_LOG", &log)
+        .arg("run")
+        .stderr(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    let why = fs::read_to_string(log).unwrap();
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}\n{why}"
+    );
+    assert!(why.contains(DIRECT_EDIT) && !marker.exists(), "{why}");
+    assert_eq!(before, p.count("build_miss"));
+    assert_eq!(
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+        b"ok\n"
+    );
+}
+
 #[test]
 fn direct_run_consecutive_edits_leave_only_the_binary_stale_for_cargo() {
     use std::os::unix::fs::MetadataExt;
@@ -27065,6 +27332,11 @@ fn direct_run_rechecks_multi_file_edits_when_the_hint_or_binary_changes() {
 
 #[test]
 fn direct_run_rechecks_a_second_input_changed_during_linking() {
+    recheck_during_linking(EDIT_RUN);
+    recheck_during_linking(&["run", "-p", "app"]);
+}
+
+fn recheck_during_linking(args: &[&str]) {
     use std::os::unix::fs::PermissionsExt;
     if !observes() {
         return;
@@ -27092,7 +27364,7 @@ exec /usr/bin/cc "$@"
             p.command()
                 .env("PATH", &path)
                 .env("JATO_LOG", &log)
-                .args(EDIT_RUN),
+                .args(args),
         )
     };
     assert_eq!(run().stdout, b"11 a 97\n");
@@ -27104,6 +27376,12 @@ exec /usr/bin/cc "$@"
         "{text}"
     );
     assert_eq!(out.stdout, b"71 later 97\n", "{text}");
+    if !args.contains(&"-q") {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for status in ["Compiling", "Finished", "Running"] {
+            assert_eq!(stderr.matches(status).count(), 1, "{stderr}\n{text}");
+        }
+    }
     let exe = p.root.join("target/debug/app");
     assert_eq!(success(&mut Command::new(exe)).stdout, out.stdout);
 }
