@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Route shared rust-analyzer diagnostics and clears by buffer text and document version. Check late updates after editor switches and reopens.
+
 - [x] Keep parent traversals in compiler arguments on their original paths. Verify native archive selection, old cache entries and a safe mounted build.
 
 - [x] Check queued rust-analyzer reads against the requesting editor’s text after startup and workspace loading. Remove cancelled requests and messages from detached clients.

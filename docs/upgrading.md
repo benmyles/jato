@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Editor diagnostics in 0.22.246
+
+Keep your cache and targets. When the shared rust-analyzer daemon next starts, it will discard late diagnostics and clears from another editor’s version of an open file. Workspace subscribers without an open copy receive updates for an open file only when its text matches the file on disk.
+
 ## Native library searches in 0.22.245
 
 Keep your cache. Jato skips older results with `..` in target-relative inputs. If a previous Linux build used a search such as `-Lnative=/work/target/../native` and Cargo still considers the binary fresh, run `cargo clean -p <package>` for the affected package and rebuild it.

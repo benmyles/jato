@@ -2347,6 +2347,7 @@ impl Drop for ManagedChild {
 
 #[derive(Clone, Debug)]
 struct ClientDoc {
+    version: Option<i64>,
     disk_stamp: Option<crate::observe::Stamp>,
     language_id: String,
     text: Arc<String>,
@@ -2515,9 +2516,21 @@ impl ClientState {
 
 struct BackendDoc {
     holders: HashSet<ClientId>,
-    version: i64,
+    // After a buffer switch or reopen, a push with no version cannot be
+    // attributed, even if the backend has since returned to the same text.
+    ambiguous_pushes: bool,
     text: Arc<String>,
     digest: [u8; 32],
+}
+
+/// The server can send diagnostics for unopened files, but only open
+/// documents have a server-side version. Empty diagnostic lists clear a
+/// client's existing errors and need the same checks as nonempty lists.
+fn current_push(doc: Option<&BackendDoc>, revision: u64, version: Option<&Value>) -> bool {
+    match version {
+        Some(v) => doc.is_some() && v.as_u64() == Some(revision),
+        None => doc.is_none_or(|d| !d.ambiguous_pushes),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2662,7 +2675,8 @@ struct BackendState {
     pending_added_folders: Vec<(PathBuf, String)>,
     folder_flush_scheduled: bool,
     open_docs: HashMap<String, BackendDoc>,
-    // Retain the last change through close and reopen, even for identical text.
+    // Also the versions sent to the backend. Keep counting through close
+    // and reopen so a late push cannot match a new copy of the same file.
     doc_revisions: HashMap<String, u64>,
     next_req_id: u64,
     next_retry_token: u64,
@@ -2725,12 +2739,14 @@ impl BackendState {
         self.doc_revisions.get(uri).copied().unwrap_or_default()
     }
 
-    fn document_changed(&mut self, uri: &str) {
+    fn document_changed(&mut self, uri: &str) -> u64 {
         self.generation += 1;
         if let Some(rev) = self.doc_revisions.get_mut(uri) {
-            *rev = self.generation;
+            *rev += 1;
+            *rev
         } else {
-            self.doc_revisions.insert(uri.to_owned(), self.generation);
+            self.doc_revisions.insert(uri.to_owned(), 1);
+            1
         }
     }
 
@@ -3632,6 +3648,9 @@ impl Daemon {
                     c.open_docs.insert(
                         uri.to_owned(),
                         ClientDoc {
+                            version: msg
+                                .pointer("/params/textDocument/version")
+                                .and_then(Value::as_i64),
                             disk_stamp,
                             language_id,
                             dirty: !c.is_cli && disk_stamp.is_none(),
@@ -3649,6 +3668,9 @@ impl Daemon {
                         .and_then(Value::as_array),
                 ) && let Some(doc) = c.open_docs.get_mut(uri)
                 {
+                    doc.version = msg
+                        .pointer("/params/textDocument/version")
+                        .and_then(Value::as_i64);
                     apply_content_changes(Arc::make_mut(&mut doc.text), changes);
                     doc.digest = *blake3::hash(doc.text.as_bytes()).as_bytes();
                     doc.disk_stamp = view::matching_stamp(uri, &doc.text);
@@ -4263,18 +4285,18 @@ impl Daemon {
         if let Some(existing) = b.open_docs.get_mut(uri) {
             existing.holders.insert(cid);
             if existing.text != text {
-                existing.version += 1;
+                existing.ambiguous_pushes = true;
                 existing.text = Arc::clone(&text);
                 existing.digest = digest;
+                let version = b.document_changed(uri);
                 let change = json!({
                     "jsonrpc": "2.0",
                     "method": "textDocument/didChange",
                     "params": {
-                        "textDocument": { "uri": uri, "version": existing.version },
+                        "textDocument": { "uri": uri, "version": version },
                         "contentChanges": [{ "text": text.as_str() }]
                     }
                 });
-                b.document_changed(uri);
                 if b.ready {
                     b.send(&change);
                 } else {
@@ -4285,12 +4307,12 @@ impl Daemon {
         }
         let mut holders = HashSet::new();
         holders.insert(cid);
-        b.document_changed(uri);
+        let version = b.document_changed(uri);
         b.open_docs.insert(
             uri.to_owned(),
             BackendDoc {
                 holders,
-                version: 1,
+                ambiguous_pushes: version != 1,
                 text: Arc::clone(&text),
                 digest,
             },
@@ -4302,7 +4324,7 @@ impl Daemon {
                 "textDocument": {
                     "uri": uri,
                     "languageId": language_id,
-                    "version": 1,
+                    "version": version,
                     "text": text.as_str()
                 }
             }
@@ -4350,7 +4372,7 @@ impl Daemon {
                 if let Some(b) = self.backends.get_mut(&bid)
                     && let Some(doc) = b.open_docs.get_mut(&uri)
                 {
-                    doc.version += 1;
+                    let previous = doc.digest;
                     let shared = doc.holders.len() > 1;
                     if let Some((full, digest)) = full_text {
                         doc.text = full;
@@ -4362,22 +4384,24 @@ impl Daemon {
                         apply_content_changes(Arc::make_mut(&mut doc.text), changes);
                         doc.digest = *blake3::hash(doc.text.as_bytes()).as_bytes();
                     }
-                    let forward = if shared {
+                    doc.ambiguous_pushes |= shared && doc.digest != previous;
+                    let full = shared.then(|| Arc::clone(&doc.text));
+                    let version = b.document_changed(&uri);
+                    let forward = if let Some(text) = full {
                         json!({
                             "jsonrpc": "2.0",
                             "method": "textDocument/didChange",
                             "params": {
-                                "textDocument": { "uri": uri, "version": doc.version },
-                                "contentChanges": [{ "text": doc.text.as_str() }]
+                                "textDocument": { "uri": uri, "version": version },
+                                "contentChanges": [{ "text": text.as_str() }]
                             }
                         })
                     } else {
                         if let Some(td) = msg.pointer_mut("/params/textDocument") {
-                            td["version"] = json!(doc.version);
+                            td["version"] = json!(version);
                         }
                         request.msg
                     };
-                    b.document_changed(&uri);
                     if b.ready {
                         b.send(&forward);
                     } else {
@@ -4524,6 +4548,7 @@ impl Daemon {
             self.clients.get_mut(&cid).unwrap().open_docs.insert(
                 uri,
                 ClientDoc {
+                    version: None,
                     language_id: editor.language_id,
                     disk_stamp: None,
                     digest: *blake3::hash(text.as_bytes()).as_bytes(),
@@ -4875,6 +4900,57 @@ impl Daemon {
         }
     }
 
+    fn publish_diagnostics(&self, bid: BackendId, mut msg: Value) {
+        let Some(b) = self.backends.get(&bid) else {
+            return;
+        };
+        let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut) else {
+            return;
+        };
+        let Some(uri) = params.get("uri").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+        let version = params.remove("version").filter(|v| !v.is_null());
+        let doc = b.open_docs.get(&uri);
+        if !current_push(doc, b.doc_rev(&uri), version.as_ref()) {
+            return;
+        }
+
+        // Another editor in this workspace may have no buffer at all.
+        // Only send it the backend's open text if that text is on disk.
+        // Perform the bounded comparison lazily, at most once per push.
+        let mut on_disk = None;
+        for c in self.clients.values() {
+            if !c.active || c.backend_id != Some(bid) || !c.matches_uri(&uri) {
+                continue;
+            }
+            let client_version = match (doc, c.open_docs.get(&uri)) {
+                (Some(d), Some(own)) if d.holders.contains(&c.id) && d.text == own.text => {
+                    own.version
+                }
+                (_, Some(_)) => continue,
+                (Some(d), None) => {
+                    let matches = on_disk
+                        .get_or_insert_with(|| view::matching_stamp(&uri, &d.text).is_some());
+                    if !*matches {
+                        continue;
+                    }
+                    None
+                }
+                (None, None) => None,
+            };
+            // ClientWriter serializes immediately. Reuse the diagnostics
+            // payload, stripping the per-client version before the next send.
+            if let Some(v) = client_version.filter(|_| version.is_some()) {
+                msg["params"]["version"] = json!(v);
+                c.send(&msg);
+                msg["params"].as_object_mut().unwrap().remove("version");
+            } else {
+                c.send(&msg);
+            }
+        }
+    }
+
     fn on_backend_message(&mut self, bid: BackendId, mut msg: Value) {
         let has_id = msg.get("id").is_some();
         let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
@@ -5084,20 +5160,7 @@ impl Daemon {
                     self.flush_ready_queue(bid);
                 }
             }
-            Some("textDocument/publishDiagnostics") => {
-                let uri = msg
-                    .pointer("/params/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                for c in self.clients.values() {
-                    if !c.active || c.backend_id != Some(bid) {
-                        continue;
-                    }
-                    if c.matches_uri(uri) {
-                        c.send(&msg);
-                    }
-                }
-            }
+            Some("textDocument/publishDiagnostics") => self.publish_diagnostics(bid, msg),
             Some("$/progress") => {
                 if msg.pointer("/params/value/kind").and_then(Value::as_str) == Some("begin")
                     && let Some(b) = self.backends.get_mut(&bid)
@@ -5942,9 +6005,29 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_require_the_current_backend_revision() {
+        let mut doc = BackendDoc {
+            holders: HashSet::from([1]),
+            text: Arc::new("A".to_owned()),
+            digest: *blake3::hash(b"A").as_bytes(),
+            ambiguous_pushes: false,
+        };
+        assert!(current_push(None, 4, None));
+        assert!(!current_push(None, 4, Some(&json!(4))));
+        assert!(current_push(Some(&doc), 4, None));
+        for version in [json!(3), json!(5), json!(-1), json!("4"), json!(4.5)] {
+            assert!(!current_push(Some(&doc), 4, Some(&version)));
+        }
+        doc.ambiguous_pushes = true;
+        assert!(!current_push(Some(&doc), 4, None));
+        assert!(current_push(Some(&doc), 4, Some(&json!(4))));
+    }
+
+    #[test]
     fn queued_reads_bind_only_the_callers_own_open_document() {
         let uri = "file:///src/lib.rs";
         let doc = ClientDoc {
+            version: None,
             disk_stamp: None,
             language_id: "rust".to_owned(),
             text: Arc::new("old".to_owned()),

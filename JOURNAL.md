@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-17 · Jato 0.22.246
+
+Keep rust-analyzer document versions increasing across closes and reopens. Translate current diagnostics and clears to each matching editor’s version. Drop stale updates and suppress unversioned pushes after a buffer switch or reopen.
+
+All 104 focused checks passed, with 19 unit and 7 Cargo tests each on default, `JATO_NOTES=0`, `JATO_STORAGE=packed` and Rust 1.89.0. Four clients checked routing across divergent edits, disk changes and reopens. Real rust-analyzer 1.100.1 published E0499 in every mode. Verified with `cargo fmt --check`, locked all-target `cargo clippy -- -D warnings`, all 4 skill installer checks, and full `cargo test --locked` (529 unit, 633 Cargo, 40 fresh mount checks + safe mounted Cargo control) across default, `JATO_NOTES=0`, `JATO_STORAGE=packed` (with upstream `mold` and pinned nightly), and Rust 1.89.0.
+
 ## 2026-12-17 · Jato 0.22.245
 
 Keep a compilation on its original paths when a target argument walks through a parent directory. Separate old results with parent steps in target-relative inputs. The observer had translated the mounted path back to the project even when the linker read a different archive.

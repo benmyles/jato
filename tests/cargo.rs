@@ -22940,6 +22940,7 @@ out_lock = threading.Lock()
 state_lock = threading.Lock()
 
 docs = {}
+doc_versions = {}
 folders = set()
 counts = {"hover": 0, "documentSymbol": 0, "didChangeWorkspaceFolders": 0, "cancel": 0, "init": 0}
 fail_counts = {}
@@ -23096,7 +23097,8 @@ def handle_request(msg):
                 "pid": os.getpid(),
                 "counts": dict(counts),
                 "folders": sorted(folders),
-                "docs": dict(docs)
+                "docs": dict(docs),
+                "versions": dict(doc_versions)
             }
         send({"jsonrpc": "2.0", "id": rid, "result": snap})
         return
@@ -23150,10 +23152,14 @@ while True:
         log({"pid": os.getpid(), "ev": "folders", "added": ev.get("added"), "removed": ev.get("removed")})
         send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": False}})
         send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": True}})
+    elif method == "chaos/push":
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params})
+        send({"jsonrpc": "2.0", "method": "chaos/afterPush"})
     elif method == "textDocument/didOpen":
         td = params["textDocument"]
         with state_lock:
             docs[td["uri"]] = td["text"]
+            doc_versions[td["uri"]] = td["version"]
         log({"pid": os.getpid(), "ev": "didOpen", "uri": td["uri"], "text": td["text"]})
     elif method == "textDocument/didChange":
         td = params["textDocument"]
@@ -23174,11 +23180,13 @@ while True:
                     s, e = off(sl, sc), off(el, ec)
                     cur = cur[:s] + ch["text"] + cur[e:]
             docs[uri] = cur
+            doc_versions[uri] = td["version"]
         log({"pid": os.getpid(), "ev": "didChange", "uri": uri, "text": docs[uri]})
     elif method == "textDocument/didClose":
         uri = params["textDocument"]["uri"]
         with state_lock:
             docs.pop(uri, None)
+            doc_versions.pop(uri, None)
         log({"pid": os.getpid(), "ev": "didClose", "uri": uri})
     elif method == "$/cancelRequest":
         with state_lock:
@@ -23650,6 +23658,148 @@ fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
         detached.exit();
         b.close();
         a.close();
+    }
+
+    // Two editors, a workspace subscriber and an unrelated worktree.
+    // RPC replies can overtake notifications. Use a second notification
+    // from the same backend to delimit each push, including dropped ones.
+    {
+        let log = base.join("queued");
+        let mut clients = [&wt1, &wt1, &wt1, &wt2].map(|root| {
+            let mut c = Client::spawn(jato, root, &cache_queued, &chaos_bin, &log, "0");
+            c.init(root);
+            c
+        });
+        let stats = |c: &mut Client| c.req(json!(90), "chaos/stats", json!({}))["result"].clone();
+        let pid = stats(&mut clients[0])["pid"].as_u64().unwrap();
+        for c in &mut clients[1..] {
+            assert_eq!(stats(c)["pid"], pid);
+        }
+        let path = wt1.join("src/push.rs");
+        write(&path, "alpha");
+        let uri = format!("file://{}", path.display());
+        let revision = |c: &mut Client| stats(c)["versions"][&uri].as_u64();
+        let open = |c: &mut Client, v: Option<i64>| {
+            let mut td = json!({"uri":uri, "languageId":"rust", "text":"alpha"});
+            if let Some(v) = v {
+                td["version"] = json!(v);
+            }
+            c.send(&json!({"jsonrpc":"2.0","method":"textDocument/didOpen",
+                "params":{"textDocument":td}}));
+            revision(c).unwrap()
+        };
+        let close = |c: &mut Client| {
+            c.send(&json!({"jsonrpc":"2.0","method":"textDocument/didClose",
+                "params":{"textDocument":{"uri":uri}}}));
+            revision(c)
+        };
+        let push = |clients: &mut [Client],
+                    version: Option<u64>,
+                    clear: bool,
+                    recipients: &[(usize, Option<i64>)]| {
+            let diagnostics = if clear {
+                json!([])
+            } else {
+                json!([{"message":"problem"}])
+            };
+            let payload = json!({"uri":uri,"diagnostics":diagnostics});
+            let mut params = payload.clone();
+            if let Some(v) = version {
+                params["version"] = json!(v);
+            }
+            clients[0].send(&json!({"jsonrpc":"2.0","method":"chaos/push","params":params}));
+            for (i, c) in clients.iter_mut().enumerate() {
+                let mut received = Vec::new();
+                loop {
+                    let mut m = c.recv().unwrap();
+                    if m["method"] == "chaos/afterPush" {
+                        break;
+                    }
+                    if m["method"] == "textDocument/publishDiagnostics" {
+                        received.push(m["params"].take());
+                    }
+                }
+                let expected = recipients.iter().find(|(id, _)| *id == i).map(|(_, v)| {
+                    let mut body = payload.clone();
+                    if let Some(v) = v {
+                        body["version"] = json!(v);
+                    }
+                    body
+                });
+                assert_eq!(
+                    received,
+                    expected.into_iter().collect::<Vec<_>>(),
+                    "client {i}, push {params}"
+                );
+            }
+        };
+
+        let workspace = &[(0, None), (1, None), (2, None)];
+        push(&mut clients, None, false, workspace);
+        push(&mut clients, Some(1), true, &[]);
+        let a = open(&mut clients[0], Some(7));
+        assert_eq!(open(&mut clients[1], Some(41)), a);
+        let equal = &[(0, Some(7)), (1, Some(41)), (2, None)];
+        push(&mut clients, Some(a), false, equal);
+        push(&mut clients, None, true, workspace);
+        write(&path, "other");
+        push(&mut clients, Some(a), true, &equal[..2]);
+        assert_eq!(open(&mut clients[2], None), a);
+        push(&mut clients, Some(a), false, equal);
+        assert_eq!(close(&mut clients[2]), Some(a));
+        write(&path, "alpha");
+
+        clients[1].send(&json!({"jsonrpc":"2.0","method":"textDocument/didChange",
+            "params":{"textDocument":{"uri":uri,"version":42},"contentChanges":[{"text":"beta"}]}}));
+        let b = revision(&mut clients[1]).unwrap();
+        assert!(b > a);
+        push(&mut clients, Some(a), false, &[]);
+        push(&mut clients, Some(b), false, &[(1, Some(42))]);
+        push(&mut clients, Some(b), true, &[(1, Some(42))]);
+        push(&mut clients, None, false, &[]);
+        push(&mut clients, None, true, &[]);
+
+        clients[0].req(
+            json!(91),
+            "textDocument/hover",
+            json!({"textDocument":{"uri":uri}}),
+        );
+        let restored = revision(&mut clients[0]).unwrap();
+        assert!(restored > b);
+        push(&mut clients, Some(a), true, &[]);
+        push(&mut clients, Some(b), false, &[]);
+        push(&mut clients, None, true, &[]);
+        push(
+            &mut clients,
+            Some(restored),
+            false,
+            &[(0, Some(7)), (2, None)],
+        );
+        push(
+            &mut clients,
+            Some(restored),
+            true,
+            &[(0, Some(7)), (2, None)],
+        );
+        assert_eq!(close(&mut clients[1]), Some(restored));
+        assert_eq!(close(&mut clients[0]), None);
+        push(&mut clients, Some(restored), false, &[]);
+        push(&mut clients, None, true, workspace);
+        let reopened = open(&mut clients[0], Some(81));
+        assert!(reopened > restored);
+        push(&mut clients, Some(a), false, &[]);
+        push(&mut clients, Some(restored), true, &[]);
+        push(&mut clients, None, false, &[]);
+        push(&mut clients, None, true, &[]);
+        push(
+            &mut clients,
+            Some(reopened),
+            false,
+            &[(0, Some(81)), (1, None), (2, None)],
+        );
+        for c in clients {
+            c.close();
+        }
     }
 
     // 1. THUNDERING HERD COLD START: 8 clients start simultaneously -> 1 daemon, 1 cap probe, 8/8 init ok.
@@ -24151,7 +24301,7 @@ fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
     let _ = c1.req(
         json!(38),
         "chaos/flood",
-        json!({ "uri": shared_uri, "count": 1500 }),
+        json!({ "uri": format!("file://{}/src/flood.rs", wt1.display()), "count": 1500 }),
     );
     let t0 = Instant::now();
     let fast_sib = c2.req(

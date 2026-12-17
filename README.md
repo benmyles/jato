@@ -179,6 +179,8 @@ Set your editor’s language server command to `jato rust-analyzer` to share it 
 
 If two editors have different unsaved versions of a file, each editor gets hover and document symbol results for its own text. A cached symbol lookup can finish without interrupting a query on the other version.
 
+Jato sends diagnostics and clears to editors whose open text matches the version rust-analyzer checked. Each editor sees its own document version. After a switch between different buffers or a reopen, Jato drops unversioned updates for the open file because they may refer to earlier text.
+
 If you edit or close a file while rust-analyzer starts or loads the workspace, Jato returns `ContentModified` for queries that still refer to the old text. Your editor can then ask again at the current position.
 
 Jato cleans up old entries automatically. If writers are waiting and there is room, Jato can skip one optional cleanup batch before resuming where it left off. On Linux it can remove large groups of files in parallel once their names are reserved and the index writer is free. Each full batch of 1,024 files can use up to four workers. A batch waiting for a cleanup slot leaves the writer available to other builds. A single resumed batch prefers its own slot so both shared slots remain available for publications. When all three slots are busy, waiting batches check again for an available slot as the queue advances. In `jato why`, `retire_slot_wait_us` shows how much of the retirement wait was spent in that queue.
