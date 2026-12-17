@@ -14,8 +14,14 @@
 //! is reported as before, so a program that does not load this library, or
 //! reaches the kernel some other way, is watched exactly as it was.
 //!
-//! Nothing here allocates, takes a lock or needs more of the C library
-//! than `errno`.
+//! The C library's `realpath` asks about every name on the way to a file
+//! from inside itself, where each question would be reported: a compiler
+//! asks thousands of them for the libraries it is given. The stand-in here
+//! asks the same questions in the same order, each noted first.
+//!
+//! Nothing here takes a lock or needs more of the C library than `errno`,
+//! and nothing allocates but `realpath`, for the answer it is asked to
+//! allocate and for a name too long for the room it has.
 #![no_std]
 #![allow(clippy::missing_safety_doc)]
 
@@ -28,10 +34,25 @@ include!("abi.rs");
 unsafe extern "C" {
     fn __errno_location() -> *mut c_int;
     fn fdopendir(fd: c_int) -> *mut c_void;
+    fn malloc(size: usize) -> *mut c_void;
+    fn free(at: *mut c_void);
     static environ: *const *const c_char;
 }
 
 const ENOSYS: isize = 38;
+const ENOENT: c_int = 2;
+const ENOMEM: c_int = 12;
+const EACCES: c_int = 13;
+const EINVAL: c_int = 22;
+const ERANGE: isize = 34;
+const ENAMETOOLONG: c_int = 36;
+const ELOOP: c_int = 40;
+/// The longest name a caller's own buffer has to take.
+const PATH_MAX: usize = 4096;
+/// How many links the C library follows on the way to one file.
+const LINKS: u32 = 40;
+/// The room `realpath` begins with for each of its three buffers.
+const ROOM: usize = 1024;
 const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
 const AT_EACCESS: c_int = 0x200;
 const AT_REMOVEDIR: c_int = 0x200;
@@ -73,6 +94,7 @@ mod nr {
     pub const MPROTECT: usize = 10;
     pub const ACCESS: usize = 21;
     pub const GETPID: usize = 39;
+    pub const GETTID: usize = 186;
     pub const SENDTO: usize = 44;
     pub const GETCWD: usize = 79;
     pub const READLINK: usize = 89;
@@ -103,6 +125,7 @@ mod nr {
     pub const FSTAT: usize = 80;
     pub const EXIT_GROUP: usize = 94;
     pub const GETPID: usize = 172;
+    pub const GETTID: usize = 178;
     pub const SENDTO: usize = 206;
     pub const MMAP: usize = 222;
     pub const MPROTECT: usize = 226;
@@ -123,8 +146,19 @@ const S_IFMT: u32 = 0o170000;
 const S_IFSOCK: u32 = 0o140000;
 const MSG_NOSIGNAL: usize = 0x4000;
 
-/// Let the kernel report Cargo's dep-info opens during a test recheck.
+/// Jato may have to decide about one of Cargo's freshness records before
+/// Cargo reads it: the kernel reports the opens of those.
 static RECHECK: AtomicBool = AtomicBool::new(false);
+
+/// The freshness records Jato has let a thread of this program open, each
+/// by a number made of the thread and the name. Jato decides about a record
+/// by who opens it and what the record is, so that what it let through
+/// once it lets through again, and Cargo opens the record of a crate once
+/// for every crate that uses it. A place that holds nothing is zero.
+static PASSED: [AtomicU64; PASSES] = [const { AtomicU64::new(0) }; PASSES];
+const PASSES: usize = 1 << 14;
+/// How many places are tried for one number before giving up on keeping it.
+const TRIES: usize = 16;
 
 /// The socket to Jato, or -1 while there is none, and the socket's inode.
 static SOCKET_FD: AtomicI32 = AtomicI32::new(-1);
@@ -357,17 +391,6 @@ unsafe fn note(kind: u8, dirfd: c_int, name: *const c_char) -> bool {
     if name_length == 0 || name_bytes.starts_with(b"/proc/") {
         return false;
     }
-    // Cargo must wait for the supervisor's freshness decision before
-    // opening binary dep-info. The kernel reports this read in both modes.
-    if kind == OPENED
-        && RECHECK.load(Ordering::Relaxed)
-        && name_bytes
-            .rsplit(|b| *b == b'/')
-            .next()
-            .is_some_and(|n| n.starts_with(b"dep-"))
-    {
-        return false;
-    }
     let mut buffer = [0u8; LONGEST];
     let mut used = HEADER;
     if name_bytes[0] != b'/' {
@@ -445,6 +468,79 @@ unsafe fn note(kind: u8, dirfd: c_int, name: *const c_char) -> bool {
     true
 }
 
+/// What an open for reading has to do with Cargo's freshness records.
+enum Marker {
+    /// Nothing: no such record, or nothing is decided about them.
+    No,
+    /// One whose every open the kernel reports.
+    Reported,
+    /// One that is reported until Jato has let this thread open it.
+    Numbered(u64),
+}
+
+/// Cargo must wait for Jato's decision before it opens binary dep-info.
+/// Only a name that says everything is known to be the same file the next
+/// time, and the decision is about the thread that opens it.
+unsafe fn marker(name: *const c_char) -> Marker {
+    if !RECHECK.load(Ordering::Relaxed) || name.is_null() {
+        return Marker::No;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(name as *const u8, length(name)) };
+    if !bytes
+        .rsplit(|b| *b == b'/')
+        .next()
+        .is_some_and(|n| n.starts_with(b"dep-"))
+    {
+        return Marker::No;
+    }
+    if bytes[0] != b'/' {
+        return Marker::Reported;
+    }
+    let thread = unsafe { call(nr::GETTID, [0; 6]) } as u64;
+    let mut number = (0xcbf2_9ce4_8422_2325 ^ thread).wrapping_mul(0x0100_0000_01b3);
+    for byte in bytes {
+        number = (number ^ *byte as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    number ^= number >> 33;
+    number = number.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    number ^= number >> 33;
+    number = number.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    number ^= number >> 33;
+    Marker::Numbered(number | 1)
+}
+
+fn place(number: u64, attempt: usize) -> &'static AtomicU64 {
+    &PASSED[((number >> 1) as usize).wrapping_add(attempt) % PASSES]
+}
+
+/// Whether Jato has let this thread open the record before.
+fn passed(number: u64) -> bool {
+    for attempt in 0..TRIES {
+        match place(number, attempt).load(Ordering::Relaxed) {
+            0 => return false,
+            kept if kept == number => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Jato looked at an open of the record and the open was made.
+fn pass(number: u64) {
+    for attempt in 0..TRIES {
+        match place(number, attempt).compare_exchange(
+            0,
+            number,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(kept) if kept == number => return,
+            Err(_) => (),
+        }
+    }
+}
+
 /// A system call that names a path it only reads or asks about: noted and
 /// made quietly where that can be done, skipped directly for ignored state
 /// subdirectories, and made in the open otherwise.
@@ -469,7 +565,28 @@ unsafe fn open_at(dirfd: c_int, name: *const c_char, flags: c_int, mode: c_uint)
     } else if only_reads(flags) {
         // Opened only to name the place, it cannot be read or listed.
         let kind = if flags & O_PATH != 0 { ASKED } else { OPENED };
-        unsafe { reading(kind, dirfd, name, nr::OPENAT, a) }
+        let marker = if kind == OPENED {
+            unsafe { marker(name) }
+        } else {
+            Marker::No
+        };
+        match marker {
+            Marker::No => unsafe { reading(kind, dirfd, name, nr::OPENAT, a) },
+            Marker::Numbered(number) if passed(number) => unsafe {
+                reading(kind, dirfd, name, nr::OPENAT, a)
+            },
+            // In the open, where Jato answers that there is no such file
+            // if Cargo is to make the record again.
+            marker => {
+                let result = unsafe { call(nr::OPENAT, a) };
+                if result >= 0
+                    && let Marker::Numbered(number) = marker
+                {
+                    pass(number);
+                }
+                result
+            }
+        }
     } else {
         unsafe { call(nr::OPENAT, a) }
     };
@@ -560,10 +677,20 @@ pub unsafe extern "C" fn readlinkat(
     unsafe { answer_size(reading(READ_LINK, dirfd, name, nr::READLINKAT, a)) }
 }
 
+/// A question about a descriptor itself, asked with an empty name: about a
+/// file the program already has open, however it came by it. No file is
+/// named, there is nothing to note, and Jato does nothing with a report of
+/// it. Made from the address the filter lets through, where that is there.
+unsafe fn of_descriptor(name: *const c_char) -> bool {
+    !name.is_null() && unsafe { *name } == 0 && SOCKET_FD.load(Ordering::Relaxed) >= 0
+}
+
 unsafe fn stat_at(dirfd: c_int, name: *const c_char, into: *mut c_void, flags: c_int) -> c_int {
     let a = [dirfd as usize, name as usize, into as usize, flags as usize, 0, 0];
     let result = if flags & AT_EMPTY_PATH == 0 {
         unsafe { reading(ASKED, dirfd, name, nr::NEWFSTATAT, a) }
+    } else if unsafe { of_descriptor(name) } {
+        unsafe { quiet(nr::NEWFSTATAT, a) }
     } else {
         unsafe { call(nr::NEWFSTATAT, a) }
     };
@@ -670,6 +797,8 @@ pub unsafe extern "C" fn statx(
     let a = [dirfd as usize, name as usize, flags as usize, mask as usize, into as usize, 0];
     let result = if flags & AT_EMPTY_PATH == 0 {
         unsafe { reading(ASKED, dirfd, name, nr::STATX, a) }
+    } else if unsafe { of_descriptor(name) } {
+        unsafe { quiet(nr::STATX, a) }
     } else {
         unsafe { call(nr::STATX, a) }
     };
@@ -710,6 +839,262 @@ pub unsafe extern "C" fn faccessat(dirfd: c_int, name: *const c_char, mode: c_in
         result = unsafe { call(nr::FACCESSAT, a) };
     }
     unsafe { answer(result) }
+}
+
+/// Why a name was not made out in the room there was.
+enum Stop {
+    /// For the reason in `errno`, with this much of the answer made out.
+    Failed(usize),
+    /// One of the three buffers was too short.
+    Room,
+}
+
+/// Back to the directory a name is in, ending in its separator: the root
+/// stays the root.
+unsafe fn parent(rname: *const u8, mut dest: usize) -> usize {
+    if dest > 1 {
+        dest -= 1;
+        while dest > 0 && unsafe { *rname.add(dest - 1) } != b'/' {
+            dest -= 1;
+        }
+    }
+    dest
+}
+
+/// Whether what follows a name that is no link asks for it to be a
+/// directory without naming anything in it that would show as much: a
+/// separator at the end, or a `.` or `..` after it.
+unsafe fn wants_directory(rest: *const u8, mut at: usize, end: usize) -> bool {
+    let byte = |i: usize| if i < end { unsafe { *rest.add(i) } } else { 0 };
+    while byte(at) == b'/' {
+        while byte(at) == b'/' {
+            at += 1;
+        }
+        let first = byte(at);
+        at += 1;
+        match first {
+            0 => return true,
+            b'.' => (),
+            _ => return false,
+        }
+        if byte(at) == 0 || (byte(at) == b'.' && (byte(at + 1) == 0 || byte(at + 1) == b'/')) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The C library's `realpath`, step for step. Every name on the way is
+/// asked about with `readlink`, in the same order, so that Jato hears of
+/// the same names whichever of the two a program runs.
+///
+/// `rname` takes the answer, `link` what a link says and `extra` the rest
+/// of the name once a link has been followed. Each has `room` bytes.
+unsafe fn canonical(
+    name: *const u8,
+    rname: *mut u8,
+    link: *mut u8,
+    extra: *mut u8,
+    room: usize,
+) -> Result<usize, Stop> {
+    unsafe {
+        let errno = __errno_location();
+        // What is left to walk is `rest[at..end]`: in the caller's name at
+        // first, in `extra` after a link.
+        let mut rest = name;
+        let mut end = length(name as *const c_char);
+        let mut at = 0;
+        let mut dest;
+        if *name == b'/' {
+            *rname = b'/';
+            dest = 1;
+        } else {
+            let found = call(nr::GETCWD, [rname as usize, room, 0, 0, 0, 0]);
+            if found == -ERANGE {
+                return Err(Stop::Room);
+            }
+            if found < 0 {
+                *errno = -found as c_int;
+                return Err(Stop::Failed(0));
+            }
+            // A directory the root does not lead to has no name.
+            if found < 2 || *rname != b'/' {
+                *errno = ENOENT;
+                return Err(Stop::Failed(0));
+            }
+            // The length counts the byte that ends the text.
+            dest = found as usize - 1;
+        }
+        let mut links = 0;
+        loop {
+            while at < end && *rest.add(at) == b'/' {
+                at += 1;
+            }
+            let start = at;
+            while at < end && *rest.add(at) != b'/' {
+                at += 1;
+            }
+            let len = at - start;
+            if len == 0 {
+                break;
+            }
+            let dots = *rest.add(start) == b'.';
+            if len == 1 && dots {
+                continue;
+            }
+            if len == 2 && dots && *rest.add(start + 1) == b'.' {
+                dest = parent(rname, dest);
+                continue;
+            }
+            // A separator, the name, and the separator and the end that
+            // asking for a directory adds.
+            if dest + len + 3 > room {
+                return Err(Stop::Room);
+            }
+            if *rname.add(dest - 1) != b'/' {
+                *rname.add(dest) = b'/';
+                dest += 1;
+            }
+            core::ptr::copy_nonoverlapping(rest.add(start), rname.add(dest), len);
+            dest += len;
+            *rname.add(dest) = 0;
+            let said = readlink(rname as *const c_char, link as *mut c_char, room - 1);
+            if said >= 0 {
+                let said = said as usize;
+                // It may say more than fitted.
+                if said >= room - 1 {
+                    return Err(Stop::Room);
+                }
+                links += 1;
+                if links > LINKS {
+                    *errno = ELOOP;
+                    return Err(Stop::Failed(dest));
+                }
+                // What the link says, and then what was left.
+                let left = end - at;
+                if said + left + 1 > room {
+                    return Err(Stop::Room);
+                }
+                core::ptr::copy(rest.add(at), extra.add(said), left);
+                core::ptr::copy_nonoverlapping(link, extra, said);
+                rest = extra;
+                at = 0;
+                end = said + left;
+                if said > 0 && *link == b'/' {
+                    *rname = b'/';
+                    dest = 1;
+                } else {
+                    dest = parent(rname, dest);
+                }
+            } else if wants_directory(rest, at, end) {
+                *rname.add(dest) = b'/';
+                *rname.add(dest + 1) = 0;
+                let found = faccessat(AT_FDCWD, rname as *const c_char, 0, AT_EACCESS);
+                *rname.add(dest) = 0;
+                if found != 0 {
+                    return Err(Stop::Failed(dest));
+                }
+            } else if *errno != EINVAL {
+                // Anything but a name that is there and is no link.
+                return Err(Stop::Failed(dest));
+            }
+        }
+        if dest > 1 && *rname.add(dest - 1) == b'/' {
+            dest -= 1;
+        }
+        *rname.add(dest) = 0;
+        Ok(dest)
+    }
+}
+
+/// The name of a file with every link on the way followed. The answer goes
+/// into `resolved`, or into memory of the program's own for it to free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn realpath(name: *const c_char, resolved: *mut c_char) -> *mut c_char {
+    unsafe {
+        let errno = __errno_location();
+        if name.is_null() {
+            *errno = EINVAL;
+            return core::ptr::null_mut();
+        }
+        if *name == 0 {
+            *errno = ENOENT;
+            return core::ptr::null_mut();
+        }
+        // Most names fit here, on a stack that may be a small one.
+        let mut first = core::mem::MaybeUninit::<[u8; 3 * ROOM]>::uninit();
+        let mut space = first.as_mut_ptr() as *mut u8;
+        let mut room = ROOM;
+        let mut more: *mut c_void = core::ptr::null_mut();
+        let found = loop {
+            let rname = space;
+            match canonical(
+                name as *const u8,
+                rname,
+                space.add(room),
+                space.add(2 * room),
+                room,
+            ) {
+                Err(Stop::Room) => {
+                    // The C library makes room for any name too, even one
+                    // longer than a file can be opened by.
+                    if !more.is_null() {
+                        free(more);
+                    }
+                    room *= 4;
+                    more = if room > 1 << 26 {
+                        core::ptr::null_mut()
+                    } else {
+                        malloc(3 * room)
+                    };
+                    if more.is_null() {
+                        *errno = if room > 1 << 26 { ENAMETOOLONG } else { ENOMEM };
+                        return core::ptr::null_mut();
+                    }
+                    space = more as *mut u8;
+                }
+                found => break found,
+            }
+        };
+        let answer = match found {
+            Ok(length) if resolved.is_null() => {
+                let own = malloc(length + 1) as *mut u8;
+                if own.is_null() {
+                    *errno = ENOMEM;
+                } else {
+                    core::ptr::copy_nonoverlapping(space, own, length + 1);
+                }
+                own as *mut c_char
+            }
+            Ok(length) if length < PATH_MAX => {
+                core::ptr::copy_nonoverlapping(space, resolved as *mut u8, length + 1);
+                resolved
+            }
+            Ok(_) => {
+                *errno = ENAMETOOLONG;
+                core::ptr::null_mut()
+            }
+            Err(Stop::Failed(length)) => {
+                // As far as it got, where the rest is not there or may not
+                // be looked at.
+                if !resolved.is_null()
+                    && (*errno == ENOENT || *errno == EACCES)
+                    && length < PATH_MAX
+                {
+                    *space.add(length) = 0;
+                    core::ptr::copy_nonoverlapping(space, resolved as *mut u8, length + 1);
+                }
+                core::ptr::null_mut()
+            }
+            Err(Stop::Room) => core::ptr::null_mut(),
+        };
+        if !more.is_null() {
+            let reason = *errno;
+            free(more);
+            *errno = reason;
+        }
+        answer
+    }
 }
 
 unsafe fn unlink_at(dirfd: c_int, name: *const c_char, flags: c_int) -> c_int {

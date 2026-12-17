@@ -1,5 +1,19 @@
 # Upgrading Jato
 
+## Watching costs less in 0.22.255
+
+Keep your cache and targets. Nothing is recorded differently: a result stored by 0.22.254 is found by 0.22.255 and the other way round.
+
+Jato learns what a program examines in two ways. The kernel reports a file call and the program waits until Jato has looked, or the program tells Jato itself and goes on. The waiting is what watching costs, and on a busy machine it costs more. Three kinds of call that were reported are now told:
+
+- rustc asks for the real name of every library it is given, and the C library answers by asking about each directory on the way from the root. A crate with 150 libraries asked 2,700 such questions.
+- Cargo and rustc read a file by opening it and asking how long it is. The second question names no file, and Jato never did anything with it.
+- Cargo opens the freshness record of a crate once for every crate that uses it. Jato has to see the first of those opens before it is made, because it may tell Cargo to make the record again. It now sees the first by each thread and is told of the rest.
+
+On a workspace of 159 crates in a chain, with nothing else changed (64 cores, Btrfs, load 20 to 35): a check from nothing took 9.6 to 10.3 s where 0.22.254 took 13.2 to 14.1 s and Cargo alone 4.4 to 4.9 s. A check after an edit to the last crate took 0.43 s where 0.22.254 took 0.71 s and Cargo alone 0.20 s. Check, build, Clippy and test run one after another through four edits took 95 s where 0.22.254 took 153 s and Cargo alone 36 s. What is left of the difference is in `TODO.md`.
+
+`JATO_NOTES=0` still has the kernel report everything, and gives the same records.
+
 ## Build scripts that run again in a built target in 0.22.254
 
 Keep your cache and targets. When a build script has to run again in the target that holds its earlier run, `jato test` now goes on from the build in that target the way `jato build` does: `continuing in-place from recorded build`. Before, a test build was started from the record by putting its files back (`starting from an earlier build`). Where the script had written something in the target that the record took to be missing, that could not be done: the build had `nothing to start from`, and Cargo was asked for every compilation again, each answered from the cache where it was held.

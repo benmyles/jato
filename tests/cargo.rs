@@ -15475,6 +15475,79 @@ fn programs_tell_of_what_they_read_and_are_watched_as_well_without() {
     assert_eq!(p.count("build_hit"), 2, "{}", p.stats());
 }
 
+/// A compiler asks for the real name of every library it is given, name by
+/// name from the root, and reads each by opening it and asking how long it
+/// is. Cargo opens the freshness record of a crate once for every crate
+/// that uses it. Jato hears of all of it and has to be asked about little:
+/// each call it is asked about makes the program wait its turn.
+#[test]
+fn a_chain_of_crates_is_watched_by_what_its_programs_tell() {
+    if !observes() || !notes() {
+        return;
+    }
+    let p = Project::whole();
+    const CRATES: usize = 16;
+    for at in 0..CRATES {
+        let uses: Vec<usize> = [1, 3]
+            .into_iter()
+            .filter_map(|back| at.checked_sub(back))
+            .collect();
+        let dependencies: String = uses
+            .iter()
+            .map(|on| format!("link{on}={{path='../link{on}'}}\n"))
+            .collect();
+        let sum: String = uses
+            .iter()
+            .map(|on| format!(" + link{on}::value()"))
+            .collect();
+        write(
+            p.root.join(format!("link{at}/Cargo.toml")),
+            &format!(
+                "[package]\nname='link{at}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{dependencies}"
+            ),
+        );
+        write(
+            p.root.join(format!("link{at}/src/lib.rs")),
+            &format!("pub fn value() -> u64 {{ 1{sum} }}\n"),
+        );
+    }
+    let last = CRATES - 1;
+    write(
+        p.root.join("Cargo.toml"),
+        &format!(
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={{path='leaf'}}\nlink{last}={{path='link{last}'}}\n"
+        ),
+    );
+    let program = |word: &str| {
+        write(
+            p.root.join("src/main.rs"),
+            &format!(
+                "fn main() {{ println!(\"{{}} {{}} {word}\", leaf::value(), link{last}::value()); }}"
+            ),
+        );
+    };
+    let watched = |word: &str| {
+        let (noted, reported) = (p.count("noted"), p.count("reported"));
+        p.run(&["build"]);
+        let out = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("one:none 594 {word}\n")
+        );
+        (p.count("noted") - noted, p.count("reported") - reported)
+    };
+    // Every crate compiled: the compilers' questions. What a program's
+    // loader opens before the program runs is always asked about.
+    program("first");
+    let (told, asked) = watched("first");
+    assert!(told > asked, "told={told} asked={asked}");
+    // One crate compiled in a target that holds the rest: Cargo's.
+    program("second");
+    let (told, asked) = watched("second");
+    assert!(told > asked * 2, "told={told} asked={asked}");
+    assert_eq!(p.count("build_stored"), 2, "{}", p.stats());
+}
+
 #[test]
 fn the_library_in_watched_programs_stands_in_for_nothing_else() {
     if !observes() || !notes() {
@@ -15513,7 +15586,7 @@ fn the_library_in_watched_programs_stands_in_for_nothing_else() {
         .collect();
     assert!(defined.len() > 10, "{defined:?}");
     for name in &defined {
-        let stood_in_for = matches!(name.as_str(), "readlink" | "readlinkat")
+        let stood_in_for = matches!(name.as_str(), "readlink" | "readlinkat" | "realpath")
             || [
                 "open", "stat", "access", "unlink", "rmdir", "mkdir", "rename",
             ]

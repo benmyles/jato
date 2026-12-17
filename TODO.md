@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- [x] Have watched programs tell of the calls that made them wait most: the names on the way to every library a compiler is given, the length asked of a file just opened, and Cargo’s repeated reads of a crate’s freshness record. A compilation with 150 libraries waits for 390 calls instead of 3,300.
+
+- [ ] Cut what a note costs. Each is three calls of its own before the one it tells of: the process’s number, a look at the socket, and the send. On the 159-crate chain a check from nothing sends 315,000 notes and still takes 9.6 s against Cargo’s 4.4 s. Measure a page the kernel empties in a forked process for the number, and memory shared with Jato in place of the socket.
+
+- [ ] Measure what recording one small compilation costs and where: 10 ms each on the 159-crate chain, 1.7 s of a 9.6 s check from nothing, most of it looking up libraries that the compilation before it had just recorded.
+
+- [ ] Tell of a directory’s listing. The C library reads the entries from inside itself, so each listing is still reported: 310 calls for a compiler given 150 library directories.
+
+- [ ] Stand in for `__realpath_chk` and `canonicalize_file_name`, which C programs built with checks call, once a C compiler or linker is seen to ask for many real names.
+
+- [ ] Answer `realpath` for a name relative to a working directory whose own name is longer than a file can be opened by. The C library finds such a directory by going up from it; the stand-in says the name is too long.
+
+- [ ] Find why commands that follow one another in one target still ask Cargo about every compilation again on the 159-crate chain: the first `jato check` after `jato test` (3.4 s against Cargo’s 0.15 s, `rechecking nested Cargo fingerprints` and `rechecking Cargo fingerprints`), and `jato check`, `jato clippy` and `jato test` after an edit to a crate the build script’s Cargo builds (3 to 11 s against 0.3 s, the Clippy one `not stored: inconsistent observations of …/fingerprint/bin-oa`).
+
 - [x] Publish an installed Jato without the network, so that an install no longer rewrites the registry index’s settings under running builds and leaves them unrecorded.
 
 - [x] Keep a build in which a Cargo that a build script started read a file in the target directory and wrote it anew with other bytes. Leave the file in place and have that script run again where a build starts from the record. Exercise a replaced Jato, an edit and a repeat after it, and a script that read the file itself.

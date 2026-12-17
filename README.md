@@ -28,6 +28,8 @@ When a check of the existing target fails, `jato why` identifies Cargo’s saved
 
 For builds that read thousands of files, Jato classifies each observed path once. It reuses that classification when checking inputs in parallel and when writing the final record. It reuses a buffer for file names reported by the kernel and checks every path, including repeated link probes.
 
+A watched program waits its turn for every file call the kernel reports to Jato, and tells Jato of the rest itself without waiting. From 0.22.255 three kinds of call that were reported are told instead: the names rustc asks about on the way to each library it is given, the length Cargo and rustc ask of a file they have just opened, and Cargo’s repeated reads of a crate’s freshness record. A compilation with 150 libraries is asked about 390 calls instead of 3,300, and Cargo’s check of a 159-crate workspace about 440 instead of 24,000. `jato stats` shows both counts under `Watching`.
+
 For small files opened for update, such as Zig’s native compiler indexes, Jato shares a 32 MiB read allowance across the build. Each file must be at most 128 KiB and stay unchanged for the build to be put back whole later. Scripts can share the initial digest of a file larger than 4 KiB. Jato reopens it without following links, checks its identity each time and reads its contents again after the tool finishes. `shared_initial` counts saved reads.
 
 If a final whole-build comparison of a file larger than 4 KiB no longer fits, Jato can charge the entire read to a separate 16 MiB reserve. Initial reads and script checks use only the shared allowance. `jato why` reports usage separately as `reserved_bytes` and `overflow_bytes`. Failed attempts count too.

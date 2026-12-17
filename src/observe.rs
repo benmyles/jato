@@ -5787,6 +5787,289 @@ os.rmdir(sess)
         );
     }
 
+    /// A program's record of everything below `under`, as far as two ways
+    /// of watching have to agree on it.
+    fn recorded_below(report: &Report, under: &Path) -> Vec<String> {
+        let mut found: Vec<String> = report
+            .paths
+            .iter()
+            .filter(|(path, _)| path.starts_with(under))
+            .map(|(path, a)| {
+                format!(
+                    "{} kind={:?} read={} probed={} link_only={} link={:?} absolute={} absolute_link={} written={}",
+                    path.display(),
+                    a.kind,
+                    a.read,
+                    a.probed,
+                    a.link_only,
+                    a.link,
+                    a.absolute_lookup,
+                    a.absolute_link,
+                    a.written,
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn reported_calls(report: &Report, calls: &[libc::c_long]) -> u64 {
+        calls
+            .iter()
+            .map(|call| report.reported.get(&(*call as u32)).copied().unwrap_or(0))
+            .sum()
+    }
+
+    fn watched_python(
+        script: &str,
+        args: &[&Path],
+        cache: &Path,
+        fast: Option<PathBuf>,
+        programs_in: Option<PathBuf>,
+    ) -> Report {
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c").arg(script).args(args);
+        let cfg = Config {
+            roots: crate::roots::Roots::default(),
+            test_event_limit: None,
+            fast,
+            ignore: vec![cache.to_owned()],
+            unlisted: Vec::new(),
+            state: None,
+            programs_in,
+            mount: None,
+            recheck: None,
+            predecessors: None,
+        };
+        let (mut child, session) = spawn(&mut cmd, cfg).unwrap();
+        assert!(child.wait().unwrap().success());
+        session.finish()
+    }
+
+    /// rustc asks for the real name of every library it is given, and the
+    /// C library answers by asking about each name on the way from inside
+    /// itself. The stand-in asks the same of the same names.
+    #[test]
+    fn the_way_to_a_file_is_asked_about_name_by_name_either_way() {
+        if !available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let Some(lib) = fast_library(&cache) else {
+            return;
+        };
+        let work = fs::canonicalize(temp.path()).unwrap().join("work");
+        let deep = work.join("deep/a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("file"), "x").unwrap();
+        let link = |to: &str, at: PathBuf| std::os::unix::fs::symlink(to, at).unwrap();
+        link("deep/a/b", work.join("by-name"));
+        link(work.join("deep/a").to_str().unwrap(), work.join("by-root"));
+        link("round", work.join("round"));
+        link("file", deep.join("hop1"));
+        for hop in 2..=41 {
+            link(&format!("hop{}", hop - 1), deep.join(format!("hop{hop}")));
+        }
+        let script = r#"
+import ctypes, os, sys
+work = sys.argv[1]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.realpath.restype = ctypes.c_void_p
+libc.realpath.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+libc.free.argtypes = [ctypes.c_void_p]
+def real(name, own):
+    room = None if own else ctypes.create_string_buffer(4096)
+    ctypes.set_errno(0)
+    got = libc.realpath(name.encode(), room)
+    if not got:
+        return ctypes.get_errno()
+    text = ctypes.string_at(got).decode()
+    if own:
+        libc.free(got)
+    return text
+os.chdir(work)
+ENOENT, ENOTDIR, ELOOP = 2, 20, 40
+file = work + "/deep/a/b/c/file"
+for own in (True, False):
+    for again in range(30):
+        assert real("deep/a/b/c/file", own) == file
+    assert real("by-name/c/file", own) == file
+    assert real("by-root/b/c/../c/./file", own) == file
+    assert real(work + "/deep/../deep//a/", own) == work + "/deep/a"
+    assert real("deep/a/b/c/hop40", own) == file
+    assert real("deep/a/b/c/hop41", own) == ELOOP
+    assert real("round", own) == ELOOP
+    assert real("nothing/there", own) == ENOENT
+    assert real("deep/a/b/c/file/", own) == ENOTDIR
+    assert real("deep/a/b/c/file/..", own) == ENOTDIR
+    assert real("deep/a/b/c/.", own) == work + "/deep/a/b/c"
+    assert real("", own) == ENOENT
+    assert real("/", own) == "/"
+    assert real("..", own) == os.path.dirname(work)
+# A name longer than any file can be opened by.
+assert real("deep/" + "a/../" * 1200 + "a", True) == work + "/deep/a"
+"#;
+        let run = |fast: Option<PathBuf>| watched_python(script, &[&work], &cache, fast, None);
+        let told = run(Some(lib));
+        let reported = run(None);
+        assert_eq!(
+            recorded_below(&told, &work),
+            recorded_below(&reported, &work)
+        );
+        assert!(
+            told.paths
+                .get(&work.join("deep/a/b"))
+                .is_some_and(|a| a.link_only),
+            "{:?}",
+            told.paths.get(&work.join("deep/a/b"))
+        );
+        #[cfg(target_arch = "x86_64")]
+        let asks = [libc::SYS_readlink, libc::SYS_readlinkat];
+        #[cfg(not(target_arch = "x86_64"))]
+        let asks = [libc::SYS_readlinkat];
+        let (few, many) = (
+            reported_calls(&told, &asks),
+            reported_calls(&reported, &asks),
+        );
+        assert!(many > 1000 && few * 20 < many, "told={few} reported={many}");
+    }
+
+    /// Cargo reads a file by opening it and asking how long it is, and so
+    /// does a compiler. The question names no file.
+    #[test]
+    fn a_question_about_an_open_file_is_not_reported() {
+        if !available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let Some(lib) = fast_library(&cache) else {
+            return;
+        };
+        let work = fs::canonicalize(temp.path()).unwrap().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("data"), "x").unwrap();
+        fs::write(work.join("named"), "y").unwrap();
+        let script = r#"
+import ctypes, os, sys
+work = sys.argv[1]
+libc = ctypes.CDLL(None, use_errno=True)
+room = ctypes.create_string_buffer(1024)
+AT_EMPTY_PATH = 0x1000
+data = os.open(work + "/data", os.O_RDONLY)
+for again in range(300):
+    assert libc.statx(data, b"", AT_EMPTY_PATH, 0x7ff, room) == 0
+# With a name the same call asks about that file, whatever the flag.
+there = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
+assert libc.statx(there, b"named", AT_EMPTY_PATH, 0x7ff, room) == 0
+assert libc.statx(there, b"missing", AT_EMPTY_PATH, 0x7ff, room) == -1
+"#;
+        let run = |fast: Option<PathBuf>| watched_python(script, &[&work], &cache, fast, None);
+        let told = run(Some(lib));
+        let reported = run(None);
+        assert_eq!(
+            recorded_below(&told, &work),
+            recorded_below(&reported, &work)
+        );
+        for report in [&told, &reported] {
+            assert!(
+                report
+                    .paths
+                    .get(&work.join("named"))
+                    .is_some_and(|a| a.probed)
+            );
+            assert!(
+                report
+                    .paths
+                    .get(&work.join("missing"))
+                    .is_some_and(|a| a.kind == Kind::Absent)
+            );
+        }
+        let asks = [libc::SYS_statx];
+        let (few, many) = (
+            reported_calls(&told, &asks),
+            reported_calls(&reported, &asks),
+        );
+        assert!(many >= 300 && few < 50, "told={few} reported={many}");
+    }
+
+    /// Cargo opens the freshness record of a crate once for every crate
+    /// that uses it. Jato has to see the first of those opens by a thread
+    /// before it is made, and no more than a note of the rest.
+    #[test]
+    fn a_freshness_record_is_reported_until_its_reader_was_let_through() {
+        if !available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let Some(lib) = fast_library(&cache) else {
+            return;
+        };
+        let work = fs::canonicalize(temp.path()).unwrap().join("work");
+        let target = work.join("target");
+        let records = target.join("debug/.fingerprint/x-0123456789abcdef");
+        fs::create_dir_all(&records).unwrap();
+        fs::write(records.join("dep-lib-x"), [1, 0, 0, 0, 0xff, 0, 0, 0, 0]).unwrap();
+        let script = r#"
+import os, sys, threading
+records = sys.argv[1]
+def read():
+    for again in range(100):
+        with open(records + "/dep-lib-x", "rb") as record:
+            assert record.read(1) == b"\x01"
+read()
+# Another thread is another reader: its first open is reported too.
+other = threading.Thread(target=read)
+other.start()
+other.join()
+# A name that does not say everything is reported each time.
+os.chdir(records)
+for again in range(20):
+    os.close(os.open("dep-lib-x", os.O_RDONLY))
+# And a record that is not there is never taken for one that was let through.
+for again in range(10):
+    try:
+        os.open(records + "/dep-lib-y", os.O_RDONLY)
+        raise SystemExit("opened a record that is not there")
+    except FileNotFoundError:
+        pass
+"#;
+        let run = |fast: Option<PathBuf>, programs_in: Option<PathBuf>| {
+            watched_python(script, &[&records], &cache, fast, programs_in)
+        };
+        // Where Jato decides nothing about such records every open of one is
+        // noted. Where it may, all but those 2 + 20 + 10 are.
+        let free = run(Some(lib.clone()), None);
+        let decided = run(Some(lib), Some(target.clone()));
+        let reported = run(None, Some(target));
+        let opens = [libc::SYS_openat];
+        let (free_opens, decided_opens) = (
+            reported_calls(&free, &opens),
+            reported_calls(&decided, &opens),
+        );
+        assert_eq!(
+            decided_opens,
+            free_opens + 32,
+            "free={free_opens} decided={decided_opens}"
+        );
+        assert_eq!(decided.noted + 32, free.noted);
+        assert!(reported_calls(&reported, &opens) >= decided_opens + 198);
+        assert_eq!(
+            recorded_below(&decided, &work),
+            recorded_below(&reported, &work)
+        );
+        for report in [&free, &decided, &reported] {
+            assert!(
+                report
+                    .paths
+                    .get(&records.join("dep-lib-x"))
+                    .is_some_and(|a| a.read)
+            );
+        }
+    }
+
     #[test]
     fn abstract_socket_table_and_live_listener() {
         let table = b"Num       RefCount Protocol Flags    Type St Inode Path\n\
