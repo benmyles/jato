@@ -51487,6 +51487,7 @@ fn a_build_resting_on_another_drops_the_others_script_whose_input_changed() {
     assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
 
     menu(12);
+    make_old(&p.root.join("kit/src/menu.rs"));
     let stored = p.count("build_stored");
     success(p.command().args(test));
     assert_eq!(p.count("build_stored"), stored + 1, "{}", p.stats());
@@ -51500,7 +51501,9 @@ fn a_build_resting_on_another_drops_the_others_script_whose_input_changed() {
     );
     // Put back alone, the test build brings nothing of the check's that
     // went by what the script said before.
-    fs::remove_dir_all(p.root.join("target")).unwrap();
+    let target = p.root.join("target");
+    let live = p.temp.path().join("live");
+    fs::rename(&target, &live).unwrap();
     success(p.command().args(test));
     assert_eq!(p.count("build_hit"), hits + 2, "{}", p.stats());
     let checked = p.command().args(check).output().unwrap();
@@ -51508,9 +51511,160 @@ fn a_build_resting_on_another_drops_the_others_script_whose_input_changed() {
         !checked.status.success(),
         "the check went by what the script said of the file before it changed"
     );
+    // In the target that already held the check, Cargo must rebuild
+    // the consumer of the changed script even if other libraries stay.
+    fs::rename(&target, p.temp.path().join("restored")).unwrap();
+    fs::rename(&live, &target).unwrap();
+    let checked = p.command().args(check).output().unwrap();
+    assert!(!checked.status.success(), "{checked:?}");
+    assert!(
+        String::from_utf8_lossy(&checked.stderr).contains("watch/src/lib.rs"),
+        "{checked:?}"
+    );
     menu(3);
     success(p.command().args(check));
     success(p.command().args(test));
+}
+
+/// A workspace check has already built a library the test does not use.
+/// Changing a script input drops that library from the test's record.
+/// Its files in the original target still belong to the check.
+#[test]
+fn a_test_leaves_the_unused_library_of_a_check_where_it_found_it() {
+    exercise_unused_library("check");
+}
+
+#[test]
+fn a_test_leaves_the_unused_library_of_a_build_with_both_published_files() {
+    exercise_unused_library("build");
+}
+
+fn exercise_unused_library(command: &str) {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let target = p.root.join("target");
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['kit','watch','spare','used']\nresolver='2'\n",
+    );
+    for name in ["kit", "watch", "spare", "used"] {
+        let dependency = if name == "kit" {
+            "[dependencies]\nused={path='../used'}\n"
+        } else {
+            ""
+        };
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{dependency}"),
+        );
+    }
+    write(p.root.join("used/src/lib.rs"), "pub fn k() -> u32 { 0 }\n");
+    let input = p.root.join("kit/src/lib.rs");
+    write(&input, "pub fn n() -> u32 { used::k() + 1 }\n");
+    write(
+        p.root.join("watch/build.rs"),
+        r#"fn main(){
+            println!("cargo:rerun-if-changed=../kit/src/lib.rs");
+            let src = std::fs::read_to_string("../kit/src/lib.rs").unwrap();
+            println!("cargo:rustc-env=FIRST={}", src.contains('1'));
+        }"#,
+    );
+    write(
+        p.root.join("watch/src/lib.rs"),
+        "pub const FIRST: &str = env!(\"FIRST\");\n",
+    );
+    let spare = p.root.join("spare/src/lib.rs");
+    write(&spare, "pub const ANSWER: u32 = 3;\n");
+    let prior = [command, "-q", "--workspace"];
+    let test = ["test", "-q", "-p", "kit", "--lib", "--no-run"];
+    success(p.command().args(prior));
+    let mut library = files_of(&target)
+        .into_iter()
+        .filter(|path| {
+            path.starts_with("debug/build/spare")
+                || path
+                    .to_string_lossy()
+                    .starts_with("debug/.fingerprint/spare-")
+                || path.file_name().is_some_and(|s| {
+                    let name = s.as_encoded_bytes();
+                    name.starts_with(b"libspare") || name.starts_with(b"spare-")
+                })
+        })
+        .collect::<Vec<_>>();
+    library.sort();
+    assert!(library.iter().any(|p| {
+        p.file_name()
+            .unwrap()
+            .as_encoded_bytes()
+            .starts_with(b"dep-")
+    }));
+    assert!(
+        library
+            .iter()
+            .any(|p| p.extension() == Some(OsStr::new("rmeta")))
+    );
+    if command == "build" {
+        for copy in ["debug/libspare.rlib", "debug/libspare.d"] {
+            assert!(library.contains(&PathBuf::from(copy)), "{library:?}");
+        }
+    }
+    let stamps = || {
+        library
+            .iter()
+            .map(|path| {
+                let meta =
+                    fs::metadata(target.join(path)).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+                (meta.ino(), meta.modified().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = stamps();
+    success(p.command().args(test));
+    success(p.command().args(test));
+    assert_eq!(stamps(), before);
+
+    write(&input, "pub fn n() -> u32 { used::k() + 2 }\n");
+    make_old(&input);
+    let stored = p.count("build_stored");
+    success(p.command().args(test));
+    assert_eq!(p.count("build_stored"), stored + 1, "{}", p.stats());
+    assert_eq!(stamps(), before);
+    let hits = p.count("build_hit");
+    success(p.command().args(test));
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    assert_eq!(stamps(), before);
+
+    // The test executable may name its target. Put the test back in
+    // the same place, empty, and check what that record alone owns.
+    let used = p.root.join("used-target");
+    fs::rename(&target, &used).unwrap();
+    success(p.command().args(test));
+    assert_eq!(p.count("build_hit"), hits + 2, "{}", p.stats());
+    assert!(library.iter().all(|path| !target.join(path).exists()));
+    // The test needs the compiler product for its dependency, but
+    // neither of the public copies from the workspace build.
+    for name in ["libkit.rlib", "libkit.d", "libused.rlib", "libused.d"] {
+        assert!(!target.join("debug").join(name).exists(), "{name}");
+    }
+    assert!(
+        freshness_records(&target.join("debug"))
+            .into_iter()
+            .all(|(_, present)| present)
+    );
+    fs::rename(&target, p.root.join("restored-target")).unwrap();
+    fs::rename(&used, &target).unwrap();
+    // Nor can the old files make a backdated edit look fresh to the next Cargo command.
+    write(&spare, "compile_error!(\"edited spare\");\n");
+    make_old(&spare);
+    let bad = p.command().args(prior).output().unwrap();
+    assert!(!bad.status.success(), "{bad:?}");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("edited spare"),
+        "{bad:?}"
+    );
 }
 
 /// A test build uses a library that a build in the same target made, of

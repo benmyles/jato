@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.275
+
+When a script ran again, a package test deleted libraries that an earlier workspace command had left in place. Keep verified units and their freshness files where Cargo found them if they need no rebuilding. Exclude them from the new record. A library that the test used can still have a workspace-level copy and a Make rule the test never needed. Leave those out of the restore too. On Cargo 1.89, remove the second name for a build script that must run again.
+
+Compared two release builds before the search-input fix on Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 (32 cores, 64 threads), 251 GiB RAM. Ran the same sequence once per binary in simultaneous 161-package Git clones with private targets and caches, three jobs, load 94 at the end. Checked the workspace, tested one package, then backdated a change to a source file read by another package’s build script and tested again. Unchanged files in the target rose from 50 to 1,121 of 1,198. After a workspace build the candidate kept 1,572 of 1,649. Both sequences restored only the 55 files in the isolated cold test apart from two empty Cargo locks. A later workspace command still failed on a backdated error in a package the test had skipped. Checked individual compiler hits in the original target and another, including the expected miss for an embedded absolute output path.
+
 ## 2026-12-18 · Jato 0.22.274
 
 When Cargo filled an unset variable from `[env]`, the whole build could lose the condition that the caller had left it unset. With a later shell override, 0.22.271 through 0.22.273 kept printing the default in six of twenty checks of an application variable. Plain Cargo passed all twenty. Jato now records when the caller left the variable unset and skips older whole builds. Checked compiler, script, declared macro and runtime reads, with and without forced defaults. On Rust 1.89 and 1.100.1 the new binary passed 72 checks each in targets first built by 0.22.273, including changes of value, a return to the default and an empty target.

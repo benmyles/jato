@@ -77,9 +77,11 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// Before v53 Make rules could name the compiler's private target.
 /// Before v54 a compiler could read a default from Cargo and the
 /// build would not depend on the caller leaving the variable unset.
+/// Before v55 a test could restore the workspace's public library
+/// copies or a Make rule for a library it did not publish.
 macro_rules! whole_build_version {
     () => {
-        "v54"
+        "v55"
     };
 }
 
@@ -3126,7 +3128,7 @@ fn name_dep_file(
 
 /// Match Cargo's Make rule by its target. Only the prefix is needed,
 /// however many source files appear on the right of the colon.
-fn cargo_depfile_names(depfile: &Path, artifacts: &[PathBuf]) -> bool {
+fn cargo_depfile_target<'a>(depfile: &Path, artifacts: &'a [PathBuf]) -> Option<&'a Path> {
     let max = artifacts
         .iter()
         .map(|p| p.as_os_str().len())
@@ -3134,24 +3136,23 @@ fn cargo_depfile_names(depfile: &Path, artifacts: &[PathBuf]) -> bool {
         .unwrap_or(0);
     let mut prefix = Vec::new();
     use std::os::unix::fs::OpenOptionsExt;
-    let Ok(file) = fs::File::options()
+    let file = fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(depfile)
-    else {
-        return false;
-    };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return false;
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
     }
-    if file.take(max as u64 + 2).read_to_end(&mut prefix).is_err() {
-        return false;
-    }
-    artifacts.iter().any(|artifact| {
-        prefix
-            .strip_prefix(artifact.as_os_str().as_bytes())
-            .is_some_and(|rest| rest.starts_with(b": "))
-    })
+    file.take(max as u64 + 2).read_to_end(&mut prefix).ok()?;
+    artifacts
+        .iter()
+        .find(|artifact| {
+            prefix
+                .strip_prefix(artifact.as_os_str().as_bytes())
+                .is_some_and(|rest| rest.starts_with(b": "))
+        })
+        .map(PathBuf::as_path)
 }
 
 /// Extra conditions rustc puts in its observed .d output. The Make
@@ -4848,6 +4849,9 @@ pub struct Start {
     /// sitting in the target directory (so compiled crates should also mark
     /// their edit window timestamps).
     pub in_place: bool,
+    /// Every output the build starts with was verified where it stood.
+    /// Even a partial restore can find that it has no files to put back.
+    found_all: bool,
     /// What the next Cargo pass can confirm about the live script outputs.
     applied_paths: Option<ScriptConfirmation>,
     /// How long the build took that this one starts from.
@@ -6074,6 +6078,43 @@ impl Start {
         (candidates, fresh_selection)
     }
 
+    /// Leave a verified unit's own Cargo files with the compiler
+    /// outputs already in place. Only a script that did not run can
+    /// still have the files it left in the previous build.
+    fn keep_companions(&self, leave: &mut HashSet<u32>, ran: &HashSet<Place>) {
+        if leave.is_empty() {
+            return;
+        }
+        let base = &self.manifest;
+        let present = |at: &u32| self.placed[*at as usize];
+        for script in &base.scripts {
+            if leave.contains(&script.program)
+                && !ran.contains(&self.place(script.program))
+                && script.outputs.iter().all(present)
+            {
+                leave.extend(&script.outputs);
+            }
+        }
+        let mut units = HashSet::new();
+        for &at in leave.iter() {
+            let file = &base.outputs[at as usize];
+            if file.root == roots::TARGET {
+                units_named(&file.path, |unit| {
+                    units.insert(unit);
+                });
+            }
+        }
+        for &at in &base.ours {
+            let file = &base.outputs[at as usize];
+            if present(&at)
+                && file.root == roots::TARGET
+                && cargo_unit(&file.path).is_some_and(|u| units.contains(&u))
+            {
+                leave.insert(at);
+            }
+        }
+    }
+
     /// Take out of the target directory everything that was put in place,
     /// and everything the build that started from it wrote there, with the
     /// directories that leaves empty: what a build from nothing is to find
@@ -6531,6 +6572,7 @@ fn try_near(
         rerun,
         light: Vec::new(),
         in_place: false,
+        found_all: restored.files == 0,
         applied_paths: None,
         cost_ms: restored.cost_ms,
     }))
@@ -8731,6 +8773,7 @@ fn continue_checked(
         rerun,
         light,
         in_place: true,
+        found_all: true,
         applied_paths,
         cost_ms,
     })
@@ -9286,6 +9329,7 @@ fn rest_on_over_stale(
         rerun: Vec::new(),
         light: Vec::new(),
         in_place: false,
+        found_all: true,
         applied_paths: None,
         cost_ms: 0,
     })
@@ -9415,6 +9459,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
             rerun: Vec::new(),
             light: Vec::new(),
             in_place: false,
+            found_all: true,
             applied_paths: None,
             cost_ms: 0,
         });
@@ -9911,6 +9956,7 @@ fn seed_from_in_read(
         rerun,
         light: Vec::new(),
         in_place: false,
+        found_all: restored.files == 0,
         applied_paths: None,
         cost_ms: restored.cost_ms,
     })
@@ -10843,9 +10889,8 @@ fn record(
     // did not ask about either, what a build script wrote whose program
     // went that way, and what Cargo kept for itself in a directory it had
     // nothing to do with this time. And wherever a build script ran
-    // again: what it had written before and did not write now. All of it
-    // is taken out of the target directory, as a build from nothing
-    // would not have it.
+    // again: what it had written before and did not write now. Keep the
+    // record separate from what may stay in an already populated target.
     let (dropped, fresh_selection) = start
         .zip(parts)
         .map_or_else(Default::default, |(start, parts)| {
@@ -10889,17 +10934,42 @@ fn record(
                 }
             }
         }
-        if fresh_selection {
-            // A dependency still supplies its library from the unit
-            // directory. The workspace also published it at the top of
-            // the profile. Keep that name only if this command used it,
-            // without disturbing the copy already in the live target.
-            let products: HashSet<_> = base
-                .parts
-                .iter()
-                .flat_map(|p| &p.outputs)
-                .filter_map(|&at| ProfileProduct::source(&base.outputs[at as usize]))
-                .collect();
+        // A changed script can make the new record smaller. It need
+        // not remove another command's unchanged files from the target
+        // that already held them. Nothing replaced or retimed qualifies.
+        let narrowing = !start.other
+            && start.replanned.is_empty()
+            && !start.rerun.is_empty()
+            && !base.theirs.is_empty()
+            && dropped.contains(&true);
+        let mut unused = HashSet::new();
+        let mut unused_copies = HashSet::new();
+        if fresh_selection || narrowing {
+            // The workspace may also have published a dependency at
+            // the top of its profile. Exclude the second name only if
+            // this command never used it. A dependency can supply the
+            // original to this build without needing that public copy.
+            let mut products = HashMap::new();
+            for (i, part) in base.parts.iter().enumerate() {
+                if !fresh_selection && base.theirs.binary_search(&(i as u32)).is_err() {
+                    continue;
+                }
+                let intact = narrowing
+                    && start.found_all
+                    && !start.again[i]
+                    && part.outputs.iter().all(|&at| start.placed[at as usize]);
+                if intact && dropped[i] {
+                    unused.extend(&part.outputs);
+                }
+                for &at in &part.outputs {
+                    if let Some(item) = ProfileProduct::source(&base.outputs[at as usize]) {
+                        products
+                            .entry(item)
+                            .and_modify(|ok| *ok &= intact)
+                            .or_insert(intact);
+                    }
+                }
+            }
             let read: HashSet<_> = base
                 .parts
                 .iter()
@@ -10909,11 +10979,16 @@ fn record(
                 let file = &base.outputs[at as usize];
                 if !theirs.contains(&at)
                     && !read.contains(&at)
-                    && ProfileProduct::published(file).is_some_and(|copy| products.contains(&copy))
+                    && let Some(copy) = ProfileProduct::published(file)
+                    && let Some(&intact) = products.get(&copy)
                     && let Some(path) = roots.join(file.root, &file.path)
                     && !report.paths.contains_key(&path)
                 {
                     gone.insert(start.place(at));
+                    if intact && start.placed[at as usize] {
+                        unused.insert(at);
+                        unused_copies.insert(path);
+                    }
                 }
             }
         }
@@ -10959,16 +11034,22 @@ fn record(
                 let output = &base.outputs[at as usize];
                 if output.root == roots::TARGET
                     && let Some(path) = roots.join(output.root, &output.path)
-                    && (path.parent().is_some_and(|dir| !touched.contains(dir))
-                        || (!report.paths.contains_key(&path)
-                            && !parts.is_some_and(|p| {
-                                p.outputs.contains_key(&(output.root, output.path.clone()))
-                            })
-                            && dep_targets
-                                .get(&output.path)
-                                .is_some_and(|artifacts| cargo_depfile_names(&path, artifacts))))
                 {
-                    gone.insert((output.root, output.path.clone()));
+                    let target = dep_targets
+                        .get(&output.path)
+                        .filter(|_| {
+                            !report.paths.contains_key(&path)
+                                && !parts.is_some_and(|p| {
+                                    p.outputs.contains_key(&(output.root, output.path.clone()))
+                                })
+                        })
+                        .and_then(|artifacts| cargo_depfile_target(&path, artifacts));
+                    if target.is_some() || path.parent().is_some_and(|dir| !touched.contains(dir)) {
+                        gone.insert((output.root, output.path.clone()));
+                    }
+                    if target.is_some_and(|file| unused_copies.contains(file)) {
+                        unused.insert(at);
+                    }
                 }
             }
         }
@@ -11147,6 +11228,7 @@ fn record(
                 ),
             );
         }
+        start.keep_companions(&mut unused, &ran);
         // The directories that leaves empty go with it, the deepest
         // first.
         let cleanup = roots
@@ -11157,6 +11239,7 @@ fn record(
         for (at, (output, placed)) in base.outputs.iter().zip(&start.placed).enumerate() {
             if *placed
                 && !start.preserved_programs.contains(&at)
+                && !unused.contains(&(at as u32))
                 && (!start.other || (start.prune_unused && !start.in_place))
                 && output.root == roots::TARGET
                 && gone.contains(&(output.root, output.path.clone()))

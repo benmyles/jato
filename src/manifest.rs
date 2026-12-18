@@ -2541,6 +2541,10 @@ impl Manifest {
                 }
             }
         }
+        // Older Cargo also gives a build script a second executable
+        // name. That copy is what Cargo runs. Leaving it behind when
+        // the script's input changes would defeat the required rerun.
+        let scripts: HashSet<_> = self.scripts.iter().map(|s| s.program).collect();
         self.ours
             .iter()
             .copied()
@@ -2549,6 +2553,7 @@ impl Manifest {
                 output.root == crate::roots::TARGET
                     && output.mode & 0o111 != 0
                     && !written.contains(at)
+                    && !scripts.contains(at)
                     && borrowed.contains(&output.digest)
                     && roots
                         .join(output.root, &output.path)
