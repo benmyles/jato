@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.265
+
+A warm hit still replaced the two reports for `jato why`. Each rename could take over 20 ms on busy Btrfs. Reuse a private report only when its key and file attribute match and no reader, writer or child still holds it. Otherwise publish a new file as before. A misplaced workspace report used to show another checkout’s build. Check its token before displaying it.
+
+Ran 192 builds and checks across two targets and both Jato versions while reading 384 reports. Each read showed one command. All 64 programs ran with the expected output. Both versions could read the final target report.
+
+Compared release binaries with 0.22.264 in simultaneous pairs of Git clones with private targets and caches. Warmed the workspace, selected one package and edited a different chain before each pair. Used `check`, `build`, `clippy --all-targets` and `test --lib` with four jobs, `--locked`, dev and test profiles without debug info or incremental compilation, `JATO_EDIT_WINDOW=0`, `JATO_BUSY=0`, direct test execution and test caching off. Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 with 32 cores and 64 threads, 251 GiB RAM, load 120–130.
+
+In 61 pairs per command on 61 packages with 13 scripts, median paired savings were 14, 24, 4 and 18 ms in command order. Jato finished sooner in 205 of 244 pairs. Swapped sides on four packages without scripts. Over 101 pairs each, savings were 15, 14, 7 and 19 ms, with 349 of 404 faster. Both versions hit on all 648 unrelated edits, rebuilt the same units after a final edit to the selected chain and printed the changed answer in the tests.
+
 ## 2026-12-18 · Jato 0.22.264
 
 A script read a sibling’s generated file without asking Cargo to watch it. After a workspace build and a package selection, a clean restore printed `first` where a clean Cargo build printed `absent`. Decline a whole record with that dependency, whether the consumer ran or came from its record. Keep the verified files of a nested Cargo and the programs its script ran. Retire earlier whole records with v52. Compiler records stay usable.

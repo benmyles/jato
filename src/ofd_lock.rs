@@ -77,7 +77,7 @@ fn fcntl_ofd(file: &File, cmd: libc::c_int, offset: i64) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn fcntl_ofd_type(
+pub(crate) fn fcntl_ofd_type(
     file: &File,
     cmd: libc::c_int,
     l_type: libc::c_short,

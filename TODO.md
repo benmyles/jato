@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Avoid two report replacements on repeated commands while keeping a separate file for each overlapping writer. Validate the workspace key before displaying a report.
+- [ ] Measure the cost of asking the target filesystem for a time on a hit that writes no files. A source edit during a restore must still be newer than the files put back.
+- [ ] Tune the number of readers for warm builds with fewer than 2,048 inputs, including CPU time and busy workspaces where a worker can be preempted.
+
 - [x] Run release checks locally with the Rust suites, skill installation and benchmark tests. Remove the push workflow.
 - [x] Leave nothing out for a build script that has to run again beyond its program and what read its files. Cargo makes again every compilation it asks about that the script has a say in; another command’s that it did not ask about goes out of the record afterwards. Before, every compilation taken over from another command in the same target was left out with all that was made from it: a one-file edit after `check`, `clippy` and `test` in one target had 508 of 680 compilations made again and 103 build scripts run again (387 s).
 - [x] Take a build script out of a record with the other command’s compilation that made its program, where nobody made it again, and with it what the script examined. The record of the build after an edit to a file such a script reads named the file as it had been, and never held: the same command again built again every time.

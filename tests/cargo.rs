@@ -1087,6 +1087,56 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
 }
 
 #[test]
+fn why_rejects_another_checkouts_report_and_preserves_linked_reports() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let other = p.temp.path().join("other checkout");
+    populate(&other);
+    p.run(&["build", "-q"]);
+    let reports = p.temp.path().join("cache/why");
+    let original = fs::read_dir(&reports)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let why = || String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert!(why().contains("Cargo build\n"));
+    let saved = p.temp.path().join("saved");
+    fs::hard_link(&original, &saved).unwrap();
+    let before = fs::read(&saved).unwrap();
+    p.run(&["check", "-q"]);
+    assert_eq!(fs::read(&saved).unwrap(), before);
+    let report = why();
+    assert!(
+        report.contains("Cargo check\n") && !report.contains("Cargo build\n"),
+        "{report}"
+    );
+
+    success(p.command_in(&other).args(["build", "-q"]));
+    let misplaced = fs::read_dir(&reports)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|file| file != &original)
+        .unwrap();
+    fs::rename(&misplaced, &original).unwrap();
+    let report = why();
+    assert!(
+        !report.contains("Workspace ") && !report.contains("Cargo build\n"),
+        "{report}"
+    );
+    p.run(&["check", "-q"]);
+    let report = why();
+    assert!(
+        report.contains("Cargo check\n") && !report.contains("other checkout"),
+        "{report}"
+    );
+    assert_eq!(fs::read(&saved).unwrap(), before);
+}
+
+#[test]
 fn compiler_only_checks_replace_the_previous_target_report_without_tracing() {
     if !observes() {
         return;

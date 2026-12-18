@@ -89,7 +89,7 @@ Keep default settings for ordinary development. For a correctness comparison, ru
 
 ## Explain a slow or surprising result
 
-Right after the command finishes, in the same checkout with the same cache, save both reports before another command replaces them.
+Right after the command finishes, in the same checkout with the same cache, save both reports before another command replaces them. If commands overlap in a checkout, the workspace report belongs to the last command started. Use the target report to identify the build in each directory.
 
 ```sh
 jato why --target-dir DIR

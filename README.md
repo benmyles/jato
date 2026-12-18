@@ -132,6 +132,8 @@ After a source edit, switching between Clippy and a regular build can reuse unch
 
 If verbose Cargo reports a missing fingerprint on a warm target, check `jato why`. It tells you when Jato asked Cargo to recheck the file and how many markers it could verify.
 
+`jato why` shows the latest command started in this workspace. Use `jato why --target-dir DIR` for the last supervised build in a particular target directory. Overlapping commands keep separate reports. On Linux, Jato can start the next report in an idle file after its last reader and writer have finished. It checks the file’s identity and takes an exclusive lock before clearing any text.
+
 Run `jato diag` without a file list to check Rust edits from Git. If you remove a module, move it to another package or redirect a source symlink, Jato checks all targets of the affected packages. A source directory named `target` is included unless it carries a cache directory tag. This can catch references to the old module in a test. An explicit directory must contain Rust files. For a linked module, pass its path in the importing package to check that package.
 
 If a build script starts another Cargo, its compilers can still hit the cache. Jato learns the profile and features for direct checks, tests and launches from the Cargo command you requested. A later check of a package built only by the script needs Cargo once. A library built for a script or procedural macro can have different settings from the target library. If the previous link could be for either one, Jato asks Cargo for the target check.

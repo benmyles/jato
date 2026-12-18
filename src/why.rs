@@ -37,13 +37,10 @@ pub fn admission_checkout(cache: &Path) -> &'static str {
             .and_then(Option::as_ref)
             .map(|(token, _)| token.clone())
             .or_else(|| std::env::var(RUN).ok());
-        if let Some((id, _)) = token.as_deref().and_then(|s| s.split_once('.'))
-            && id.len() == 64
-            && id.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if let Some(id) = token.as_deref().and_then(workspace_id) {
             let read = || -> Option<String> {
                 let mut data = Vec::new();
-                File::open(cache.join("why").join(id))
+                reader(&cache.join("why").join(id), false)
                     .ok()?
                     .take(32768)
                     .read_to_end(&mut data)
@@ -81,19 +78,134 @@ fn dir() -> Option<PathBuf> {
     Some(crate::cas::cache_dir().ok()?.join("why"))
 }
 
+// The first writer publishes a complete header by rename. Give new reports
+// an inode-local mark so that an older Jato, which never took a lock, can
+// finish writing its own report. On filesystems without user attributes we
+// always use the original publication path.
+#[cfg(target_os = "linux")]
+mod reuse {
+    use super::*;
+    use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
+    use std::os::unix::fs::MetadataExt;
+
+    const MARK: &std::ffi::CStr = c"user.jato.report1";
+
+    pub(super) fn marked(file: &File, id: &str) -> bool {
+        let mut value = [0u8; 64];
+        fgetxattr(file, MARK, &mut value[..]) == Ok(value.len()) && value == id.as_bytes()
+    }
+
+    fn hold(file: &File) -> io::Result<()> {
+        crate::ofd_lock::fcntl_ofd_type(file, libc::F_OFD_SETLKW, libc::F_RDLCK as _, 0)
+    }
+
+    pub(super) fn protect(file: &File) -> io::Result<()> {
+        match hold(file) {
+            // Without OFD locks, no writer here can reuse a file.
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+                ) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn mark(file: &File, id: &str) {
+        if hold(file).is_ok() {
+            let _ = fsetxattr(file, MARK, id.as_bytes(), XattrFlags::CREATE);
+        }
+    }
+
+    pub(super) fn replace(path: &Path, id: &str, header: &str) -> Option<File> {
+        let mut file = report_file(path, true).ok()?;
+        crate::ofd_lock::fcntl_ofd_type(&file, libc::F_OFD_SETLK, libc::F_WRLCK as _, 0).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.mode() & 0o7777 != 0o600
+            || meta.uid() != unsafe { libc::geteuid() }
+            || !marked(&file, id)
+        {
+            return None;
+        }
+        // Only a matching workspace token or target key is ours to reset.
+        let mut prefix = [0u8; 65];
+        file.read_exact_at(&mut prefix, 0).ok()?;
+        if header.as_bytes().get(..65)? != prefix {
+            return None;
+        }
+        file.set_len(0).ok()?;
+        file.write_all(header.as_bytes()).ok()?;
+        // Convert the same OFD lock without a gap. All readers and writers
+        // now pin this generation, even a child that outlives its parent.
+        hold(&file).ok()?;
+        Some(file)
+    }
+}
+
+fn report_file(path: &Path, append: bool) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .append(append)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+fn reader(path: &Path, append: bool) -> io::Result<File> {
+    let file = report_file(path, append)?;
+    #[cfg(target_os = "linux")]
+    reuse::protect(&file)?;
+    Ok(file)
+}
+
+fn publish(path: &Path, id: &str, header: &str) -> Option<File> {
+    #[cfg(target_os = "linux")]
+    if let Some(file) = reuse::replace(path, id, header) {
+        return Some(file);
+    }
+    let dir = path.parent()?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .ok()?;
+    let mut file = tempfile::Builder::new()
+        .append(true)
+        .tempfile_in(dir)
+        .ok()?;
+    file.write_all(header.as_bytes()).ok()?;
+    #[cfg(target_os = "linux")]
+    reuse::mark(file.as_file(), id);
+    file.persist(path).ok()
+}
+
 fn open(token: String) -> Option<(String, File)> {
+    join(&dir()?, token)
+}
+
+fn workspace_id(token: &str) -> Option<&str> {
     let (workspace, nonce) = token.split_once('.')?;
     if workspace.len() != 64
+        || nonce.is_empty()
         || nonce.len() > 64
-        || !token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.')
+        || !workspace
+            .bytes()
+            .chain(nonce.bytes())
+            .all(|b| b.is_ascii_hexdigit())
     {
         return None;
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .open(dir()?.join(workspace))
-        .ok()?;
+    Some(workspace)
+}
+
+fn join(directory: &Path, token: String) -> Option<(String, File)> {
+    let workspace = workspace_id(&token)?;
+    let file = reader(&directory.join(workspace), true).ok()?;
     let header = format!("{token}\n");
     let mut read = vec![0; header.len()];
     file.read_exact_at(&mut read, 0).ok()?;
@@ -116,26 +228,16 @@ pub fn begin(subcommand: &str) {
                 .ok()?
                 .as_nanos()
         );
-        let dir = dir()?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .ok()?;
-        let mut file = tempfile::NamedTempFile::new_in(&dir).ok()?;
         let driver = if subcommand == "diag" {
             "Jato"
         } else {
             "Cargo"
         };
-        writeln!(
-            file,
-            "{token}\n{driver} {subcommand}\nWorkspace {}",
+        let header = format!(
+            "{token}\n{driver} {subcommand}\nWorkspace {}\n",
             serde_json::to_string(&root.to_string_lossy()).ok()?
-        )
-        .ok()?;
-        let writer = OpenOptions::new().append(true).open(file.path()).ok()?;
-        file.persist(dir.join(workspace)).ok()?;
+        );
+        let writer = publish(&dir()?.join(&workspace), &workspace, &header)?;
         Some((token, writer))
     });
 }
@@ -182,7 +284,7 @@ fn target_report_path(cache: &Path, id: &str) -> PathBuf {
     cache.join("why-targets").join(&id[..2]).join(&id[2..])
 }
 
-// Only a new target enumerates its shard. Ordinary repeats cost one rename.
+// Only a new target enumerates its shard.
 fn trim_target_reports(shard: &Path, current: &Path) {
     let Ok(entries) = fs::read_dir(shard) else {
         return;
@@ -214,25 +316,17 @@ pub fn begin_target(cache: &Path, target: &Path, work: &Path, subcommand: &str) 
         let id = key(target);
         let path = target_report_path(cache, &id);
         let dir = path.parent()?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .ok()?;
-        let mut file = tempfile::NamedTempFile::new_in(dir).ok()?;
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_millis();
-        writeln!(
-            file,
-            "{id}\nCargo {subcommand}\nWorkspace {}\nTarget {}\nObserved at Unix ms {at}",
+        let header = format!(
+            "{id}\nCargo {subcommand}\nWorkspace {}\nTarget {}\nObserved at Unix ms {at}\n",
             serde_json::to_string(&work.to_string_lossy()).ok()?,
             serde_json::to_string(&target.to_string_lossy()).ok()?,
-        )
-        .ok()?;
+        );
         let new_target = !path.exists();
-        let published = file.persist(&path).ok()?;
+        let published = publish(&path, &id, &header)?;
         #[cfg(target_os = "linux")]
         if let Some(decision) = DIAG_DECISION.get() {
             append(&published, TARGET_MAX, "diag", decision);
@@ -282,7 +376,7 @@ fn append(file: &File, limit: u64, name: &str, message: &str) {
 pub fn for_target(cache: &Path, path: &Path) -> io::Result<Option<String>> {
     let target = crate::roots::canonical_target(&std::env::current_dir()?.join(path));
     let id = key(&target);
-    let file = match File::open(target_report_path(cache, &id)) {
+    let file = match reader(&target_report_path(cache, &id), false) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
@@ -296,18 +390,111 @@ pub fn for_target(cache: &Path, path: &Path) -> io::Result<Option<String>> {
 
 pub fn last(cache: &Path) -> Option<String> {
     let mut bytes = Vec::new();
-    File::open(cache.join("why").join(key(&workspace().ok()?)))
+    let id = key(&workspace().ok()?);
+    reader(&cache.join("why").join(&id), false)
         .ok()?
         .take(MAX + 2049)
         .read_to_end(&mut bytes)
         .ok()?;
     let text = String::from_utf8_lossy(&bytes);
-    Some(text.split_once('\n')?.1.to_owned())
+    let (token, report) = text.split_once('\n')?;
+    (workspace_id(token)? == id).then(|| report.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_writer_a_child_and_a_reader_each_keep_the_open_report() {
+        use std::io::Seek;
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let id = key(dir);
+        let path = dir.join(&id);
+        let start = |n| publish(&path, &id, &format!("{id}.{n}\nCargo check {n}\n")).unwrap();
+        let first = start(1);
+        let mut child = join(dir, format!("{id}.1")).unwrap().1;
+        drop(first);
+        let second = start(2);
+        append(&child, MAX, "first", "late event");
+        assert!(join(dir, format!("{id}.1")).is_none());
+        let mut previous = String::new();
+        child.rewind().unwrap();
+        child.read_to_string(&mut previous).unwrap();
+        assert!(previous.ends_with("Cargo check 1\n[first] late event\n"));
+        let mut reading = reader(&path, false).unwrap();
+        drop(second);
+        let third = start(3);
+        previous.clear();
+        reading.read_to_string(&mut previous).unwrap();
+        assert_eq!(previous, format!("{id}.2\nCargo check 2\n"));
+        let fourth = start(4);
+        append(&third, MAX, "third", "not current");
+        append(&fourth, MAX, "fourth", "current");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{id}.4\nCargo check 4\n[fourth] current\n")
+        );
+    }
+
+    #[test]
+    fn an_idle_report_can_start_over_without_carrying_events_or_tokens() {
+        use std::os::unix::fs::MetadataExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let id = key(dir);
+        let path = dir.join(&id);
+        let first = publish(&path, &id, &format!("{id}.1\nCargo build\n")).unwrap();
+        append(&first, MAX, "build", &"obsolete".repeat(256));
+        let old = first.metadata().unwrap();
+        #[cfg(target_os = "linux")]
+        let supported = reuse::marked(&first, &id) && old.mode() & 0o7777 == 0o600;
+        drop(first);
+        let latest = format!("{id}.2\nJato diag\n");
+        let second = publish(&path, &id, &latest).unwrap();
+        let same = old.ino() == second.metadata().unwrap().ino();
+        #[cfg(target_os = "linux")]
+        assert_eq!(same, supported);
+        #[cfg(not(target_os = "linux"))]
+        assert!(!same);
+        assert!(join(dir, format!("{id}.1")).is_none());
+        let child = join(dir, format!("{id}.2")).unwrap().1;
+        append(&child, MAX, "cargo", "done");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{latest}[cargo] done\n")
+        );
+    }
+
+    #[test]
+    fn replacing_a_report_never_resets_a_link_or_an_older_writers_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let id = key(dir);
+        let path = dir.join(&id);
+        let other = dir.join("another");
+        let start = |n| publish(&path, &id, &format!("{id}\nCargo check {n}\n")).unwrap();
+        fs::write(&path, format!("{id}\nCargo build\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let legacy = File::open(&path).unwrap();
+        let first = start(1);
+        assert_eq!(legacy.metadata().unwrap().nlink(), 0);
+        drop(first);
+        fs::hard_link(&path, &other).unwrap();
+        drop(start(2));
+        let expected = format!("{id}\nCargo check 1\n");
+        assert_eq!(fs::read_to_string(&other).unwrap(), expected);
+        fs::remove_file(&path).unwrap();
+        symlink(&other, &path).unwrap();
+        drop(start(3));
+        assert_eq!(fs::read_to_string(&other).unwrap(), expected);
+        fs::write(&path, format!("{}\nCargo check 3\n", key(&other))).unwrap();
+        let wrong = File::open(&path).unwrap();
+        drop(start(4));
+        assert_eq!(wrong.metadata().unwrap().nlink(), 0);
+    }
 
     #[test]
     fn target_reports_check_identity_and_keep_a_bounded_shard() {
