@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.263
+
+An edit to one package used to send another package back to Cargo once per edit. When Cargo finds a selection fresh in a complete workspace build without scripts or recorded removals, Jato now records just the compilations it needed. Keep all their producers and every source probe made this time. Leave the other package’s files in place. In an empty target the first attempt restored four extra library copies and their Make depfiles. Keep a published copy only where it was used. A regression exercises that distinction even when the new selection needs every compilation.
+
+Compared optimized binaries in simultaneous pairs of Git clones of 41 packages, ten chains of four libraries with one common dependency. Each pair used private caches and targets, four jobs, the dev and test profiles without debug info or incremental compilation, `--locked`, `JATO_EDIT_WINDOW=0` and `JATO_BUSY=0`. Ran the workspace command, then chose one package, then edited a module in each of the other nine chains in turn. Used `check`, `build`, `clippy --all-targets` and `test --lib` in separate trials. The workspace test build used `--no-run`. Direct test execution and test result caching were off. Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 with 32 cores and 64 threads, 251 GiB RAM, load 51–55.
+
+All 36 unrelated edits hit, up from none. In command order, median paired savings against 0.22.262 were 47, 56, 89 and 70 ms. In another nine pairs per command against Cargo they were 11, 12, 34 and 9 ms. Editing the selected chain rebuilt four, four, five and four units on both Jato versions. The test printed the changed answer.
+
+Compared each restored package with individual compiler lookups and a fresh cache at the same path. All files matched except Cargo’s empty locks. An escaped path used individual lookups for check and build and matched all 38 and 46 files. In a Clippy trial with warnings, the package replayed its own and its dependency’s warnings, leaving the other package’s out. All 82 workspace compiler lookups hit. Four libraries changed from primary packages to dependencies for the package command. Those four compiled once in the individual lookup trial, then all six lookups hit.
+
 ## 2026-12-18 · Jato 0.22.262
 
 Release checks now run on the build server. Removed the workflow and its publication scripts. A push only updates the repository. Each release still needs both Linux archives and their checksums.

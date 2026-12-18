@@ -5319,16 +5319,41 @@ impl Start {
             })
     }
 
+    /// When the whole previous build is still there and Cargo ran no
+    /// compiler, we can record just the selection it found fresh. Leave
+    /// scripts together with their consumers: Cargo passes their output
+    /// on in arguments and environment, without another file read.
+    fn fresh_selection(&self, parts: &Parts) -> bool {
+        self.other
+            && !self.prune_unused
+            && self.replanned.is_empty()
+            && self.manifest.scripts.is_empty()
+            && self.manifest.removed.is_empty()
+            && !self.again.contains(&true)
+            && self.rerun.is_empty()
+            && !self.placed.contains(&false)
+            && parts.units.is_empty()
+            && parts.scripted.is_empty()
+            && parts.removed.is_empty()
+            && parts.outputs.is_empty()
+    }
+
     /// Exclude only compilations whose files Cargo and its compilers
     /// never asked about. A new plan or a seed can leave out any such
     /// compilation. A build resting on another selection keeps the other
-    /// command's files except for readers of a replaced library, and
-    /// except where a build script had to run again: what such a script
+    /// command's files unless Cargo found the new selection fresh,
+    /// a library was replaced or a script had to run again. What a script
     /// prints reaches compilers through Cargo, which made again every one
     /// it asked about that the script has a say in. One of another
     /// command's that it did not ask about may be one of those, and
     /// nothing says which.
-    fn dropped(&self, roots: &Roots, report: &Report, parts: Option<&Parts>) -> Vec<bool> {
+    fn dropped(
+        &self,
+        roots: &Roots,
+        report: &Report,
+        parts: Option<&Parts>,
+        fresh_selection: bool,
+    ) -> Vec<bool> {
         let borrowing = self.replanned.is_empty() && !self.prune_unused;
         let mut candidates = if borrowing {
             let mut readers = match parts.filter(|parts| self.other && !parts.outputs.is_empty()) {
@@ -5338,7 +5363,7 @@ impl Start {
                         .get(&(prior.root, prior.path.clone()))
                         .is_some_and(|now| now.digest != prior.digest)
                 }),
-                None => vec![false; self.manifest.parts.len()],
+                None => vec![fresh_selection; self.manifest.parts.len()],
             };
             if !self.rerun.is_empty() {
                 for (at, reader) in readers.iter_mut().enumerate() {
@@ -5376,19 +5401,27 @@ impl Start {
             }
         }
         if borrowing {
-            // Cargo can publish a second copy under another name. If this
-            // build used either name, keep the old reader for verification.
-            let copies: HashSet<_> = self
-                .manifest
-                .parts
-                .iter()
-                .zip(&candidates)
-                .filter(|(_, candidate)| **candidate)
-                .flat_map(|(part, _)| &part.outputs)
-                .map(|&i| self.manifest.outputs[i as usize].digest)
-                .collect();
+            // Cargo can publish a second copy under another name. In
+            // a fresh selection an output of another compiler is never
+            // such a copy, even for the many identical empty metadata
+            // files Clippy writes when checking test targets.
+            let mut written = fresh_selection.then(|| vec![false; self.manifest.outputs.len()]);
+            let mut copies = HashSet::new();
+            for (part, &candidate) in self.manifest.parts.iter().zip(&candidates) {
+                if candidate {
+                    for &at in &part.outputs {
+                        copies.insert(self.manifest.outputs[at as usize].digest);
+                        if let Some(written) = &mut written {
+                            written[at as usize] = true;
+                        }
+                    }
+                }
+            }
             for (i, file) in self.manifest.outputs.iter().enumerate() {
-                if copies.contains(&file.digest) && touched(i as u32) {
+                if written.as_ref().is_none_or(|w| !w[i])
+                    && copies.contains(&file.digest)
+                    && touched(i as u32)
+                {
                     keep_digests.insert(file.digest);
                 }
             }
@@ -5403,6 +5436,9 @@ impl Start {
             {
                 *candidate = false;
             }
+        }
+        if fresh_selection && !self.manifest.keeps_producers(&candidates) {
+            candidates.fill(false);
         }
         candidates
     }
@@ -5958,31 +5994,59 @@ fn compiler_files(manifest: &Manifest) -> Vec<bool> {
     files
 }
 
+/// Match one of Cargo's published copies with a compiler product from
+/// the same profile, in either the deps or per-unit output layout.
+#[derive(PartialEq, Eq, Hash)]
+struct ProfileProduct<'a> {
+    profile: &'a Path,
+    digest: Digest,
+    size: u64,
+    mode: u32,
+}
+
+impl<'a> ProfileProduct<'a> {
+    fn new(output: &Output, profile: &'a Path) -> Option<Self> {
+        (output.root == roots::TARGET && output.size > 0 && output.encoding == Encoding::Raw)
+            .then_some(Self {
+                profile,
+                digest: output.digest,
+                size: output.size,
+                mode: output.mode,
+            })
+    }
+
+    fn source(output: &'a Output) -> Option<Self> {
+        let profile = crate::target_lock::profile(&output.path)?;
+        let dir = output.path.parent()?;
+        if (dir.ends_with("deps") && dir.parent() == Some(profile))
+            || (dir.ends_with("out") && script_dir_at(&output.path, profile).is_some())
+        {
+            Self::new(output, profile)
+        } else {
+            None
+        }
+    }
+
+    fn published(output: &'a Output) -> Option<Self> {
+        Self::new(output, output.path.parent()?)
+    }
+}
+
 /// Cargo publishes compiler products under a second name in the
 /// profile. If only that name is missing, let Cargo publish it again.
 /// A matching compiler copy must still pass the ordinary output checks.
 fn cargo_product_copy(manifest: &Manifest, out: &Output) -> bool {
-    let Some(profile) = out.path.parent() else {
+    let Some(copy) = ProfileProduct::published(out) else {
         return false;
     };
-    if out.size == 0 || out.encoding != Encoding::Raw {
-        return false;
-    }
-    manifest.parts.iter().any(|part| {
-        part.outputs.iter().any(|&at| {
+    manifest
+        .parts
+        .iter()
+        .flat_map(|part| &part.outputs)
+        .any(|&at| {
             let source = &manifest.outputs[at as usize];
-            source.root == roots::TARGET
-                && source.digest == out.digest
-                && source.size == out.size
-                && source.mode == out.mode
-                && source.encoding == out.encoding
-                && crate::target_lock::profile(&source.path) == Some(profile)
-                && source.path.parent().is_some_and(|dir| {
-                    (dir.ends_with("deps") && dir.parent() == Some(profile))
-                        || (dir.ends_with("out") && script_dir_at(&source.path, profile).is_some())
-                })
+            source.digest == out.digest && ProfileProduct::source(source).as_ref() == Some(&copy)
         })
-    })
 }
 
 /// In a live target, Cargo can replace a missing dep marker or copy
@@ -10123,8 +10187,12 @@ fn record(
     // again: what it had written before and did not write now. All of it
     // is taken out of the target directory, as a build from nothing
     // would not have it.
-    let dropped: Vec<bool> =
-        start.map_or_else(Vec::new, |start| start.dropped(roots, report, parts));
+    let fresh_selection = start
+        .zip(parts)
+        .is_some_and(|(start, parts)| start.fresh_selection(parts));
+    let dropped: Vec<bool> = start.map_or_else(Vec::new, |start| {
+        start.dropped(roots, report, parts, fresh_selection)
+    });
     if let Some(start) = start
         && start.replanned.is_empty()
         && !start.prune_unused
@@ -10163,6 +10231,34 @@ fn record(
                 }
             }
         }
+        if fresh_selection {
+            // A dependency still supplies its library from the unit
+            // directory. The workspace also published it at the top of
+            // the profile. Keep that name only if this command used it,
+            // without disturbing the copy already in the live target.
+            let products: HashSet<_> = base
+                .parts
+                .iter()
+                .flat_map(|p| &p.outputs)
+                .filter_map(|&at| ProfileProduct::source(&base.outputs[at as usize]))
+                .collect();
+            let read: HashSet<_> = base
+                .parts
+                .iter()
+                .flat_map(|p| p.reads.iter().copied())
+                .collect();
+            for &at in &base.ours {
+                let file = &base.outputs[at as usize];
+                if !theirs.contains(&at)
+                    && !read.contains(&at)
+                    && ProfileProduct::published(file).is_some_and(|copy| products.contains(&copy))
+                    && let Some(path) = roots.join(file.root, &file.path)
+                    && !report.paths.contains_key(&path)
+                {
+                    gone.insert(start.place(at));
+                }
+            }
+        }
         for (at, output) in base.outputs.iter().enumerate() {
             let copy = output.size > 0
                 && bytes.contains(&output.digest)
@@ -10175,7 +10271,11 @@ fn record(
                 gone.insert((output.root, output.path.clone()));
             }
         }
-        if !start.replanned.is_empty() || start.prune_unused || dropped.contains(&true) {
+        if !start.replanned.is_empty()
+            || start.prune_unused
+            || dropped.contains(&true)
+            || (fresh_selection && !gone.is_empty())
+        {
             let touched: HashSet<&Path> = report
                 .paths
                 .keys()
@@ -10370,7 +10470,16 @@ fn record(
             }
             gone.extend(nobodys);
         }
-        if !gone.is_empty() {
+        if fresh_selection && !gone.is_empty() {
+            log(
+                job.name(),
+                format_args!(
+                    "Cargo found the selection fresh. Leaving {} files out of this record and in the target, including {} unused compilations",
+                    gone.len(),
+                    dropped.iter().filter(|dropped| **dropped).count(),
+                ),
+            );
+        } else if !gone.is_empty() {
             log(
                 job.name(),
                 format_args!(
@@ -12217,6 +12326,18 @@ fn record(
                 ));
             }
             for &position in &base.asked {
+                // The earlier Cargo also asked about source files on
+                // behalf of compilers this selection never needed. Keep a
+                // probe if anyone here asked about the file, or even one
+                // retained compiler used it.
+                let input = &base.inputs[position as usize];
+                if fresh_selection
+                    && input.root == roots::WORK
+                    && flags[position as usize] & (F_PART | F_KEPT) == F_PART
+                    && !examined_now.contains(&(input.root, input.path.clone()))
+                {
+                    continue;
+                }
                 asked.insert(carry(position, &mut manifest, false)?);
             }
             // A script that ran this time supplies its current observations,

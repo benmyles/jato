@@ -3631,6 +3631,25 @@ impl Manifest {
         Some(next)
     }
 
+    /// Cargo may accept a compilation without opening every file its
+    /// compiler used. Only narrow a fresh selection when every retained
+    /// compilation still has its producers, including through Cargo copies.
+    pub(crate) fn keeps_producers(&self, dropped: &[bool]) -> bool {
+        if !dropped.contains(&true) {
+            return true;
+        }
+        if !dropped.contains(&false) {
+            return false;
+        }
+        let mut stale = Stale {
+            again: dropped.to_vec(),
+            scripts: vec![false; self.scripts.len()],
+            ..Stale::default()
+        };
+        self.invalidate_consumers(&mut stale);
+        stale.again == dropped && !stale.scripts.contains(&true)
+    }
+
     /// Earlier readers of a file replaced by this selection, including
     /// readers reached through another compiler. Test each path once
     /// even when every compiler read the same dependency.
@@ -4277,6 +4296,11 @@ mod tests {
         });
         assert_eq!(calls.get(), 2);
         assert_eq!(stale, [false, true, true, true, false]);
+        assert!(build.keeps_producers(&stale));
+        assert!(build.keeps_producers(&[false, false, false, false, true]));
+        assert!(!build.keeps_producers(&[true, false, false, false, false]));
+        assert!(!build.keeps_producers(&[false, true, false, false, false]));
+        assert!(!build.keeps_producers(&[true; 5]));
         assert_eq!(build.displaced_readers(|_| false), [false; 5]);
     }
 

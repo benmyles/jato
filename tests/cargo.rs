@@ -10649,6 +10649,187 @@ fn main() {
     assert!(!mended.contains("needless_return"), "{mended}");
 }
 
+#[test]
+fn a_smaller_selection_can_keep_every_compiler_without_every_copy() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let manifest = p.root.join("Cargo.toml");
+    let mut workspace = fs::read_to_string(&manifest).unwrap();
+    workspace.push_str("[workspace]\nmembers=['leaf']\n");
+    write(&manifest, &workspace);
+    let profile = p.root.join("target/debug");
+    let library = profile.join("libleaf.rlib");
+    let depfile = profile.join("libleaf.d");
+    let build = |selection: &[&str]| {
+        let result = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .arg("build")
+                .args(selection),
+        );
+        String::from_utf8(result.stderr).unwrap()
+    };
+    build(&["--workspace"]);
+    let bytes = fs::read(&library).unwrap();
+    let rule = fs::read(&depfile).unwrap();
+    let app = &["-p", "app"];
+    let trace = build(app);
+    assert!(
+        trace.contains("resting on another command's build"),
+        "{trace}"
+    );
+    assert_eq!(fs::read(&library).unwrap(), bytes);
+    assert_eq!(fs::read(&depfile).unwrap(), rule);
+    p.clean();
+    let trace = build(app);
+    assert!(trace.contains("[cargo] hit:"), "{trace}");
+    assert!(!library.exists() && !depfile.exists(), "{trace}");
+    assert!(profile.join("app.d").is_file(), "{trace}");
+    assert_eq!(
+        success(&mut Command::new(profile.join("app"))).stdout,
+        b"one:none\n"
+    );
+
+    // Selecting the library itself makes Cargo publish both names.
+    build(&["-p", "leaf"]);
+    assert_eq!(fs::read(library).unwrap(), bytes);
+    assert_eq!(fs::read(depfile).unwrap(), rule);
+}
+
+#[test]
+fn another_package_edit_does_not_invalidate_a_smaller_selection() {
+    if !observes() {
+        return;
+    }
+    for command in ["check", "build"] {
+        smaller_selection(command);
+    }
+    if has_matching_clippy() {
+        // The test targets can produce the same empty metadata files.
+        smaller_selection("clippy");
+    }
+}
+
+fn smaller_selection(command: &str) {
+    let p = Project::whole();
+    let manifest = p.root.join("Cargo.toml");
+    let mut workspace = fs::read_to_string(&manifest).unwrap();
+    workspace.push_str("[workspace]\nmembers=['leaf','side']\n");
+    write(&manifest, &workspace);
+    write(
+        p.root.join("side/Cargo.toml"),
+        "[package]\nname='side'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("side/src/lib.rs"),
+        "mod value; pub use value::get;",
+    );
+    let other = p.root.join("side/src/value.rs");
+    write(&other, "pub fn get() -> u32 { 1 }");
+    if command == "clippy" {
+        for (path, lint) in [("side/src/lib.rs", "other"), ("src/main.rs", "selected")] {
+            let path = p.root.join(path);
+            let source = fs::read_to_string(&path).unwrap();
+            write(
+                &path,
+                &format!("{source}\npub fn lint_{lint}() -> u8 {{ return 18; }}\n"),
+            );
+        }
+    }
+    let check_warnings = |trace: &str| {
+        if command == "clippy" {
+            assert!(trace.contains("fn lint_selected("), "{trace}");
+            assert!(!trace.contains("fn lint_other("), "{trace}");
+        }
+    };
+    let profile = p.root.join("target/debug");
+    let side = || {
+        freshness_records(&profile)
+            .into_iter()
+            .filter(|(path, _)| path.ends_with("dep-lib-side"))
+            .map(|(path, written)| {
+                assert!(written, "{}", path.display());
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect::<Vec<_>>()
+    };
+    let run = |selection: &[&str]| {
+        let out = p
+            .command()
+            .env("JATO_LOG", "debug")
+            .arg(command)
+            .args((command == "clippy").then_some("--all-targets"))
+            .args(selection)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let all = &["--workspace"];
+    let app = &["-p", "app"];
+    let (ok, trace) = run(all);
+    assert!(ok && !side().is_empty(), "{trace}");
+    if command == "clippy" {
+        assert!(trace.contains("fn lint_other("), "{trace}");
+    }
+    let original = side();
+    let (ok, trace) = run(app);
+    assert!(
+        ok && trace.contains("resting on another command's build"),
+        "{trace}"
+    );
+    check_warnings(&trace);
+    assert_eq!(side(), original);
+    // Cargo did not use this compilation. Keep it on disk for the
+    // workspace without making its module an input of the app.
+    write(&other, "compile_error!(\"broken side\");");
+    make_old(&other);
+    let (ok, trace) = run(app);
+    assert!(ok && trace.contains("[cargo] hit:"), "{trace}");
+    assert_eq!(side(), original);
+    let (ok, trace) = run(all);
+    assert!(!ok && trace.contains("broken side"), "{trace}");
+
+    // Restoring just the app must not put back the unused compilation
+    // or a freshness record for it. Its dependency still matters.
+    p.clean();
+    let (ok, trace) = run(app);
+    assert!(ok && trace.contains("[cargo] hit:"), "{trace}");
+    check_warnings(&trace);
+    assert!(side().is_empty(), "{trace}");
+    if command == "build" {
+        assert_eq!(
+            success(&mut Command::new(profile.join("app"))).stdout,
+            b"one:none\n"
+        );
+        assert!(!profile.join("libside.rlib").exists());
+        assert!(!profile.join("libside.d").exists());
+        // The app uses leaf's compiler product. It has no use for
+        // the second name Cargo gave it in the workspace build.
+        assert!(!profile.join("libleaf.rlib").exists(), "{trace}");
+        assert!(!profile.join("libleaf.d").exists(), "{trace}");
+        assert!(profile.join("app.d").is_file(), "{trace}");
+    }
+    // Cargo checked whether this target existed even for the app.
+    // The new record must remember the probe it actually made.
+    let root = p.root.join("side/src/lib.rs");
+    let src = fs::read_to_string(&root).unwrap();
+    fs::remove_file(&root).unwrap();
+    let (ok, trace) = run(app);
+    assert!(!ok && !trace.contains("[cargo] hit:"), "{trace}");
+    write(root, &src);
+    let shared = p.root.join("leaf/src/value.rs");
+    write(&shared, "compile_error!(\"broken leaf\");");
+    make_old(&shared);
+    let (ok, trace) = run(app);
+    assert!(!ok && trace.contains("broken leaf"), "{trace}");
+}
+
 /// A check, a build, Clippy and a test build follow one another in one
 /// target. The first of them ran a build script that made a directory
 /// there for a Cargo of its own, and its record says the directory was not
