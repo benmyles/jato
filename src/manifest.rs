@@ -24,6 +24,9 @@ use std::path::{Path, PathBuf};
 pub struct Directory {
     pub mode: u16,
     link_only: bool,
+    /// The listing contained only the build's own outputs. Restoring
+    /// those files can supply the directory if it is missing.
+    generated: bool,
 }
 
 impl Directory {
@@ -31,6 +34,7 @@ impl Directory {
         Self {
             mode,
             link_only: false,
+            generated: false,
         }
     }
 }
@@ -73,6 +77,11 @@ impl State {
             14 => State::Failed(crate::observe::LookupError::decode(r.byte()?)?),
             1 => State::directory(None, u16::MAX),
             2 => State::directory(Some(r.digest()?), u16::MAX),
+            16 => {
+                let mode = u16::try_from(r.number()?)?;
+                ensure!(mode <= 0o7777, "invalid directory permissions");
+                State::output_listing(mode)
+            }
             tag @ 11..=13 => {
                 let mode = u16::try_from(r.number()?)?;
                 ensure!(mode <= 0o7777, "invalid directory permissions");
@@ -81,6 +90,7 @@ impl State {
                     Directory {
                         mode,
                         link_only: tag == 13,
+                        generated: false,
                     },
                 )
             }
@@ -115,12 +125,27 @@ impl State {
         Self::Dir(names, Directory::new(mode))
     }
 
+    pub fn output_listing(mode: u16) -> Self {
+        Self::Dir(
+            Some(listing_digest(Vec::new())),
+            Directory {
+                generated: true,
+                ..Directory::new(mode)
+            },
+        )
+    }
+
+    pub fn is_output_listing(&self) -> bool {
+        matches!(self, Self::Dir(Some(_), dir) if dir.generated)
+    }
+
     pub fn observed_directory(access: &crate::observe::Access) -> Self {
         Self::Dir(
             None,
             Directory {
                 mode: access.mode,
                 link_only: access.link_only,
+                generated: false,
             },
         )
     }
@@ -333,7 +358,10 @@ impl State {
                 true
             }
             (Self::Dir(left, x), Self::Dir(right, y))
-                if x.mode == y.mode && (left.is_none() || right.is_none()) =>
+                if !x.generated
+                    && !y.generated
+                    && x.mode == y.mode
+                    && (left.is_none() || right.is_none()) =>
             {
                 x.link_only &= y.link_only;
                 *left = left.or(*right);
@@ -729,6 +757,9 @@ pub struct Script {
 pub(crate) enum CompilerChange {
     Missing,
     Replaced,
+    /// Missing from a different command whose unused units are
+    /// already being left out of the next record.
+    MissingBorrowed,
 }
 
 /// What a build that starts from another has to do about the inputs that
@@ -1117,6 +1148,10 @@ impl Manifest {
             match &input.state {
                 State::Absent => w.0.push(0),
                 State::Failed(cause) => w.0.extend_from_slice(&[14, *cause as u8]),
+                State::Dir(_, dir) if dir.generated => {
+                    w.0.push(16);
+                    w.number(u64::from(dir.mode));
+                }
                 State::Dir(names, dir) => {
                     if dir.mode == u16::MAX {
                         w.0.push(if names.is_some() { 2 } else { 1 });
@@ -1554,6 +1589,10 @@ impl Manifest {
             let path = path.to_owned();
             let link = r.optional()?.map(<[u8]>::to_vec);
             let state = State::decode(&mut r)?;
+            ensure!(
+                !state.is_output_listing() || (root == crate::roots::TARGET && link.is_none()),
+                "invalid output listing"
+            );
             root_input |= root != crate::roots::ABSOLUTE;
             m.inputs.push(Input {
                 root,
@@ -1964,7 +2003,7 @@ pub fn own_names<'a>(
     own
 }
 
-type OutputNames<'a> = HashMap<(u8, &'a Path), HashSet<&'a OsStr>>;
+pub(crate) type OutputNames<'a> = HashMap<(u8, &'a Path), HashSet<&'a OsStr>>;
 
 /// The names in a directory, without the sorted names in `own`.
 pub fn list(dir: &Path, own: &[OsString]) -> io::Result<Digest> {
@@ -2228,7 +2267,7 @@ impl Manifest {
     /// Only directories the command listed need exclusions. A large build
     /// often lists workspace sources but writes thousands of target files.
     /// Borrow names from the manifest and avoid a linear scan per sibling.
-    fn index_dir_own(&self) -> OutputNames<'_> {
+    pub(crate) fn index_dir_own(&self) -> OutputNames<'_> {
         let mut by_dir = OutputNames::new();
         let mut listed = [false; 256];
         for input in &self.inputs {
@@ -2942,6 +2981,10 @@ impl Manifest {
                 push_seen(seen);
                 Ok(())
             }
+            (state, Kind::Absent) if state.is_output_listing() => {
+                push_seen(seen);
+                Ok(())
+            }
             (State::Absent, Kind::File) => {
                 if let Some(out) = self.own_output_found_absent(input) {
                     let (result, bytes) =
@@ -3483,6 +3526,7 @@ impl Manifest {
             if input.root != crate::roots::TARGET
                 || !(input.state == State::RequiresAbsence
                     || (matches!(input.state, State::File(..) | State::Dir(Some(_), _))
+                        && !input.state.is_output_listing()
                         && Self::is_build_script_out_path(&input.path)))
             {
                 continue;
@@ -3576,8 +3620,10 @@ impl Manifest {
     /// whether the file disappeared or now holds different bytes.
     /// Never infer ownership from a filename.
     /// Require an observed chain into this selection before asking Cargo
-    /// to make another command's output again. A script must keep the
-    /// answers it observed in its current output directory.
+    /// to make another command's output again. When dropping a missing
+    /// borrowed unit instead, require the entire chain to belong to the
+    /// other command. A script must keep the answers it observed in its
+    /// current output directory.
     pub(crate) fn without_compiler_file(
         &self,
         stale: &Stale,
@@ -3603,8 +3649,10 @@ impl Manifest {
         if writers.next().is_some() || self.ours.contains(&index) {
             return None;
         }
-        // Another file may already have selected this producer.
-        if stale.again[writer] {
+        // Another file may already have selected this producer. When
+        // forgetting it, still check that no selected unit depends on it.
+        let needs_consumer = !matches!(change, CompilerChange::MissingBorrowed);
+        if needs_consumer && stale.again[writer] {
             return Some(stale.clone());
         }
         // Compute this closure separately. A compiler already due to a
@@ -3616,20 +3664,22 @@ impl Manifest {
         // A compiler of a script's own Cargo can run only if the
         // script does. Check those units as for a change to their inputs.
         self.scripts_of_stale_units(&mut next, false, 0).ok()?;
-        if next.scripts.iter().any(|dirty| *dirty)
-            || !next
-                .again
-                .iter()
-                .enumerate()
-                .any(|(i, &dirty)| dirty && self.theirs.binary_search(&(i as u32)).is_err())
-        {
+        let reaches_selection = next
+            .again
+            .iter()
+            .enumerate()
+            .any(|(i, &dirty)| dirty && self.theirs.binary_search(&(i as u32)).is_err());
+        if next.scripts.contains(&true) || reaches_selection != needs_consumer {
             return None;
+        }
+        if stale.again[writer] {
+            return Some(stale.clone());
         }
         for (needed, prior) in next.again.iter_mut().zip(&stale.again) {
             *needed |= *prior;
         }
         match change {
-            CompilerChange::Missing => next.causes.missing += 1,
+            CompilerChange::Missing | CompilerChange::MissingBorrowed => next.causes.missing += 1,
             CompilerChange::Replaced => next.causes.replaced += 1,
         }
         Some(next)
@@ -4145,6 +4195,7 @@ impl Manifest {
                 other(format!("{} lookup result changed", path.display()))
             }
             (State::Absent | State::RequiresAbsence, Kind::Absent) => Ok(()),
+            (state, Kind::Absent) if state.is_output_listing() => Ok(()),
             (State::Absent, Kind::File) => {
                 if let Some(out) = self.own_output_found_absent(input)
                     && store.holds(out, &path, here.roots)
@@ -4549,6 +4600,24 @@ mod tests {
             .unwrap();
         assert_eq!(retry.again, [true, true, true, false]);
         assert_eq!(retry.causes.missing, 1);
+        // Neither the current selection nor the inputs that reach it
+        // can be discarded, even when it already needs rebuilding.
+        for file in 0..3 {
+            assert!(
+                build
+                    .without_compiler_file(&stale, file, CompilerChange::MissingBorrowed)
+                    .is_none()
+            );
+        }
+        let omitted = build
+            .without_compiler_file(&stale, 3, CompilerChange::MissingBorrowed)
+            .unwrap();
+        assert_eq!(omitted.again, [false, false, true, true]);
+        assert_eq!(omitted.causes.missing, 1);
+        let repeated = build
+            .without_compiler_file(&omitted, 3, CompilerChange::MissingBorrowed)
+            .unwrap();
+        assert_eq!(repeated.causes.missing, 1);
         assert!(
             build
                 .without_compiler_file(&stale, 3, CompilerChange::Missing)
@@ -4592,6 +4661,13 @@ mod tests {
         );
         build.scripts[0].program = 3;
         build.scripts[0].outputs.push(0);
+        for file in [0, 3] {
+            assert!(
+                build
+                    .without_compiler_file(&stale, file, CompilerChange::MissingBorrowed)
+                    .is_none()
+            );
+        }
         assert!(
             build
                 .without_compiler_file(&stale, 0, CompilerChange::Missing)
@@ -4916,6 +4992,63 @@ mod tests {
                 assert!(failure.why.contains("more than 0 other files"));
             }
         }
+    }
+
+    #[test]
+    fn an_output_listing_checks_surviving_names_and_can_restore_a_missing_parent() {
+        use crate::roots::{Root, TARGET};
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let dir = target.join("products");
+        let roots = Roots {
+            work: None,
+            target: Some(Root::at(target)),
+        };
+        let env = Env::new();
+        let here = || Here::new(&roots, &env, &[], None, false);
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        let mut m = Manifest::default();
+        m.inputs.push(Input {
+            root: TARGET,
+            path: "products".into(),
+            link: None,
+            state: State::output_listing(0o750),
+        });
+        m.outputs.push(Output {
+            root: TARGET,
+            path: "products/ours".into(),
+            digest: [0; 32],
+            size: 0,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        });
+        let saved = Manifest::decode(&m.encode().unwrap()).unwrap();
+        assert_eq!(saved, m);
+        let mut check = |valid| {
+            assert_eq!(
+                saved.check_target(&roots, &mut store, None, false).is_ok(),
+                valid
+            );
+            assert_eq!(saved.holds_parallel(&mut here(), &mut store).is_ok(), valid);
+        };
+        check(true);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        check(false);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+        check(true);
+        fs::write(dir.join("ours"), "").unwrap();
+        check(true);
+        fs::write(dir.join("other"), "").unwrap();
+        check(false);
+        assert!(!m.inputs[0].state.merge(&State::directory(None, 0o750)));
+        m.inputs[0].state = State::output_listing(0o10000);
+        assert!(Manifest::decode(&m.encode().unwrap()).is_err());
+        m.inputs[0].state = State::output_listing(0o750);
+        m.inputs[0].root = WORK;
+        assert!(Manifest::decode(&m.encode().unwrap()).is_err());
     }
 
     #[test]
@@ -5299,6 +5432,7 @@ mod tests {
                     Directory {
                         mode: 0o755,
                         link_only: true,
+                        generated: false,
                     },
                 ),
             }],
@@ -5381,6 +5515,7 @@ mod tests {
                         Directory {
                             mode: 0o755,
                             link_only: true,
+                            generated: false,
                         },
                     ),
                 },

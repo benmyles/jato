@@ -634,7 +634,13 @@ impl Server {
         let window = match &self.mode {
             Mode::Watched { scopes, .. } if before != 0 => observe::ToolWindow {
                 before,
-                after: if cargo { 0 } else { scopes.events() },
+                // The next compiler can list these outputs as soon as
+                // Cargo gets its reply, while recording is still underway.
+                // For a hit, the reply has yet to be sent.
+                after: match observed {
+                    Some(report) if cargo => report.events,
+                    _ => scopes.events(),
+                },
             },
             _ => Default::default(),
         };

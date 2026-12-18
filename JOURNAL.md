@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.278
+
+A macro listed a dependency's output directory. With a new file in an otherwise empty target, Cargo and compiler-only reuse printed its name on Rust 1.100.1. A whole-build hit printed an empty line. Check every listed name and kind against the completed outputs the reader could see. Keep dependencies on their writers, and check for additional entries on lookup. Retire older whole builds. Tested separate output directories and Rust 1.89's shared directory. Verified files made by a live script, a restored script and tools including a C compiler reading from a pipe. A compiler that just crossed the directory to write an object had been counted as a second reader of its contents. Verified that case with an assembler on a private search path. The November 14 nightly clears the added file itself, which the restore now lets it do.
+
+Reproduced a repeated refusal in a populated target with two parallel nested Cargo builds for x86-64 and Arm64 musl. Cargo listed a transitive library’s directory to clear it, then a compiler listed the replacement. Check both observations before excluding any names. With a changed warning file that only the nested Cargo unlinked, require another script run. The reproduction hit on the second run without the warning change and the third with it. A separate Zig archiver replacing an archive it read still prevented storage.
+
+When a script runs again during a package test, up to 16 missing files from a previous command can stay missing. Check every reader, including units already due for rebuilding. Leave out a compiler with its consumers only if none is needed by this command or a script. Match a missing published library to a recorded compiler output and verify a missing Make rule against the library it names. Recheck target inputs under Cargo’s locks before changing files.
+
+Built Git workspaces of 19 and 161 packages, ran one package’s tests, backdated a source edit watched by a script, and removed files of another package. With just its published library and Make rule missing, the smaller case kept 164 of 229 files identical, up from 44. With its compiler outputs missing too, it kept 146. In the larger case, Jato avoided restoring four files and touching 1,560 others. The test put back alone matched a clean build apart from Cargo locks. Checked individual compiler hits, the next workspace build, a backdated error and controls with a replacement, a symlink and a needed dependency.
+
 ## 2026-12-18 · Jato 0.22.277
 
 A script or compiler can return to Cargo after committing even when a periodic sync has to retire the last references to a few files. Transfer the writer lock with the files. A worker either reserves all the names it needs or finishes under that lock. Leave a batch that may have to acquire the writer again on the caller, since a later publisher can itself be waiting for the worker. Verified the last reference during a paused handoff, raw and packed files, two occupied cleanup slots and the boundary at 64 names per group on Linux.

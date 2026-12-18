@@ -22,7 +22,8 @@
 - [x] Say in `jato why` how many compilations of another command went out of a build because a build script had to run again.
 - [x] Leave verified libraries of another command in place when a build script runs again. Exclude their unused profile copies and Make rules from a package test restored in an empty target.
 - [x] Check package tests after workspace checks and builds on 161 packages, including a script that watches another crate’s edited file and an error in a crate the test never built.
-- [ ] Measure the next workspace command when one verified companion is missing. Keep its freshness records out unless the compiler outputs still match.
+- [x] Test the next workspace build after removing an unused library’s metadata, published copy or Make rule. Keep its freshness records out when the compiler outputs are missing.
+- [ ] Measure how often changed listings in a build script’s output directory prevent recording a workspace build. Distinguish changes in the programs observed from changes in when their observations are collected.
 - [x] Continue in place when another command replaced a compiler product. Ask Cargo for its producer and the observed readers. Check missing files and replacements together.
 - [x] Follow Cargo’s freshness decisions after Clippy and two other packages’ tests. On the 158-package workspace Cargo asked for 374 compilations because byte-identical dependencies were newer than their readers. With verified dependency times it asked for two.
 - [ ] Measure how often a changed native archive still forces a build script to run again after switching commands. Two archives with identical members in a different order can affect linking. Keep checking the complete bytes.
@@ -35,6 +36,9 @@
 - [x] Let the first Rust edit confirm the script’s earlier run in this target when Cargo reads its exact marker and keeps the files the script looked for before writing. Exercise a watched file change and a missing marker.
 - [ ] Measure the first repeat after an edit with scripts that generate directory trees or run a Cargo inside their own output directory. A marker in an outer profile alone cannot confirm the inner Cargo’s decisions.
 - [ ] Have a record hold in the target that made it where a build script’s archiver removed a file that was not there. The record says the file has to be absent, the file is its own output, and the next command runs Cargo once to find nothing to do and records again: 2 to 3 s after every build from nothing on the 158-package workspace, 150 ms on a two-crate one with the `cc` crate.
+- [x] Preserve listings of compiler output directories on whole-build hits. Check outputs provided by a build script and its tools, including a C compiler fed through a pipe. Test a macro in an otherwise empty target with an added file and compare with Cargo, including Rust 1.89's shared dependency directory.
+- [x] Verify a transitive library’s output directory when a nested Cargo clears it and a compiler then lists it. Recheck a script that replaces a nested warning file without reading it.
+- [ ] Measure reuse with additional entries already present in a compiler output directory. Keep their observed names and kinds when the writer and each listing can be verified independently.
 - [x] Recheck native archives and generated source a library reads under `-L`. Check listings a macro uses there, including Cargo’s shared dependency directory. Exercise changes in place and a fresh target.
 - [x] Give rustc’s Make rules the target names Cargo requested. Check the compiler’s stable output directory, an external target, paths with spaces, a busy edit and a clean restore.
 - [x] Preserve the requested Make rule heads after a compiler error, including rules for outputs rustc never finished. Leave a file from an earlier run alone.

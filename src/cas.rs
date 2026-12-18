@@ -1874,6 +1874,40 @@ impl RestoreScratch {
             stream: zstd::stream::raw::Decoder::new()?,
         })
     }
+
+    // The caller bounds the expected size before asking to buffer it.
+    fn verified(
+        &mut self,
+        source: &File,
+        output: &crate::manifest::Output,
+        packed: bool,
+    ) -> io::Result<Option<&[u8]>> {
+        let data = if packed {
+            if !read_bounded(source, &mut self.in_buf, packed_size_limit(output.size))? {
+                return Ok(None);
+            }
+            let want = output.size as usize;
+            if self.out_buf.len() < want {
+                self.out_buf.resize(want, 0);
+            }
+            let buf = &mut self.out_buf[..want];
+            if !matches!(self.bulk.decompress_to_buffer(&self.in_buf, buf), Ok(n) if n == want) {
+                return Ok(None);
+            }
+            &buf[..]
+        } else {
+            if !read_bounded(source, &mut self.in_buf, output.size)?
+                || self.in_buf.len() as u64 != output.size
+            {
+                return Ok(None);
+            }
+            &self.in_buf[..]
+        };
+        if blake3::hash(data).as_bytes() != &output.digest {
+            return Ok(None);
+        }
+        Ok(Some(data))
+    }
 }
 
 /// Reusable per-worker buffers and zstd encoder for `stage_file` / `stage_many`.
@@ -2034,31 +2068,9 @@ fn place(
             if output.encoding.is_marked() {
                 ensure!(output.size <= TEXT_LIMIT * 4, "oversized marked object");
             }
-            let data = if packed {
-                if !read_bounded(&source, &mut scratch.in_buf, packed_size_limit(output.size))? {
-                    return Ok(None);
-                }
-                let want = output.size as usize;
-                if scratch.out_buf.len() < want {
-                    scratch.out_buf.resize(want, 0);
-                }
-                let buf = &mut scratch.out_buf[..want];
-                if !matches!(scratch.bulk.decompress_to_buffer(&scratch.in_buf, buf), Ok(n) if n == want)
-                {
-                    return Ok(None);
-                }
-                &buf[..]
-            } else {
-                if !read_bounded(&source, &mut scratch.in_buf, output.size)?
-                    || scratch.in_buf.len() as u64 != output.size
-                {
-                    return Ok(None);
-                }
-                &scratch.in_buf[..]
-            };
-            if blake3::hash(data).as_bytes() != &output.digest {
+            let Some(data) = scratch.verified(&source, output, packed)? else {
                 return Ok(None);
-            }
+            };
             let restored = match output.encoding {
                 Encoding::Text => how.roots.unmark(data),
                 Encoding::CargoDep => {
@@ -3163,6 +3175,36 @@ impl Store {
             out.extend(variants.into_iter().map(|(k, v)| copy(k, v)));
         }
         Ok(out)
+    }
+
+    /// Inspect a small recorded text file without publishing it. In
+    /// particular a missing Cargo depfile may tell us whose output it was.
+    pub(crate) fn recorded_text_starts_with(
+        &self,
+        output: &crate::manifest::Output,
+        roots: &Roots,
+        prefix: &[u8],
+    ) -> Result<bool> {
+        if output.size > 256 * 1024 || output.encoding == Encoding::CargoDep {
+            return Ok(false);
+        }
+        let Some(row) = self.object_row(&output.digest)? else {
+            return Ok(false);
+        };
+        if row.size != output.size {
+            return Ok(false);
+        }
+        let path = object_path(&self.dir, &output.digest, row.packed);
+        let source = self.objects.read_object(&path)?;
+        let mut scratch = RestoreScratch::new()?;
+        let Some(bytes) = scratch.verified(&source, output, row.packed)? else {
+            return Ok(false);
+        };
+        Ok(if output.encoding == Encoding::Text {
+            bytes.starts_with(&roots.mark(prefix))
+        } else {
+            bytes.starts_with(prefix)
+        })
     }
 
     /// Materialize a single raw CAS object (`digest`, `size`, `mode`) to `dest`
@@ -4982,7 +5024,7 @@ impl Store {
         damaged: &mut bool,
     ) -> Result<Option<Restored>> {
         let mut failure = RestoreFailure::default();
-        let result = self.restore_with_failure(candidate, manifest, roots, how, &mut failure);
+        let result = self.restore_with_failure(candidate, manifest, roots, how, &mut failure, None);
         *damaged |= failure.damaged;
         result
     }
@@ -4994,6 +5036,7 @@ impl Store {
         roots: &Roots,
         how: Placing<'_>,
         failure: &mut RestoreFailure,
+        omit_missing: Option<crate::command::BorrowedOmissions<'_>>,
     ) -> Result<Option<Restored>> {
         let damaged = &mut failure.damaged;
         failure.before_staging = true;
@@ -5069,7 +5112,7 @@ impl Store {
             _ => HashSet::new(),
         };
         let left = |i: usize| leave.as_ref().is_some_and(|omit| omit[i]);
-        let todo: Vec<usize> = if !tree {
+        let mut todo: Vec<usize> = if !tree {
             (0..dests.len()).filter(|&i| !left(i)).collect()
         } else if target_missing {
             let mut todo = Vec::with_capacity(dests.len());
@@ -5152,6 +5195,28 @@ impl Store {
         {
             return decline("output_symlink", None);
         }
+        // No second walk over the tree. Recheck target inputs against
+        // the new omissions before removing or staging a single file.
+        if let Some(omit) = omit_missing
+            && !target_missing
+            && (1..=16).contains(&todo.len())
+            && let Some(skip) = leave.as_deref_mut()
+            && todo.iter().all(|&i| {
+                manifest.outputs[i].root == crate::roots::TARGET
+                    && matches!(dests[i].symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            })
+            && omit.apply(manifest, self, roots, &todo, skip)
+        {
+            if let Err(mismatch) = manifest.check_target(roots, self, Some(skip), false) {
+                return decline("target_input", Some(mismatch));
+            }
+            debug_assert!(todo.iter().all(|&i| skip[i]));
+            let line = format!("unused files already missing count={}", todo.len());
+            crate::command::log("cargo", &line);
+            crate::why::build_event("cargo", &line);
+            todo.clear();
+        }
+        let left = |i: usize| leave.as_ref().is_some_and(|omit| omit[i]);
         // Consult ownership before unlinking a stale compiler output's Cargo
         // copy or replacing a live program with another selection's version.
         // Exact hits in fresh and already matching targets need only the core.
@@ -10530,6 +10595,36 @@ mod tests {
             fs::read(dir.path().join("placed")).unwrap()
                 == b"/different/generated/file\n".repeat(2048)
         );
+
+        // A missing Cargo copy must match the current name in the
+        // recorded rule. Check the object before trusting even a prefix.
+        let literal = &manifest.outputs[0];
+        let text = &manifest.outputs[1];
+        let matches = |file: &crate::manifest::Output| {
+            store
+                .recorded_text_starts_with(file, &relocated, b"/different/generated/")
+                .unwrap()
+        };
+        assert!(matches(text));
+        assert!(!matches(literal));
+        assert!(
+            !store
+                .recorded_text_starts_with(text, &relocated, b"/different/other/")
+                .unwrap()
+        );
+        let mut wrong = text.clone();
+        wrong.size += 1;
+        assert!(!matches(&wrong));
+        wrong.size = 256 * 1024 + 1;
+        assert!(!matches(&wrong));
+        let path = object_path(&store.dir, &text.digest, true);
+        let mut altered = raw;
+        *altered.last_mut().unwrap() = b'!';
+        let bytes = zstd::bulk::compress(&altered, 1).unwrap();
+        let other = dir.path().join("other");
+        fs::write(&other, bytes).unwrap();
+        fs::rename(other, path).unwrap();
+        assert!(!matches(text));
     }
 
     #[test]

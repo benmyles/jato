@@ -79,9 +79,11 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// build would not depend on the caller leaving the variable unset.
 /// Before v55 a test could restore the workspace's public library
 /// copies or a Make rule for a library it did not publish.
+/// Before v56 a directory made for a compiler's outputs could lose a
+/// listing a later compiler used, even one made by a procedural macro.
 macro_rules! whole_build_version {
     () => {
-        "v55"
+        "v56"
     };
 }
 
@@ -3331,6 +3333,7 @@ pub(crate) fn script_env_deps(printed: &[u8]) -> Vec<Vec<u8>> {
 }
 
 struct RecordedCompiler {
+    window: observe::ToolWindow,
     examined: Vec<u32>,
     wrote: Vec<Place>,
     names: bool,
@@ -3585,9 +3588,16 @@ pub struct Parts {
     /// Only one part may have listed this directory. Keep the exact
     /// names it excluded and guarded as its own regular files.
     script_listings: HashMap<Place, Option<HashSet<OsString>>>,
-    /// Earliest start of a Cargo compiler that read a file in OUT_DIR.
+    /// Earliest start of a Cargo compiler that read a file in OUT_DIR
+    /// or listed a target directory.
     /// The order in which recorders finish is not the order of the reads.
     compiler_reads: HashMap<u32, u64>,
+    /// Input number to the compilers that listed this directory. A
+    /// compiler that only looked up the directory is not a reader.
+    directory_readers: HashMap<u32, Vec<usize>>,
+    /// A tool can traverse a directory before a compiler lists it. A
+    /// second listing by the tool needs a proof of its own.
+    other_listings: HashSet<u32>,
     /// Places two commands found in different states. That is expected of
     /// what the build itself wrote in between, and nothing else.
     differing: BTreeMap<Place, Disagreement>,
@@ -3978,6 +3988,208 @@ impl Parts {
         )
     }
 
+    /// The listing in a unit record excludes the unit's own files.
+    /// Reconstruct all other names using only completed unit outputs
+    /// or verified files retained from the previous build. If any name
+    /// or file type differs, the digest alone cannot explain why.
+    fn listing_dependencies(
+        &self,
+        roots: &Roots,
+        report: &Report,
+        listings: HashMap<&Place, (u32, Digest)>,
+        names: &crate::manifest::OutputNames<'_>,
+        carried: &HashMap<Place, &Output>,
+    ) -> Result<HashMap<usize, Vec<Place>>, String> {
+        let mut dependencies: HashMap<usize, Vec<Place>> = HashMap::new();
+        if listings.is_empty() {
+            return Ok(dependencies);
+        }
+        // Compile records and restored scripts have their own observation
+        // windows. A live script's writes are in the enclosing report.
+        #[derive(Clone, Copy)]
+        enum Writer<'a> {
+            Unit(usize),
+            Script(&'a Scripted),
+        }
+        let mut writers = HashMap::new();
+        let units = self
+            .units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (Writer::Unit(i), &u.wrote));
+        let scripts = self.scripted.iter().map(|s| (Writer::Script(s), &s.wrote));
+        for (writer, files) in units.chain(scripts) {
+            for file in files {
+                if file.0 == roots::TARGET {
+                    writers
+                        .entry(file)
+                        .and_modify(|w| *w = None)
+                        .or_insert(Some(writer));
+                }
+            }
+        }
+        let script_known = |id: u16| id != 0 && usize::from(id) <= report.programs.len();
+        for (place, (number, digest)) in listings {
+            let entries = names.get(&(place.0, place.1.as_path())).ok_or_else(|| {
+                format!(
+                    "a compiler listed a missing output directory: {}",
+                    place.1.display()
+                )
+            })?;
+            for &reader in &self.directory_readers[&number] {
+                let before = self.units[reader].window.before;
+                let mut seen = Vec::with_capacity(entries.len());
+                let edges = dependencies.entry(reader).or_default();
+                for &name in entries {
+                    let file = (place.0, place.1.join(name));
+                    let writer = writers.get(&file);
+                    // Older Cargo puts the reader's own files in the same
+                    // directory as all the libraries.
+                    if matches!(writer, Some(Some(Writer::Unit(i))) if *i == reader) {
+                        continue;
+                    }
+                    let completed = |window: observe::ToolWindow| {
+                        window.before != 0
+                            && window.before <= window.after
+                            && window.after < before
+                            && self.outputs.contains_key(&file)
+                    };
+                    let access = || {
+                        roots
+                            .join(file.0, &file.1)
+                            .and_then(|p| report.paths.get(&p))
+                    };
+                    let ready = match writer {
+                        Some(Some(Writer::Unit(i))) => completed(self.units[*i].window),
+                        Some(Some(Writer::Script(child))) => {
+                            script_known(child.under)
+                                && completed(child.window)
+                                && access().is_none_or(|a| !a.written && !a.removed)
+                        }
+                        Some(None) => false,
+                        None => {
+                            !self.outputs.contains_key(&file)
+                                && match access() {
+                                    Some(a) if a.written || a.removed => {
+                                        script_known(a.wrote)
+                                            && a.by.as_slice() == [a.wrote]
+                                            && !a.stray
+                                            && !a.own_wrote
+                                            && a.written
+                                            && a.created
+                                            && !a.removed
+                                            && a.made != 0
+                                            && a.made < before
+                                            && a.link.is_none()
+                                            && a.origin.is_none()
+                                    }
+                                    _ => carried.contains_key(&file),
+                                }
+                        }
+                    };
+                    if !ready || self.removed.contains(&file) || self.differing.contains_key(&file)
+                    {
+                        return Err(format!(
+                            "a compiler listed {} without a single prior writer for {}",
+                            place.1.display(),
+                            file.1.display()
+                        ));
+                    }
+                    edges.push(file);
+                    seen.push(observe::ListedEntry {
+                        name: name.to_owned(),
+                        kind: libc::DT_REG,
+                    });
+                }
+                if observe::listing_digest(seen) != digest {
+                    return Err(format!(
+                        "a compiler listed other entries in {}",
+                        place.1.display()
+                    ));
+                }
+            }
+        }
+        Ok(dependencies)
+    }
+
+    /// Index only when a nested Cargo and a compiler both listed an
+    /// output directory. A directory split among writers has no single
+    /// output we can use to invalidate every compiler that listed it.
+    fn directory_producers(&self) -> HashMap<&Path, Option<usize>> {
+        let mut writers = HashMap::new();
+        for (i, unit) in self.units.iter().enumerate() {
+            for (root, file) in &unit.wrote {
+                if *root == roots::TARGET
+                    && let Some(parent) = file.parent()
+                {
+                    let owner = writers.entry(parent).or_insert(Some(i));
+                    if *owner != Some(i) {
+                        *owner = None;
+                    }
+                }
+            }
+        }
+        writers
+    }
+
+    /// Cargo listed a directory to clear it. A compiler later listed
+    /// the directory a dependency had filled. The former listing can
+    /// lose the build's own names only after checking the latter against
+    /// exactly those names, kinds and the writer's completed outputs.
+    fn nested_listing(
+        &self,
+        place: &Place,
+        parent: &observe::Access,
+        names: &[observe::ListedEntry],
+        previous: &Digest,
+        writer: usize,
+    ) -> Option<(u32, Place)> {
+        let &number = self.numbers.get(place)?;
+        let &before = self.compiler_reads.get(&number)?;
+        let unit = self.units.get(writer)?;
+        if place.0 != roots::TARGET
+            || self.loose.contains(&number)
+            || self.differing.contains_key(place)
+            || self.outputs.contains_key(place)
+            || self.removed.contains(place)
+            || !matches!(self.inputs.get(place), Some((None, State::Dir(Some(d), _))) if d == previous)
+            || !parent.nested_cargo
+            || parent.kind != Kind::Dir
+            || !parent.written
+            || !parent.created
+            || !parent.tried_removal
+            || parent.updated
+            || parent.executed
+            || parent.exclusive_create
+            || parent.removed
+            || parent.appeared
+            || parent.own_read
+            || parent.own_wrote
+            || parent.stray
+            || parent.link.is_some()
+            || parent.origin.is_some()
+            || parent.wrote == 0
+            || parent.by.as_slice() != [parent.wrote]
+            || parent.first >= parent.made
+            || !unit.window.after_creation(parent)
+            || unit.window.before > unit.window.after
+            || unit.window.after >= before
+            || names.is_empty()
+            || !names.iter().all(|entry| {
+                let child = (place.0, place.1.join(&entry.name));
+                entry.kind == libc::DT_REG
+                    && self.outputs.contains_key(&child)
+                    && !self.differing.contains_key(&child)
+                    && !self.removed.contains(&child)
+            })
+            || observe::listing_digest(names.to_vec()) != *previous
+        {
+            return None;
+        }
+        let name = names.iter().map(|e| &e.name).min()?;
+        Some((number, (place.0, place.1.join(name))))
+    }
+
     fn script_listing_holds(&self, place: &Place, names: &HashSet<&OsStr>) -> bool {
         let Some(Some(guarded)) = self.script_listings.get(place) else {
             return false;
@@ -4209,15 +4421,28 @@ impl Parts {
             }
             let next = self.numbers.len() as u32;
             let number = *self.numbers.entry(at.clone()).or_insert(next);
+            if at.0 == roots::TARGET
+                && matches!(input.state, State::Dir(Some(_), _))
+                && (!apart || under != 0 || input.root != at.0 || input.link.is_some())
+            {
+                self.other_listings.insert(number);
+            }
             if apart {
                 examined.push(number);
                 if under == 0
                     && input.root == roots::TARGET
                     && at.0 == roots::TARGET
-                    && matches!(input.state, State::File(_, _, 1))
                     && input.link.is_none()
-                    && Manifest::is_build_script_out_path(&at.1)
+                    && (matches!(input.state, State::Dir(Some(_), _))
+                        || (matches!(input.state, State::File(_, _, 1))
+                            && Manifest::is_build_script_out_path(&at.1)))
                 {
+                    if matches!(input.state, State::Dir(Some(_), _)) {
+                        self.directory_readers
+                            .entry(number)
+                            .or_default()
+                            .push(self.units.len());
+                    }
                     self.compiler_reads
                         .entry(number)
                         .and_modify(|first| *first = (*first).min(window.before))
@@ -4373,6 +4598,7 @@ impl Parts {
                 .iter()
                 .any(|(name, _)| name == b"CARGO_PRIMARY_PACKAGE");
             self.units.push(RecordedCompiler {
+                window,
                 examined,
                 wrote,
                 names,
@@ -6430,12 +6656,12 @@ fn try_near(
         }
     }
     let Some(Near {
-        causes,
-        count,
+        mut causes,
+        mut count,
         far,
         at,
         mut manifest,
-        again,
+        mut again,
         differences,
         replanned,
         scripts,
@@ -6491,8 +6717,27 @@ fn try_near(
         leave: Some(&mut leave),
         time: Some(time),
     };
-    let restored =
-        store.restore_with_failure(candidate, &mut manifest, &job.roots, how, &mut failure);
+    let narrowing = source_recipe == recipe
+        && replanned.is_empty()
+        && !rerun.is_empty()
+        && !manifest.theirs.is_empty()
+        && !job.declares_env()
+        && manifest.placed(&job.roots).is_ok();
+    let borrowed = narrowing.then_some(BorrowedOmissions {
+        again: &mut again,
+        causes: &mut causes,
+        scripts: &scripts,
+        rerun: &rerun,
+        owed: &owed,
+    });
+    let restored = store.restore_with_failure(
+        candidate,
+        &mut manifest,
+        &job.roots,
+        how,
+        &mut failure,
+        borrowed,
+    );
     store.end_read();
     let restored = match restored {
         Ok(Some(restored)) => restored,
@@ -6515,6 +6760,9 @@ fn try_near(
             return Ok(None);
         }
     };
+    if narrowing {
+        count = again.iter().filter(|&&left| left).count();
+    }
     let now = manifest.current_probes(&differences);
     store.count("build_near", 1);
     store.count("restored_bytes", restored.bytes);
@@ -6723,6 +6971,136 @@ fn cargo_product_copy(manifest: &Manifest, out: &Output) -> bool {
         })
 }
 
+/// The build can forget borrowed outputs that are already absent only
+/// if none of its own work depends on them. Check under the profile
+/// locks, after verifying everything that will remain in place.
+pub(crate) struct BorrowedOmissions<'a> {
+    again: &'a mut Vec<bool>,
+    causes: &'a mut crate::manifest::RebuildCauses,
+    scripts: &'a [bool],
+    rerun: &'a [u32],
+    owed: &'a [bool],
+}
+
+impl BorrowedOmissions<'_> {
+    pub(crate) fn apply(
+        self,
+        base: &Manifest,
+        store: &Store,
+        roots: &Roots,
+        missing: &[usize],
+        skip: &mut [bool],
+    ) -> bool {
+        let mut next = Stale {
+            again: self.again.clone(),
+            scripts: vec![false; self.scripts.len()],
+            causes: self.causes.clone(),
+            ..Stale::default()
+        };
+        let mut copies = Vec::new();
+        for &index in missing {
+            if base.ours.contains(&(index as u32)) {
+                if !borrowed_publication(base, index, store, roots) {
+                    return false;
+                }
+                copies.push(index);
+            } else if let Some(changed) =
+                base.without_compiler_file(&next, index, CompilerChange::MissingBorrowed)
+            {
+                next = changed;
+            } else {
+                return false;
+            }
+        }
+        let mut plan = omissions(base, &next.again, self.scripts, false, &[]);
+        for at in copies {
+            plan.leave[at] = true;
+        }
+        if plan.rerun != self.rerun
+            || plan.owed != self.owed
+            || missing.iter().any(|&at| !plan.leave[at])
+            || plan.leave.iter().enumerate().any(|(i, &left)| {
+                left && !skip[i]
+                    && (base.outputs[i].root != roots::TARGET || base.outputs[i].mode & 0o111 != 0)
+            })
+        {
+            return false;
+        }
+        for (old, left) in skip.iter_mut().zip(plan.leave) {
+            *old |= left;
+        }
+        *self.again = next.again;
+        *self.causes = next.causes;
+        true
+    }
+}
+
+/// Neither a compiler nor a script may use an omitted Cargo copy.
+fn cargo_output_alone(manifest: &Manifest, id: u32, out: &Output) -> bool {
+    out.root == roots::TARGET
+        && manifest.ours.contains(&id)
+        && !manifest
+            .parts
+            .iter()
+            .any(|part| part.outputs.contains(&id) || part.reads.contains(&id))
+        && !manifest.scripts.iter().any(|script| {
+            script.program == id || script.outputs.contains(&id) || script.started.contains(&id)
+        })
+        && !manifest
+            .inputs
+            .iter()
+            .any(|input| input.root == roots::TARGET && input.path == out.path)
+}
+
+/// A published library needs a compiler copy in the same profile that
+/// belongs solely to the other command. Match the target in a missing
+/// Make rule against that library by the verified bytes in the cache.
+fn borrowed_publication(base: &Manifest, at: usize, store: &Store, roots: &Roots) -> bool {
+    let output = &base.outputs[at];
+    if !cargo_output_alone(base, at as u32, output) {
+        return false;
+    }
+    let library = |file: &Output| {
+        let Some(copy) = ProfileProduct::published(file) else {
+            return false;
+        };
+        if file.path.extension() != Some(OsStr::new("rlib")) {
+            return false;
+        }
+        let mut found = false;
+        for (i, part) in base.parts.iter().enumerate() {
+            if part.outputs.iter().any(|&id| {
+                let source = &base.outputs[id as usize];
+                source.digest == file.digest
+                    && ProfileProduct::source(source).as_ref() == Some(&copy)
+            }) {
+                if base.theirs.binary_search(&(i as u32)).is_err() {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    };
+    if output.path.extension() != Some(OsStr::new("d")) {
+        return library(output);
+    }
+    let target = output.path.with_extension("rlib");
+    base.ours.iter().any(|&id| {
+        let file = &base.outputs[id as usize];
+        file.path == target
+            && cargo_output_alone(base, id, file)
+            && library(file)
+            && roots.join(file.root, &file.path).is_some_and(|path| {
+                let mut prefix = path.into_os_string().into_vec();
+                prefix.extend_from_slice(b": ");
+                store
+                    .recorded_text_starts_with(output, roots, &prefix)
+                    .unwrap_or(false)
+            })
+    })
+}
+
 /// In a live target, Cargo can replace a missing dep marker or copy
 /// directly. A missing or changed compiler file needs its producer and
 /// all observed consumers. Make both decisions together so that missing
@@ -6737,21 +7115,8 @@ fn leave_incomplete(
     for &index in missing {
         let out = manifest.outputs.get(index)?;
         let id = u32::try_from(index).ok()?;
-        if out.root == roots::TARGET
-            && manifest.ours.contains(&id)
-            && (in_profile(&out.path) || cargo_product_copy(manifest, out))
-            && !manifest
-                .parts
-                .iter()
-                .any(|part| part.outputs.contains(&id) || part.reads.contains(&id))
-            && !manifest
-                .scripts
-                .iter()
-                .any(|script| script.program == id || script.outputs.contains(&id))
-            && !manifest
-                .inputs
-                .iter()
-                .any(|input| input.root == roots::TARGET && input.path == out.path)
+        if (in_profile(&out.path) || cargo_product_copy(manifest, out))
+            && cargo_output_alone(manifest, id, out)
         {
             continue;
         }
@@ -11942,6 +12307,11 @@ fn record(
                         let nested = matches!(proof, "size_or_mode" | "changed_bytes")
                             && eligible
                             && access.rewritten_whole_by_nested_cargo()
+                            // Cargo can unlink saved diagnostics without
+                            // reading them. A compiler observed separately
+                            // must not have depended on that name either.
+                            && !(access.tried_removal
+                                && parts.is_some_and(|parts| parts.inputs.contains_key(&place)))
                             && now.as_ref().is_ok_and(|m| {
                                 m.is_file() && std::os::unix::fs::MetadataExt::nlink(m) == 1
                             });
@@ -12723,6 +13093,8 @@ fn record(
     // elsewhere by merely omitting the outputs that name a root.
     let mut unplaced = bound_input;
     let mut listed_earlier: HashSet<Place> = HashSet::new();
+    let mut directory_writers = Vec::new();
+    let mut compiler_listings = HashMap::new();
     let mut carried_meta: HashMap<Place, fs::Metadata> = HashMap::new();
     let mut replacements = HashMap::new();
     if let Some(parts) = parts {
@@ -12912,6 +13284,38 @@ fn record(
                 replacements.insert(number, (place, *digest, *mode));
                 continue;
             }
+            // Creating an output's parents does not supply the names
+            // a later compiler saw there. Preserve the check and prove
+            // the listing once all retained outputs are known.
+            if place.0 == roots::TARGET
+                && let State::Dir(Some(digest), dir) = state
+                && !conditional_outputs.contains(place)
+                && was_made(place)
+                && let Some(&number) = parts.numbers.get(place)
+                && parts.directory_readers.contains_key(&number)
+            {
+                if link.is_some()
+                    || parts.other_listings.contains(&number)
+                    || parts.differing.contains_key(place)
+                    || u32::from(dir.mode) != 0o777 & !umask()
+                {
+                    return Err(format!(
+                        "a compiler listed an uncertain output directory: {}",
+                        place.1.display()
+                    ));
+                }
+                compiler_listings.insert(place, (number, *digest));
+                merge(
+                    &mut manifest.inputs,
+                    Input {
+                        root: place.0,
+                        path: place.1.clone(),
+                        link: None,
+                        state: State::output_listing(dir.mode),
+                    },
+                )?;
+                continue;
+            }
             if prior_absence || conditional_outputs.contains(place) || !was_made(place) {
                 if place.0 == roots::ORIGINAL
                     && matches!(state, State::Dir(None, _))
@@ -12976,6 +13380,7 @@ fn record(
                     && !own_jato
                     && (!made.contains(&place)
                         || input.script_condition()
+                        || input.state.is_output_listing()
                         || carried.contains_key(&place))
                 {
                     let mut input = input.clone();
@@ -12986,7 +13391,7 @@ fn record(
                         if probe_only {
                             // The script supplied the listing. Cargo only
                             // asked about the directory itself.
-                            input.state = State::Dir(None, *dir);
+                            input.state = State::directory(None, dir.mode);
                         } else {
                             listed_earlier.insert(place.clone());
                         }
@@ -13545,14 +13950,67 @@ fn record(
         }
     }
     manifest.check_recreated_directories(roots, report, &recreated_dirs, &repopulated, &dir_own)?;
+    let mut listing_dependencies = if let Some(parts) = parts {
+        parts.listing_dependencies(roots, report, compiler_listings, &dir_own, &carried)?
+    } else {
+        HashMap::new()
+    };
+    let mut prior_names = None;
+    let mut directory_producers = None;
     let target_root = roots.path(roots::TARGET);
     for input in &mut manifest.inputs {
         let place = (input.root, input.path.clone());
         match (&input.state, listings.remove(&place)) {
+            (state, None) if state.is_output_listing() => {
+                // A later command can add a library beside one whose
+                // reader we kept. Its new name was never part of the
+                // listing. Never exclude it from a retained check.
+                if listed_earlier.contains(&place)
+                    && let Some(start) = start
+                {
+                    let old = prior_names.get_or_insert_with(|| start.manifest.index_dir_own());
+                    let dir = (place.0, place.1.as_path());
+                    if old.get(&dir) != dir_own.get(&dir) {
+                        return Err(format!(
+                            "outputs changed under an earlier compiler listing: {}",
+                            place.1.display()
+                        ));
+                    }
+                }
+                continue;
+            }
+            (state, Some(_)) if state.is_output_listing() => {
+                return Err(format!("a second command listed {}", place.1.display()));
+            }
             (State::Dir(previous, dir), Some(mut names)) => {
                 // The same names are left out when the listing is compared
                 // with the directory later.
                 let own_direct = dir_own.get(&(place.0, place.1.as_path()));
+                if let Some(previous) = previous
+                    && place.0 == roots::TARGET
+                    && let Some(parts) = parts
+                    && !listed_earlier.contains(&place)
+                    && let Some(ours) = own_direct
+                    && ours.len() == names.len()
+                    && names
+                        .iter()
+                        .map(|e| e.name.as_os_str())
+                        .collect::<HashSet<_>>()
+                        == *ours
+                    && let Some(path) = roots.join(place.0, &place.1)
+                    && let Some(parent) = report.paths.get(&path)
+                    && parent.nested_cargo
+                    && let Some(&Some(writer)) = directory_producers
+                        .get_or_insert_with(|| parts.directory_producers())
+                        .get(place.1.as_path())
+                    && let Some(edge) =
+                        parts.nested_listing(&place, parent, &names, previous, writer)
+                {
+                    directory_writers.push(edge);
+                    input.state =
+                        State::directory(Some(observe::listing_digest(Vec::new())), dir.mode);
+                    continue;
+                }
                 let own_target = roots
                     .join(place.0, &place.1)
                     .and_then(|path| target_root?.strip_prefix(&path).ok())
@@ -13906,6 +14364,13 @@ fn record(
                 output_index.get(&roots.split(&path)).copied()
             });
         }
+        for (number, file) in directory_writers {
+            let slot = number as usize;
+            if position[slot].is_empty() || produced[slot].is_some() {
+                return Err("a compiler listing lost its directory condition".into());
+            }
+            produced[slot] = Some(output_at(&file).ok_or("a compiler listing lost its writer")?);
+        }
         // The directory has no surviving output index. Use a surviving
         // output of its creator as the invalidation edge instead. Keep
         // both compilers bound to the external absence condition.
@@ -13933,6 +14398,7 @@ fn record(
         for (
             index,
             RecordedCompiler {
+                window: _,
                 examined,
                 wrote,
                 names,
@@ -13955,11 +14421,20 @@ fn record(
                 if *names {
                     pinned.push(apart.len() as u32);
                 }
+                let mut dependencies = Vec::new();
+                if let Some(files) = listing_dependencies.remove(&index) {
+                    for file in files {
+                        dependencies.push(
+                            output_at(&file).ok_or("a compiler listing lost its dependency")?,
+                        );
+                    }
+                }
                 let reads =
                     ordered(
                         examined
                             .iter()
                             .filter_map(|n| produced[*n as usize])
+                            .chain(dependencies)
                             .chain(scratch_dependencies.iter().filter_map(|&(reader, output)| {
                                 (reader == index).then_some(output)
                             }))
@@ -17124,6 +17599,142 @@ mod tests {
             state: State::Absent,
         });
         assert!(compiler_cache(&record, 0).is_none());
+    }
+
+    #[test]
+    fn a_tool_can_cross_a_directory_before_a_compiler_lists_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            work: Some(roots::Root::at(tmp.path().to_owned())),
+            target: Some(roots::Root::at(tmp.path().join("target"))),
+        };
+        let mut parts = Parts::default();
+        let add = |parts: &mut Parts, cargo, listing| {
+            let mut command = Manifest::default();
+            command.inputs.push(Input {
+                root: roots::TARGET,
+                path: "debug/build/leaf/tag/out".into(),
+                link: None,
+                state: State::directory(listing, 0o755),
+            });
+            if cargo {
+                command.outputs.push(Output {
+                    root: roots::TARGET,
+                    path: "debug/app".into(),
+                    digest: [2; 32],
+                    size: 1,
+                    mode: 0o755,
+                    encoding: Encoding::Raw,
+                });
+            }
+            parts.add(
+                &command,
+                &roots,
+                &roots,
+                Contributor {
+                    child: None,
+                    name: if cargo { "rustc" } else { "cc" },
+                    cargo,
+                    under: if cargo { 0 } else { 1 },
+                    window: observe::ToolWindow {
+                        before: 1,
+                        after: 2,
+                    },
+                },
+            );
+        };
+        add(&mut parts, false, None);
+        add(&mut parts, true, Some([3; 32]));
+        assert!(parts.loose.contains(&0));
+        assert_eq!(parts.directory_readers[&0], [0]);
+        assert!(parts.other_listings.is_empty());
+        // Even the same digest can exclude different outputs.
+        add(&mut parts, false, Some([3; 32]));
+        assert!(parts.other_listings.contains(&0));
+    }
+
+    #[test]
+    fn a_rebuilt_directory_needs_one_completed_compiler_and_the_same_listing() {
+        let at = (
+            roots::TARGET,
+            PathBuf::from("inside/release/build/base/tag/out"),
+        );
+        let child = (at.0, at.1.join("file"));
+        let listing = vec![observe::ListedEntry {
+            name: "file".into(),
+            kind: libc::DT_REG,
+        }];
+        let digest = observe::listing_digest(listing.clone());
+        let mut parent = observe::test_access(1, true);
+        parent.kind = Kind::Dir;
+        parent.nested_cargo = true;
+        parent.by.push(1);
+        parent.wrote = 1;
+        parent.created = true;
+        parent.written = true;
+        parent.tried_removal = true;
+        parent.made = 2;
+        parent.listing = Some(listing.clone());
+        let mut parts = Parts::default();
+        parts
+            .inputs
+            .insert(at.clone(), (None, State::directory(Some(digest), 0o755)));
+        parts.numbers.insert(at.clone(), 0);
+        parts.compiler_reads.insert(0, 5);
+        let writer = || RecordedCompiler {
+            window: observe::ToolWindow {
+                before: 3,
+                after: 4,
+            },
+            examined: vec![],
+            wrote: vec![child.clone()],
+            names: false,
+            selection: false,
+        };
+        parts.units.push(writer());
+        parts.outputs.insert(
+            child.clone(),
+            Output {
+                root: child.0,
+                path: child.1.clone(),
+                digest: [1; 32],
+                size: 1,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            },
+        );
+        let supplied = |p: &Parts, a: &observe::Access, entries: &[observe::ListedEntry]| {
+            let writer = p
+                .directory_producers()
+                .get(at.1.as_path())
+                .copied()
+                .flatten()?;
+            p.nested_listing(&at, a, entries, &digest, writer)
+        };
+        assert_eq!(
+            supplied(&parts, &parent, &listing),
+            Some((0, child.clone()))
+        );
+        let mut other = listing.clone();
+        other[0].kind = libc::DT_LNK;
+        assert!(supplied(&parts, &parent, &other).is_none());
+        other.push(listing[0].clone());
+        assert!(supplied(&parts, &parent, &other).is_none());
+        parts.compiler_reads.insert(0, 4);
+        assert!(supplied(&parts, &parent, &listing).is_none());
+        parts.compiler_reads.insert(0, 5);
+        parent.made = 4;
+        assert!(supplied(&parts, &parent, &listing).is_none());
+        parent.made = 2;
+        parent.by.push(2);
+        assert!(supplied(&parts, &parent, &listing).is_none());
+        parent.by.pop();
+        parts.loose.insert(0);
+        assert!(supplied(&parts, &parent, &listing).is_none());
+        parts.loose.clear();
+        assert!(supplied(&parts, &parent, &listing).is_some());
+        parts.units.push(writer());
+        assert!(supplied(&parts, &parent, &listing).is_none());
     }
 
     #[test]

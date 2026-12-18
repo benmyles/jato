@@ -19466,18 +19466,18 @@ fn an_absolute_macro_link_probe_is_distinct_from_rustcs_source_read() {
     }
 }
 
-fn listing_a_search_directory(dir: &str) {
-    if !observes() {
-        return;
-    }
-    let p = Project::new();
+fn add_directory_macro(p: &Project) {
     add_macros(&p.root);
     write(
         p.root.join("macros/src/lib.rs"),
         r#"use proc_macro::TokenStream;
         #[proc_macro]
         pub fn names(dir: TokenStream) -> TokenStream {
-            let path = dir.to_string();
+            let path = if dir.is_empty() {
+                std::env::var("OUT_DIR").unwrap()
+            } else {
+                dir.to_string()
+            };
             let mut names = std::fs::read_dir(path.trim_matches('"')).unwrap()
                 .map(|e| e.unwrap().file_name().into_string().unwrap())
                 .filter(|name| name.starts_with("fixture-"))
@@ -19491,6 +19491,14 @@ fn listing_a_search_directory(dir: &str) {
         "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
     );
     write(p.root.join("leaf/src/lib.rs"), "pub use macros::*;");
+}
+
+fn listing_a_search_directory(dir: &str) {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    add_directory_macro(&p);
     write(
         p.root.join("build.rs"),
         &format!(
@@ -19521,6 +19529,103 @@ fn a_macro_can_list_a_directory_rustc_searches_for_libraries() {
 #[test]
 fn a_macro_can_list_cargos_shared_dependencies_after_rustc_searched_them() {
     listing_a_search_directory("target/debug/deps");
+}
+
+#[test]
+fn a_whole_build_checks_the_directory_a_dependency_filled_before_a_macro_listed_it() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_directory_macro(&p);
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    // Learn the actual output directory, which depends on the Cargo version.
+    success(p.command().env("JATO_WHOLE_BUILDS", "0").arg("build"));
+    let target = p.root.join("target");
+    let lib = files_of(&target)
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("libleaf-")
+                && path.extension().is_some_and(|ext| ext == "rlib")
+        })
+        .unwrap();
+    let dir = Path::new("target").join(lib.parent().unwrap());
+    write(
+        p.root.join("src/main.rs"),
+        &format!(
+            r#"fn main() {{ println!("{{}}", leaf::names!("{dir}")); }}"#,
+            dir = dir.display()
+        ),
+    );
+    check_output_listing(&p, &dir, b"\n");
+}
+
+#[test]
+fn a_whole_build_checks_the_directory_a_script_filled_before_a_macro_listed_it() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_directory_macro(&p);
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(dir.join("fixture-made"), "output").unwrap();
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("{}", leaf::names!()); }"#,
+    );
+    let target = p.root.join("target");
+    success(p.command().env("JATO_WHOLE_BUILDS", "0").arg("build"));
+    let file = files_of(&target)
+        .into_iter()
+        .find(|p| p.ends_with("fixture-made"))
+        .unwrap();
+    let dir = Path::new("target").join(file.parent().unwrap());
+    check_output_listing(&p, &dir, b"fixture-made\n");
+}
+
+fn check_output_listing(p: &Project, dir: &Path, initial: &[u8]) {
+    let trace = p.temp.path().join("trace");
+    let build = || success(p.command().env("JATO_LOG", &trace).arg("build"));
+    p.clean();
+    build();
+    let program = || success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+    assert_eq!(program(), initial);
+    p.clean();
+    let hits = p.count("build_hit");
+    build();
+    assert_eq!(
+        p.count("build_hit"),
+        hits + 1,
+        "{}",
+        fs::read_to_string(&trace).unwrap()
+    );
+
+    // Force Cargo to start the consumer. Cargo does not track a macro's
+    // directory reads in an already fresh target. Some versions clear
+    // the directory before compiling, others leave extra files there.
+    let extra = p.root.join(dir).join("fixture-new");
+    p.clean();
+    write(&extra, "");
+    success(
+        p.command_with(Path::new(env!("CARGO")), &p.root)
+            .arg("build"),
+    );
+    let expected = (program(), extra.is_file());
+    p.clean();
+    write(&extra, "");
+    let hits = p.count("build_hit");
+    p.run(&["build"]);
+    assert_eq!((program(), extra.is_file()), expected);
+    assert_eq!(p.count("build_hit"), hits, "{}", p.stats());
 }
 
 #[test]
@@ -50851,6 +50956,154 @@ pub fn note() -> &'static str { include_str!("note.txt") }"#,
     assert!(target.join("inside/CACHEDIR.TAG").is_file(), "{back}");
 }
 
+/// The Cargo inside this build script clears and refills a library's
+/// output directory. A compiler further down the graph can list it too.
+/// Try a populated target with no usable whole-build record.
+#[test]
+fn a_scripts_cargo_can_rebuild_with_a_transitive_library_in_place() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    carried_project_at(&p.root, true);
+    let nightly = std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from);
+    let target = p.root.join("target");
+    for (name, other) in [("side", "middle"), ("middle", "base")] {
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{other}={{path='../{other}'}}\n"
+            ),
+        );
+        write(
+            p.root.join(name).join("src/lib.rs"),
+            &format!("pub fn word() -> &'static str {{ {other}::word() }}"),
+        );
+    }
+    write(
+        p.root.join("base/Cargo.toml"),
+        "[package]\nname='base'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let base = p.root.join("base/src/lib.rs");
+    write(&base, r#"pub fn word() -> &'static str { "SIDE=side;" }"#);
+    let script = p.root.join("build.rs");
+    write(
+        &script,
+        &fs::read_to_string(&script)
+            .unwrap()
+            .replace("\"--locked\"", "\"--release\", \"--locked\"")
+            .replace("/debug/inner", "/release/inner")
+            .replace("\"side/src\"", "\"base/src\", \"side/src\""),
+    );
+    let run = |cache: &str, want: &str| {
+        let mut cmd = p.command();
+        if let Some(rustc) = &nightly {
+            cmd.env("CARGO", rustc.with_file_name("cargo"))
+                .env("RUSTC", rustc);
+        }
+        let out = success(
+            cmd.env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                .env("JATO_LOG", "debug")
+                .args(["build", "-p", "app"]),
+        );
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            success(&mut Command::new(target.join("debug/app"))).stdout,
+            want.as_bytes(),
+            "{trace}"
+        );
+        trace
+    };
+    run("prior", "one:n1:side");
+    carried_edit(&p.root, "two");
+    let first = run("cache", "two:n1:side");
+    assert!(first.contains("[cargo] stored"), "{first}");
+    let next = run("cache", "two:n1:side");
+    assert!(
+        next.contains("[cargo] stored") || next.contains("[cargo] hit:"),
+        "{next}"
+    );
+    let again = run("cache", "two:n1:side");
+    assert!(again.contains("[cargo] hit:"), "{again}");
+    let lib = carried_file(&target, "/libbase-", ".rlib").0;
+    let parent = target.join(lib.parent().unwrap());
+    if nightly.is_some() && parent.ends_with("out") {
+        write(parent.join("unrelated"), "keep");
+        let more = run("cache", "two:n1:side");
+        assert!(!more.contains("[cargo] hit:"), "{more}");
+    }
+    write(&base, r#"pub fn word() -> &'static str { "SIDE=next;" }"#);
+    make_old(&base);
+    run("cache", "two:n1:next");
+}
+
+/// A nested Cargo unlinks its saved diagnostics before it knows how
+/// much its compiler will say this time. If the warning changes, the
+/// enclosing script has to run again. The other work can still be kept.
+#[test]
+fn a_scripts_cargo_can_replace_an_unread_warning() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    carried_project_at(&p.root, true);
+    let target = p.root.join("target");
+    let edit = |word: &str| {
+        write(
+            p.root.join("dep/src/lib.rs"),
+            &format!(
+                r#"#[deprecated(note="use {word} instead")]
+fn obsolete() {{}}
+pub fn word() -> &'static str {{ obsolete(); "WORD={word};" }}
+pub fn note() -> &'static str {{ "NOTE=n1;" }}"#
+            ),
+        );
+    };
+    let run = |cache: &str, word: &str| {
+        let out = success(
+            p.command()
+                .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                .env("JATO_LOG", "debug")
+                .args(["build", "-p", "app"]),
+        );
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            success(&mut Command::new(target.join("debug/app"))).stdout,
+            format!("{word}:n1:side").as_bytes(),
+            "{trace}"
+        );
+        let warning = carried_file(&target, "output-lib-dep", "output-lib-dep").0;
+        assert!(
+            fs::read_to_string(target.join(warning))
+                .unwrap()
+                .contains(&format!("use {word} instead")),
+            "{trace}"
+        );
+        trace
+    };
+    edit("one");
+    run("prior", "one");
+    for (i, word) in ["longer", "second"].into_iter().enumerate() {
+        edit(word);
+        let cache = format!("cache{i}");
+        let first = run(&cache, word);
+        assert!(
+            first.contains("a build script runs again wherever"),
+            "{first}"
+        );
+        assert!(
+            first.contains("output-lib-dep before writing it"),
+            "{first}"
+        );
+        assert!(first.contains("[cargo] stored"), "{first}");
+        let next = run(&cache, word);
+        assert!(!next.contains("[cargo] hit:"), "{next}");
+        assert!(next.contains("[cargo] stored"), "{next}");
+        let again = run(&cache, word);
+        assert!(again.contains("[cargo] hit:"), "{again}");
+    }
+}
+
 /// A Cargo takes a library's old archive away before its compiler writes
 /// the next one, and a program's old file too. In a target directory
 /// built before Jato knew of it, the Cargo of a build script does that to
@@ -51531,15 +51784,32 @@ fn a_build_resting_on_another_drops_the_others_script_whose_input_changed() {
 /// Its files in the original target still belong to the check.
 #[test]
 fn a_test_leaves_the_unused_library_of_a_check_where_it_found_it() {
-    exercise_unused_library("check");
+    exercise_unused_library("check", &[]);
 }
 
 #[test]
 fn a_test_leaves_the_unused_library_of_a_build_with_both_published_files() {
-    exercise_unused_library("build");
+    exercise_unused_library("build", &[]);
 }
 
-fn exercise_unused_library(command: &str) {
+#[test]
+fn a_test_leaves_the_unused_library_when_another_is_missing() {
+    exercise_unused_library("build", &["rmeta"]);
+}
+
+#[test]
+fn a_test_leaves_the_unused_library_when_another_lost_its_published_files() {
+    for ext in ["rlib", "d"] {
+        exercise_unused_library("build", &[ext]);
+    }
+}
+
+#[test]
+fn a_test_leaves_the_unused_library_when_another_lost_several_files() {
+    exercise_unused_library("build", &["rmeta", "rlib", "d"]);
+}
+
+fn exercise_unused_library(command: &str, missing: &[&str]) {
     use std::os::unix::fs::MetadataExt;
     if !observes() {
         return;
@@ -51578,6 +51848,25 @@ fn exercise_unused_library(command: &str) {
     );
     let spare = p.root.join("spare/src/lib.rs");
     write(&spare, "pub const ANSWER: u32 = 3;\n");
+    if !missing.is_empty() {
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nmembers=['kit','watch','spare','used','lost','reader']\nresolver='2'\n",
+        );
+        write(
+            p.root.join("lost/Cargo.toml"),
+            "[package]\nname='lost'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(p.root.join("lost/src/lib.rs"), "pub const V: u8 = 4;\n");
+        write(
+            p.root.join("reader/Cargo.toml"),
+            "[package]\nname='reader'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlost={path='../lost'}\n",
+        );
+        write(
+            p.root.join("reader/src/lib.rs"),
+            "pub const V: u8 = lost::V;\n",
+        );
+    }
     let prior = [command, "-q", "--workspace"];
     let test = ["test", "-q", "-p", "kit", "--lib", "--no-run"];
     success(p.command().args(prior));
@@ -51628,14 +51917,47 @@ fn exercise_unused_library(command: &str) {
 
     write(&input, "pub fn n() -> u32 { used::k() + 2 }\n");
     make_old(&input);
+    for &ext in missing {
+        if ext != "rmeta" {
+            fs::remove_file(target.join(format!("debug/liblost.{ext}"))).unwrap();
+            continue;
+        }
+        let file = files_of(&target)
+            .into_iter()
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"liblost-"))
+                    && p.extension() == Some(OsStr::new("rmeta"))
+            })
+            .unwrap();
+        fs::remove_file(target.join(file)).unwrap();
+    }
     let stored = p.count("build_stored");
     success(p.command().args(test));
     assert_eq!(p.count("build_stored"), stored + 1, "{}", p.stats());
+    if !missing.is_empty() {
+        let report = success(p.command().arg("why"));
+        let text = String::from_utf8_lossy(&report.stdout);
+        assert!(
+            text.contains(&format!(
+                "unused files already missing count={}",
+                missing.len()
+            )),
+            "{text}"
+        );
+    }
     assert_eq!(stamps(), before);
     let hits = p.count("build_hit");
     success(p.command().args(test));
     assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
     assert_eq!(stamps(), before);
+    if !missing.is_empty() {
+        assert!(
+            freshness_records(&target.join("debug"))
+                .into_iter()
+                .all(|(_, present)| present)
+        );
+    }
 
     // The test executable may name its target. Put the test back in
     // the same place, empty, and check what that record alone owns.
@@ -51644,6 +51966,12 @@ fn exercise_unused_library(command: &str) {
     success(p.command().args(test));
     assert_eq!(p.count("build_hit"), hits + 2, "{}", p.stats());
     assert!(library.iter().all(|path| !target.join(path).exists()));
+    if !missing.is_empty() {
+        for file in files_of(&target) {
+            let path = file.to_string_lossy();
+            assert!(!path.contains("lost") && !path.contains("reader"), "{path}");
+        }
+    }
     // The test needs the compiler product for its dependency, but
     // neither of the public copies from the workspace build.
     for name in ["libkit.rlib", "libkit.d", "libused.rlib", "libused.d"] {

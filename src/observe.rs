@@ -586,8 +586,10 @@ impl Access {
     }
 
     /// A Cargo that one build script started wrote this file anew, whole
-    /// and under its one name, after it alone had read or asked about the
-    /// file that was there before.
+    /// and under its one name. Either it alone read or asked about the
+    /// old file, or its first act there was to unlink the file, as with
+    /// saved compiler warnings. A read and a removal together still
+    /// leave the build out.
     pub(crate) fn rewritten_whole_by_nested_cargo(&self) -> bool {
         self.nested_cargo
             && self.kind == Kind::File
@@ -598,7 +600,7 @@ impl Access {
             && !self.exclusive_create
             && !self.removed
             && !self.appeared
-            && !self.tried_removal
+            && (!self.tried_removal || (!self.read && !self.probed && !self.mixed_owner))
             && !self.executed
             && !self.stray
             && !self.own_read
@@ -5197,6 +5199,43 @@ mod tests {
             created: true,
             made: at,
             ..seen(first, there)
+        }
+    }
+
+    #[test]
+    fn an_unlinked_replacement_needs_one_cargo_and_no_reader() {
+        let warning = Access {
+            nested_cargo: true,
+            tried_removal: true,
+            others: true,
+            by: vec![2],
+            wrote: 2,
+            ..made(4, true, 5)
+        };
+        assert!(warning.rewritten_whole_by_nested_cargo());
+        for change in [
+            (|a: &mut Access| a.read = true) as fn(&mut Access),
+            |a| a.probed = true,
+            |a| a.executed = true,
+            |a| a.nested_cargo = false,
+            |a| a.by.push(1),
+            |a| a.wrote = 1,
+            |a| a.own_read = true,
+            |a| a.own_wrote = true,
+            |a| a.stray = true,
+            |a| a.mixed_owner = true,
+            |a| a.link = Some("elsewhere".into()),
+            |a| a.links = 2,
+            |a| a.updated = true,
+            |a| a.removed = true,
+            |a| a.appeared = true,
+            |a| a.origin = Some("previous".into()),
+            |a| a.made = a.first,
+            |a| a.exclusive_create = true,
+        ] {
+            let mut other = warning.clone();
+            change(&mut other);
+            assert!(!other.rewritten_whole_by_nested_cargo(), "{other:?}");
         }
     }
 
