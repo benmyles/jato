@@ -14697,7 +14697,19 @@ name = "unrelated"
         let env = BTreeMap::from([(OsString::from("PATH"), OsString::from("bin"))]);
         for spelling in ["rustc", "bin/rustc"] {
             let program = resolve_program_path(OsStr::new(spelling), tmp.path(), &env);
-            assert_eq!(Command::new(program).output().unwrap().stdout, b"rustc\n");
+            // Another test's child can still hold the script open for
+            // writing between its fork and its exec.
+            let output = (0..40)
+                .find_map(|attempt| match Command::new(&program).output() {
+                    Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 39 => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        None
+                    }
+                    other => Some(other),
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(output.stdout, b"rustc\n");
         }
     }
 

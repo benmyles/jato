@@ -88,6 +88,8 @@ pub struct Record<'a> {
     pub saved: &'a [Output],
     pub build: bool,
     pub pinned: bool,
+    /// What the command read, whatever else it looked at (`retain.rs`).
+    pub inputs: [u8; 16],
 }
 
 impl<'a> From<&'a Manifest> for Record<'a> {
@@ -97,8 +99,66 @@ impl<'a> From<&'a Manifest> for Record<'a> {
             saved: &m.saved,
             build: m.is_build_manifest(),
             pinned: !m.pins.is_empty(),
+            inputs: crate::retain::inputs_mark(m),
         }
     }
+}
+
+/// A short name for what a record holds, for a person reading what the
+/// cache learned to keep: the largest file it made without Cargo's hash,
+/// or the crate whose saved state it is.
+pub fn label(record: Record<'_>) -> Vec<u8> {
+    if record.build {
+        return b"whole build".to_vec();
+    }
+    fn largest(outputs: &[Output]) -> Option<&Output> {
+        outputs.iter().max_by_key(|out| out.size)
+    }
+    let name = if let Some(out) = largest(record.outputs) {
+        out.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    } else {
+        largest(record.saved).and_then(|out| {
+            let mut parts = out
+                .path
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy());
+            parts.find(|part| part == "incremental")?;
+            parts.next().map(|crate_dir| format!("{crate_dir} state"))
+        })
+    };
+    let Some(name) = name else {
+        return Vec::new();
+    };
+    // `libserde-0123456789abcdef.rlib` is `libserde.rlib` in every checkout.
+    let (stem, rest) = name
+        .split_once('.')
+        .map_or((name.as_str(), ""), |(a, b)| (a, b));
+    let (stem, tail) = stem.split_once(' ').map_or((stem, ""), |(a, b)| (a, b));
+    let plain = match stem.rsplit_once('-') {
+        Some((base, hash))
+            if hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            base
+        }
+        _ => stem,
+    };
+    let mut label = plain.to_owned();
+    if !rest.is_empty() {
+        label.push('.');
+        label.push_str(rest);
+    }
+    if !tail.is_empty() {
+        label.push(' ');
+        label.push_str(tail);
+    }
+    let mut end = label.len().min(48);
+    while !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    label.truncate(end);
+    label.into_bytes()
 }
 
 /// Runs inside the writer transaction after insert-if-absent and before any

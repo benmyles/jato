@@ -64,6 +64,13 @@ pub struct Tables {
     pub targets: Dbi,
     pub aux: Dbi,
     pub check_plans: Dbi,
+    /// What each record has earned, by entry id (`retain.rs`).
+    pub entry_notes: Dbi,
+    /// What each recipe and kind of record has shown.
+    pub learned: Dbi,
+    /// Records given up for room, by key, and by the time they went.
+    pub ghosts: Dbi,
+    pub ghosts_by_at: Dbi,
 }
 
 impl Tables {
@@ -88,6 +95,10 @@ impl Tables {
             targets: ro.open_db("targets")?,
             aux: ro.open_db("aux")?,
             check_plans: ro.open_db("check_plans")?,
+            entry_notes: ro.open_db("entry_notes")?,
+            learned: ro.open_db("learned")?,
+            ghosts: ro.open_db("ghosts")?,
+            ghosts_by_at: ro.open_db("ghosts_by_at")?,
         })
     }
 
@@ -112,6 +123,10 @@ impl Tables {
             targets: rw.open_or_create_db("targets")?,
             aux: rw.open_or_create_db("aux")?,
             check_plans: rw.open_or_create_db("check_plans")?,
+            entry_notes: rw.open_or_create_db("entry_notes")?,
+            learned: rw.open_or_create_db("learned")?,
+            ghosts: rw.open_or_create_db("ghosts")?,
+            ghosts_by_at: rw.open_or_create_db("ghosts_by_at")?,
         })
     }
 }
@@ -1419,6 +1434,9 @@ pub fn expire_old_ran(
     Ok(())
 }
 
+/// How long a use that was written keeps later ones from being written.
+pub const TOUCH_INTERVAL_US: i64 = 300_000_000;
+
 pub fn write_bookkeeping(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
@@ -1427,8 +1445,16 @@ pub fn write_bookkeeping(
     noted: &[Digest],
     time: i64,
 ) -> Result<()> {
+    let learning = crate::retain::enabled();
+    let mut counted = std::collections::HashSet::new();
     for key in used {
-        touch_entry(rw, tables, key, time)?;
+        // One use however often a process asked before it wrote.
+        if !counted.insert(key) {
+            continue;
+        }
+        if !(learning && crate::retain::used(rw, tables, key, time)?) {
+            touch_entry(rw, tables, key, time)?;
+        }
     }
     for key in noted {
         note_ran(rw, tables, key, time)?;
@@ -1739,6 +1765,7 @@ fn remove_entry(
         &recipe_idx_key(&row.recipe, row.used, row.id),
     )?;
     let _ = rw.del(tables.entries_by_lru, &lru_idx_key(row.used, row.id))?;
+    crate::retain::forget(rw, tables, row.id)?;
     remove_builds_for_key(rw, tables, key)?;
 
     let outputs_blob: Vec<u8> = rw
@@ -2566,6 +2593,54 @@ pub fn evict_entries(
     now_us: i64,
     contended: bool,
 ) -> Result<Removals> {
+    let learning = crate::retain::enabled();
+    evict_entries_by(
+        rw,
+        tables,
+        dir,
+        effective_limit,
+        effective_target,
+        now_us,
+        contended,
+        learning,
+    )
+}
+
+/// The oldest window alone, as before records were scored by their worth
+/// and as wherever none can be scored.
+#[cfg(test)]
+fn evict_oldest(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    dir: &Path,
+    effective_limit: u64,
+    effective_target: u64,
+    now_us: i64,
+    contended: bool,
+) -> Result<Removals> {
+    evict_entries_by(
+        rw,
+        tables,
+        dir,
+        effective_limit,
+        effective_target,
+        now_us,
+        contended,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evict_entries_by(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    dir: &Path,
+    effective_limit: u64,
+    effective_target: u64,
+    now_us: i64,
+    contended: bool,
+    learning: bool,
+) -> Result<Removals> {
     const PENDING: &[u8] = b"capacity_trim_limit";
     const NEXT: &[u8] = b"capacity_trim_next";
     const PACE: &[u8] = b"capacity_trim_progress";
@@ -2619,9 +2694,30 @@ pub fn evict_entries(
     }
     let before = used;
     let mut prefix = saved;
+    let mut samples = 0;
     while used > effective_target {
         let previous = result.evict_next;
-        let window = if cushion == 0 {
+        // Give up what is worth least for the room it takes. Where
+        // nothing can be scored, as when every record was used within
+        // the last minute, the oldest window still honors the limit.
+        let scored = if learning {
+            crate::retain::candidates(rw, tables, now_us, EVICT_BATCH)?
+        } else {
+            crate::retain::Batch::default()
+        };
+        let weights = scored.weights();
+        let window = if !scored.victims.is_empty() {
+            scored
+                .victims
+                .iter()
+                .map(|&(key, recipe)| EvictionCandidate {
+                    key,
+                    recipe,
+                    extra: false,
+                    compact: false,
+                })
+                .collect()
+        } else if cushion == 0 {
             scan_eviction_batch(rw, tables, now_us, &mut result, &mut None)?
         } else {
             scan_eviction_batch(rw, tables, now_us, &mut result, &mut prefix)?
@@ -2636,6 +2732,10 @@ pub fn evict_entries(
                 continue;
             }
             put_reason(rw, tables, &candidate.recipe, now_us, CAPACITY_REASON)?;
+            if learning {
+                let weighed = weights.get(&candidate.key).copied();
+                crate::retain::ghost(rw, tables, &candidate.key, now_us, weighed)?;
+            }
             if result.remove(rw, tables, dir, &candidate.key, |_| false)? {
                 result.evict_extra_entries += u64::from(candidate.extra);
                 put_evicted_key(rw, tables, &candidate.key, now_us)?;
@@ -2650,6 +2750,18 @@ pub fn evict_entries(
             if used <= effective_target || (used <= effective_limit && spent) {
                 break;
             }
+        }
+        if learning {
+            crate::retain::settle(rw, tables, &scored, now_us)?;
+        }
+        // Only the worst few of a sample are taken. Where they did not
+        // make the room this publication owes, score a few samples more.
+        let owed = used > effective_target
+            && result.entries < EVICT_BATCH as u64
+            && !(contended && result.unlinks >= EVICT_UNLINKS);
+        if removed_any && owed && !scored.victims.is_empty() && samples < 8 {
+            samples += 1;
+            continue;
         }
         if !removed_any || used <= effective_limit {
             break;
@@ -3504,7 +3616,7 @@ mod tests {
         let total = 2051 * ENTRY_OVERHEAD + 3 * object_bytes;
         add_counter(&mut rw, &tables, b"bytes", total as i64)?;
         let limit = total - 1;
-        let trim = evict_entries(&mut rw, &tables, dir, limit, limit, 100_000_000, true)?;
+        let trim = evict_oldest(&mut rw, &tables, dir, limit, limit, 100_000_000, true)?;
         assert_eq!(
             (trim.entries, trim.evict_extra_entries, trim.evict_extended),
             (1, 1, 1)
@@ -3570,7 +3682,7 @@ mod tests {
         let mut previous = None;
         // One mandatory removal, one strictly advancing search, one large victim.
         for (round, expected) in [1, 0, 1].into_iter().enumerate() {
-            let trim = evict_entries(&mut rw, &tables, dir, limit, target, 100_000_000, true)?;
+            let trim = evict_oldest(&mut rw, &tables, dir, limit, target, 100_000_000, true)?;
             assert_eq!(trim.entries, expected);
             assert_eq!(trim.pending, round < 2);
             assert_eq!(trim.evict_resumed, u64::from(round > 0));
@@ -3640,7 +3752,7 @@ mod tests {
                         // Keep NEXT and all other policy identical.
                         rw.del(tables.settings, COMPACT_PREFIX)?;
                     }
-                    let trim = evict_entries(&mut rw, &tables, dir, limit, target, now, false)?;
+                    let trim = evict_oldest(&mut rw, &tables, dir, limit, target, now, false)?;
                     assert!(usage_rw(&rw, &tables)? <= limit);
                     assert!(trim.evict_rows <= 8192 * trim.entries.div_ceil(64).max(1));
                     assert!(trim.entries > 0 || trim.evict_next > previous);
@@ -3687,7 +3799,7 @@ mod tests {
         charge_entries(&mut rw, &tables, dir, 10_000..10_032, 2, 32 << 20)?;
         let limit = usage_rw(&rw, &tables)? - 1;
         let target = limit - (1 << 20);
-        let trim = |rw: &mut RwTxn<'_>| evict_entries(rw, &tables, dir, limit, target, now, false);
+        let trim = |rw: &mut RwTxn<'_>| evict_oldest(rw, &tables, dir, limit, target, now, false);
         assert!(trim(&mut rw)?.pending);
         assert!(!trim(&mut rw)?.pending);
         let end = lru_idx_key(1, 10_000);
@@ -3703,7 +3815,7 @@ mod tests {
             let mut rw = env.begin_rw()?;
             assert!(rw.exists(tables.settings, COMPACT_PREFIX)?);
             assert_eq!(
-                evict_entries(&mut rw, &tables, dir, budget, target, time, false)?.evict_rows,
+                evict_oldest(&mut rw, &tables, dir, budget, target, time, false)?.evict_rows,
                 0
             );
             assert!(!rw.exists(tables.settings, COMPACT_PREFIX)?);
@@ -3758,7 +3870,7 @@ mod tests {
             now,
             (32 << 20) + ENTRY_OVERHEAD,
         )?;
-        let gc = evict_entries(&mut rw, &tables, dir, limit, limit, now, false)?;
+        let gc = evict_oldest(&mut rw, &tables, dir, limit, limit, now, false)?;
         assert_eq!((gc.entries, gc.evict_resumed, gc.pending), (1, 0, false));
         assert_eq!(usage_rw(&rw, &tables)?, limit - ENTRY_OVERHEAD + 1);
         Ok(())
@@ -3776,7 +3888,7 @@ mod tests {
         rw.commit()?;
         {
             let mut rw = env.begin_rw()?;
-            let trim = evict_entries(&mut rw, &tables, dir, small - 1, small / 2, now, false)?;
+            let trim = evict_oldest(&mut rw, &tables, dir, small - 1, small / 2, now, false)?;
             assert_eq!((trim.entries, trim.evict_rows), (64, 2048));
             assert!(trim.evict_next.is_none());
         }
@@ -3802,7 +3914,7 @@ mod tests {
         add_counter(&mut rw, &tables, b"bytes", ENTRY_OVERHEAD as i64)?;
         let limit = usage_rw(&rw, &tables)? - 2 * ENTRY_OVERHEAD;
         let target = limit - (1 << 20);
-        let trim = evict_entries(&mut rw, &tables, dir, limit, target, now, false)?;
+        let trim = evict_oldest(&mut rw, &tables, dir, limit, target, now, false)?;
         assert_eq!((trim.entries, trim.unlinks, trim.evict_rows), (3, 0, 8192));
         assert!(trim.pending && trim.evict_next.is_some());
         assert_eq!(usage_rw(&rw, &tables)?, limit - ENTRY_OVERHEAD);
@@ -3813,7 +3925,7 @@ mod tests {
         assert!(rw.exists(tables.entries, &fresh)?);
         // No more forward cursor at EOF. Resume normal eviction to
         // build the cushion even when every remaining old row is small.
-        let trim = evict_entries(&mut rw, &tables, dir, limit, target, now, false)?;
+        let trim = evict_oldest(&mut rw, &tables, dir, limit, target, now, false)?;
         assert_eq!((trim.entries, trim.evict_resumed), (64, 1));
         assert!(trim.evict_next.is_none());
         assert!(rw.exists(tables.entries, &fresh)?);

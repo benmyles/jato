@@ -2,19 +2,43 @@
 
 ## Unreleased
 
+- [x] Score records for eviction by idle time and returned bytes over rebuild cost and expected use. Weigh a recorded build by the files only it holds and keep a compiler result whose files a build holds.
+- [x] Learn expected use per record, recipe and kind. Leave a ghost for each capacity eviction and count a republication with the same key, output bytes or files read as a mistake.
+- [x] Report mistakes, learned classes, the next victims and holdings by kind in `jato stats`.
+- [ ] Compare regrets per thousand evictions and the hit rate by kind over a full day at a fixed cache size, before and after scoring by worth.
+- [ ] Decline to save compiler state for a recipe whose state is never given, keeping one in eight to notice a change.
+- [ ] Count a recorded build restored into another target directory apart from one continued in its own.
+
+- [x] Share a compilation between checkouts that includes a generated file through `OUT_DIR` or runs a procedural macro, by not telling the compiler where its target directory is. Compile it where it is when its output keeps the directory’s name. Exercise a target directory inside and outside the checkout, whole builds, a plain Cargo with the wrapper and `JATO_MOUNT=0`.
+- [ ] Measure the workspace tie again once this version is in use. In 400 recent logs it cost 10.5% of the time compiled after a miss, 1,309 compilations and 17,392 s: crates of the Olo and ShiftUp checkouts, about thirty times each.
+- [ ] Find out why a C compiler’s result holds its own object file as it was before the compiler wrote it. A result made over an older object answers only where that object is, and one made in an empty directory not where a file is: 4,927 such misses and 3,439 s in 400 recent logs, for aws-lc-sys, ring and zstd-sys.
+- [ ] Hide the workspace directory as well, so that a crate of a checkout that runs a macro is shared. A compiler that goes up from its workspace has to find what it would have found: a bind of the workspace loses its parents and every link that leaves it. The compiler’s working directory, `CARGO_MANIFEST_DIR` and the other variables naming the checkout have to say the mountpoint, the observer has to put names seen there back under the workspace, and a library that is compiled after a macro has run holds its metadata back until it is done. Start with checks and with programs and tests, which nothing waits for.
+- [ ] Tell which libraries a compiler can load from what it is given with `--extern`. A Cargo that keeps every library of a build in one directory leaves a crate of a checkout that uses another crate unhidden once a procedural macro was built there, and tied to its target directory by a generated file it includes.
+- [ ] Hide a target directory whose name is part of the mountpoint’s, such as `/target` in a container. It is compiled where it is today.
+- [ ] Tell a wrapper of an earlier Jato from one that can hide before asking it to: a build whose wrapper was replaced by an older version while it ran fails in the compilations it does not watch.
+- [ ] Pass the metadata line on early for a compilation that runs a macro, where a recorded one with the same sources and macros never named the mountpoint. Measure a cold build of a large workspace with and without the wait.
+
+- [x] Report the wait for compiler recorders, remaining plans and an index sync separately. Measure concurrent checks and linked builds with their active index writers.
+- [ ] Break down whole-build publication on a large workspace and compare it with the waits of individual compiler requests on a busy index.
+
+- [x] Check an archive a script read before replacing it by rename or truncation. Exercise another reader, a prior metadata check and a hard link.
+- [x] Check replacements of an object and archive before a compiler lists their directory. Exercise matching files, a missing file, changed bytes and an additional entry.
+- [ ] Measure how much work a clean target can take from a build that examined an earlier nested Cargo profile, including an archive the script read before replacing it.
+
 - [x] Keep a local test build when only runtime logging changes. Recheck variables the compiler or a script used, including caller overrides of Cargo defaults.
 - [x] Measure reuse across a change of test flags with an older build from another checkout. Keep verified dependencies and have Cargo reconsider the readers of the primary package marker.
 - [ ] Compare the cost of checking multiple local prebuilds when several test commands differ only in diagnostic options.
 - [x] Let Cargo check the next crate while a full batch of captured metadata waits for the writer. Verify every result in a fresh target and run diagnostics immediately.
 - [x] Free a worker after staging a small linked unit. Share the limit with checks, keep large units within the worker count, and take a worker again before restaging anything evicted.
 - [x] Measure writer waits on a workspace with both metadata and linked units in flight. Count small and large results separately and compare time spent after Cargo returns.
-- [ ] Measure the remaining wait for publication after Cargo finishes a long chain of checks with other builders using the same index.
+- [x] Measure the remaining wait for publication after Cargo finishes a long chain of checks with other builders using the same index.
 - [x] Avoid two report replacements on repeated commands while keeping a separate file for each overlapping writer. Validate the workspace key before displaying a report.
 - [x] Avoid creating a temporary file on Linux Btrfs to sample the restore time. Verify that an edit during or just after a restore still reaches Cargo.
 - [ ] Measure the remaining setup and restore costs on filesystems without file cloning, including a populated target that needs no writes.
 - [x] Tune the number of readers for warm builds with fewer than 2,048 inputs, including CPU time and busy workspaces where a worker can be preempted.
 - [x] Reuse either publication slot as soon as it opens for a waiting cleanup. Recheck ownership under the index writer before reserving names for removal.
 - [x] Let waiting worktrees check one published compilation together. Serialize compilers on a miss and catch a publication during the first lookup.
+- [x] Run C compilers in separate queues when a previous observation reveals different edits in two checkouts. Compare overlapping builds with identical and different header edits.
 - [ ] Compare compiler waits and the slowest build across multiple revisions in a large workspace with shared generated dependencies.
 
 - [x] Run release checks locally with the Rust suites, skill installation and benchmark tests. Remove the push workflow.
@@ -24,6 +48,9 @@
 - [x] Leave verified libraries of another command in place when a build script runs again. Exclude their unused profile copies and Make rules from a package test restored in an empty target.
 - [x] Check package tests after workspace checks and builds on 161 packages, including a script that watches another crate’s edited file and an error in a crate the test never built.
 - [x] Test the next workspace build after removing an unused library’s metadata, published copy or Make rule. Keep its freshness records out when the compiler outputs are missing.
+- [x] Keep a build where a compiler lists a directory that one script created under `OUT_DIR` and filled with regular files. Exercise a macro, extra names, pre-existing contents, changed permissions and a backdated edit.
+- [x] Keep the result when the script found an empty directory. Exercise `mkdir` succeeding in an empty target and failing when the directory already exists, including on a repeat after an edit.
+- [ ] Measure search directories that several build scripts fill. Separate the case where one writer supplied every file a compiler saw.
 - [ ] Measure how often changed listings in a build script’s output directory prevent recording a workspace build. Distinguish changes in the programs observed from changes in when their observations are collected.
 - [x] Continue in place when another command replaced a compiler product. Ask Cargo for its producer and the observed readers. Check missing files and replacements together.
 - [x] Follow Cargo’s freshness decisions after Clippy and two other packages’ tests. On the 158-package workspace Cargo asked for 374 compilations because byte-identical dependencies were newer than their readers. With verified dependency times it asked for two.
@@ -35,12 +62,18 @@
 - [ ] Record the files a script reads from other scripts as dependencies within the build. Require every retained consumer to keep its producers when Cargo selects fewer packages. Exercise a changed producer, a missing file, a cached script and a path through a parent directory.
 - [ ] Measure validation and startup separately for a fresh check of one package with scripts. Compare with Cargo at different loads. A check with no work to do can still be faster under Cargo.
 - [x] Let the first Rust edit confirm the script’s earlier run in this target when Cargo reads its exact marker and keeps the files the script looked for before writing. Exercise a watched file change and a missing marker.
+- [x] Let a different command confirm a script that Cargo kept in this target. Check the recorded warning, the executable, a lost marker, an older source edit and a change of features that runs a different script.
+- [x] Measure the two input checks on warm builds with confirmed script outputs. Verify the workspace once where possible, including a backdated edit and a clean restore.
+- [ ] Measure whether repeated target input probes dominate the first check after changing features in a workspace with multiple build scripts.
 - [ ] Measure the first repeat after an edit with scripts that generate directory trees or run a Cargo inside their own output directory. A marker in an outer profile alone cannot confirm the inner Cargo’s decisions.
 - [ ] Have a record hold in the target that made it where a build script’s archiver removed a file that was not there. The record says the file has to be absent, the file is its own output, and the next command runs Cargo once to find nothing to do and records again: 2 to 3 s after every build from nothing on the 158-package workspace, 150 ms on a two-crate one with the `cc` crate.
 - [x] Preserve listings of compiler output directories on whole-build hits. Check outputs provided by a build script and its tools, including a C compiler fed through a pipe. Test a macro in an otherwise empty target with an added file and compare with Cargo, including Rust 1.89's shared dependency directory.
 - [x] Verify a transitive library’s output directory when a nested Cargo clears it and a compiler then lists it. Recheck a script that replaces a nested warning file without reading it.
 - [ ] Measure reuse with additional entries already present in a compiler output directory. Keep their observed names and kinds when the writer and each listing can be verified independently.
 - [x] Recheck native archives and generated source a library reads under `-L`. Check listings a macro uses there, including Cargo’s shared dependency directory. Exercise changes in place and a fresh target.
+- [x] Leave rustc’s scan of each dependency’s own output directory out of a compilation’s inputs, as with Cargo’s shared dependency directory. Test a slow library searched while it is written, in an empty target and after an edit, and a stray file between two macro listings.
+- [ ] Measure how many compilations recorded by 0.22.272 to 0.22.279 hold a listing of a dependency’s output directory taken while it was written, and how often one answers beside a complete one in the same build.
+- [ ] Measure two macros that list Cargo’s shared dependency directory in one build on Rust 1.89. Such a build is not recorded today.
 - [x] Give rustc’s Make rules the target names Cargo requested. Check the compiler’s stable output directory, an external target, paths with spaces, a busy edit and a clean restore.
 - [x] Preserve the requested Make rule heads after a compiler error, including rules for outputs rustc never finished. Leave a file from an earlier run alone.
 - [ ] Reduce the cost of naming compiler outputs during busy edits. Compare small and large dependency files with two compilers using the same output directory.
@@ -539,7 +572,8 @@
 - [ ] Measure metadata publication on workspaces with many independent crates and real concurrent writers. Count requests that run out of background workers and compare time through the last worker.
 - [x] Let Cargo continue while a full batch of plans from compiler hits waits for the index writer. Keep successive replacements in order through independent writes, oversized plans and retries. Exercise a check with a blocked writer and a diagnostic immediately after it returns.
 - [ ] Compare worktree restores with real competing publications, including workspaces where most compiler hits have no diagnostic plans. Separate time before the first crate, time at batch boundaries and the final wait.
-- [x] Let compiler plan refreshes and build-script input updates join a waiting publication. Drain only matching batches that fit. Exercise failed commits, separate indexes and standalone retries.
+- [x] Let compiler plan refreshes and build-script input updates join a waiting publication. Keep each compiler’s plans together and join the oldest units that fit. Exercise failed commits, separate indexes and standalone retries.
+- [ ] Measure how often large plans leave room for only one unit under the byte limit during a cross-worktree restore.
 - [x] Resume long capacity scans behind the oldest 4,096 entries. Keep each contended scan and batch bounded, including after a budget change or a stale position.
 - [ ] Measure resumed capacity scans on a shared cache. Compare rows scored and writers per GiB, one-hour returns by kind, sync time and total writer waits over complete trims.
 - [ ] Measure mixed command sequences with many compiler hits and a few new publications. Compare the plan updates that join a publication with those that retry independently.

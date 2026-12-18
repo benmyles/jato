@@ -25,6 +25,9 @@ pub struct Facts {
     pub hint: Option<PathBuf>,
     pub incremental: Option<PathBuf>,
     pub search: Vec<PathBuf>,
+    /// Those of `search` given for the libraries of dependencies alone
+    /// (`-L dependency=`), as Cargo gives its own.
+    pub dependencies: Vec<PathBuf>,
     pub reads_stdin: bool,
     pub width: Option<u16>,
     pub ansi: bool,
@@ -177,6 +180,9 @@ impl Facts {
                 "-L" => {
                     let dir = value.split_once('=').map_or(value, |(_, dir)| dir);
                     facts.search.push(cwd.join(dir));
+                    if let Some(dir) = value.strip_prefix("dependency=") {
+                        facts.dependencies.push(cwd.join(dir));
+                    }
                 }
                 "-C" | "--codegen" => {
                     if let Some(dir) = value.strip_prefix("incremental=") {
@@ -445,6 +451,7 @@ mod tests {
             facts.search,
             [PathBuf::from("/t/debug/deps"), PathBuf::from("/usr/lib")]
         );
+        assert_eq!(facts.dependencies, [PathBuf::from("/t/debug/deps")]);
         assert_eq!(
             facts.incremental.as_deref(),
             Some(Path::new("/t/debug/incremental"))

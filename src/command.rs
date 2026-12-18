@@ -81,9 +81,12 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// copies or a Make rule for a library it did not publish.
 /// Before v56 a directory made for a compiler's outputs could lose a
 /// listing a later compiler used, even one made by a procedural macro.
+/// From v59 a compiler can list a directory supplied by a script.
+/// Keep its initial condition, including any files the script read
+/// before replacing them, separate from the later compiler listing.
 macro_rules! whole_build_version {
     () => {
-        "v56"
+        "v60"
     };
 }
 
@@ -695,6 +698,97 @@ pub struct Outcome {
     pub stderr: Vec<u8>,
 }
 
+const HIDDEN_ORDER: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
+/// For how long a command is compiled where it is after its output named
+/// the mountpoint, and after how long that is written down again while it
+/// goes on being so.
+const REAL_FOR: i64 = 7 * 86_400;
+const REAL_AGAIN: i64 = 86_400;
+
+fn real_key(recipe: &Digest) -> Vec<u8> {
+    format!("real-{}", blake3::Hash::from(*recipe).to_hex()).into_bytes()
+}
+
+fn unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The target directory and the name it is mounted under for a compiler
+/// that is not to learn the first.
+#[derive(Clone, Copy)]
+pub struct Hide<'a> {
+    pub real: &'a Path,
+    pub mp: &'a Path,
+    /// The compiler writes a library whose description of itself is packed,
+    /// where no look at its bytes finds a name.
+    pub packed: bool,
+    /// The crate is one of a checkout. A macro it runs knows the directory
+    /// the compiler runs in, and so nothing is gained by hiding the other.
+    pub local: bool,
+    /// The compiler keeps no saved state, which it would give up for
+    /// another command line: the argument that names the directory, to
+    /// have it written as the same name everywhere, is left out. Nothing
+    /// this compiler is given goes by that name.
+    pub bare: bool,
+}
+
+impl<'a> Hide<'a> {
+    /// As it is said to the process that starts the compiler.
+    pub fn byte(&self) -> u8 {
+        1 | u8::from(self.packed) << 1 | u8::from(self.local) << 2 | u8::from(self.bare) << 3
+    }
+
+    pub fn of(byte: u8, real: &'a Path, mp: &'a Path) -> Option<Self> {
+        (byte != 0).then_some(Hide {
+            real,
+            mp,
+            packed: byte & 2 != 0,
+            local: byte & 4 != 0,
+            bare: byte & 8 != 0,
+        })
+    }
+}
+
+/// The argument by which Jato has a compiler write its target directory's
+/// name as the same one everywhere.
+fn target_remap(real: &Path) -> OsString {
+    let mut arg = OsString::from("--remap-path-prefix=");
+    arg.push(real);
+    arg.push("=");
+    arg.push(TARGET_ALIAS);
+    arg
+}
+
+/// What a compiler that is not to know where its target directory `real`
+/// is has to be given for the variable `name` in place of `value`, where
+/// that is something else. The directory is named as the mountpoint
+/// `mp`. Where a shell was when the build was started, which Cargo hands
+/// on as it found it, would say which checkout this is to a crate that is
+/// compiled somewhere else: those two variables say where the compiler
+/// runs. What Jato says to itself is not the compiler's to read, and is
+/// left as it is.
+fn given(name: &OsStr, value: &OsStr, real: &Path, mp: &Path, cwd: &Path) -> Option<OsString> {
+    if name.as_bytes().starts_with(b"JATO_") {
+        return None;
+    }
+    let said = if matches!(name.as_bytes(), b"PWD" | b"OLDPWD") {
+        cwd.as_os_str()
+    } else {
+        value
+    };
+    let named = crate::mount::replace_root(
+        said.as_bytes(),
+        real.as_os_str().as_bytes(),
+        mp.as_os_str().as_bytes(),
+    );
+    match named {
+        Some(named) => Some(OsString::from_vec(named)),
+        None => (said != value).then(|| said.to_owned()),
+    }
+}
+
 /// What kind of command a job is, which decides the files that count as
 /// the tool's own bookkeeping and the variables that are part of it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -735,6 +829,20 @@ pub struct Job {
     /// Canonical target mountpoint when unprivileged user+mount namespaces are
     /// active for this compilation.
     mount: Option<PathBuf>,
+    /// Whether the compiler is to be given the mountpoint's name for its
+    /// target directory wherever it could learn the directory's own:
+    /// in its environment as well as in its arguments. A compiler that
+    /// cannot tell where the target directory is makes the same of the
+    /// same inputs in every one. Decided before it runs, and taken back
+    /// where its output turns out to hold the name.
+    hidden: std::sync::atomic::AtomicBool,
+    /// Whether the compilation was seen to go by where its target
+    /// directory is, in ways it would anywhere: for what is remembered
+    /// about a command that had to be compiled where it is.
+    signs: std::sync::atomic::AtomicBool,
+    /// What is remembered of this command having to be compiled where it
+    /// is, and whether that is old enough to be written again.
+    remembered: std::sync::atomic::AtomicU8,
     /// A compiler other than rustc, started by a build script.
     pub tool: bool,
     path: Vec<PathBuf>,
@@ -824,6 +932,9 @@ impl Job {
             escapes,
             descriptor: true,
             mount: None,
+            hidden: Default::default(),
+            signs: Default::default(),
+            remembered: Default::default(),
             tool: false,
             salt: Vec::new(),
         };
@@ -927,6 +1038,9 @@ impl Job {
             escapes: false,
             descriptor: false,
             mount: None,
+            hidden: Default::default(),
+            signs: Default::default(),
+            remembered: Default::default(),
             tool: true,
             salt,
         }
@@ -951,6 +1065,9 @@ impl Job {
             escapes: false,
             descriptor: false,
             mount: None,
+            hidden: Default::default(),
+            signs: Default::default(),
+            remembered: Default::default(),
             tool: false,
             salt,
         }
@@ -1193,6 +1310,232 @@ impl Job {
         if let Some(mp) = crate::mount::available(cache) {
             self.mount = Some(mp);
             self.descriptor = false;
+            self.hidden.store(self.can_hide(), HIDDEN_ORDER);
+        }
+    }
+
+    /// Whether an option of the command line holds `word` in its value.
+    fn said(&self, at: usize, option: &str, word: &[u8]) -> bool {
+        let args = &self.request.args;
+        let arg = args[at].as_bytes();
+        let value = match arg.strip_prefix(option.as_bytes()) {
+            Some(rest) => rest.strip_prefix(b"="),
+            None => None,
+        }
+        .or_else(|| (at > 0 && args[at - 1] == option).then_some(arg));
+        value.is_some_and(|value| memchr::memmem::find(value, word).is_some())
+    }
+
+    /// Whether the compiler writes a library that describes itself in
+    /// packed bytes: one that other programs load.
+    fn packed(&self) -> bool {
+        (0..self.request.args.len()).any(|at| {
+            self.said(at, "--crate-type", b"proc-macro") || self.said(at, "--crate-type", b"dylib")
+        })
+    }
+
+    /// Whether the directory the compiler runs in is likely to be the same
+    /// wherever this crate is compiled: one of Cargo's own copies of a
+    /// crate. Only what is worth trying goes by this.
+    fn used_elsewhere(&self) -> bool {
+        env::var_os("JATO_HIDE").is_some_and(|v| v == "all")
+            || in_cargo_sources(&self.request.cwd, &self.request.env)
+    }
+
+    /// Whether this compilation can be kept from learning where its target
+    /// directory is, and be found out before anybody uses what it made if
+    /// it wrote the directory's other name into that.
+    fn can_hide(&self) -> bool {
+        let Some((real, mp)) = self.mounted() else {
+            return false;
+        };
+        let wanted = env::var_os("JATO_HIDE");
+        let args = &self.request.args;
+        let options = 0..args.len();
+        // Code that is not the compiler's own is known to have run only
+        // when it has. A compilation that is likely to run some keeps
+        // everything it says back until it is done, and that is worth it
+        // where the result can be used elsewhere: not for a crate of a
+        // checkout, which a macro ties to its checkout whatever it is
+        // told of the target directory, nor for a library that cannot be
+        // looked at afterwards.
+        let macros = self.facts.externs.iter().any(|path| shared_library(path));
+        let elsewhere = self.used_elsewhere();
+        let names = |said: &OsStr| {
+            memchr::memmem::find(said.as_bytes(), real.as_os_str().as_bytes()).is_some()
+        };
+        // A crate of a checkout can also find a macro through a library it
+        // uses, in a directory the compiler searches. One that does would
+        // be compiled twice the first time, for nothing. An older Cargo
+        // keeps every library of a build in one directory: there a crate
+        // that uses no other is still known to find none.
+        let found = || {
+            !self.facts.externs.is_empty()
+                && self.facts.search.iter().any(|dir| {
+                    fs::read_dir(dir).is_ok_and(|entries| {
+                        entries
+                            .flatten()
+                            .any(|entry| shared_library(Path::new(&entry.file_name())))
+                    })
+                })
+        };
+        wanted.is_none_or(|v| v != "0")
+            && self.scope == Scope::Unit
+            && !(macros && (self.packed() || !elsewhere))
+            // The compiler says what it wrote as it goes: that is how its
+            // output is looked at before Cargo hears of it.
+            && options.clone().any(|at| self.said(at, "--json", b"artifacts"))
+            // Nothing stands between Jato and the compiler whose libraries
+            // are looked at while it runs.
+            && args.first().is_some_and(|a| a.as_bytes().starts_with(b"-"))
+            && self
+                .roots
+                .spellings()
+                .iter()
+                .filter(|(id, _)| *id == roots::TARGET)
+                .count()
+                == 1
+            && crate::mount::plain(real)
+            && crate::mount::plain(mp)
+            // Code kept as LLVM's own packed bits holds a name where no
+            // look at the bytes finds it.
+            && !options.clone().any(|at| {
+                self.said(at, "--emit", b"llvm-bc")
+                    || self.said(at, "-C", b"linker-plugin-lto")
+                    || self.said(at, "--codegen", b"linker-plugin-lto")
+                    || args[at].as_bytes().starts_with(b"-Clinker-plugin-lto")
+            })
+            // Every variable that names the directory can be given the
+            // other name: none is left that says where it is.
+            && self.request.env.iter().all(|(name, value)| {
+                let given = given(name, value, real, mp, &self.request.cwd);
+                !names(given.as_deref().unwrap_or(value))
+            })
+            // Nor does the directory it runs in, or an argument other than
+            // the one Jato adds, which a compiler without saved state is
+            // not given.
+            && !self.request.cwd.starts_with(real)
+            && self
+                .argv()
+                .iter()
+                .skip(1)
+                .all(|arg| *arg == target_remap(real) || !names(arg))
+            && (elsewhere || !found())
+    }
+
+    /// Whether the compiler is kept from learning where its target
+    /// directory is.
+    pub fn hidden(&self) -> bool {
+        self.mount.is_some() && self.hidden.load(HIDDEN_ORDER)
+    }
+
+    /// From here on this compilation is one made where it is, as every
+    /// compilation was before any could be hidden from.
+    pub fn stay_real(&self) {
+        self.hidden.store(false, HIDDEN_ORDER);
+    }
+
+    /// What whoever starts the compiler needs to hide the target directory
+    /// from it.
+    pub fn hide(&self) -> Option<Hide<'_>> {
+        let (real, mp) = self.mounted().filter(|_| self.hidden())?;
+        Some(Hide {
+            real,
+            mp,
+            packed: self.packed(),
+            local: !self.used_elsewhere(),
+            bare: self.facts.incremental.is_none(),
+        })
+    }
+
+    /// Before the compiler runs: a command whose output named the place it
+    /// was compiled under is compiled where it is, for as long as that is
+    /// remembered.
+    pub fn settle_hidden(&self, store: &Store, recipe: &Digest) {
+        if !self.hidden() {
+            return;
+        }
+        let Some((at, said)) = store.get_aux(crate::index::AUX_KIND_PROBE, &real_key(recipe))
+        else {
+            return;
+        };
+        let age = unix_secs().saturating_sub(at);
+        if said.as_slice() != b"yes" || !(0..REAL_FOR).contains(&age) {
+            return;
+        }
+        self.stay_real();
+        // As long as the command is asked for, it is remembered.
+        if age >= REAL_AGAIN {
+            self.remember_real(store, recipe);
+        }
+        self.remembered.store(1, HIDDEN_ORDER);
+        log(
+            self.name(),
+            "compiled where its target directory is, as it had to be before",
+        );
+    }
+
+    /// After a compilation that had to be made again where it is because
+    /// its output named the mountpoint.
+    pub fn remember_real(&self, store: &Store, recipe: &Digest) {
+        store.put_aux(crate::index::AUX_KIND_PROBE, &real_key(recipe), b"yes");
+    }
+
+    /// The variables as the compiler is given them. Where the target
+    /// directory is hidden from it, every one that names the directory
+    /// names the mountpoint, and one more says where that is: a result
+    /// that went by any of them holds wherever a compiler is shown its
+    /// target directory at the same place, and nowhere else.
+    pub fn seen_env(&self) -> std::borrow::Cow<'_, Env> {
+        let Some(hide) = self.hide() else {
+            return std::borrow::Cow::Borrowed(&self.request.env);
+        };
+        let mut env = self.request.env.clone();
+        env.insert(
+            OsStr::from_bytes(crate::manifest::MOUNT_AT).to_owned(),
+            hide.mp.into(),
+        );
+        std::borrow::Cow::Owned(env)
+    }
+
+    /// What the process that starts the compiler is told of this: nothing,
+    /// to hide the directory, and that what is written cannot be looked at.
+    pub fn hide_byte(&self) -> u8 {
+        self.hide().map_or(0, |hide| hide.byte())
+    }
+
+    /// The compiler ran again knowing where its target directory is: what
+    /// is recorded is that run, and where the first one's output named
+    /// the mountpoint the next compilation starts that way.
+    pub fn went_real(&self, store: &Store, recipe: &Digest, named: bool, why: &str) {
+        log(
+            self.name(),
+            format_args!("runs again where its target directory is: {why}"),
+        );
+        self.stay_real();
+        if named {
+            self.remember_real(store, recipe);
+        } else {
+            // If it goes well this time, it failed for the name it was given.
+            self.remembered.store(3, HIDDEN_ORDER);
+        }
+    }
+
+    /// After a compilation made where it is was recorded: whether it still
+    /// went by where its target directory is.
+    pub fn review_real(&self, store: &Store, recipe: &Digest) {
+        let remembered = self.remembered.load(HIDDEN_ORDER);
+        if remembered == 0 {
+            return;
+        }
+        if remembered == 3 {
+            self.remember_real(store, recipe);
+        } else if !self.signs.load(HIDDEN_ORDER) {
+            store.put_aux(crate::index::AUX_KIND_PROBE, &real_key(recipe), b"no");
+            log(
+                self.name(),
+                "no longer goes by where its target directory is",
+            );
         }
     }
 
@@ -1446,22 +1789,14 @@ impl Job {
         }
     }
 
-    fn cargo_deps(&self, path: &Path) -> bool {
-        if !path.ends_with("deps")
-            || !self
-                .request
-                .env
-                .contains_key(OsStr::new("CARGO_CRATE_NAME"))
-        {
-            return false;
-        }
-        // A script can give Cargo a directory it made several levels
-        // below the outer target. With --target, rustc also searches
-        // the host profile beside the directory for that machine.
-        // Match the profile to the compiler's output in either layout.
-        let Some(profile) = path.parent() else {
-            return false;
-        };
+    /// Whether this compiler writes below a profile named like `profile`
+    /// in the same target directory.
+    ///
+    /// A script can give Cargo a directory it made several levels
+    /// below the outer target. With --target, rustc also searches
+    /// the host profile beside the directory for that machine.
+    /// Match the profile to the compiler's output in either layout.
+    fn own_profile(&self, profile: &Path) -> bool {
         let (Some(root), Some(out)) = (profile.parent(), self.facts.hint.as_deref()) else {
             return false;
         };
@@ -1469,6 +1804,37 @@ impl Job {
             .ok()
             .and_then(crate::target_lock::profile)
             .is_some_and(|p| p.file_name() == profile.file_name())
+    }
+
+    /// The directories Cargo itself has rustc search for the libraries
+    /// of other crates: the `deps` of a profile, or with a directory to
+    /// each unit the one of every library further down the graph. rustc
+    /// reads the names there before it opens the source, while the
+    /// compilers of those crates still add files: a library's archive
+    /// follows its metadata, which is all that Cargo waits for. It opens
+    /// each crate it uses. In order, to be looked up in.
+    fn cargo_searched(&self) -> Vec<PathBuf> {
+        if !self
+            .request
+            .env
+            .contains_key(OsStr::new("CARGO_CRATE_NAME"))
+        {
+            return Vec::new();
+        }
+        let shared = self.facts.search.iter().filter(|path| {
+            path.ends_with("deps")
+                && path
+                    .parent()
+                    .is_some_and(|profile| self.own_profile(profile))
+        });
+        // Cargo can name several hundred of these for one compilation.
+        let units = self.facts.dependencies.iter().filter(|path| {
+            library_unit_profile(path).is_some_and(|profile| self.own_profile(profile))
+        });
+        let mut searched: Vec<PathBuf> = shared.chain(units).cloned().collect();
+        searched.sort_unstable();
+        searched.dedup();
+        searched
     }
 
     pub fn observer(&self, store: &Store) -> observe::Config {
@@ -1490,15 +1856,13 @@ impl Job {
             test_event_limit: None,
             fast: observe::fast_library(&store.dir),
             ignore,
-            // Only older rustc's initial scan of Cargo's shared deps
-            // directory. A macro can use a listing there too.
-            unlisted: self
-                .facts
-                .search
-                .iter()
-                .filter(|path| self.facts.source.is_some() && self.cargo_deps(path))
-                .cloned()
-                .collect(),
+            // Only rustc's initial scan of the directories Cargo has it
+            // search. A macro can use a listing there too.
+            unlisted: if self.facts.source.is_some() {
+                self.cargo_searched()
+            } else {
+                Vec::new()
+            },
             state: self.facts.incremental.clone(),
             programs_in: None,
             vouched: Default::default(),
@@ -1506,6 +1870,29 @@ impl Job {
                 .mounted()
                 .map(|(real, mp)| (mp.to_owned(), real.to_owned())),
         }
+    }
+}
+
+/// The profile of `<profile>/build/<package>/<unit>/out`, where a Cargo
+/// with separate output directories keeps one library's files. A build
+/// script's `OUT_DIR` has the same form, a `run` directory beside it and
+/// nobody writing to it once a compiler is told to search it.
+fn library_unit_profile(path: &Path) -> Option<&Path> {
+    if path.file_name()? != "out" {
+        return None;
+    }
+    let unit = path.parent()?;
+    let hash = unit.file_name()?.as_encoded_bytes();
+    if hash.len() != 16 || !hash.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let build = unit.parent()?.parent()?;
+    if build.file_name()? != "build" {
+        return None;
+    }
+    match fs::symlink_metadata(unit.join("run")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => build.parent(),
+        _ => None,
     }
 }
 
@@ -1609,7 +1996,7 @@ pub fn reuse_unit(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    checked: &mut Vec<crate::cas::Candidate>,
+    checked: &mut UnitLookup,
     pending: Option<&mut [crate::cas::PlanWrite; 2]>,
 ) -> Result<Option<(Outcome, Manifest)>> {
     let found = lookup(job, store, recipe, Lookup::Unit(checked))?;
@@ -1642,11 +2029,18 @@ pub fn reuse_cached(
     lookup(job, store, recipe, Lookup::Build(cache))
 }
 
-enum Lookup<'a> {
-    Build(&'a mut LookupCache),
+#[derive(Default)]
+pub struct UnitLookup {
     // Keep exactly the variants seen by a missed lookup. Asking again
     // after the miss can hide a publication that landed during the check.
-    Unit(&'a mut Vec<crate::cas::Candidate>),
+    candidates: Vec<crate::cas::Candidate>,
+    // A scheduling hint for a tool, never evidence that a result holds.
+    changed_input: Option<Digest>,
+}
+
+enum Lookup<'a> {
+    Build(&'a mut LookupCache),
+    Unit(&'a mut UnitLookup),
 }
 
 fn lookup(
@@ -1662,9 +2056,10 @@ fn lookup(
         store.forget(key);
     }
     if matches!(&found, Ok(None)) && store.has_remote() {
+        let given = job.seen_env();
         let mut here = Here::new(
             &job.roots,
-            &job.request.env,
+            &given,
             &job.path,
             job.facts.width,
             job.facts.ansi,
@@ -1891,6 +2286,7 @@ fn applied_build(
     manifest: &mut Manifest,
     here: &mut Here<'_>,
     expected: Option<Digest>,
+    held: &mut Duration,
 ) -> Option<AppliedBuild> {
     let start = Instant::now();
     let target = job.roots.path(roots::TARGET)?;
@@ -1913,7 +2309,10 @@ fn applied_build(
         profiles.keep(&mut locks);
     }
     let stamp = script_paths_stamp(&job.roots, manifest, &existing);
+    let asked = Instant::now();
     let matches = stamp.is_some() && manifest.holds(here, store).is_ok();
+    let checked = asked.elapsed();
+    *held += checked;
     for (index, state) in existing {
         manifest.inputs[index].state = state;
     }
@@ -1937,7 +2336,7 @@ fn applied_build(
         locks,
         detail,
         cost,
-        start.elapsed(),
+        start.elapsed().saturating_sub(checked),
         replacement,
     )))
 }
@@ -1958,7 +2357,7 @@ fn search(
     let mut cache = match lookup {
         Lookup::Build(c) => Some(&mut **c),
         Lookup::Unit(checked) => {
-            checked.clear();
+            **checked = UnitLookup::default();
             None
         }
     };
@@ -2022,9 +2421,10 @@ fn search(
         .as_deref_mut()
         .map(|c| std::mem::take(&mut c.seen))
         .unwrap_or_default();
+    let given = job.seen_env();
     let mut here = Here::with_seen(
         &job.roots,
-        &job.request.env,
+        &given,
         &job.path,
         job.facts.width,
         job.facts.ansi,
@@ -2132,21 +2532,39 @@ fn search(
                 }
             }
         };
-        let asked = Instant::now();
-        let matched = manifest.holds_detailed(&mut here, store);
-        let held = asked.elapsed();
-        if (tree || (here.compiler && !job.tool))
-            && let Err((_, Some(change))) = &matched
+        // When Cargo already kept a file its script made, the check
+        // for an empty target will usually fail after reading the whole
+        // workspace. Try the locked check first for this checkout's
+        // current result. A failed attempt restores the original probes.
+        let current = tree && idx == 0;
+        let first = if current
+            && manifest.inputs.len() >= 512
+            && job.mixed_target.is_none()
+            && manifest.inputs.iter().any(|i| {
+                i.root == roots::TARGET
+                    && matches!(
+                        i.state,
+                        State::RequiresAbsence | State::SuppliedDirectory(_)
+                    )
+                    && Manifest::is_build_script_out_path(&i.path)
+            })
+            && current_script_candidate(job, recipe, &candidate.key)
         {
-            edits.learn(store, &candidate.key, &manifest, *change, job.scope);
-        }
+            crate::direct_exec::applied_paths(store, &manifest)
+        } else {
+            None
+        };
+        let asked = Instant::now();
+        let initial = first
+            .is_none()
+            .then(|| manifest.holds_detailed(&mut here, store));
+        let mut held = asked.elapsed();
         let mut live = None;
         let mut defer = false;
-        if tree
-            && let Err((_, Some(change))) = &matched
-            && idx == 0
-            && change.script_probe(&manifest)
-            && script_to_confirm(job, recipe, &candidate.key)
+        if first.is_some()
+            || (current
+                && matches!(&initial, Some(Err((_, Some(change)))) if change.script_probe(&manifest))
+                && script_to_confirm(job, recipe, &candidate.key))
         {
             if let Some(bytes) = tail.take()
                 && manifest.decode_tail(&bytes).is_err()
@@ -2154,14 +2572,40 @@ fn search(
                 forget.push(candidate.rejected(None));
                 continue;
             }
-            let expected = crate::direct_exec::applied_paths(store, &manifest);
+            let expected = first.or_else(|| crate::direct_exec::applied_paths(store, &manifest));
             if expected.is_some() || candidates.len() > 1 {
-                match applied_build(job, store, candidate, &mut manifest, &mut here, expected) {
+                match applied_build(
+                    job,
+                    store,
+                    candidate,
+                    &mut manifest,
+                    &mut here,
+                    expected,
+                    &mut held,
+                ) {
                     Some(AppliedBuild::Verified(hit)) => live = Some(hit),
                     Some(AppliedBuild::NeedsCargo) => defer = true,
                     None => {}
                 }
             }
+        }
+        let matched = match initial {
+            Some(checked) => checked,
+            None if live.is_some() => {
+                job.explain("verified the current build with its script outputs in one pass");
+                Ok(())
+            }
+            None => {
+                let asked = Instant::now();
+                let result = manifest.holds_detailed(&mut here, store);
+                held += asked.elapsed();
+                result
+            }
+        };
+        if (tree || (here.compiler && !job.tool))
+            && let Err((_, Some(change))) = &matched
+        {
+            edits.learn(store, &candidate.key, &manifest, *change, job.scope);
         }
         if live.is_none()
             && let Err((why, detail)) = matched
@@ -2311,7 +2755,10 @@ fn search(
         format_args!("miss: {} (of {} recorded)", why, candidates.len()),
     );
     if let Lookup::Unit(checked) = lookup {
-        **checked = candidates;
+        checked.candidates = candidates;
+        if job.tool {
+            checked.changed_input = input_mismatch.and_then(|m| m.workspace_contents());
+        }
     }
     Ok(None)
 }
@@ -2668,6 +3115,36 @@ pub fn run_piped(
     )
 }
 
+/// Run a compiler for a record with an observer of its own: without
+/// telling it where its target directory is wherever that can be kept from
+/// it, and again where it is if what it made shows that it was not.
+fn run_recorded(
+    argv: &[OsString],
+    job: &Job,
+    store: &Store,
+    recipe: &Digest,
+    place: Option<&crate::jobs::Place>,
+) -> Result<(Ran, Report)> {
+    if let Some(hide) = job.hide() {
+        let hidden = run_piped_hidden(
+            argv,
+            Some(job.observer(store)),
+            job.held(),
+            false,
+            place,
+            None,
+            hide,
+            &job.request.cwd,
+            None,
+        )?;
+        match hidden {
+            Piped::Done(done) => return Ok(*done),
+            Piped::Again { named, why, .. } => job.went_real(store, recipe, named, &why),
+        }
+    }
+    run_piped(argv, Some((job, store)), job.held(), job.mounted(), place)
+}
+
 pub fn run_piped_config(
     argv: &[OsString],
     observed: Option<observe::Config>,
@@ -2679,7 +3156,9 @@ pub fn run_piped_config(
     run_piped_with_state(argv, observed, held, mounted, strip_session, place, None)
 }
 
-pub fn run_piped_with_state(
+/// Start `argv` with its output in pipes, watched as `observed` says.
+#[allow(clippy::too_many_arguments)]
+fn spawn_piped(
     argv: &[OsString],
     observed: Option<observe::Config>,
     held: Option<&Path>,
@@ -2687,20 +3166,35 @@ pub fn run_piped_with_state(
     strip_session: bool,
     place: Option<&crate::jobs::Place>,
     state_dir: Option<&Path>,
-) -> Result<(Ran, Report)> {
-    let begun = Instant::now();
+    hide: Option<Hide<'_>>,
+) -> Result<(std::process::Child, Option<observe::Session>)> {
     let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let left_out = hide
+        .filter(|hide| hide.bare)
+        .map(|hide| target_remap(hide.real));
+    cmd.args(
+        argv[1..]
+            .iter()
+            .filter(|arg| Some(*arg) != left_out.as_ref()),
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     crate::jobs::Place::attach(place, &mut cmd);
+    if let Some(hide) = hide {
+        let cwd = env::current_dir()?;
+        for (name, value) in env::vars_os() {
+            if let Some(new) = given(&name, &value, hide.real, hide.mp, &cwd) {
+                cmd.env(name, new);
+            }
+        }
+    }
     if strip_session {
         cmd.env_remove("JATO_SESSION");
     }
     if let Some(dir) = held {
         hold(&mut cmd, dir)?;
     }
-    let (mut child, session) = match observed {
+    Ok(match observed {
         Some(mut config) => {
             if config.mount.is_none()
                 && let Some((real, mp)) = mounted
@@ -2721,8 +3215,571 @@ pub fn run_piped_with_state(
             }
             (cmd.spawn()?, None)
         }
+    })
+}
+
+/// How a compiler that was not to learn where its target directory is
+/// came out.
+pub enum Piped {
+    Done(Box<(Ran, Report)>),
+    /// Nothing it said was passed on, and what it wrote is not to be
+    /// used: it has to run again, knowing where it is. With whether its
+    /// output named the mountpoint, and what is to be said of it by a
+    /// process whose writing nobody takes for the build's. `told` where
+    /// whoever watches the compiler found that out and knows.
+    Again {
+        named: bool,
+        why: String,
+        told: bool,
+    },
+}
+
+/// More than this a compiler is not kept waiting to say.
+const HOLD_LIMIT: usize = 64 << 20;
+
+/// What a compiler said that was not passed on yet, and whether anything was.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Gate {
+    /// Its macros have not all run.
+    Deciding,
+    /// It cannot have learned a name for its target directory that it
+    /// would not have anywhere: what it says is passed on as it comes.
+    Open,
+    /// It may have. Nobody hears of what it wrote before that was looked at.
+    Holding,
+    /// What it writes cannot be looked at, or it said too much to keep.
+    Given,
+}
+
+/// Takes away what a compiler made in the target directory whose run is
+/// not the one that counts: it was ended before it was done, or what it
+/// made went by a name for the directory that only it was given. The
+/// compiler that runs in its place finds what the first one found, less
+/// what that one wrote over, which it writes itself. A compiler that is
+/// ended leaves behind what it would have removed at its end, and a name
+/// nobody accounts for in a directory another compiler lists keeps that
+/// one's result from being used anywhere else.
+pub fn clear_made(report: &Report, target: &Path) {
+    let mut made: Vec<&Path> = report
+        .paths
+        .iter()
+        .filter(|(path, access)| access.created && path.starts_with(target))
+        .map(|(path, _)| path.as_path())
+        .filter(|path| *path != target)
+        .collect();
+    // What is in a directory goes before the directory.
+    made.sort_by_key(|path| std::cmp::Reverse(path.as_os_str().len()));
+    for path in made {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => drop(fs::remove_dir(path)),
+            Ok(_) => drop(fs::remove_file(path)),
+            Err(_) => (),
+        }
+    }
+}
+
+/// What is known of a compiler once its macros have run.
+pub enum Knows {
+    /// Nothing of its target directory that it would not know anywhere.
+    Nothing,
+    /// It runs code that is not its own, which may have read the
+    /// mountpoint's name from a variable: what it writes shows.
+    Maybe,
+    /// It cannot be kept from going by the name, or be found out.
+    Name(String),
+}
+
+impl Knows {
+    /// As one process says it to another.
+    pub fn said(&self) -> Vec<u8> {
+        match self {
+            Knows::Nothing => vec![0],
+            Knows::Maybe => vec![1],
+            Knows::Name(why) => [&[2], why.as_bytes()].concat(),
+        }
+    }
+
+    pub fn heard(said: &[u8]) -> Self {
+        match said {
+            [0] => Knows::Nothing,
+            [1] => Knows::Maybe,
+            [2, why @ ..] => Knows::Name(String::from_utf8_lossy(why).into_owned()),
+            _ => Knows::Name("nobody could say what it knows".to_owned()),
+        }
+    }
+}
+
+/// Who looks at what a compiler made that was not told its target
+/// directory, where the process that started it cannot: in a build that is
+/// watched whole, whatever that process reads is taken for Cargo's own
+/// reading, and a source file Cargo read leaves nothing to start from
+/// once it is edited. There the supervisor looks, which nobody watches.
+pub struct Elsewhere<'a> {
+    /// The compiler with this process number said this line: it has
+    /// written its dep-info.
+    pub knows: &'a mut dyn FnMut(u32, &[u8]) -> Result<Knows>,
+    /// The compiler is done and said it wrote these. Whether it has to
+    /// run again, which whoever is asked then knows already.
+    pub again: &'a mut dyn FnMut(&[u8]) -> Result<bool>,
+}
+
+/// The bytes before `at`, less the white space and then `word` at their end.
+fn before<'a>(text: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
+    text.trim_ascii_end().strip_suffix(word)
+}
+
+/// Whether `text` mentions the variable `name` only to include a file by
+/// the path it holds, and how often it does. A path that is included is
+/// read, and what is read is known by its bytes: the name it was read by
+/// is in nothing the compiler writes but where it says which file its
+/// code came from, and there every name of the target directory is given
+/// as the same one. Any other use can fold the name into what is
+/// compiled without leaving a letter of it.
+fn only_includes(text: &[u8], name: &[u8]) -> Option<usize> {
+    let mut found = 0;
+    let mut from = 0;
+    while let Some(at) = memchr::memmem::find(&text[from..], name) {
+        let start = from + at;
+        let end = start + name.len();
+        from = end;
+        let head = text[..start].strip_suffix(b"\"")?;
+        let head = before(before(head, b"(")?, b"env!")?;
+        let head = before(before(head, b"(")?, b"concat!")?;
+        let head = before(head, b"(")?;
+        let head = [b"include!".as_slice(), b"include_str!", b"include_bytes!"]
+            .iter()
+            .find_map(|word| before(head, word))?;
+        if head
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            return None;
+        }
+        let tail = text[end..].strip_prefix(b"\"")?;
+        let tail = tail.trim_ascii_start().strip_prefix(b")")?;
+        tail.trim_ascii_start().strip_prefix(b",")?;
+        found += 1;
+    }
+    Some(found)
+}
+
+/// What the compiler `pid` can have made of the mountpoint's name, asked
+/// when it has just written the dep-info that a line of its output names:
+/// every macro has run. Its source may have asked for a variable that
+/// holds the name, and code that is not the compiler's own may have read
+/// any variable at all.
+pub fn knows_mount(pid: u32, line: &serde_json::Value, cwd: &Path, hide: Hide<'_>) -> Knows {
+    // The libraries Jato has every watched program load are its own.
+    let ours = |path: &Path| observe::is_fast_library(path) || observe::is_script_library(path);
+    let macros = match crate::mount::loaded_plugin(pid, ours) {
+        Ok(None) => None,
+        Ok(Some(code)) => Some(format!(
+            "it runs code that is not the compiler's own, {}",
+            code.display()
+        )),
+        Err(()) => Some("the code it runs could not be told".to_owned()),
     };
-    drop(cmd);
+    let real = |path: &Path| {
+        crate::mount::unmount_path(path, hide.mp, hide.real).unwrap_or_else(|| cwd.join(path))
+    };
+    let Some(path) = line["artifact"].as_str().map(Path::new) else {
+        return Knows::Name("it did not say where its dep-info is".to_owned());
+    };
+    let Ok(text) = read_limited(&real(path), MAX_DEP_INFO) else {
+        return Knows::Name("its dep-info could not be read".to_owned());
+    };
+    let lines = || text.split(|b| *b == b'\n');
+    let asked: Vec<&[u8]> = lines()
+        .filter_map(|line| line.strip_prefix(b"# env-dep:"))
+        .filter(|line| crate::mount::names_mount(line, hide.mp))
+        .map(|line| &line[..memchr::memchr(b'=', line).unwrap_or(line.len())])
+        .collect();
+    if !asked.is_empty() {
+        // Every file the crate was compiled from has a line of its own.
+        let mut includes = vec![0; asked.len()];
+        let mut read = 0;
+        for source in lines().filter_map(|line| line.strip_suffix(b":")) {
+            let source = String::from_utf8_lossy(source).replace("\\ ", " ");
+            let Ok(code) = read_limited(&real(Path::new(&source)), MAX_DEP_INFO - read) else {
+                return Knows::Name(format!("its source {source} could not be read"));
+            };
+            read += code.len() as u64;
+            for (name, includes) in asked.iter().zip(&mut includes) {
+                match only_includes(&code, name) {
+                    Some(n) => *includes += n,
+                    None => {
+                        return Knows::Name(format!(
+                            "{source} uses {}, which names the directory, for more than including a file",
+                            String::from_utf8_lossy(name)
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(at) = includes.iter().position(|n| *n == 0) {
+            return Knows::Name(format!(
+                "its source asks for {}, which names the directory, where that cannot be read",
+                String::from_utf8_lossy(asked[at])
+            ));
+        }
+    }
+    match macros {
+        None => Knows::Nothing,
+        Some(why) if hide.packed => Knows::Name(format!(
+            "{why}, and what it writes cannot be looked at for another name of the directory"
+        )),
+        Some(why) if hide.local => {
+            Knows::Name(format!("{why}, which knows the checkout it runs in"))
+        }
+        Some(why) if !hide.bare => Knows::Name(format!(
+            "{why}, which is given an argument that names the directory"
+        )),
+        Some(_) => Knows::Maybe,
+    }
+}
+
+fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(io::Error::other("unsupported file"));
+    }
+    let mut text = Vec::new();
+    file.take(limit + 1).read_to_end(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(io::Error::other("file grew"));
+    }
+    Ok(text)
+}
+
+/// Whether anything a compiler said or wrote holds the mountpoint's name
+/// where it would hold the target directory's own: which it was, or None.
+fn said_mount<'a>(stderr: &'a [u8], stdout: &[u8], hide: Hide<'_>) -> Result<Vec<u8>, String> {
+    if crate::mount::names_mount(stdout, hide.mp) {
+        return Err("what it printed names the directory as only this run was given it".to_owned());
+    }
+    let mut artifacts: Vec<&'a [u8]> = Vec::new();
+    for line in stderr.split(|b| *b == b'\n') {
+        let artifact = memchr::memmem::find(line, b"\"artifact\"").is_some()
+            && serde_json::from_slice::<serde_json::Value>(line)
+                .is_ok_and(|message| message["$message_type"] == "artifact");
+        if artifact {
+            artifacts.push(line);
+        } else if crate::mount::names_mount(line, hide.mp) {
+            return Err(
+                "what it said names the directory as only this run was given it".to_owned(),
+            );
+        }
+    }
+    Ok(artifacts.join(&b'\n'))
+}
+
+/// Which of the files a compiler said it wrote, in the lines `artifacts`,
+/// names the mountpoint.
+pub fn wrote_mount(artifacts: &[u8], cwd: &Path, hide: Hide<'_>) -> Option<String> {
+    for path in reported_artifacts(artifacts, cwd, Some(hide.real), Some((hide.real, hide.mp))) {
+        // Dep-info names what the compiler read by the names it was given.
+        // Those are put right before anybody reads the file.
+        if path.extension() == Some(OsStr::new("d")) {
+            continue;
+        }
+        let named = "names the directory as only this run was given it";
+        match crate::mount::file_names_mount(&path, hide.mp) {
+            Ok(false) => (),
+            Ok(true) => return Some(format!("{} {named}", path.display())),
+            Err(e) => return Some(format!("{} could not be read: {e}", path.display())),
+        }
+    }
+    None
+}
+
+/// Start `argv` as [`run_piped_with_state`] does, for a compiler that is
+/// given the mountpoint's name wherever it could learn its target
+/// directory's own. Once its macros have run it is known whether it can
+/// have used the name. If it cannot, what it says is passed on as it
+/// comes. Otherwise all of it waits until what the compiler wrote has
+/// been looked at: Cargo starts the crates that depend on this one when it
+/// hears of the metadata, and a compilation that is made again says other
+/// things about itself than the first.
+#[allow(clippy::too_many_arguments)]
+pub fn run_piped_hidden(
+    argv: &[OsString],
+    observed: Option<observe::Config>,
+    held: Option<&Path>,
+    strip_session: bool,
+    place: Option<&crate::jobs::Place>,
+    state_dir: Option<&Path>,
+    hide: Hide<'_>,
+    cwd: &Path,
+    mut far: Option<Elsewhere<'_>>,
+) -> Result<Piped> {
+    use std::os::fd::AsRawFd;
+    let begun = Instant::now();
+    let (mut child, session) = spawn_piped(
+        argv,
+        observed,
+        held,
+        Some((hide.real, hide.mp)),
+        strip_session,
+        place,
+        state_dir,
+        Some(hide),
+    )?;
+    let pid = child.id();
+    let mut pipes = [
+        (
+            Some(fs::File::from(std::os::fd::OwnedFd::from(
+                child.stdout.take().unwrap(),
+            ))),
+            Vec::new(),
+            Some(Vec::new()),
+        ),
+        (
+            Some(fs::File::from(std::os::fd::OwnedFd::from(
+                child.stderr.take().unwrap(),
+            ))),
+            Vec::new(),
+            Some(Vec::new()),
+        ),
+    ];
+    let mut gate = Gate::Deciding;
+    let mut unseen = None;
+    let mut scanned = 0;
+    let mut total = 0;
+    let mut buffer = vec![0u8; 32 * 1024];
+    let forward = |which: usize, bytes: &[u8]| -> io::Result<()> {
+        if which == 0 {
+            let mut to = io::stdout();
+            to.write_all(bytes).and_then(|()| to.flush())
+        } else {
+            let mut to = io::stderr();
+            to.write_all(bytes).and_then(|()| to.flush())
+        }
+    };
+    let mut streamed = Ok(());
+    'read: while pipes.iter().any(|(pipe, ..)| pipe.is_some()) {
+        let mut fds: Vec<libc::pollfd> = pipes
+            .iter()
+            .map(|(pipe, ..)| libc::pollfd {
+                fd: pipe.as_ref().map_or(-1, |p| p.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: `fds` is a valid array of that many entries.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            streamed = Err(e);
+            break;
+        }
+        for which in 0..pipes.len() {
+            if fds[which].revents == 0 {
+                continue;
+            }
+            let n = match pipes[which].0.as_mut().unwrap().read(&mut buffer) {
+                Ok(0) => {
+                    pipes[which].0 = None;
+                    continue;
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                    pipes[which].0 = None;
+                    continue;
+                }
+                Err(e) => {
+                    streamed = Err(e);
+                    break 'read;
+                }
+            };
+            let chunk = &buffer[..n];
+            if gate == Gate::Given {
+                // Nobody hears of this run. It is left to end as it
+                // would: a compiler that is ended leaves behind what it
+                // would have taken away, and whoever watches the build
+                // takes what it did for a program's that nothing accounts
+                // for.
+                continue;
+            }
+            total += n;
+            if total > 2 * CAPTURE_LIMIT {
+                pipes[which].2 = None;
+            } else if let Some(kept) = &mut pipes[which].2 {
+                kept.extend_from_slice(chunk);
+            }
+            if gate == Gate::Open {
+                if let Err(e) = forward(which, chunk) {
+                    streamed = Err(e);
+                    break 'read;
+                }
+                continue;
+            }
+            pipes[which].1.extend_from_slice(chunk);
+            if pipes[0].1.len() + pipes[1].1.len() > HOLD_LIMIT {
+                gate = Gate::Given;
+                pipes[0].1 = Vec::new();
+                pipes[1].1 = Vec::new();
+                continue 'read;
+            }
+            if which == 0 || gate != Gate::Deciding {
+                continue;
+            }
+            // The compiler says that it wrote its dep-info when every macro
+            // has run, before it says anything of what it made.
+            while let Some(end) = memchr::memchr(b'\n', &pipes[1].1[scanned..]) {
+                let line = &pipes[1].1[scanned..scanned + end];
+                scanned += end + 1;
+                if memchr::memmem::find(line, b"\"artifact\"").is_none() {
+                    continue;
+                }
+                let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if message["$message_type"] != "artifact" {
+                    continue;
+                }
+                let knows = if message["emit"] != "dep-info" {
+                    Knows::Name("it wrote no dep-info first".to_owned())
+                } else if let Some(far) = &mut far {
+                    match (far.knows)(pid, line) {
+                        Ok(knows) => knows,
+                        Err(e) => {
+                            streamed = Err(io::Error::other(e));
+                            break 'read;
+                        }
+                    }
+                } else {
+                    knows_mount(pid, &message, cwd, hide)
+                };
+                gate = match knows {
+                    Knows::Nothing => Gate::Open,
+                    Knows::Maybe => Gate::Holding,
+                    Knows::Name(why) => {
+                        unseen = Some(why);
+                        Gate::Given
+                    }
+                };
+                break;
+            }
+            if gate == Gate::Open {
+                for (which, pipe) in pipes.iter_mut().enumerate() {
+                    let said = std::mem::take(&mut pipe.1);
+                    if let Err(e) = forward(which, &said) {
+                        streamed = Err(e);
+                        break 'read;
+                    }
+                }
+            }
+        }
+    }
+    let end = |mut child: std::process::Child, session: Option<observe::Session>| {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(session) = session {
+            clear_made(&session.finish(), hide.real);
+        }
+    };
+    if let Err(e) = streamed {
+        // Whoever was reading has gone. The command has no reason to go on.
+        end(child, session);
+        return Err(e.into());
+    }
+    if gate == Gate::Given {
+        let _ = child.wait();
+        if let Some(session) = session {
+            clear_made(&session.finish(), hide.real);
+        }
+        return Ok(Piped::Again {
+            told: false,
+            named: unseen.is_some(),
+            why: unseen.unwrap_or_else(|| "it said more than is kept waiting".to_owned()),
+        });
+    }
+    let status = child.wait()?;
+    let watched = session.is_some();
+    let report = session.map(observe::Session::finish).unwrap_or_default();
+    let [(_, said_out, stdout), (_, said_err, stderr)] = pipes;
+    if gate != Gate::Open {
+        let again = |told: bool, named: bool, why: String| {
+            if watched {
+                clear_made(&report, hide.real);
+            }
+            Ok(Piped::Again { told, named, why })
+        };
+        if !status.success() {
+            // It may have failed for the name it was given. What it says
+            // of that is for whoever reads it to hear as Cargo's own
+            // compiler would say it.
+            return again(false, false, "it failed".to_owned());
+        }
+        let artifacts = match said_mount(&said_err, &said_out, hide) {
+            Ok(artifacts) => artifacts,
+            Err(why) => return again(false, true, why),
+        };
+        match &mut far {
+            // Whoever watched it knows whether it went looking above the
+            // directory it was given, and looks at what it wrote.
+            Some(far) => {
+                if (far.again)(&artifacts)? {
+                    return again(true, true, String::new());
+                }
+            }
+            None => {
+                if report
+                    .incomplete
+                    .as_deref()
+                    .is_some_and(|why| why.starts_with(observe::LEFT_MOUNT))
+                {
+                    return again(false, true, observe::LEFT_MOUNT.to_owned());
+                }
+                if let Some(why) = wrote_mount(&artifacts, cwd, hide) {
+                    return again(false, true, why);
+                }
+            }
+        }
+        forward(0, &said_out)?;
+        forward(1, &said_err)?;
+    }
+    Ok(Piped::Done(Box::new((
+        Ran {
+            code: exit_code(status),
+            success: status.success(),
+            stdout,
+            stderr,
+            millis: begun.elapsed().as_millis() as u64,
+        },
+        report,
+    ))))
+}
+
+pub fn run_piped_with_state(
+    argv: &[OsString],
+    observed: Option<observe::Config>,
+    held: Option<&Path>,
+    mounted: Option<(&Path, &Path)>,
+    strip_session: bool,
+    place: Option<&crate::jobs::Place>,
+    state_dir: Option<&Path>,
+) -> Result<(Ran, Report)> {
+    let begun = Instant::now();
+    let (mut child, session) = spawn_piped(
+        argv,
+        observed,
+        held,
+        mounted,
+        strip_session,
+        place,
+        state_dir,
+        None,
+    )?;
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let Streams {
@@ -2812,9 +3869,10 @@ impl Job {
             {
                 continue;
             }
-            if let Err(e) = name_dep_file(target, file, &from, &to, ran.success, |name| {
+            let named = name_dep_file(target, file, &from, &to, ran.success, self.hide(), |name| {
                 wrote(&out.join(name))
-            }) {
+            });
+            if let Err(e) = named {
                 report.incomplete.get_or_insert_with(|| {
                     format!(
                         "could not put the output names back in {}: {e}",
@@ -2919,7 +3977,7 @@ impl DepWatch {
                     if written.contains(OsStr::new(&name)) && self.directory.still_named(out) {
                         let target = job.roots.path(roots::TARGET).context("no target")?;
                         let (from, to) = job.dep_directories().context("no alias")?;
-                        name_dep_file(target, &out.join(name), &from, &to, success, |n| {
+                        name_dep_file(target, &out.join(name), &from, &to, success, None, |n| {
                             written.contains(n)
                         })?;
                     }
@@ -3063,6 +4121,7 @@ fn name_dep_file(
     from: &Path,
     to: &Path,
     success: bool,
+    hidden: Option<Hide<'_>>,
     wrote: impl Fn(&OsStr) -> bool,
 ) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -3089,7 +4148,24 @@ fn name_dep_file(
         bytes.len() as u64 == meta.len(),
         "dependency file size changed"
     );
-    let Some(new) = dep_output_names(&bytes, name, from, to, success, wrote)? else {
+    let mut new = dep_output_names(&bytes, name, from, to, success, wrote)?;
+    // A compiler that was given the mountpoint's name in its variables
+    // names what it read through them that way, and says what the
+    // variables held. Cargo reads both where there is no such directory.
+    if let Some(hide) = hidden
+        && let Some(real) = crate::mount::replace_root(
+            new.as_deref().unwrap_or(&bytes),
+            hide.mp.as_os_str().as_bytes(),
+            hide.real.as_os_str().as_bytes(),
+        )
+    {
+        anyhow::ensure!(
+            real.len() <= MAX_DEP_INFO as usize,
+            "expanded dependency file too large"
+        );
+        new = Some(real);
+    }
+    let Some(new) = new else {
         return Ok(());
     };
     // Usually this is a small file just written by rustc. The parent
@@ -3527,6 +4603,7 @@ struct Disagreement {
 fn state_label(state: &State) -> &'static str {
     match state {
         State::RequiresAbsence => "required_absence",
+        State::SuppliedDirectory(_) => "supplied_directory",
         State::Absent => "absent",
         State::Dir(Some(_), _) => "listing",
         State::Dir(None, _) => "directory",
@@ -4204,6 +5281,117 @@ impl Parts {
                     && !self.removed.contains(&child)
                     && matches!(self.inputs.get(&child), Some((None, State::File(_, _, 1))))
             })
+    }
+
+    /// A script supplied a directory's contents before rustc listed it. Check the
+    /// compiler's observed names and types against the actual outputs.
+    /// Only files that the same script supplied before the first reader
+    /// count. One of them identifies the writer for every reader.
+    fn supplied_listing(
+        &self,
+        roots: &Roots,
+        report: &Report,
+        place: &Place,
+        names: &HashSet<&OsStr>,
+        initial: Kind,
+        rewritten: &HashSet<&Path>,
+    ) -> Option<(u32, u16, Place)> {
+        let (None, State::Dir(Some(digest), dir)) = self.inputs.get(place)? else {
+            return None;
+        };
+        let &number = self.numbers.get(place)?;
+        let &before = self.compiler_reads.get(&number)?;
+        let path = roots.join(place.0, &place.1)?;
+        let parent = report.paths.get(&path)?;
+        if parent.kind != initial
+            || self.loose.contains(&number)
+            || self.outputs.contains_key(place)
+            || self.differing.contains_key(place)
+            || self.removed.contains(place)
+            || parent.appeared
+            || parent.removed
+            || parent.tried_removal
+            || parent.link.is_some()
+            || parent.origin.is_some()
+            || parent.listing.is_some()
+            || parent.by.len() != 1
+            || parent.by[0] == 0
+            || parent.own_read
+            || parent.own_wrote
+            || parent.stray
+            || parent.nested_cargo
+            || parent.updated
+            || parent.read
+            || parent.executed
+        {
+            return None;
+        }
+        let ready = if initial == Kind::Dir {
+            // The script probed the directory without changing it. It
+            // must stay a directory input, even in an empty target.
+            let original = parent.stamp?;
+            let meta = crate::target_cleanup::link_free_metadata(&path)?;
+            let current = Stamp::of(&meta);
+            if !parent.probed
+                || parent.written
+                || parent.created
+                || parent.exclusive_create
+                || parent.wrote != 0
+                || parent.mode != dir.mode
+                || !meta.is_dir()
+                || observe::file_mode(&meta) != dir.mode
+                || (current.dev, current.ino) != (original.dev, original.ino)
+            {
+                return None;
+            }
+            parent.first
+        } else {
+            // Restore creates ordinary parents under the command's mask.
+            if initial != Kind::Absent
+                || !parent.exclusive_create
+                || !parent.created
+                || !parent.written
+                || parent.wrote != parent.by[0]
+                || parent.made == 0
+                || parent.made >= before
+                || u32::from(dir.mode) != 0o777 & !umask()
+            {
+                return None;
+            }
+            parent.made
+        };
+        let mut entries = Vec::with_capacity(names.len());
+        for &name in names {
+            let child = path.join(name);
+            let file = report.paths.get(&child)?;
+            let replaced = initial == Kind::Dir
+                && file.kind == Kind::File
+                && rewritten.contains(child.as_path());
+            if file.wrote != parent.by[0]
+                || file.by != parent.by
+                || !(file.kind == Kind::Absent || replaced)
+                || file.appeared
+                || file.stray
+                || file.own_wrote
+                || file.nested_cargo
+                || !file.written
+                || !file.created
+                || file.made <= ready
+                || file.made >= before
+                || file.removed
+                || file.link.is_some()
+                || file.origin.is_some()
+            {
+                return None;
+            }
+            entries.push(observe::ListedEntry {
+                name: name.to_owned(),
+                kind: libc::DT_REG,
+            });
+        }
+        let first = names.iter().min()?;
+        (observe::listing_digest(entries) == *digest)
+            .then(|| (number, dir.mode, (place.0, place.1.join(first))))
     }
 
     /// An earlier compiler may already have recorded the old bytes
@@ -7423,17 +8611,17 @@ fn needs_script_outputs(manifest: &Manifest) -> bool {
 }
 
 /// Cargo may keep a script's products on an unchanged pass, or
-/// while recompiling a consumer. In the latter case we need either
+/// while compiling a consumer. In the latter case we need either
 /// a prior confirmation or a read of each exact, unchanged run marker.
 enum ScriptConfirmation {
     Unchanged(Digest),
     FromPreviousBuild(Digest),
-    OnEdit(Digest, Vec<(PathBuf, Stamp)>),
+    ReadMarkers(Digest, Vec<(PathBuf, Stamp)>),
 }
 
 /// existing_script_paths has matched the probes against files their
-/// script made, under Cargo's profile locks. A first confirmation on an
-/// edit is only for such regular files in the outer build. Directories,
+/// script made, under Cargo's profile locks. A first confirmation while
+/// compiling is only for regular files in the outer build. Directories,
 /// nested profiles and replaced inputs still need an unchanged pass.
 fn run_markers_to_check(
     manifest: &Manifest,
@@ -7924,9 +9112,11 @@ fn has_live_script_inputs(manifest: &Manifest) -> bool {
     manifest.inputs.iter().any(|i| {
         matches!(i.state, State::CreatedDirectory(_))
             || i.root == roots::TARGET
-                && (i.state == State::RequiresAbsence
-                    || (matches!(i.state, State::File(_, _, 1))
-                        && Manifest::is_build_script_out_path(&i.path)))
+                && (matches!(
+                    i.state,
+                    State::RequiresAbsence | State::SuppliedDirectory(_)
+                ) || (matches!(i.state, State::File(_, _, 1))
+                    && Manifest::is_build_script_out_path(&i.path)))
     })
 }
 
@@ -7981,7 +9171,11 @@ fn existing_script_paths(
             let input = &manifest.inputs[index as usize];
             let replaced = matches!(input.state, State::File(_, _, 1));
             if input.root != roots::TARGET
-                || (!replaced && input.state != State::RequiresAbsence)
+                || (!replaced
+                    && !matches!(
+                        input.state,
+                        State::RequiresAbsence | State::SuppliedDirectory(_)
+                    ))
                 || input.link.is_some()
                 || manifest.read.binary_search(&index).is_ok()
                 || manifest.strays.binary_search(&index).is_ok()
@@ -8109,7 +9303,12 @@ fn existing_script_paths(
             }
             // For a file, Absent accepts the manifest's own exact
             // output. The live check also requires every file on disk.
-            let live = if meta.is_dir() {
+            let live = if let State::SuppliedDirectory(mode) = input.state {
+                if !meta.is_dir() || observe::file_mode(&meta) != mode {
+                    continue;
+                }
+                State::directory(Some(observe::listing_digest(Vec::new())), mode)
+            } else if meta.is_dir() {
                 State::directory(None, observe::file_mode(&meta))
             } else {
                 State::Absent
@@ -8883,7 +10082,7 @@ fn continue_checked(
             None if !inherited_fingerprints(manifest) => {
                 run_markers_to_check(manifest, existing, target).and_then(|paths| {
                     let stamp = script_paths_stamp(&job.roots, manifest, existing)?;
-                    Some(ScriptConfirmation::OnEdit(stamp, paths))
+                    Some(ScriptConfirmation::ReadMarkers(stamp, paths))
                 })
             }
             _ => None,
@@ -8934,7 +10133,7 @@ fn continue_checked(
             && let Some(found) = input.input(manifest)
             && let Some(path) = job.roots.join(found.root, &found.path)
         {
-            let named = if matches!(found.state, State::Absent | State::RequiresAbsence) {
+            let named = if found.state.absent() {
                 // Whose file it is and who looked for it decide what can
                 // be done about it, and the path alone says neither.
                 let whose = if manifest.output_at(found.root, &found.path).is_some() {
@@ -9467,22 +10666,22 @@ fn other_build_candidates<T>(
 /// script run may have created or replaced a path it inspected. Use
 /// the same live proof for both choices of a starting build. Keep
 /// the original conditions when carrying any observations forward.
-fn local_inputs_hold(
+fn matching_local_inputs(
     job: &Job,
     store: &mut Store,
     manifest: &mut Manifest,
     here: &mut Here<'_>,
     nested: Option<&crate::target_lock::NestedProfiles>,
-) -> bool {
+) -> Option<Vec<(usize, State)>> {
     let mut existing = existing_script_paths(job, store, manifest, nested, None);
     if let Some(profiles) = nested {
         existing_nested_roots(job, store, manifest, profiles, &mut existing);
     }
     let holds = manifest.holds(here, store).is_ok();
-    for (i, original) in existing {
-        manifest.inputs[i].state = original;
+    for (i, original) in &existing {
+        manifest.inputs[*i].state = original.clone();
     }
-    holds
+    holds.then_some(existing)
 }
 
 /// The locks of the Cargo a script of this build started in a directory
@@ -9610,7 +10809,7 @@ fn rest_on_over_stale(
         {
             continue;
         }
-        if !local_inputs_hold(job, store, &mut manifest, here, None) {
+        if matching_local_inputs(job, store, &mut manifest, here, None).is_none() {
             continue;
         }
         let placed: Vec<bool> = manifest
@@ -9734,6 +10933,28 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
     rest_on_target(job, store, Some(recipe))
 }
 
+/// A different selection can be Cargo's first chance to accept a
+/// generated file in place. Hold the profile locks from the first
+/// probe through the check of every output and the run markers.
+/// This is never a reason to skip Cargo on the change of selection.
+fn borrowed_script_locks(job: &Job, manifest: &Manifest) -> Option<crate::target_lock::CargoLocks> {
+    if job.mixed_target.is_some()
+        || manifest.scripts.is_empty()
+        || !manifest
+            .inputs
+            .iter()
+            .any(|input| input.root == roots::TARGET && input.state == State::RequiresAbsence)
+        || inherited_fingerprints(manifest)
+        || manifest.placed(&job.roots).is_err()
+    {
+        return None;
+    }
+    let target = job.roots.path(roots::TARGET)?;
+    crate::target_lock::Profiles::manifest(manifest)
+        .lock_existing(target)
+        .ok()
+}
+
 /// Cargo must run even for the same selection when a diagnostic is
 /// missing a plan. Keep a fully verified build or an in-place edit
 /// whose remaining inputs and outputs all verified. Never trust a
@@ -9762,7 +10983,13 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         job.facts.width,
         job.facts.ansi,
     );
-    let mut best: Option<(usize, Manifest, Vec<bool>)> = None;
+    struct Local {
+        there: usize,
+        manifest: Manifest,
+        placed: Vec<bool>,
+        applied_paths: Option<ScriptConfirmation>,
+    }
+    let mut best: Option<Local> = None;
     let mut edited = Vec::new();
     for (theirs, key, entry) in other_build_candidates(recent, other_than, |key| store.entry(key)) {
         let stored = store.record(&entry).unwrap_or_default();
@@ -9780,16 +11007,25 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         // now. It counts as that script's doing only with every file of
         // the build in its place, looked at under that Cargo's locks.
         let made = script_made_locks(job, &manifest);
-        if manifest.parts.iter().any(|p| p.selection)
-            || !local_inputs_hold(job, store, &mut manifest, &mut here, made.as_ref())
-        {
+        let reselect = manifest.parts.iter().any(|p| p.selection);
+        let locks = if other_than.is_some() && made.is_none() && !reselect {
+            borrowed_script_locks(job, &manifest)
+        } else {
+            None
+        };
+        let existing = if reselect {
+            None
+        } else {
+            matching_local_inputs(job, store, &mut manifest, &mut here, made.as_ref())
+        };
+        let Some(existing) = existing else {
             if (other_than.is_some() || (!job.verify_target_units() && !job.clippy_no_deps()))
                 && edited.len() < 4
             {
                 edited.push((theirs, entry));
             }
             continue;
-        }
+        };
         // What is still there of it as it was made.
         let placed: Vec<bool> = manifest
             .outputs
@@ -9810,11 +11046,32 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         // most verified files (ties keep the more recent entry), so an
         // intermediate smaller command such as `jato run -p server` never
         // hides a complete test build already sitting in the same target.
-        if best.as_ref().is_none_or(|(b_there, _, _)| there > *b_there) {
-            best = Some((there, manifest, placed));
+        if best.as_ref().is_none_or(|b| there > b.there) {
+            let applied_paths = locks.and_then(|_locks| {
+                if there != placed.len() {
+                    return None;
+                }
+                let stamp = script_paths_stamp(&job.roots, &manifest, &existing)?;
+                check_live_files(job, &manifest)?;
+                let target = job.roots.path(roots::TARGET)?;
+                let paths = run_markers_to_check(&manifest, &existing, target)?;
+                Some(ScriptConfirmation::ReadMarkers(stamp, paths))
+            });
+            best = Some(Local {
+                there,
+                manifest,
+                placed,
+                applied_paths,
+            });
         }
     }
-    if let Some((there, manifest, placed)) = best {
+    if let Some(Local {
+        there,
+        manifest,
+        placed,
+        applied_paths,
+    }) = best
+    {
         if there != placed.len()
             && manifest
                 .scripts
@@ -9848,7 +11105,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
             light: Vec::new(),
             in_place: false,
             found_all: true,
-            applied_paths: None,
+            applied_paths,
             cost_ms: 0,
         });
     }
@@ -11072,7 +12329,7 @@ impl<'a> TargetRewrites<'a> {
     }
 
     /// A replacement by Cargo, a file Cargo removed and a compiler
-    /// recreated, or a generated file a tool read before unlinking it.
+    /// recreated, or a generated file a tool read before replacing it.
     fn condition(
         &mut self,
         store: &Store,
@@ -11082,15 +12339,15 @@ impl<'a> TargetRewrites<'a> {
         meta: &fs::Metadata,
     ) -> Result<State, &'static str> {
         use std::os::unix::fs::MetadataExt;
-        // A linker can open its old output and unlink it before
-        // creating the new one. Require one script, one name and
+        // A linker can unlink its old output and an archiver can
+        // rename over it after reading. Require one script, one name and
         // identical contents and permissions. Remember the old file
         // as an input even though the script wrote that name.
         let generated = !a.nested_cargo
             && a.written
             && a.kind == Kind::File
             && a.read
-            && a.tried_removal
+            && (a.tried_removal || a.read_then_replaced_by_one_script())
             && !a.executed
             && Manifest::is_build_script_out_path(rel);
         if a.link.is_some()
@@ -11690,6 +12947,7 @@ fn record(
     let mut conditional_outputs = parts
         .map(|p| p.conditional_outputs.clone())
         .unwrap_or_default();
+    let mut rewritten = HashSet::new();
     let mut own: HashSet<Place> = HashSet::new();
     let mut asked: HashSet<Place> = HashSet::new();
     // Among the build's own inputs, those only its own program examined;
@@ -11755,6 +13013,10 @@ fn record(
         // must not turn into workspace-relative prerequisites.
         .chain(crate::roots::own_jato_paths().iter().cloned())
         .collect();
+    let cargo_searched = match job.scope {
+        Scope::Unit => job.cargo_searched(),
+        Scope::Build => Vec::new(),
+    };
     // A proc macro runs in the compiler and can ask readlink about a
     // file which rustc also opened normally. Include transitive macros,
     // whose names do not occur in this compiler's command line.
@@ -11974,8 +13236,9 @@ fn record(
         }
         if passed
             && job.scope == Scope::Unit
-            && job.cargo_deps(path)
-            && job.facts.search.contains(path)
+            && cargo_searched
+                .binary_search_by(|dir| dir.as_path().cmp(path))
+                .is_ok()
         {
             continue;
         }
@@ -12206,11 +13469,13 @@ fn record(
         if access.written
             && let Err(proof) = update
         {
+            let replaced_output = access.read_then_replaced_by_one_script()
+                && Manifest::is_build_script_out_path(rel);
             let eligible = !prior_absence
                 && job.scope == Scope::Build
                 && root == roots::TARGET
                 && tool.is_none()
-                && (access.nested_cargo || access.tried_removal);
+                && (access.nested_cargo || access.tried_removal || replaced_output);
             let rewrite = if eligible {
                 now.as_ref()
                     .map_err(|_| "verify_failed_or_budgeted")
@@ -12320,6 +13585,11 @@ fn record(
                             && !access.stray
                             && access.by.as_slice() == [access.wrote]
                             && Manifest::is_build_script_out_path(rel)
+                            // A probe can precede a read. Keep a changed
+                            // file out of the record only if the script
+                            // was the sole reader of the two versions.
+                            && !(access.read
+                                && parts.is_some_and(|p| p.inputs.contains_key(&place)))
                             // A second name would still hold the old file.
                             && (job.test_build() || access.links == 1);
                         // A Cargo that one build script started asked about
@@ -12385,6 +13655,13 @@ fn record(
                     && let Some(names) = listing
                 {
                     listings.insert(place.clone(), names.clone());
+                }
+                // A single script may have read an archive before
+                // renaming over it, or unlinked a previous object first.
+                // Only an exact, independently checked replacement can
+                // count as a file supplied for a later listing.
+                if !access.nested_cargo && matches!(state, State::Update(_, _, 1)) {
+                    rewritten.insert(path.as_path());
                 }
                 conditional_outputs.insert(place.clone());
                 own.insert(place.clone());
@@ -12482,7 +13759,14 @@ fn record(
                     && !prior_absence
                     && access.changed_outside_by_one_script()
                     && !parts.is_some_and(|parts| parts.inputs.contains_key(&place));
-                if (nested || outside)
+                // Only the script consumed the old bytes. A changed
+                // archive stays in place and forces that script to run
+                // again. Leave reads by other commands out of this case.
+                let changed_output = eligible
+                    && replaced_output
+                    && matches!(reason, "size_or_mode" | "changed_bytes")
+                    && !parts.is_some_and(|parts| parts.inputs.contains_key(&place));
+                if (nested || outside || changed_output)
                     && one_link
                     && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
                     && let Some(did) =
@@ -12957,6 +14241,11 @@ fn record(
             missing.display()
         ));
     }
+    let seen = job.seen_env();
+    let hide = job.hide();
+    // Whether the compiler can have gone by where it was shown its target
+    // directory.
+    let mut shown = false;
     if job.scope == Scope::Unit {
         for (_, _, path) in &outputs {
             if path.extension() == Some(OsStr::new("d")) {
@@ -12968,18 +14257,43 @@ fn record(
                     )
                 })?;
                 for name in names {
-                    let value = job
-                        .request
-                        .env
-                        .get(OsStr::from_bytes(&name))
-                        .map(|v| roots.mark_os(v).into_owned());
+                    let real = job.request.env.get(OsStr::from_bytes(&name));
+                    let value = real.map(|v| roots.mark_os(v).into_owned());
+                    if value
+                        .as_deref()
+                        .is_some_and(|marked| roots::marks_root(marked, roots::TARGET))
+                    {
+                        job.signs.store(true, HIDDEN_ORDER);
+                    }
+                    // The compiler was given this variable otherwise than
+                    // Cargo set it: with a name for the target directory
+                    // that is the same wherever the directory is, and
+                    // nothing it wrote holds that name. The result names
+                    // the variable as Cargo set it, like any other, and
+                    // says besides where the compiler was shown the
+                    // directory.
+                    if let (Some(hide), Some(real)) = (&hide, real)
+                        && given(
+                            OsStr::from_bytes(&name),
+                            real,
+                            hide.real,
+                            hide.mp,
+                            &job.request.cwd,
+                        )
+                        .is_some()
+                    {
+                        shown = true;
+                    }
                     // Marking an observed compiler variable makes its path
                     // look portable, even if rustc folded the value into a
                     // number. A list can contain both the checkout and the
                     // target, and either can change independently.
                     if let Some(marked) = &value {
                         for id in [roots::WORK, roots::TARGET] {
+                            // Where the target directory is, a compiler
+                            // that was not told cannot have gone by.
                             if roots::marks_root(marked, id)
+                                && !(id == roots::TARGET && hide.is_some())
                                 && let Some(root) = roots.path(id)
                                 && !manifest.pins.iter().any(|(p, _)| *p == id)
                             {
@@ -13027,12 +14341,25 @@ fn record(
         // A procedural macro runs inside rustc. It can branch on the
         // compiler's cwd or Cargo's environment without opening a file,
         // leaving neither a dep-info entry nor a path in any output.
+        //
+        // Where the target directory is, it cannot have learned from a
+        // compiler that was not told: every variable naming it gave the
+        // name of the mountpoint, and nothing the compiler wrote holds
+        // that. The directory it ran in it knows all the same.
+        job.signs.store(true, HIDDEN_ORDER);
+        let hidden = job.hidden();
+        shown |= hidden;
         log(
             job.name(),
-            "compiler read a shared library from the build, keeping its workspace and target locations",
+            if hidden {
+                "compiler read a shared library from the build, keeping its workspace location"
+            } else {
+                "compiler read a shared library from the build, keeping its workspace and target locations"
+            },
         );
         for id in [roots::WORK, roots::TARGET] {
             if let Some(path) = roots.path(id)
+                && !(hidden && id == roots::TARGET)
                 && !manifest.pins.iter().any(|(known, _)| *known == id)
             {
                 manifest.pins.push((id, path.to_owned()));
@@ -13048,15 +14375,36 @@ fn record(
             b"CARGO_PRIMARY_PACKAGE",
         ] {
             if !manifest.env.iter().any(|(known, _)| known == name) {
-                let value = job
-                    .request
-                    .env
+                let value = seen
                     .get(OsStr::from_bytes(name))
                     .map(|v| roots.mark_os(v).into_owned());
                 manifest.env.push((name.to_vec(), value));
             }
         }
     }
+    let at = crate::manifest::MOUNT_AT;
+    if shown && !manifest.env.iter().any(|(known, _)| known == at) {
+        // Kept like any other variable, so that it is compared like one.
+        // A mountpoint inside the checkout is another in every checkout.
+        let value = seen
+            .get(OsStr::from_bytes(at))
+            .map(|v| roots.mark_os(v).into_owned());
+        log(
+            job.name(),
+            "its compiler was not told where the target directory is",
+        );
+        for id in [roots::WORK, roots::TARGET] {
+            if value.as_deref().is_some_and(|v| roots::marks_root(v, id))
+                && let Some(root) = roots.path(id)
+                && !manifest.pins.iter().any(|(known, _)| *known == id)
+            {
+                manifest.pins.push((id, root.to_owned()));
+            }
+        }
+        manifest.env.push((at.to_vec(), value));
+    }
+    drop(seen);
+    job.review_real(store, recipe);
     // rustc may have copied a reused split codegen unit under a fresh
     // session name. Preserve the companion its actual DWARF identifies on
     // both the running filesystem and an eventual empty-target cache hit.
@@ -13116,6 +14464,7 @@ fn record(
     // elsewhere by merely omitting the outputs that name a root.
     let mut unplaced = bound_input;
     let mut listed_earlier: HashSet<Place> = HashSet::new();
+    let mut listed_after_creation = HashSet::new();
     let mut directory_writers = Vec::new();
     let mut compiler_listings = HashMap::new();
     let mut carried_meta: HashMap<Place, fs::Metadata> = HashMap::new();
@@ -13191,8 +14540,12 @@ fn record(
             match have.entry(place) {
                 Entry::Occupied(at) => {
                     let earlier = &mut inputs[*at.get()];
-                    if (matches!(input.state, State::Dir(Some(_), _) | State::RequiresAbsence)
-                        || carried.contains_key(at.key()))
+                    if (matches!(
+                        input.state,
+                        State::Dir(Some(_), _)
+                            | State::RequiresAbsence
+                            | State::SuppliedDirectory(_)
+                    ) || carried.contains_key(at.key()))
                         && (earlier.link != input.link || !earlier.state.merge(&input.state))
                     {
                         return Err(format!(
@@ -13305,6 +14658,19 @@ fn record(
                 && !report.cargo_links.contains(&path)
             {
                 replacements.insert(number, (place, *digest, *mode));
+                continue;
+            }
+            // Keep the script's initial condition until all output
+            // names are known and the later listing can be checked.
+            if !prior_absence
+                && place.0 == roots::TARGET
+                && link.is_none()
+                && matches!(state, State::Dir(Some(_), _))
+                && made_now.contains(place)
+                && conditional_outputs.contains(place)
+                && Manifest::is_build_script_out_path(&place.1)
+            {
+                listed_after_creation.insert(place.clone());
                 continue;
             }
             // Creating an output's parents does not supply the names
@@ -13983,6 +15349,26 @@ fn record(
     let target_root = roots.path(roots::TARGET);
     for input in &mut manifest.inputs {
         let place = (input.root, input.path.clone());
+        if listed_after_creation.remove(&place) {
+            let Some((number, mode, output)) = parts.and_then(|parts| {
+                (input.state == State::RequiresAbsence && input.link.is_none()).then_some(())?;
+                parts.supplied_listing(
+                    roots,
+                    report,
+                    &place,
+                    dir_own.get(&(place.0, place.1.as_path()))?,
+                    Kind::Absent,
+                    &rewritten,
+                )
+            }) else {
+                return Err(format!(
+                    "a compiler listed {}, where the build writes",
+                    input.path.display()
+                ));
+            };
+            input.state = State::SuppliedDirectory(mode);
+            directory_writers.push((number, output));
+        }
         match (&input.state, listings.remove(&place)) {
             (state, None) if state.is_output_listing() => {
                 // A later command can add a library beside one whose
@@ -14063,6 +15449,22 @@ fn record(
                             .is_some_and(|names| parts.script_listing_holds(&place, names))
                     }) =>
             {
+                // The directory must still exist. Each file is either
+                // new or a verified replacement with its own input
+                // condition. Require the remaining listing to be empty.
+                if place.0 == roots::TARGET
+                    && input.link.is_none()
+                    && let Some(parts) = parts
+                    && let Some((None, state)) = parts.inputs.get(&place)
+                    && state == &input.state
+                    && let Some(names) = dir_own.get(&(place.0, place.1.as_path()))
+                    && let Some((number, mode, output)) =
+                        parts.supplied_listing(roots, report, &place, names, Kind::Dir, &rewritten)
+                {
+                    input.state = State::directory(Some(observe::listing_digest(Vec::new())), mode);
+                    directory_writers.push((number, output));
+                    continue;
+                }
                 return Err(format!(
                     "a compiler listed {}, where the build writes",
                     roots.join(place.0, &place.1).unwrap_or_default().display()
@@ -14070,6 +15472,9 @@ fn record(
             }
             _ => (),
         }
+    }
+    if !listed_after_creation.is_empty() {
+        return Err("a compiler listing lost its script's directory condition".into());
     }
     let restored_files = match parts {
         Some(parts) => parts.restored_files(roots, report)?,
@@ -14842,14 +16247,18 @@ fn record(
                 let start = p.start.as_ref()?;
                 match start.applied_paths.as_ref()? {
                     ScriptConfirmation::Unchanged(stamp) if p.units.is_empty() => Some(*stamp),
-                    ScriptConfirmation::OnEdit(stamp, paths)
+                    ScriptConfirmation::ReadMarkers(stamp, paths)
                         if !p.units.is_empty()
                             && cargo_kept_runs(report, paths)
                             && same_script_runs(&start.manifest, &manifest) =>
                     {
                         log(
                             job.name(),
-                            "Cargo kept the same build script outputs during the edit",
+                            if start.other {
+                                "Cargo kept the same build script outputs from another command"
+                            } else {
+                                "Cargo kept the same build script outputs during the edit"
+                            },
                         );
                         Some(*stamp)
                     }
@@ -15512,7 +16921,9 @@ pub fn keep_state(
                 &kept,
                 &record,
                 &detail,
-                0,
+                // What state saves is not known before it is given. It is
+                // kept or given up as worth half the compilation it is of.
+                cost_ms.unwrap_or(0) / 2,
                 &mut staged,
                 secondary,
             )
@@ -16034,7 +17445,12 @@ fn collect_coalesce_files(
 /// Purely a concurrency hint (cache soundness is still enforced by `reuse_unit()`
 /// checking every observed input). Returns `None` to skip locking when
 /// `JATO_COALESCE=0` or a workspace crate exceeds the fast-walk file cap.
-fn coalesce_key(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Digest> {
+fn coalesce_key(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    checked: &UnitLookup,
+) -> Option<Digest> {
     const MAX_COALESCE_RS_FILES: usize = 1024;
     const MAX_COALESCE_OUT_FILES: usize = 64;
 
@@ -16056,6 +17472,13 @@ fn coalesce_key(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Digest>
         h.update(&[0]);
     }
     if job.tool || !job.facts.compiles() {
+        // A C compiler given the same arguments can have read a header
+        // which differs between checkouts. If lookup already compared
+        // its bytes, avoid waiting behind a different edit. Without an
+        // earlier observation keep sharing the ordinary recipe queue.
+        if let Some(digest) = checked.changed_input {
+            h.update(&digest);
+        }
         return Some(*h.finalize().as_bytes());
     }
 
@@ -16199,8 +17622,13 @@ fn coalesce_key(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Digest>
 /// Wait for another process that is running this same command on the same
 /// inputs, so that its result can be reused. Uses a byte-range OFD lock in
 /// `<cache>/locks/recipes.lock` so zero per-key lock files accumulate.
-fn queue(job: &Job, store: &mut Store, recipe: &Digest) -> Option<crate::ofd_lock::RecipeLock> {
-    let key = coalesce_key(job, store, recipe)?;
+fn queue(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    checked: &UnitLookup,
+) -> Option<crate::ofd_lock::RecipeLock> {
+    let key = coalesce_key(job, store, recipe, checked)?;
     let offset = crate::ofd_lock::key_offset("jato recipe coalesce v2", &key);
     log(job.name(), format_args!("recipes.lock byte={offset}"));
     let dir = store.dir.clone();
@@ -16220,14 +17648,14 @@ pub fn before_running(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    mut checked: Vec<crate::cas::Candidate>,
+    mut checked: UnitLookup,
     mut pending: Option<&mut [crate::cas::PlanWrite; 2]>,
 ) -> (
     Option<crate::ofd_lock::OfdLock>,
     Option<(Outcome, Manifest)>,
 ) {
     let wait_start = Instant::now();
-    let Some(ticket) = queue(job, store, recipe) else {
+    let Some(ticket) = queue(job, store, recipe, &checked) else {
         return (None, None);
     };
     if ticket.waited {
@@ -16238,6 +17666,7 @@ pub fn before_running(
         || store.candidates(recipe).is_ok_and(|now| {
             now.iter().any(|new| {
                 !checked
+                    .candidates
                     .iter()
                     .any(|old| old.key == new.key && old.id == new.id)
             })
@@ -16625,12 +18054,13 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
     }
     job.enable_mount(&store.dir);
     let recipe = job.recipe();
+    job.settle_hidden(&store, &recipe);
     let print = |outcome: Outcome| -> Result<i32> {
         io::stdout().write_all(&outcome.stdout)?;
         io::stderr().write_all(&outcome.stderr)?;
         Ok(outcome.code)
     };
-    let mut checked = Vec::new();
+    let mut checked = UnitLookup::default();
     match reuse_unit(&job, &mut store, &recipe, &mut checked, None) {
         Ok(Some((outcome, _))) => return print(outcome),
         Ok(None) => (),
@@ -16764,13 +18194,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         Run::Recorded => (),
     }
     store.count(job.counter("miss"), 1);
-    let (ran, mut report) = match run_piped(
-        &argv,
-        Some((&job, &store)),
-        job.held(),
-        job.mounted(),
-        place.as_ref(),
-    ) {
+    let (ran, mut report) = match run_recorded(&argv, &job, &store, &recipe, place.as_ref()) {
         Ok(ran) => ran,
         Err(e) => {
             // The command may not have started at all. Run it plainly so
@@ -16940,6 +18364,31 @@ mod tests {
             sent.unwrap();
             assert!(out == smaller);
             assert!(kept == (extra == 0).then_some(smaller));
+        }
+    }
+
+    /// With a directory to each unit, a library's is told from a build
+    /// script's by the `run` directory Cargo keeps beside that one.
+    #[test]
+    fn a_librarys_own_directory_is_told_from_a_build_scripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("debug");
+        let library = profile.join("build/leaf/0123456789abcdef/out");
+        let script = profile.join("build/leaf/fedcba9876543210/out");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&script).unwrap();
+        fs::create_dir_all(script.parent().unwrap().join("run")).unwrap();
+        assert_eq!(library_unit_profile(&library), Some(profile.as_path()));
+        assert_eq!(library_unit_profile(&script), None);
+        for other in [
+            "deps",
+            "build/leaf-0123456789abcdef/out",
+            "build/leaf/0123456789abcdef",
+            "build/leaf/0123456789ABCDEF/out",
+            "build/leaf/0123456789abcde/out",
+            "other/leaf/0123456789abcdef/out",
+        ] {
+            assert_eq!(library_unit_profile(&profile.join(other)), None, "{other}");
         }
     }
 
@@ -17799,6 +19248,88 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_needs_every_name_and_type_from_one_script_before_the_first_compiler() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            work: Some(roots::Root::at(tmp.path().to_owned())),
+            target: Some(roots::Root::at(tmp.path().join("target"))),
+        };
+        let at = (roots::TARGET, PathBuf::from("debug/build/app-1/out/search"));
+        let path = roots.join(at.0, &at.1).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        let mode = observe::file_mode(&fs::metadata(&path).unwrap());
+        let names = HashSet::from([OsStr::new("one"), OsStr::new("two")]);
+        let listing = |kind| {
+            let digest = observe::listing_digest(vec![
+                observe::ListedEntry {
+                    name: "two".into(),
+                    kind,
+                },
+                observe::ListedEntry {
+                    name: "one".into(),
+                    kind: libc::DT_REG,
+                },
+            ]);
+            State::directory(Some(digest), mode)
+        };
+        let mut parts = Parts::default();
+        parts
+            .inputs
+            .insert(at.clone(), (None, listing(libc::DT_REG)));
+        parts.numbers.insert(at.clone(), 0);
+        parts.compiler_reads.insert(0, 4);
+        let mut report = Report::default();
+        let mut made = |file: &Path, when, dir| {
+            let mut a = observe::test_access(when, false);
+            a.by.push(1);
+            a.wrote = 1;
+            a.created = true;
+            a.written = true;
+            a.made = when;
+            a.exclusive_create = dir;
+            report.paths.insert(file.to_owned(), a);
+        };
+        made(&path, 1, true);
+        made(&path.join("one"), 2, false);
+        let second = path.join("two");
+        made(&second, 3, false);
+        let supplied = |parts: &Parts, report: &Report| {
+            parts.supplied_listing(&roots, report, &at, &names, Kind::Absent, &HashSet::new())
+        };
+        assert_eq!(
+            supplied(&parts, &report),
+            Some((0, mode, (at.0, at.1.join("one"))))
+        );
+        assert!(
+            parts
+                .supplied_listing(
+                    &roots,
+                    &report,
+                    &at,
+                    &HashSet::from([OsStr::new("one")]),
+                    Kind::Absent,
+                    &HashSet::new()
+                )
+                .is_none()
+        );
+        parts.compiler_reads.insert(0, 3);
+        assert!(supplied(&parts, &report).is_none());
+        parts.compiler_reads.insert(0, 4);
+        parts
+            .inputs
+            .insert(at.clone(), (None, listing(libc::DT_DIR)));
+        assert!(supplied(&parts, &report).is_none());
+        parts
+            .inputs
+            .insert(at.clone(), (None, listing(libc::DT_REG)));
+        report.paths.get_mut(&second).unwrap().by.push(2);
+        assert!(supplied(&parts, &report).is_none());
+        report.paths.get_mut(&second).unwrap().by.pop();
+        report.paths.get_mut(&path).unwrap().exclusive_create = false;
+        assert!(supplied(&parts, &report).is_none());
+    }
+
+    #[test]
     fn only_a_completed_script_hit_supplies_a_probed_file_to_a_cargo_compiler() {
         use observe::ToolWindow;
 
@@ -18311,6 +19842,7 @@ mod tests {
                 Path::new("/from"),
                 Path::new("out"),
                 true,
+                None,
                 |_| true,
             )
         };
@@ -19828,6 +21360,94 @@ mod tests {
         );
         if cfg!(target_os = "linux") && env::var_os("JATO_REMAP").is_none_or(|v| v != "0") {
             assert!(safe.remap);
+        }
+    }
+
+    #[test]
+    fn a_hidden_compiler_is_given_no_name_for_its_target_or_the_checkout() {
+        let real = Path::new("/home/u/checkout/target");
+        let mp = Path::new("/home/u/.cache/jato/mnt/target");
+        let cwd = Path::new("/home/u/.cargo/registry/src/index/crate-1.0.0");
+        let given = |name: &str, value: &str| {
+            given(OsStr::new(name), OsStr::new(value), real, mp, cwd)
+                .map(|new| new.into_string().unwrap())
+        };
+        assert_eq!(
+            given("OUT_DIR", "/home/u/checkout/target/debug/build/a/out").as_deref(),
+            Some("/home/u/.cache/jato/mnt/target/debug/build/a/out")
+        );
+        assert_eq!(
+            given(
+                "LD_LIBRARY_PATH",
+                "/home/u/checkout/target/debug/deps:/usr/lib"
+            )
+            .as_deref(),
+            Some("/home/u/.cache/jato/mnt/target/debug/deps:/usr/lib")
+        );
+        // A directory beside it, and one named like it, are others.
+        assert_eq!(given("A", "/home/u/checkout/target2/x"), None);
+        assert_eq!(given("CARGO_MANIFEST_DIR", "/home/u/checkout"), None);
+        assert_eq!(given("HOME", "/home/u"), None);
+        // Where the shell was says which checkout this is.
+        assert_eq!(given("PWD", "/home/u/checkout").as_deref(), cwd.to_str());
+        assert_eq!(
+            given("OLDPWD", "/home/u/checkout/src").as_deref(),
+            cwd.to_str()
+        );
+        assert_eq!(given("PWD", cwd.to_str().unwrap()), None);
+        // What Jato says to itself stays.
+        assert_eq!(given("JATO_LOG", "/home/u/checkout/target/log"), None);
+        let hide = Hide {
+            real,
+            mp,
+            packed: true,
+            local: false,
+            bare: true,
+        };
+        let back = Hide::of(hide.byte(), real, mp).unwrap();
+        assert!(back.packed && !back.local && back.bare);
+        assert!(Hide::of(0, real, mp).is_none());
+        assert_eq!(
+            target_remap(real),
+            OsString::from("--remap-path-prefix=/home/u/checkout/target=/proc/self/cwd/target")
+        );
+    }
+
+    #[test]
+    fn a_variable_is_known_to_be_used_only_to_include_a_file() {
+        let name = b"OUT_DIR";
+        for (text, expected) in [
+            (
+                r#"include!(concat!(env!("OUT_DIR"), "/private.rs"));"#,
+                Some(1),
+            ),
+            (
+                "include_str! (\n  concat! ( env! ( \"OUT_DIR\" ) , \"/a.txt\" )\n)",
+                Some(1),
+            ),
+            (
+                r#"mod a { include!(concat!(env!("OUT_DIR"), "/a.rs")); } static B: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/b"));"#,
+                Some(2),
+            ),
+            ("fn main() {}", Some(0)),
+            // Anything else may fold the name into what is compiled.
+            (r#"const N: usize = env!("OUT_DIR").len();"#, None),
+            (r#"pub fn out() -> &'static str { env!("OUT_DIR") }"#, None),
+            (
+                r#"include!(concat!(env!("OUT_DIR"), "/a.rs")); const D: &str = env!("OUT_DIR");"#,
+                None,
+            ),
+            (r#"const D: Option<&str> = option_env!("OUT_DIR");"#, None),
+            (r#"my_include!(concat!(env!("OUT_DIR"), "/a.rs"));"#, None),
+            (r#"include!(concat!("x", env!("OUT_DIR")));"#, None),
+            (r#"include!(concat!(env!("OUT_DIR")));"#, None),
+            (r#"include!(env!("OUT_DIR"));"#, None),
+            (r#"include!(concat!(env!(r"OUT_DIR"), "/a.rs"));"#, None),
+            (r#"include!(concat!(env!("MY_OUT_DIR"), "/a.rs"));"#, None),
+            ("// OUT_DIR holds what the build script wrote", None),
+            (r#"fn f() { std::env::var("OUT_DIR").unwrap(); }"#, None),
+        ] {
+            assert_eq!(only_includes(text.as_bytes(), name), expected, "{text}");
         }
     }
 

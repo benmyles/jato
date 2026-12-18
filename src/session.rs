@@ -101,18 +101,68 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             } else {
                 r.optional()?.map(|dir| PathBuf::from(os(dir)))
             };
+            let hide = if r.0.is_empty() { 0 } else { r.byte()? };
             let mounted = mount_real.as_deref().zip(mount_mp.as_deref());
             let waited = place.as_ref().map_or(0, |p| p.waited.as_millis() as u64);
+            let mut hidden = None;
+            if let Some(hide) = mounted.and_then(|(real, mp)| command::Hide::of(hide, real, mp)) {
+                let cwd = std::env::current_dir()?;
+                // The supervisor saw what the compiler examined, and it
+                // looks at what the compiler wrote: what this process
+                // reads is taken for Cargo's own reading.
+                let (mut asking, mut telling) = (&stream, &stream);
+                let far = command::Elsewhere {
+                    knows: &mut |pid, line| {
+                        wire::send(&mut asking, &[3])?;
+                        wire::send(&mut asking, &[&pid.to_le_bytes(), line].concat())?;
+                        Ok(command::Knows::heard(&wire::receive(&mut asking)?))
+                    },
+                    again: &mut |artifacts| {
+                        wire::send(&mut telling, &[2])?;
+                        wire::send(&mut telling, artifacts)?;
+                        Ok(wire::receive(&mut telling)? == [1])
+                    },
+                };
+                match command::run_piped_hidden(
+                    &argv,
+                    None,
+                    held.as_deref(),
+                    false,
+                    place.as_ref(),
+                    state_dir.as_deref(),
+                    hide,
+                    &cwd,
+                    Some(far),
+                ) {
+                    Ok(command::Piped::Done(done)) => hidden = Some(done.0),
+                    Ok(command::Piped::Again { told: true, .. }) => (),
+                    Ok(command::Piped::Again { named, why, .. }) => {
+                        // The supervisor forgets what it saw of that run
+                        // and watches the next one from its start. It
+                        // says why, too: what this process writes is
+                        // taken for the build's.
+                        wire::send(&mut stream, &[named.into()])?;
+                        wire::send(&mut stream, why.as_bytes())?;
+                        wire::receive(&mut stream)?;
+                    }
+                    Err(_) => return Ok(None),
+                }
+            }
+            let kept = hidden.is_some();
             // The supervisor is already watching this process's children.
-            let ran = match command::run_piped_with_state(
-                &argv,
-                None,
-                held.as_deref(),
-                mounted,
-                false,
-                place.as_ref(),
-                state_dir.as_deref(),
-            ) {
+            let ran = match hidden
+                .map(|ran| Ok((ran, Default::default())))
+                .unwrap_or_else(|| {
+                    command::run_piped_with_state(
+                        &argv,
+                        None,
+                        held.as_deref(),
+                        mounted,
+                        false,
+                        place.as_ref(),
+                        state_dir.as_deref(),
+                    )
+                }) {
                 Ok((ran, _)) => ran,
                 // That command line needs the directory/mount it could not be
                 // started with. Cargo's own does not.
@@ -127,6 +177,12 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             w.optional(ran.stderr.as_deref());
             w.number(ran.millis);
             w.number(waited);
+            // Only a process that says so kept the target directory from
+            // its compiler: one of another version of Jato does not know
+            // it was asked to.
+            if kept {
+                w.0.push(1);
+            }
             // The supervisor decides when the compiler can return.
             // Metadata must be captured before Cargo can replace it.
             if wire::send(&mut stream, &w.0).is_ok() {
@@ -243,9 +299,17 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 unlisted.push(PathBuf::from(os(r.bytes()?)));
             }
+            unlisted.sort_unstable();
             let state = r.optional()?.map(|p| PathBuf::from(os(p)));
+            // A target directory with two names takes more than a byte to
+            // say, and is not one that can be hidden.
+            let (roots, hide) = if r.0.len() == 1 {
+                (Roots::default(), r.byte()?)
+            } else {
+                (Roots::read_target_alias(&mut r)?, 0)
+            };
             let config = observe::Config {
-                roots: Roots::read_target_alias(&mut r)?,
+                roots,
                 test_event_limit: None,
                 fast: observe::fast_library(&store_dir),
                 ignore,
@@ -258,14 +322,46 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 mount: mounted.map(|(real, mp)| (mp.to_owned(), real.to_owned())),
             };
             let waited = place.as_ref().map_or(0, |p| p.waited.as_millis() as u64);
-            let (ran, mut report) = match command::run_piped_config(
-                &argv,
-                Some(config),
-                held.as_deref(),
-                mounted,
-                true,
-                place.as_ref(),
-            ) {
+            // How it went: as asked, again where the target directory is,
+            // and again because its output named the mountpoint.
+            let mut went = 0u8;
+            let mut why = String::new();
+            let mut hidden = None;
+            let mut tried = false;
+            if let Some(hide) = mounted.and_then(|(real, mp)| command::Hide::of(hide, real, mp)) {
+                tried = true;
+                let cwd = std::env::current_dir()?;
+                match command::run_piped_hidden(
+                    &argv,
+                    Some(config.clone()),
+                    held.as_deref(),
+                    true,
+                    place.as_ref(),
+                    None,
+                    hide,
+                    &cwd,
+                    None,
+                ) {
+                    Ok(command::Piped::Done(done)) => hidden = Some(Ok(*done)),
+                    Ok(command::Piped::Again {
+                        named, why: said, ..
+                    }) => {
+                        went = 1 + u8::from(named);
+                        why = said;
+                    }
+                    Err(e) => hidden = Some(Err(e)),
+                }
+            }
+            let (ran, mut report) = match hidden.unwrap_or_else(|| {
+                command::run_piped_config(
+                    &argv,
+                    Some(config),
+                    held.as_deref(),
+                    mounted,
+                    true,
+                    place.as_ref(),
+                )
+            }) {
                 Ok(done) => done,
                 Err(e) => {
                     log(
@@ -302,6 +398,12 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             w.number(ran.millis);
             w.number(waited);
             report.encode(&mut w);
+            // How it went is said only where the question was asked, by a
+            // supervisor that knows to read the answer.
+            if tried {
+                w.0.push(went);
+                w.bytes(why.as_bytes());
+            }
             if wire::send(&mut stream, &w.0).is_ok() {
                 let _ = wire::receive(&mut stream);
             }
@@ -1057,6 +1159,7 @@ impl Server {
             return continue_compiler(stream, &job, &job.argv()).map_err(Into::into);
         }
         let recipe = job.recipe();
+        job.settle_hidden(&store, &recipe);
         let reply = |mut stream: &UnixStream, outcome: &Outcome| {
             let mut w = Writer(vec![HIT]);
             w.number(outcome.code as u32 as u64);
@@ -1069,7 +1172,7 @@ impl Server {
             && job.facts.compiles()
             && std::env::var_os("JATO_ASYNC_RECORD").is_none_or(|v| v != "0");
         let mut pending = async_cargo.then(Default::default);
-        let mut checked = Vec::new();
+        let mut checked = command::UnitLookup::default();
         let mut found =
             match command::reuse_unit(&job, &mut store, &recipe, &mut checked, pending.as_mut()) {
                 Ok(found) => found,
@@ -1183,6 +1286,9 @@ impl Server {
                     None
                 };
                 w.optional(effective_state.as_deref().map(|p| p.as_os_str().as_bytes()));
+                if job.hide_byte() != 0 {
+                    w.0.push(job.hide_byte());
+                }
                 store.count(job.counter("miss"), 1);
                 let scope = if job.tool {
                     OutputScope::Tool
@@ -1190,8 +1296,105 @@ impl Server {
                     OutputScope::Compiler
                 };
                 scopes.begin(pid, job.observer(&store), scope);
-                let done = wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
-                let mut report = scopes.end(pid).unwrap_or_default();
+                let mut done =
+                    wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
+                let mut seen = None;
+                // The compiler was not told where its target directory is,
+                // and nobody has heard of what it made of that. Where its
+                // output shows that it went by the name it was given, or
+                // it went looking above the mountpoint, it runs again as
+                // Cargo would have run it. What the first run examined is
+                // no part of the second.
+                while let Ok([asked]) = done.as_deref() {
+                    let asked = *asked;
+                    if asked == 3 {
+                        // The compiler has written its dep-info, and every
+                        // macro has run. What this process reads of its
+                        // sources nobody takes for the build's reading.
+                        let said = wire::receive(&mut stream).unwrap_or_default();
+                        let knows = match (job.hide(), said.split_first_chunk::<4>()) {
+                            (Some(hide), Some((child, line))) => {
+                                let child = u32::from_le_bytes(*child);
+                                // A number from a process that counts its
+                                // processes another way names another one.
+                                let ours = std::fs::read_to_string(format!("/proc/{child}/status"))
+                                    .is_ok_and(|status| {
+                                        status.lines().any(|line| {
+                                            line.strip_prefix("PPid:").is_some_and(|parent| {
+                                                parent.trim().parse() == Ok(pid)
+                                            })
+                                        })
+                                    });
+                                match serde_json::from_slice::<serde_json::Value>(line) {
+                                    Ok(message) if ours => command::knows_mount(
+                                        child,
+                                        &message,
+                                        &job.request.cwd,
+                                        hide,
+                                    ),
+                                    _ => command::Knows::Name(
+                                        "its compiler could not be looked at".to_owned(),
+                                    ),
+                                }
+                            }
+                            _ => command::Knows::Name(
+                                "its compiler could not be looked at".to_owned(),
+                            ),
+                        };
+                        done = wire::send(&mut stream, &knows.said())
+                            .and_then(|()| wire::receive(&mut stream));
+                        continue;
+                    }
+                    let first = scopes.end(pid).unwrap_or_default();
+                    let cleared = |first: &Report| {
+                        if let Some((real, _)) = job.mounted() {
+                            command::clear_made(first, real);
+                        }
+                    };
+                    let answer = match asked {
+                        2 => {
+                            let artifacts = wire::receive(&mut stream).unwrap_or_default();
+                            let left = first
+                                .incomplete
+                                .as_deref()
+                                .is_some_and(|why| why.starts_with(observe::LEFT_MOUNT));
+                            let why = if left {
+                                Some(observe::LEFT_MOUNT.to_owned())
+                            } else {
+                                job.hide().and_then(|hide| {
+                                    command::wrote_mount(&artifacts, &job.request.cwd, hide)
+                                })
+                            };
+                            match why {
+                                None => {
+                                    seen = Some(first);
+                                    0
+                                }
+                                Some(why) => {
+                                    cleared(&first);
+                                    job.went_real(&store, &recipe, true, &why);
+                                    1
+                                }
+                            }
+                        }
+                        named => {
+                            let why = wire::receive(&mut stream).unwrap_or_default();
+                            let why = String::from_utf8_lossy(&why);
+                            cleared(&first);
+                            job.went_real(&store, &recipe, named != 0, &why);
+                            0
+                        }
+                    };
+                    if seen.is_none() {
+                        scopes.begin(pid, job.observer(&store), scope);
+                    }
+                    done = wire::send(&mut stream, &[answer])
+                        .and_then(|()| wire::receive(&mut stream));
+                    if seen.is_some() {
+                        break;
+                    }
+                }
+                let mut report = seen.or_else(|| scopes.end(pid)).unwrap_or_default();
                 let Ok(done) = done else {
                     // The wrapper went away mid-compilation: the build was stopped.
                     self.unusable("a compiler was interrupted");
@@ -1211,6 +1414,9 @@ impl Server {
                     &mut store,
                     std::time::Duration::from_millis(r.number()?),
                 );
+                if job.hidden() && r.0 != [1] {
+                    job.stay_real();
+                }
                 // For a successful rustc compilation started by Cargo itself
                 // (not by a build script probe, which may delete its temp
                 // output directory right after rustc exits), release Cargo
@@ -1427,7 +1633,13 @@ impl Server {
                             w.bytes(p.as_os_str().as_bytes());
                         }
                         w.optional(obs.state.as_deref().map(|p| p.as_os_str().as_bytes()));
+                        let said = w.0.len();
                         obs.roots.write_target_alias(&mut w);
+                        match job.hide_byte() {
+                            0 => (),
+                            hide if w.0.len() == said => w.0.push(hide),
+                            _ => job.stay_real(),
+                        }
                         let done =
                             wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
                         let Ok(done) = done else {
@@ -1445,6 +1657,14 @@ impl Server {
                         };
                         let waited_ms = r.number()?;
                         let mut report = Report::decode(&mut r)?;
+                        if r.0.is_empty() {
+                            // Nobody says the directory was kept from the
+                            // compiler.
+                            job.stay_real();
+                        } else if let went @ 1.. = r.byte()? {
+                            let why = String::from_utf8_lossy(r.bytes()?).into_owned();
+                            job.went_real(&store, &recipe, went == 2, &why);
+                        }
                         job.name_dep_outputs(&ran, &mut report);
                         command::waited(
                             &job,
@@ -2900,6 +3120,20 @@ struct AfterCargo<'a> {
 }
 
 impl AfterCargo<'_> {
+    /// The recorder threads have exited. Report their wait separately
+    /// from publishing the remaining plans and joining an index sync.
+    fn finish_recorders(&mut self, server: &Server) {
+        self.mark("join_recorders");
+        #[cfg(target_os = "linux")]
+        server.shared.hit_plans.flush(&server.template);
+        if let Some(plans) = &server.record_check_plans {
+            plans.report(self.name);
+        }
+        self.mark("flush_plans");
+        server.shared.join_sync();
+        self.mark("join_sync");
+    }
+
     fn flush_stores(&mut self, server: &Server) {
         use std::fmt::Write;
         let mut stores =
@@ -3081,13 +3315,7 @@ fn supervise_unwatched(
     accept
         .join()
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
-    #[cfg(target_os = "linux")]
-    server.shared.hit_plans.flush(&server.template);
-    server.shared.join_sync();
-    if let Some(plans) = &server.record_check_plans {
-        plans.report(job.name());
-    }
-    after.mark("join_recorders");
+    after.finish_recorders(&server);
     after.flush_stores(&server);
     after.finish(target_lock, &mut store);
     Ok(command::exit_code(status))
@@ -3762,13 +3990,7 @@ fn supervise_once(
     accept
         .join()
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
-    #[cfg(target_os = "linux")]
-    server.shared.hit_plans.flush(&server.template);
-    server.shared.join_sync();
-    if let Some(plans) = &server.record_check_plans {
-        plans.report(job.name());
-    }
-    after.mark("join_recorders");
+    after.finish_recorders(&server);
     let report = session.finish();
     after.mark("observer");
     if let Some(line) = predecessors.output_metrics() {

@@ -47,6 +47,10 @@ pub enum State {
     /// A script probe, unlink or exclusive create observed a free name.
     /// An identical output would change the answer to that operation.
     RequiresAbsence,
+    /// A script made this missing directory. A later compiler listed
+    /// exactly its regular outputs. Keeping the applied run in place
+    /// also requires the recorded mode and no additional names.
+    SuppliedDirectory(u16),
     /// Directory permissions and, when listed, a digest of its entries.
     /// u16::MAX identifies an older record, readable only for eviction.
     Dir(Option<Digest>, Directory),
@@ -98,6 +102,11 @@ impl State {
             4 => State::Replaced,
             7 => State::RequiresAbsence,
             15 => State::CreatedDirectory(r.digest()?),
+            17 => {
+                let mode = u16::try_from(r.number()?)?;
+                ensure!(mode <= 0o7777, "invalid directory permissions");
+                State::SuppliedDirectory(mode)
+            }
             tag @ (5 | 6 | 8 | 9 | 10) => {
                 let mode = u16::try_from(r.number()?)?;
                 ensure!(mode <= 0o7777, "invalid input permissions");
@@ -185,7 +194,10 @@ impl State {
     }
 
     pub fn absent(&self) -> bool {
-        matches!(self, Self::Absent | Self::RequiresAbsence)
+        matches!(
+            self,
+            Self::Absent | Self::RequiresAbsence | Self::SuppliedDirectory(_)
+        )
     }
 
     /// A script or an assembler can check a file before replacing it
@@ -413,7 +425,7 @@ impl Input {
     pub fn script_condition(&self) -> bool {
         matches!(
             self.state,
-            State::RequiresAbsence | State::CreatedDirectory(_)
+            State::RequiresAbsence | State::SuppliedDirectory(_) | State::CreatedDirectory(_)
         ) || (matches!(self.state, State::Dir(..))
             && self.root == crate::roots::TARGET
             && Manifest::is_build_script_out_path(&self.path))
@@ -470,6 +482,12 @@ pub type Place = (u8, PathBuf);
 /// The variable that lists the directories the loader looks through for
 /// a program's libraries before any others.
 pub const LIBRARY_PATH: &[u8] = b"LD_LIBRARY_PATH";
+
+/// Not a variable anybody sets: the name under which a result says where
+/// its compiler was shown its target directory, instead of being told
+/// where the directory is. Such a result is for a compilation that is
+/// shown the directory at the same place, wherever the directory is.
+pub const MOUNT_AT: &[u8] = b"JATO_MOUNT_AT";
 
 /// A name the command looked for in the directories above its workspace,
 /// one after another: the way Cargo looks for its settings and for a
@@ -644,6 +662,13 @@ impl InputEdit {
 }
 
 impl InputMismatch {
+    pub(crate) fn workspace_contents(&self) -> Option<Digest> {
+        match (self.root, self.change) {
+            (WORK, Changed::Contents(digest)) => Some(digest),
+            _ => None,
+        }
+    }
+
     /// Which of the manifest's inputs it is. The line with the fixed
     /// vocabulary does not say, and a person has to be told.
     pub(crate) fn input<'a>(&self, manifest: &'a Manifest) -> Option<&'a Input> {
@@ -688,8 +713,10 @@ impl InputMismatch {
         }
         self.root == crate::roots::TARGET
             && manifest.inputs.get(self.position).is_some_and(|i| {
-                (matches!(i.state, State::RequiresAbsence | State::File(_, _, 1))
-                    && Manifest::is_build_script_out_path(&i.path))
+                (matches!(
+                    i.state,
+                    State::RequiresAbsence | State::SuppliedDirectory(_) | State::File(_, _, 1)
+                ) && Manifest::is_build_script_out_path(&i.path))
                     || (i.state == State::RequiresAbsence
                         && crate::target_lock::profile(&i.path).is_none())
             })
@@ -1177,6 +1204,10 @@ impl Manifest {
                 }
                 State::Replaced => w.0.push(4),
                 State::RequiresAbsence => w.0.push(7),
+                State::SuppliedDirectory(mode) => {
+                    w.0.push(17);
+                    w.number(u64::from(*mode));
+                }
                 State::CreatedDirectory(witness) => {
                     w.0.push(15);
                     w.0.extend_from_slice(witness);
@@ -2977,7 +3008,10 @@ impl Manifest {
                 push_seen(seen);
                 other(format!("{} lookup result changed", path.display()))
             }
-            (State::Absent | State::RequiresAbsence, Kind::Absent) => {
+            (
+                State::Absent | State::RequiresAbsence | State::SuppliedDirectory(_),
+                Kind::Absent,
+            ) => {
                 push_seen(seen);
                 Ok(())
             }
@@ -2998,7 +3032,7 @@ impl Manifest {
                 push_seen(seen);
                 Err((format!("{} now exists", path.display()), Changed::Added))
             }
-            (State::Absent | State::RequiresAbsence, _) => {
+            (State::Absent | State::RequiresAbsence | State::SuppliedDirectory(_), _) => {
                 push_seen(seen);
                 Err((format!("{} now exists", path.display()), Changed::Added))
             }
@@ -3524,10 +3558,12 @@ impl Manifest {
         let mut below: Vec<(u32, u32)> = Vec::new();
         for (i, input) in self.inputs.iter().enumerate() {
             if input.root != crate::roots::TARGET
-                || !(input.state == State::RequiresAbsence
-                    || (matches!(input.state, State::File(..) | State::Dir(Some(_), _))
-                        && !input.state.is_output_listing()
-                        && Self::is_build_script_out_path(&input.path)))
+                || !(matches!(
+                    input.state,
+                    State::RequiresAbsence | State::SuppliedDirectory(_)
+                ) || (matches!(input.state, State::File(..) | State::Dir(Some(_), _))
+                    && !input.state.is_output_listing()
+                    && Self::is_build_script_out_path(&input.path)))
             {
                 continue;
             }
@@ -3982,11 +4018,31 @@ impl Manifest {
                         .pinned
                         .iter()
                         .any(|&part| self.parts[part as usize].selection);
+                // A compiler that was shown its target directory at a
+                // place of Jato's own never saw where the directory is:
+                // the variable said that place to it. The result names
+                // the variable as Cargo set it, and holds wherever a
+                // compiler is shown the directory at the same place,
+                // which the entry saying so has to match like any other.
+                // Only one compiler's result says where: a whole build
+                // has the name without a place, and is tied as before.
+                // So is a result whose compiler was shown the directory
+                // at a place inside it.
+                let shown = |id| {
+                    id == crate::roots::TARGET
+                        && self.env.iter().any(|(name, at)| {
+                            name == MOUNT_AT
+                                && at.as_ref().is_some_and(|at| {
+                                    !crate::roots::marks_root(at, crate::roots::TARGET)
+                                })
+                        })
+                };
                 if !assigned_target
                     && !(name == LIBRARY_PATH && (self.loader_only || here.compiler))
                     && let Some(value) = recorded
                     && [WORK, crate::roots::TARGET].into_iter().any(|id| {
                         crate::roots::marks_root(value, id)
+                            && !shown(id)
                             && !self.pins.iter().any(|(known, path)| {
                                 *known == id && Some(path.as_path()) == here.roots.path(id)
                             })
@@ -4194,7 +4250,10 @@ impl Manifest {
             (State::Failed(_), _) | (_, Kind::Failed(_)) => {
                 other(format!("{} lookup result changed", path.display()))
             }
-            (State::Absent | State::RequiresAbsence, Kind::Absent) => Ok(()),
+            (
+                State::Absent | State::RequiresAbsence | State::SuppliedDirectory(_),
+                Kind::Absent,
+            ) => Ok(()),
             (state, Kind::Absent) if state.is_output_listing() => Ok(()),
             (State::Absent, Kind::File) => {
                 if let Some(out) = self.own_output_found_absent(input)
@@ -4204,7 +4263,7 @@ impl Manifest {
                 }
                 Err((format!("{} now exists", path.display()), Changed::Added))
             }
-            (State::Absent | State::RequiresAbsence, _) => {
+            (State::Absent | State::RequiresAbsence | State::SuppliedDirectory(_), _) => {
                 Err((format!("{} now exists", path.display()), Changed::Added))
             }
             (_, Kind::Absent) => Err((format!("{} is gone", path.display()), Changed::Removed)),
@@ -5278,6 +5337,69 @@ mod tests {
         assert!(m.settled(&mut here).is_ok());
         assert!(Manifest::read_env(&mut Reader(&[2, 0]), b"WATCHED").is_err());
         assert!(Manifest::read_env(&mut Reader(&[2, 2]), LIBRARY_PATH).is_err());
+    }
+
+    #[test]
+    fn a_variable_a_compiler_was_not_told_needs_no_target_location() {
+        use crate::roots::Root;
+        let at = |target: &str| Roots {
+            work: Some(Root::at("/repo".into())),
+            target: Some(Root::at(target.into())),
+        };
+        let (made, other) = (at("/build/one"), at("/build/two"));
+        let env = |out: &str, shown: Option<&str>| -> Env {
+            let mut env: Env = [("OUT_DIR".into(), out.into())].into_iter().collect();
+            if let Some(shown) = shown {
+                env.insert(OsStr::from_bytes(MOUNT_AT).to_owned(), shown.into());
+            }
+            env
+        };
+        let check = |m: &Manifest, roots: &Roots, env: &Env| {
+            let mut here = Here::new(roots, env, &[], None, false);
+            m.settled_anywhere(&mut here).map_err(|e| e.check)
+        };
+        let marked = made.mark_os(OsStr::new("/build/one/debug/build/a/out"));
+        let mut m = Manifest {
+            env: vec![(b"OUT_DIR".to_vec(), Some(marked.into_owned()))],
+            ..Manifest::default()
+        };
+        // Recorded where the directory is, by a compiler that was told:
+        // without the place it is nobody's.
+        let told = env("/build/one/debug/build/a/out", None);
+        assert_eq!(check(&m, &made, &told), Err("env_location"));
+        // Recorded by one that was shown the directory somewhere else.
+        m.env
+            .push((MOUNT_AT.to_vec(), Some(b"/cache/mnt/target".to_vec())));
+        let shown = env("/build/one/debug/build/a/out", Some("/cache/mnt/target"));
+        assert_eq!(check(&m, &made, &shown), Ok(()));
+        let moved = env("/build/two/debug/build/a/out", Some("/cache/mnt/target"));
+        assert_eq!(check(&m, &other, &moved), Ok(()));
+        // Not for a compiler that is told, here or anywhere, nor for one
+        // that is shown the directory at another place.
+        assert_eq!(check(&m, &made, &told), Err("env"));
+        let told_there = env("/build/two/debug/build/a/out", None);
+        assert_eq!(check(&m, &other, &told_there), Err("env"));
+        let another = env("/build/one/debug/build/a/out", Some("/else/mnt/target"));
+        assert_eq!(check(&m, &made, &another), Err("env"));
+        // The variable still has to say the same place in the directory.
+        let changed = env("/build/two/debug/build/b/out", Some("/cache/mnt/target"));
+        assert_eq!(check(&m, &other, &changed), Err("env"));
+        // Where the checkout is, the compiler knew.
+        let source = made.mark_os(OsStr::new("/repo/data")).into_owned();
+        m.env.push((b"DATA".to_vec(), Some(source)));
+        let mut both = shown.clone();
+        both.insert("DATA".into(), "/repo/data".into());
+        assert_eq!(check(&m, &made, &both), Err("env_location"));
+        m.env.pop();
+        // A place inside the directory says where the directory is.
+        let inside = made.mark_os(OsStr::new("/build/one/mnt")).into_owned();
+        m.env.last_mut().unwrap().1 = Some(inside);
+        let within = env("/build/one/debug/build/a/out", Some("/build/one/mnt"));
+        assert_eq!(check(&m, &made, &within), Err("env_location"));
+        // A whole build has the name without a place, and is tied to its
+        // target directory by such a variable as before.
+        m.env.last_mut().unwrap().1 = None;
+        assert_eq!(check(&m, &made, &told), Err("env_location"));
     }
 
     #[test]
@@ -6621,6 +6743,14 @@ mod tests {
         m.inputs[0].state = State::RequiresAbsence;
         m.inputs[0].path.pop();
         check(&m);
+        m.inputs[0].state = State::SuppliedDirectory(0o750);
+        let encoded = m.encode().unwrap();
+        let decoded = Manifest::decode(&encoded).unwrap();
+        assert_eq!(decoded.inputs, m.inputs);
+        check(&decoded);
+        m.inputs[0].state = State::SuppliedDirectory(0o10000);
+        assert!(Manifest::decode(&m.encode().unwrap()).is_err());
+        m.inputs[0].state = State::SuppliedDirectory(0o750);
         m.strays.push(0);
         assert!(m.restore_parts(&[], false, true).is_err());
         m.strays.clear();

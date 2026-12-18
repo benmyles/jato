@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Start several builds of one project at the same moment.
 
-Each build has its own copy of the project and its own target directory.
+Each build or check has its own project copy and target directory.
 By default each build uses a distinct compiler setting to measure how
 the builds share the machine. With --same-flags they can also reuse one
 another's compilations. All builds of one contender share its store and
@@ -95,16 +95,18 @@ def collect(running, start, tool):
     return [elapsed for elapsed, _, _ in results]
 
 
-def after_cargo(report):
+def timings(report, prefix):
     # Use only the timing lines, never workspace paths or recorded inputs.
-    return [dict((key, int(value)) for key, value in re.findall(r"\b(\w+_ms)=(\d+)\b", line))
-            for line in report.splitlines() if line.startswith("[cargo] after Cargo post_cargo_ms=")]
+    return [{key: int(value) for key, value in re.findall(r"\s(\w+_[mu]s)=(\d+)(?=\s|$)", line)}
+            for line in report.splitlines() if line.startswith(prefix)]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--project", type=Path, required=True, help="a Cargo project with a Cargo.lock; it is copied, never changed")
     parser.add_argument("--package", action="append", default=[])
+    parser.add_argument("--command", choices=["build", "check"], default="build",
+                        help="the Cargo command each contender runs")
     parser.add_argument("--verify", type=shlex.split, metavar="COMMAND",
                         help="a program under the profile directory to run from each build, with its arguments, as one word")
     parser.add_argument("--profile-dir", default="debug")
@@ -124,6 +126,8 @@ def main():
 
     if options.builds <= 0:
         parser.error("--builds must be positive")
+    if options.command == "check" and options.verify:
+        parser.error("--verify requires --command build")
 
     def program(name):
         return Path(shutil.which(name) or name).resolve(strict=True)
@@ -184,7 +188,7 @@ def main():
                         project = private / f"checkout-{n}"
                         subprocess.run(["cp", "-a", "--reflink=auto", source, project], check=True)
                         shutil.rmtree(project / "target", ignore_errors=True)
-                        command = [*front, "build", "--locked"]
+                        command = [*front, options.command, "--locked"]
                         if not options.same_flags:
                             setting = f"target.'cfg(all())'.rustflags=[\"--cfg=jato_bench_build_{trial}_{n}\"]"
                             command.extend(["--config", setting])
@@ -236,8 +240,18 @@ def main():
                                 report = subprocess.check_output(
                                     [jato, "why", "--target-dir", project / "target"], env=env, cwd=project,
                                     text=True, errors="replace")
-                                sample["targets"].append(dict(seconds=round(seconds, 3), passes=after_cargo(report)))
+                                sample["targets"].append(dict(
+                                    seconds=round(seconds, 3),
+                                    passes=timings(report, "[cargo] after Cargo post_cargo_ms="),
+                                    recordings=timings(report, "[cargo] whole-build recording record_ms="),
+                                    index_leases=timings(report, "[cargo] index leases="),
+                                ))
                         stats = json.loads(subprocess.check_output([jato, "stats", "--json"], env=env, cwd=source))
+                        if options.post_cargo:
+                            sample["index_writers"] = {
+                                name: fields for name, fields in stats.get("index_writers", {}).items()
+                                if fields["writes"]
+                            }
                         sample.update((key, value) for key, value in stats["counters"].items()
                                       if key.startswith("index_"))
                         for key in ("hit", "miss", "coalesce_waits", "coalesce_wait_ms", "coalesced"):
@@ -254,7 +268,7 @@ def main():
                         subprocess.run([kache, "daemon", "stop"], env=env, cwd=source, capture_output=True)
                 shutil.rmtree(private, ignore_errors=True)
 
-    print(json.dumps(dict(project=source.name, packages=options.package, builds=options.builds,
+    print(json.dumps(dict(project=source.name, command=options.command, packages=options.package, builds=options.builds,
                           same_flags=options.same_flags, versions=versions,
                           processors=os.cpu_count(), kernel=platform.release(), runs=options.runs, samples=samples), indent=2))
 

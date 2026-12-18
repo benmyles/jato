@@ -93,6 +93,7 @@ mod ra {
     }
 }
 mod remote;
+mod retain;
 mod roots;
 mod scan;
 #[cfg(target_os = "linux")]
@@ -1271,12 +1272,19 @@ fn stats_command(options: &[OsString]) -> Result<i32> {
     const USAGE: &str =
         "usage: jato stats [--json] [--storage] [--target-dir DIR] [--disk [-- COMMAND...]]";
     let (mut json, mut storage, mut disk) = (false, false, false);
+    let mut holdings = false;
+    let mut retention = false;
+    let mut victims = None;
     let mut target = None;
     let mut args = options.iter();
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--json") => json = true,
             Some("--storage") => storage = true,
+            Some("--holdings") => holdings = true,
+            Some("--retention") => retention = true,
+            Some("--victims") => victims = Some(false),
+            Some("--victims=all") => victims = Some(true),
             Some("--disk") => disk = true,
             Some("--") => {
                 anyhow::ensure!(
@@ -1313,6 +1321,24 @@ fn stats_command(options: &[OsString]) -> Result<i32> {
         }
     }
     let store = Store::open()?;
+    if holdings {
+        return say(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&store.holdings()?)?
+        ));
+    }
+    if retention {
+        return say(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&store.retention()?)?
+        ));
+    }
+    if let Some(all) = victims {
+        return say(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&store.next_victims(all)?)?
+        ));
+    }
     if disk {
         store.measure_disk(args.as_slice())?;
     }
@@ -1320,7 +1346,43 @@ fn stats_command(options: &[OsString]) -> Result<i32> {
     if json {
         return say(&format!("{}\n", serde_json::to_string_pretty(&stats)?));
     }
-    say(&report(&stats))
+    let mut text = report(&stats);
+    text.push_str(&learned(&store.retention()?));
+    say(&text)
+}
+
+/// What giving records up has cost, and what is kept longer for it.
+fn learned(summary: &retain::Summary) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if summary.regrets == 0 {
+        return out;
+    }
+    let minutes = summary.regret_ms / 60_000;
+    let _ = writeln!(
+        out,
+        "Given up   {} results were given up for room and made again from the same inputs ({} with the same bytes): {} h {} min of work, {}",
+        summary.regrets,
+        summary.regrets_exact,
+        minutes / 60,
+        minutes % 60,
+        mib(summary.regret_bytes)
+    );
+    let named: Vec<String> = summary
+        .regretted
+        .iter()
+        .filter(|class| !class.name.is_empty())
+        .take(6)
+        .map(|class| format!("{} ({:.1}x)", class.name, class.keep))
+        .collect();
+    if !named.is_empty() {
+        let _ = writeln!(
+            out,
+            "           most often: {}. What is wanted again is kept longer: `jato stats --retention`",
+            named.join(", ")
+        );
+    }
+    out
 }
 
 /// What the cache holds and what it has done, for a person to read.

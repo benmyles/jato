@@ -304,6 +304,149 @@ mod imp {
 pub use imp::attach_files;
 pub use imp::{Plan, attach, available, enter_for_exec};
 
+/// Whether a directory's name can stand in text a program parses without
+/// being quoted there: a Make rule, a line of dep-info, a list of paths.
+pub fn plain(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    bytes.first() == Some(&b'/')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+@~".contains(b))
+}
+
+fn name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"._-+@~".contains(&byte)
+}
+
+/// Replace the directory `from` by `to` wherever `text` names it or
+/// something inside it: not where it is the end of a longer name or the
+/// start of a sibling's. None if nothing was replaced.
+pub fn replace_root(text: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
+    let from = from.strip_suffix(b"/").unwrap_or(from);
+    if from.is_empty() {
+        return None;
+    }
+    let finder = memchr::memmem::Finder::new(from);
+    let mut out = Vec::new();
+    let (mut copied, mut search) = (0, 0);
+    while let Some(at) = finder.find(&text[search..]) {
+        let start = search + at;
+        let end = start + from.len();
+        let inside = start
+            .checked_sub(1)
+            .is_some_and(|before| name_byte(text[before]) || text[before] == b'/');
+        if inside || text.get(end).copied().is_some_and(name_byte) {
+            search = start + 1;
+            continue;
+        }
+        out.extend_from_slice(&text[copied..start]);
+        out.extend_from_slice(to);
+        copied = end;
+        search = end;
+    }
+    if copied == 0 && out.is_empty() {
+        return None;
+    }
+    out.extend_from_slice(&text[copied..]);
+    Some(out)
+}
+
+/// What is looked for to tell that bytes name the mountpoint: the end of
+/// the name of the directory it is in, so that the way there from another
+/// directory is found as well as the name itself, and the name of the
+/// directory above as well as the mountpoint's.
+pub fn trace(mountpoint: &Path) -> Vec<u8> {
+    let mut parts: Vec<&OsStr> = mountpoint
+        .parent()
+        .unwrap_or(mountpoint)
+        .components()
+        .rev()
+        .take(3)
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    parts.reverse();
+    parts.join(OsStr::new("/")).into_vec()
+}
+
+/// Whether `bytes` hold the name of the mountpoint.
+pub fn names_mount(bytes: &[u8], mountpoint: &Path) -> bool {
+    memchr::memmem::find(bytes, &trace(mountpoint)).is_some()
+}
+
+/// Whether the file at `path` holds the name of the mountpoint anywhere in
+/// its bytes, read once from end to end.
+pub fn file_names_mount(path: &Path, mountpoint: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    let needle = trace(mountpoint);
+    let finder = memchr::memmem::Finder::new(&needle);
+    let mut file = fs::File::open(path)?;
+    let keep = needle.len().saturating_sub(1);
+    let mut buffer = vec![0u8; (1 << 20) + keep];
+    let mut have = 0;
+    loop {
+        let n = match file.read(&mut buffer[have..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        have += n;
+        if finder.find(&buffer[..have]).is_some() {
+            return Ok(true);
+        }
+        // A name can lie across two reads.
+        let tail = have.min(keep);
+        buffer.copy_within(have - tail..have, 0);
+        have = tail;
+    }
+}
+
+/// The code the compiler running as `pid` has loaded that is not its own:
+/// a procedural macro, or anything else that is neither beside the
+/// compiler nor one of the system's libraries nor the library Jato watches
+/// it with. `Err` where that cannot be told: the process is gone, or is
+/// not a compiler laid out as known.
+pub fn loaded_plugin(pid: u32, ours: impl Fn(&Path) -> bool) -> Result<Option<PathBuf>, ()> {
+    let maps = fs::read(format!("/proc/{pid}/maps")).map_err(drop)?;
+    let mut files: Vec<&Path> = maps
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let at = memchr::memchr(b'/', line)?;
+            Some(Path::new(OsStr::from_bytes(&line[at..])))
+        })
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    let named = |path: &Path, start: &[u8]| {
+        path.file_name()
+            .is_some_and(|name| name.as_bytes().starts_with(start))
+    };
+    let driver = files
+        .iter()
+        .find(|file| named(file, b"librustc_driver"))
+        .ok_or(())?;
+    let sysroot = driver.parent().and_then(Path::parent).ok_or(())?;
+    Ok(files
+        .iter()
+        .find(|path| {
+            let library = path.file_name().is_some_and(|name| {
+                let name = name.as_bytes();
+                let name = name.strip_suffix(b" (deleted)").unwrap_or(name);
+                name.ends_with(b".so") || memchr::memmem::find(name, b".so.").is_some()
+            });
+            library
+                && !path.starts_with(sysroot)
+                && !["/usr", "/lib", "/lib64", "/nix/store"]
+                    .iter()
+                    .any(|system| path.starts_with(system))
+                && !ours(path)
+        })
+        .map(|path| path.to_path_buf()))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArgKind {
     SearchDir,
@@ -807,6 +950,73 @@ mod tests {
         // Non-target flags are untouched.
         assert_eq!(rw(Some("--extern"), "std=/usr/lib/libstd.rlib"), None);
         assert_eq!(rw(None, "/work/a/target/debug/build/x/out/gen.rs"), None);
+    }
+
+    #[test]
+    fn roots_are_replaced_only_where_they_are_named_whole() {
+        let rw = |text: &str| {
+            replace_root(text.as_bytes(), b"/w/a/target", b"/c/mnt/target")
+                .map(|v| String::from_utf8(v).unwrap())
+        };
+        assert_eq!(
+            rw("/w/a/target/debug/build/x/out").as_deref(),
+            Some("/c/mnt/target/debug/build/x/out")
+        );
+        assert_eq!(rw("/w/a/target").as_deref(), Some("/c/mnt/target"));
+        assert_eq!(
+            rw("/w/a/target/debug/deps:/usr/lib:/w/a/target/debug").as_deref(),
+            Some("/c/mnt/target/debug/deps:/usr/lib:/c/mnt/target/debug")
+        );
+        assert_eq!(
+            rw("native=/w/a/target/x,/w/a/target").as_deref(),
+            Some("native=/c/mnt/target/x,/c/mnt/target")
+        );
+        // A sibling, a longer name that ends the same way, and nothing at all.
+        assert_eq!(rw("/w/a/target2/debug"), None);
+        assert_eq!(rw("/w/a/target-ra"), None);
+        assert_eq!(rw("/mnt/w/a/target/debug"), None);
+        assert_eq!(rw("x/w/a/target"), None);
+        assert_eq!(rw("/w/a"), None);
+        assert_eq!(rw(""), None);
+        assert!(plain(Path::new("/home/u/.cache/jato/mnt/target")));
+        for odd in ["/a b", "/a:b", "/a\\b", "/a$b", "relative", "/a#b", "/a=b"] {
+            assert!(!plain(Path::new(odd)), "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_mountpoint_named_across_two_reads_of_a_file_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp = Path::new("/home/u/c/mnt/target");
+        assert_eq!(trace(mp), b"u/c/mnt");
+        assert_eq!(trace(Path::new("/mnt/target")), b"mnt");
+        let name = mp.as_os_str().as_bytes();
+        for lead in [0, 1, (1 << 20) - 5, (1 << 20) - 1, 1 << 20, (2 << 20) + 3] {
+            let mut bytes = vec![b'x'; lead];
+            bytes.extend_from_slice(name);
+            bytes.extend_from_slice(b"/debug");
+            let file = dir.path().join("named");
+            fs::write(&file, &bytes).unwrap();
+            assert!(file_names_mount(&file, mp).unwrap(), "{lead}");
+            bytes[lead + name.len() - 9] = b'X';
+            fs::write(&file, &bytes).unwrap();
+            assert!(!file_names_mount(&file, mp).unwrap(), "{lead}");
+        }
+        assert!(file_names_mount(&dir.path().join("missing"), mp).is_err());
+        assert!(names_mount(b"a /home/u/c/mnt/target/x", mp));
+        // The way there from a directory beside the cache names it too,
+        // and so does the directory above the mountpoint.
+        assert!(names_mount(b"../../u/c/mnt/target/debug", mp));
+        assert!(names_mount(b"/home/u/c/mnt", mp));
+        assert!(!names_mount(b"/u/c/mn", mp));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_is_no_compiler_is_not_said_to_have_loaded_nothing() {
+        // This test binary has no compiler's library in it.
+        assert_eq!(loaded_plugin(std::process::id(), |_| false), Err(()));
+        assert_eq!(loaded_plugin(u32::MAX - 7, |_| false), Err(()));
     }
 
     #[cfg(target_os = "linux")]

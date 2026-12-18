@@ -326,7 +326,10 @@ fn decisions(output: &Output, name: &str) -> Vec<String> {
     let prefix = format!("jato [{name}] ");
     String::from_utf8_lossy(&output.stderr)
         .lines()
-        .filter_map(|line| line.strip_prefix(&prefix))
+        // Cargo writes a status line in two parts, and a compiler's wrapper
+        // that is still recording can write a whole line between them: the
+        // line then begins with Cargo's status.
+        .filter_map(|line| line.find(&prefix).map(|at| &line[at + prefix.len()..]))
         .map(str::to_owned)
         .collect()
 }
@@ -745,6 +748,48 @@ fn linked_libraries_can_stage_a_full_batch_before_cargo_finishes() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_compilation_can_refresh_part_of_a_full_queue_of_restored_plans() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let seed = p.temp.path().join("seed");
+    let copy = p.temp.path().join("copy");
+    check_chain(&seed, 18);
+    check_chain(&copy, 18);
+    let check = ["check", "--workspace", "-j1"];
+    success(p.command_in(&seed).args(check));
+    write(
+        copy.join("unit16/src/lib.rs"),
+        "pub fn value() -> u32 { unit15::value() + 2 }",
+    );
+    let log = p.temp.path().join("restore.log");
+    let before = p.count("index_plan_joined");
+    success(p.command_in(&copy).env("JATO_LOG", &log).args(check));
+    let text = fs::read_to_string(log).unwrap();
+    for i in 0..16 {
+        assert!(text.contains(&format!("[unit{i}] hit")), "{text}");
+    }
+    // Even if both publications share one writer, the first fourteen
+    // can go with them. The next diagnostic needs the last two, too.
+    let joined = p.count("index_plan_joined") - before;
+    assert!((14..=16).contains(&joined), "{joined}: {text}");
+    let diag = ["diag", "--json", "--no-fallback", "-p", "unit17"];
+    success(p.command_in(&copy).args(diag));
+    write(
+        copy.join("unit15/src/lib.rs"),
+        "pub fn value() -> u32 { false }",
+    );
+    let edited = p.command_in(&copy).args(diag).output().unwrap();
+    assert_eq!(edited.status.code(), Some(1), "{edited:?}");
+    assert!(
+        String::from_utf8_lossy(&edited.stdout).contains("E0308"),
+        "{edited:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_full_batch_of_restored_plans_can_wait_while_cargo_checks_the_next_crates() {
     use std::time::{Duration, Instant};
     if !observes() {
@@ -1057,6 +1102,8 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     );
     let phases: u64 = [
         "join_recorders_ms=",
+        "flush_plans_ms=",
+        "join_sync_ms=",
         "observer_ms=",
         "profile_lock_ms=",
         "verify_ms=",
@@ -1345,6 +1392,8 @@ fn a_warm_cargo_check_does_not_queue_to_report_incremental_usage() {
         report
             .lines()
             .any(|line| line.contains("after Cargo post_cargo_ms=")
+                && line.contains("flush_plans_ms=")
+                && line.contains("join_sync_ms=")
                 && line.contains("maintenance_busy=true")),
         "{report}"
     );
@@ -1557,6 +1606,553 @@ fn another_target_directory_and_another_checkout_share_results() {
     );
     p.clean();
     assert_eq!(p.run(&["run", "-q"]).stdout, b"one:none\n");
+}
+
+/// Crates kept where Cargo keeps the ones it downloads, the same place for
+/// every checkout: a procedural macro, a library that includes what its
+/// build script wrote, one that uses a derive, and three that go by where
+/// their target directory is.
+fn kept_crates(p: &Project) -> PathBuf {
+    let kept = p.temp.path().join("cargo/registry/src/index.example-0000");
+    let package = |name: &str, more: &str| {
+        write(
+            kept.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2021'\n{more}"),
+        );
+    };
+    let script = |name: &str, body: &str| {
+        write(
+            kept.join(name).join("build.rs"),
+            &format!(
+                "fn main() {{ let out = std::env::var(\"OUT_DIR\").unwrap(); {body} let _ = out; println!(\"cargo:rerun-if-changed=build.rs\"); }}"
+            ),
+        );
+    };
+    package("mac", "[lib]\nproc-macro=true\n");
+    write(
+        kept.join("mac/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+
+#[proc_macro_derive(Named)]
+pub fn named(item: TokenStream) -> TokenStream {
+    let text = item.to_string();
+    let name = text.split_whitespace().skip_while(|w| *w != "struct").nth(1).unwrap();
+    let name = name.trim_end_matches(';');
+    format!("impl {name} {{ pub fn name() -> &'static str {{ \"{name}\" }} }}").parse().unwrap()
+}
+
+/// What a variable holds, read as a macro reads it: unknown to rustc.
+#[proc_macro]
+pub fn var(input: TokenStream) -> TokenStream {
+    let name = input.to_string();
+    format!("{:?}", std::env::var(name.trim_matches('"')).unwrap()).parse().unwrap()
+}
+
+/// The text of a file of the package that is being compiled.
+#[proc_macro]
+pub fn text(input: TokenStream) -> TokenStream {
+    let name = input.to_string();
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let file = std::path::Path::new(&dir).join(name.trim_matches('"'));
+    format!("{:?}", std::fs::read_to_string(file).unwrap()).parse().unwrap()
+}
+
+/// Whether a lock file is found on the way up from the output directory,
+/// as a macro looks for the workspace it is used in.
+#[proc_macro]
+pub fn above(_: TokenStream) -> TokenStream {
+    let out = std::env::var("OUT_DIR").unwrap();
+    let found = std::path::Path::new(&out).ancestors().any(|dir| dir.join("Cargo.lock").exists());
+    format!("{found}").parse().unwrap()
+}
+"#,
+    );
+    package("made", "");
+    script(
+        "made",
+        "std::fs::write(format!(\"{out}/made.rs\"), \"pub fn made() -> u32 { 7 }\").unwrap();",
+    );
+    write(
+        kept.join("made/src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));",
+    );
+    package("user", "[dependencies]\nmac={path='../mac'}\n");
+    write(
+        kept.join("user/src/lib.rs"),
+        "#[derive(mac::Named)] pub struct Thing; pub fn thing() -> &'static str { Thing::name() }",
+    );
+    package("teller", "");
+    script("teller", "");
+    write(
+        kept.join("teller/src/lib.rs"),
+        "pub fn out() -> &'static str { env!(\"OUT_DIR\") }",
+    );
+    package("asker", "[dependencies]\nmac={path='../mac'}\n");
+    script("asker", "");
+    write(
+        kept.join("asker/src/lib.rs"),
+        "pub fn out() -> &'static str { mac::var!(\"OUT_DIR\") }",
+    );
+    package("seeker", "[dependencies]\nmac={path='../mac'}\n");
+    script("seeker", "");
+    write(
+        kept.join("seeker/src/lib.rs"),
+        "pub fn found() -> bool { mac::above!() }",
+    );
+    kept
+}
+
+/// Every file below `dir` that holds the name of the directory the target
+/// directory of this project's compilers is mounted on.
+fn naming_the_mount(p: &Project, dir: &Path) -> Vec<PathBuf> {
+    let mount = p.temp.path().join("cache/mnt");
+    let name = mount.to_str().unwrap().as_bytes();
+    let mut found = Vec::new();
+    let mut left = vec![dir.to_owned()];
+    while let Some(dir) = left.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                left.push(entry.path());
+            } else if kind.is_file()
+                && memchr::memmem::find(&fs::read(entry.path()).unwrap(), name).is_some()
+            {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+/// A checkout whose program uses a library that includes what its build
+/// script wrote and one that uses a derive, both kept beside Cargo's own,
+/// and a package of its own that includes what its build script wrote.
+fn checkout_using_kept_crates(root: &Path, kept: &Path) {
+    write(
+        root.join("Cargo.toml"),
+        &format!(
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmade={{path='{0}/made'}}\nuser={{path='{0}/user'}}\ninner={{path='inner'}}\n",
+            kept.display()
+        ),
+    );
+    write(
+        root.join("src/main.rs"),
+        "fn main() { println!(\"{} {} {}\", user::thing(), made::made(), inner::inner()); }",
+    );
+    write(
+        root.join("inner/Cargo.toml"),
+        "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        root.join("inner/build.rs"),
+        "fn main() { let out = std::env::var(\"OUT_DIR\").unwrap(); std::fs::write(format!(\"{out}/inner.rs\"), \"pub fn inner() -> u32 { 9 }\").unwrap(); println!(\"cargo:rerun-if-changed=build.rs\"); }",
+    );
+    write(
+        root.join("inner/src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/inner.rs\"));",
+    );
+}
+
+/// Whether the compilers of the build that printed `output` were kept from
+/// learning where their target directory is, which takes a system that
+/// lets Jato mount it elsewhere for them.
+fn hid_the_target(output: &Output) -> bool {
+    String::from_utf8_lossy(&output.stderr)
+        .contains("its compiler was not told where the target directory is")
+}
+
+#[test]
+fn compilations_that_could_know_their_target_directory_are_shared_between_checkouts() {
+    if !observes() {
+        return;
+    }
+    // A target directory in the checkout, one outside it, and one inside a
+    // package Cargo lists; each compilation asked for alone, and as part of
+    // a build that is recorded whole.
+    for (layout, whole) in [(0, false), (1, false), (2, false), (0, true)] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let kept = kept_crates(&p);
+        let first = p.temp.path().join("one/checkout");
+        let second = p.temp.path().join("two/further/checkout");
+        let target = |root: &Path| match layout {
+            0 => root.join("target"),
+            1 => root.parent().unwrap().join("built-elsewhere/out"),
+            _ => root.join("inner/target"),
+        };
+        // Cargo has the compiler keep saved state for a crate it finds by
+        // a path, as these are found, and none for one it downloaded. A
+        // compiler that keeps some is given an argument naming the
+        // directory, so one that also runs a macro is compiled where it is.
+        let keeps_state = layout == 1;
+        let build = |root: &Path| {
+            let target = target(root);
+            let output = success(
+                p.command_in(root)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-q"]),
+            );
+            assert_eq!(
+                success(&mut Command::new(target.join("debug/app"))).stdout,
+                b"Thing 7 9\n",
+                "layout {layout}, whole {whole}, in {root:?}"
+            );
+            // Nothing Cargo or anybody else reads says where a compiler
+            // was told its target directory is.
+            assert_eq!(
+                naming_the_mount(&p, &target),
+                Vec::<PathBuf>::new(),
+                "layout {layout}, whole {whole}"
+            );
+            output
+        };
+        for root in [&first, &second] {
+            checkout_using_kept_crates(root, &kept);
+            let manifest = root.join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            write(
+                &manifest,
+                &format!("{text}[profile.dev]\nincremental={keeps_state}\n"),
+            );
+        }
+        let made = build(&first);
+        let hid = hid_the_target(&made);
+        // Where the system is known to let Jato mount the directory, say
+        // so, and a build that did not hide it fails.
+        assert!(
+            hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+            "layout {layout}, whole {whole}: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let used = build(&second);
+        let log = String::from_utf8_lossy(&used.stderr).into_owned();
+        for name in ["made", "user", "inner"] {
+            let said = decisions(&used, name);
+            let again = said.iter().any(|d| d.starts_with("miss"));
+            if hid && keeps_state && name == "user" {
+                assert!(again, "layout {layout}, {name}: {log}");
+            } else if hid {
+                assert!(
+                    !again,
+                    "layout {layout}, whole {whole}, {name}: {log}\nafter: {}",
+                    String::from_utf8_lossy(&made.stderr)
+                );
+                assert!(
+                    whole || said.iter().any(|d| d == "hit"),
+                    "layout {layout}, whole {whole}, {name}: {log}"
+                );
+            } else if !whole {
+                // Without the mount each of them is tied to where it was
+                // compiled, as it always was.
+                assert!(again, "layout {layout}, {name}: {log}");
+            }
+        }
+        // Cargo finds nothing to do in either afterwards.
+        for root in [&first, &second] {
+            assert_eq!(
+                p.stale_for_cargo(root, &target(root)),
+                0,
+                "layout {layout}, whole {whole}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compilations_are_tied_to_their_target_directory_without_the_mount() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let kept = kept_crates(&p);
+    let first = p.temp.path().join("one/checkout");
+    let second = p.temp.path().join("two/further/checkout");
+    let build = |root: &Path| {
+        let output = success(
+            p.command_in(root)
+                .env("JATO_MOUNT", "0")
+                .env("JATO_LOG", "debug")
+                .args(["build", "-q"]),
+        );
+        assert_eq!(
+            success(&mut Command::new(root.join("target/debug/app"))).stdout,
+            b"Thing 7 9\n"
+        );
+        output
+    };
+    checkout_using_kept_crates(&first, &kept);
+    checkout_using_kept_crates(&second, &kept);
+    assert!(!hid_the_target(&build(&first)));
+    let used = build(&second);
+    let log = String::from_utf8_lossy(&used.stderr).into_owned();
+    assert!(!hid_the_target(&used), "{log}");
+    for name in ["made", "user", "inner"] {
+        assert!(
+            decisions(&used, name).iter().any(|d| d.starts_with("miss")),
+            "{name}: {log}"
+        );
+    }
+    // What the mount would have shared is not taken from a build that had
+    // none, either: those results say where they were made.
+    let third = p.temp.path().join("three/checkout");
+    checkout_using_kept_crates(&third, &kept);
+    let output = success(
+        p.command_in(&third)
+            .env("JATO_LOG", "debug")
+            .args(["build", "-q"]),
+    );
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    for name in ["made", "user"] {
+        assert!(
+            decisions(&output, name)
+                .iter()
+                .any(|d| d.starts_with("miss")),
+            "{name}: {log}"
+        );
+    }
+    assert_eq!(
+        success(&mut Command::new(third.join("target/debug/app"))).stdout,
+        b"Thing 7 9\n"
+    );
+}
+
+#[test]
+fn results_made_with_the_target_directory_hidden_and_without_do_not_answer_for_each_other() {
+    if !observes() {
+        return;
+    }
+    // An earlier Jato wrote what `JATO_HIDE=0` writes, under the same
+    // commands, and one of them may still be running in a build while this
+    // one is installed. Neither may take the other's result where it would
+    // not have made the same.
+    for hidden_first in [true, false] {
+        let p = Project::new();
+        let kept = kept_crates(&p);
+        let first = p.temp.path().join("one/checkout");
+        let second = p.temp.path().join("two/further/checkout");
+        checkout_using_kept_crates(&first, &kept);
+        checkout_using_kept_crates(&second, &kept);
+        let build = |root: &Path, hide: bool| {
+            let mut command = p.command_in(root);
+            if !hide {
+                command.env("JATO_HIDE", "0");
+            }
+            let output = success(
+                command
+                    .env("CARGO_INCREMENTAL", "0")
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-q"]),
+            );
+            assert_eq!(
+                success(&mut Command::new(root.join("target/debug/app"))).stdout,
+                b"Thing 7 9\n"
+            );
+            output
+        };
+        let missed = |output: &Output, name: &str| {
+            let decisions = decisions(output, name);
+            assert!(!decisions.is_empty(), "{name}: {output:?}");
+            decisions.iter().any(|d| d.starts_with("miss"))
+        };
+        let made = build(&first, hidden_first);
+        if hidden_first && !hid_the_target(&made) {
+            // Nothing is hidden on this system, and nothing differs.
+            assert!(
+                std::env::var_os("JATO_TEST_HIDE").is_none(),
+                "{}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            return;
+        }
+        assert!(hidden_first || !hid_the_target(&made));
+
+        // The other kind, where the results were made.
+        fs::remove_dir_all(first.join("target")).unwrap();
+        let same = build(&first, !hidden_first);
+        let log = String::from_utf8_lossy(&same.stderr).into_owned();
+        // A crate that includes a file by a variable naming the target
+        // directory, and one that runs a macro. Made where the directory
+        // is, a result is what Cargo makes there, and is as good to a
+        // compiler that would not be told. Made by one that was not told,
+        // it says so, and a Jato that tells its compilers makes its own.
+        for name in ["made", "user"] {
+            assert_eq!(missed(&same, name), hidden_first, "{name}: {log}");
+        }
+        // Hidden or not, a compiler makes the same of these crates: the
+        // program made from them the first time answers for both.
+        assert!(!missed(&same, "app"), "{hidden_first}: {log}");
+
+        // And somewhere else.
+        let other = build(&second, !hidden_first);
+        let log = String::from_utf8_lossy(&other.stderr).into_owned();
+        // Whatever is there of this kind was made where the directory
+        // is, and is tied to that place; what is there of the other kind
+        // is not for this one.
+        for name in ["made", "user"] {
+            assert!(missed(&other, name), "{hidden_first}, {name}: {log}");
+        }
+    }
+}
+
+#[test]
+fn a_crate_that_keeps_the_name_of_its_target_directory_is_compiled_where_it_is() {
+    if !observes() {
+        return;
+    }
+    // Asked for one at a time by Jato's own Cargo, as parts of a build that
+    // is recorded whole, and by a Cargo that only has Jato start its
+    // compilers.
+    for mode in ["units", "whole", "wrapper"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let kept = kept_crates(&p);
+        let checkout = |root: &Path| {
+            write(
+                root.join("Cargo.toml"),
+                &format!(
+                    "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nteller={{path='{0}/teller'}}\nasker={{path='{0}/asker'}}\nseeker={{path='{0}/seeker'}}\nmac={{path='{0}/mac'}}\n",
+                    kept.display()
+                ),
+            );
+            write(
+                root.join("src/main.rs"),
+                r#"fn main() {
+    println!("{}\n{}\n{}", teller::out(), asker::out(), seeker::found());
+    println!("{}\n{}\n{}", env!("CARGO_MANIFEST_DIR"), mac::var!("CARGO_MANIFEST_DIR"), mac::text!("said.txt"));
+}"#,
+            );
+            write(root.join("said.txt"), "first");
+        };
+        let build = |root: &Path| {
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(env!("CARGO").as_ref(), root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                p.command_in(root)
+            };
+            // As for a crate Cargo downloaded: no saved state.
+            let output = success(
+                cmd.env("CARGO_INCREMENTAL", "0")
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-q"]),
+            );
+            let printed = success(&mut Command::new(root.join("target/debug/app"))).stdout;
+            (output, String::from_utf8(printed).unwrap())
+        };
+        // What the program of a checkout says of where it was built is
+        // true of that checkout: never of the other one, and never of the
+        // directory a compiler was shown instead.
+        let expected = |root: &Path, said: &str| {
+            let out = root.join("target/debug/build");
+            let lines: Vec<_> = said.lines().collect();
+            lines.len() == 6
+                && lines[..2]
+                    .iter()
+                    .all(|line| Path::new(line).starts_with(&out))
+                && lines[2] == "true"
+                && lines[3] == root.to_str().unwrap()
+                && lines[4] == root.to_str().unwrap()
+        };
+        let first = p.temp.path().join("one/checkout");
+        let second = p.temp.path().join("two/further/checkout");
+        checkout(&first);
+        checkout(&second);
+        let (made, said) = build(&first);
+        let log = String::from_utf8_lossy(&made.stderr).into_owned();
+        assert!(
+            expected(&first, &said) && said.ends_with("first\n"),
+            "{mode}: {said}\n{log}"
+        );
+        let hid = log.contains("runs again where its target directory is");
+        assert!(
+            hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+            "{mode}: {log}"
+        );
+        let again = |output: &Output, name: &str| {
+            decisions(output, name)
+                .iter()
+                .filter(|d| d.starts_with("runs again where its target directory is"))
+                .count()
+        };
+        if hid {
+            // Each of the three was found out before anybody heard of
+            // what it made, and compiled as Cargo would have had it.
+            for name in ["teller", "asker", "seeker"] {
+                assert_eq!(again(&made, name), 1, "{mode}, {name}: {log}");
+            }
+            assert!(
+                decisions(&made, "seeker")
+                    .iter()
+                    .any(|d| d.contains("left the directory")),
+                "{mode}: {log}"
+            );
+        }
+        // In another checkout each is compiled once: what happened to it
+        // before is remembered.
+        let (used, said) = build(&second);
+        let log = String::from_utf8_lossy(&used.stderr).into_owned();
+        assert!(expected(&second, &said), "{mode}: {said}\n{log}");
+        for name in ["teller", "asker", "seeker"] {
+            assert_eq!(again(&used, name), 0, "{mode}, {name}: {log}");
+            if hid && mode != "whole" {
+                assert!(
+                    decisions(&used, name)
+                        .iter()
+                        .any(|d| d.starts_with("compiled where its target directory is")),
+                    "{mode}, {name}: {log}"
+                );
+            }
+        }
+        assert_eq!(
+            naming_the_mount(&p, &first.join("target")),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            naming_the_mount(&p, &second.join("target")),
+            Vec::<PathBuf>::new()
+        );
+        // What a macro read in a checkout is that checkout's: a change
+        // there is compiled there, and the other never hears of it.
+        // Cargo knows nothing of a file only a macro read, and has to be
+        // asked for the program again.
+        write(second.join("said.txt"), "second");
+        fs::remove_dir_all(second.join("target")).unwrap();
+        let (_, said) = build(&second);
+        assert!(
+            expected(&second, &said) && said.ends_with("second\n"),
+            "{mode}: {said}"
+        );
+        let (_, said) = build(&first);
+        assert!(
+            expected(&first, &said) && said.ends_with("first\n"),
+            "{mode}: {said}"
+        );
+        // And where they were made, the results are used again.
+        fs::remove_dir_all(first.join("target")).unwrap();
+        let (back, said) = build(&first);
+        assert!(
+            expected(&first, &said) && said.ends_with("first\n"),
+            "{mode}: {said}"
+        );
+        if mode != "whole" {
+            for name in ["teller", "asker", "seeker"] {
+                assert!(
+                    decisions(&back, name).iter().any(|d| d == "hit"),
+                    "{mode}, {name}: {}",
+                    String::from_utf8_lossy(&back.stderr)
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -5762,6 +6358,160 @@ fn main() {
         p.clean();
         run(3, false);
     }
+}
+
+#[test]
+fn a_warm_script_build_checks_the_workspace_in_one_pass() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            use std::{env, fs, path::PathBuf};
+            let file = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("probe");
+            let seen = file.exists();
+            fs::write(file, "generated").unwrap();
+            println!("cargo:rustc-env=SEEN={seen}");
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+    );
+    // Enough real inputs to exercise parallel workspace validation.
+    let mut source = String::from("const FILES: &[&str] = &[\n");
+    for n in 0..520 {
+        write(p.root.join(format!("src/item-{n}")), "x");
+        source.push_str(&format!("include_str!(\"item-{n}\"),\n"));
+    }
+    source.push_str(
+        r#"];
+        fn main() { println!("{} {}", env!("SEEN"), FILES[517]); }"#,
+    );
+    write(p.root.join("src/main.rs"), &source);
+    let build = |expected: &str| {
+        p.run(&["build"]);
+        let out = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(out.stdout, format!("false {expected}\n").as_bytes());
+    };
+    build("x");
+    build("x");
+    let hits = p.count("build_hit");
+    build("x");
+    let report = p.run(&["why"]);
+    let why = String::from_utf8_lossy(&report.stdout);
+    assert!(
+        why.contains("verified the current build with its script outputs in one pass"),
+        "{why}"
+    );
+    assert_eq!(p.count("build_hit"), hits + 1);
+    // The ordinary restore still works when the generated file
+    // is absent. It must not be used to answer an older edit.
+    p.clean();
+    build("x");
+    assert_eq!(p.count("build_hit"), hits + 2, "{}", p.stats());
+    let text = p.root.join("src/item-517");
+    write(&text, "y");
+    make_old(&text);
+    build("y");
+    assert_eq!(p.count("build_hit"), hits + 2);
+}
+
+#[test]
+fn a_build_can_confirm_the_script_it_kept_from_a_check() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+            let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let file = dir.join("probe");
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rerun-if-changed=marker");
+            let seen = file.exists();
+            std::fs::write(&file,"generated").unwrap();
+            let marker = std::fs::read_to_string("marker").unwrap();
+            println!("cargo:warning=probe {seen} {marker}");
+            println!("cargo:rustc-env=VALUE={seen} {marker}");
+        }"#,
+    );
+    write(p.root.join("marker"), "first");
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}",env!("VALUE"));}"#,
+    );
+    let target = p.root.join("target");
+    let build = |expected: &str| {
+        let out = success(p.command().args(["build", "-p", "app"]));
+        let messages = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            messages.contains(&format!("probe {expected}")),
+            "{messages}"
+        );
+        let result = success(&mut Command::new(target.join("debug/app")));
+        assert_eq!(result.stdout, format!("{expected}\n").as_bytes());
+    };
+    success(p.command().args(["check", "-p", "app"]));
+    build("false first");
+    let hits = p.count("build_hit");
+    build("false first");
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+
+    // The confirmation applies only here, with Cargo's files intact.
+    let file = files_of(&target)
+        .into_iter()
+        .find(|path| path.ends_with("probe"))
+        .unwrap();
+    p.clean();
+    write(target.join(&file), "generated");
+    build("true first");
+    assert_eq!(p.count("build_hit"), hits + 1);
+    write(p.root.join("marker"), "second");
+    make_old(&p.root.join("marker"));
+    build("true second");
+}
+
+#[test]
+fn a_new_script_in_a_second_selection_still_needs_confirmation() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let manifest = p.root.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("[features]\nsecond=[]\n");
+    write(&manifest, &text);
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            use std::{env, fs, path::PathBuf};
+            let probe = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("probe");
+            let seen = probe.exists();
+            fs::write(probe, "generated").unwrap();
+            let second = env::var_os("CARGO_FEATURE_SECOND").is_some();
+            println!("cargo:rustc-env=VALUE={seen} {second}");
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}",env!("VALUE"));}"#,
+    );
+    success(p.command().arg("check"));
+    // This build can use the dependency. Its new script, however,
+    // has yet to see Cargo accept its result with the probe present.
+    let build = || {
+        success(p.command().args(["build", "--features", "second"]));
+        let result = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(result.stdout, b"false true\n");
+    };
+    build();
+    let hits = p.count("build_hit");
+    build();
+    assert_eq!(p.count("build_hit"), hits, "{}", p.stats());
+    build();
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
 }
 
 #[test]
@@ -14929,6 +15679,292 @@ fn a_rust_library_rechecks_the_native_archive_it_bundled() {
     }
 }
 
+fn script_search_dir(target: &Path, name: &str) -> PathBuf {
+    let suffix = Path::new("out/search").join(name);
+    let path = files_of(target)
+        .into_iter()
+        .find(|p| p.ends_with(&suffix))
+        .unwrap();
+    target.join(path.parent().unwrap())
+}
+
+#[test]
+fn a_build_script_can_supply_the_directory_a_compiler_lists() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let source = p.root.join("value");
+    write(&source, "old");
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let dir = out.join("search");
+            let created = std::fs::create_dir(&dir).is_ok();
+            std::fs::copy("value", dir.join("generated.txt")).unwrap();
+            std::fs::write(dir.join("other.txt"), "other").unwrap();
+            println!("cargo:rustc-env=CREATED={created}");
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            println!("cargo:rerun-if-changed=value");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+            let value = include_str!(concat!(env!("OUT_DIR"), "/search/generated.txt"));
+            print!("{} {value}", env!("CREATED"));
+        }"#,
+    );
+    let target = p.root.join("target");
+    let build = || {
+        p.run(&["build"]);
+        success(&mut Command::new(target.join("debug/app"))).stdout
+    };
+    assert_eq!(build(), b"true old");
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    let dir = script_search_dir(&target, "generated.txt");
+    p.clean();
+    assert_eq!(build(), b"true old");
+    assert_eq!(p.count("build_hit"), 1);
+    assert_eq!(fs::read(dir.join("other.txt")).unwrap(), b"other");
+
+    // Even an identical listing cannot stand in for a successful mkdir.
+    p.clean();
+    write(dir.join("generated.txt"), "old");
+    write(dir.join("other.txt"), "other");
+    assert_eq!(build(), b"false old");
+    assert_eq!(p.count("build_hit"), 1);
+
+    write(&source, "later");
+    make_old(&source);
+    assert!(build().ends_with(b" later"));
+}
+
+#[test]
+fn a_compiler_sees_only_a_scripts_new_files_in_an_existing_search_directory() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let dir = out.join("search");
+            let created = std::fs::create_dir(&dir).is_ok();
+            std::fs::copy("value", dir.join("message")).unwrap();
+            println!("cargo:rustc-env=CREATED={created}");
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            println!("cargo:rerun-if-changed=value");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+            print!("{} {}", env!("CREATED"), include_str!(concat!(env!("OUT_DIR"), "/search/message")));
+        }"#,
+    );
+    let target = p.root.join("target");
+    let input = p.root.join("value");
+    write(&input, "one");
+    success(
+        p.command()
+            .env("JATO_CACHE_DIR", p.temp.path().join("layout"))
+            .arg("build"),
+    );
+    let dir = script_search_dir(&target, "message");
+    let build = || {
+        let result = success(p.command().env("JATO_LOG", "debug").arg("build"));
+        let stdout = success(&mut Command::new(target.join("debug/app"))).stdout;
+        (stdout, String::from_utf8(result.stderr).unwrap())
+    };
+    p.clean();
+    fs::create_dir_all(&dir).unwrap();
+    let (answer, log) = build();
+    assert_eq!(answer, b"false one");
+    assert_eq!(p.count("build_stored"), 1, "{log}");
+    assert_eq!(build().0, b"false one");
+    assert_eq!(p.count("build_hit"), 1);
+    p.clean();
+    fs::create_dir_all(&dir).unwrap();
+    assert_eq!(build().0, b"false one");
+    assert_eq!(p.count("build_hit"), 2);
+    write(dir.join("extra"), "keep");
+    assert_eq!(build().0, b"false one");
+    assert_eq!(p.count("build_hit"), 2);
+    assert_eq!(fs::read(dir.join("extra")).unwrap(), b"keep");
+    p.clean();
+    assert_eq!(build().0, b"true one");
+    assert_eq!(p.count("build_hit"), 2);
+    write(&input, "two");
+    make_old(&input);
+    assert!(build().0.ends_with(b" two"));
+}
+
+fn names_in_search_directory(p: &Project) {
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+    );
+    write(
+        p.root.join("macros/Cargo.toml"),
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        p.root.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+        #[proc_macro]
+        pub fn names(_: TokenStream) -> TokenStream {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let mut names = std::fs::read_dir(out.join("search")).unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+            names.sort();
+            format!("{:?}", names.join(",")).parse().unwrap()
+        }"#,
+    );
+}
+
+#[test]
+fn a_macro_can_list_an_archive_replaced_by_a_script() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    names_in_search_directory(&p);
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env,fs,path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let dir = out.join("search");
+    fs::create_dir_all(&dir).unwrap();
+    let archive = dir.join("libv.a");
+    let old = fs::read_to_string(&archive).unwrap_or_else(|_| "missing".into());
+    let obj = dir.join("v.o");
+    let prior = fs::read_to_string(&obj).unwrap_or_else(|_| "missing".into());
+    if prior != "missing" {
+        fs::remove_file(&obj).unwrap();
+    }
+    fs::write(obj, "object").unwrap();
+    let new = out.join("temporary");
+    fs::write(&new, "original").unwrap();
+    fs::rename(new, archive).unwrap();
+    println!("cargo:rustc-env=PRIOR={old}:{prior}");
+    println!("cargo:rustc-link-search=native={}", dir.display());
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{} {}", env!("PRIOR"), macros::names!()) }"#,
+    );
+    let target = p.root.join("target");
+    let build = |cache: &str, want: &[u8]| {
+        let result = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                .arg("build"),
+        );
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(
+            success(&mut Command::new(target.join("debug/app"))).stdout,
+            want,
+            "{log}"
+        );
+        log
+    };
+    build("populate", b"missing:missing libv.a,v.o");
+    // Seed only the two files the script should find. A populated
+    // Cargo profile would also have its own input conditions.
+    let dir = script_search_dir(&target, "libv.a");
+    p.clean();
+    write(dir.join("libv.a"), "original");
+    write(dir.join("v.o"), "object");
+    let recorded = build("cache", b"original:object libv.a,v.o");
+    assert_eq!(p.count("build_stored"), 1, "{recorded}");
+    let hit = build("cache", b"original:object libv.a,v.o");
+    assert_eq!(p.count("build_hit"), 1, "{hit}");
+    p.clean();
+    write(dir.join("libv.a"), "original");
+    write(dir.join("v.o"), "object");
+    let restored = build("cache", b"original:object libv.a,v.o");
+    assert_eq!(p.count("build_hit"), 2, "{restored}");
+    p.clean();
+    write(dir.join("libv.a"), "original");
+    build("cache", b"original:missing libv.a,v.o");
+    assert_eq!(p.count("build_hit"), 2);
+    p.clean();
+    write(dir.join("libv.a"), "modified");
+    write(dir.join("v.o"), "object");
+    make_old(&dir.join("libv.a"));
+    build("cache", b"modified:object libv.a,v.o");
+    assert_eq!(p.count("build_hit"), 2);
+    p.clean();
+    write(dir.join("libv.a"), "original");
+    write(dir.join("v.o"), "object");
+    write(dir.join("additional"), "foreign");
+    build("cache", b"original:object additional,libv.a,v.o");
+    assert_eq!(p.count("build_hit"), 2);
+    assert_eq!(fs::read(dir.join("additional")).unwrap(), b"foreign");
+    p.clean();
+    build("cache", b"missing:missing libv.a,v.o");
+    assert_eq!(p.count("build_hit"), 2);
+}
+
+#[test]
+fn a_macro_listing_a_script_output_sees_additional_entries() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    names_in_search_directory(&p);
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let dir = out.join("search");
+            std::fs::create_dir_all(&dir).unwrap();
+            let name = std::fs::read_to_string("name").unwrap();
+            std::fs::write(dir.join(name), "payload").unwrap();
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            println!("cargo:rerun-if-changed=name");
+        }"#,
+    );
+    let main = p.root.join("src/main.rs");
+    let source = r#"fn main() { print!("{}", macros::names!()) }"#;
+    write(&main, source);
+    let name = p.root.join("name");
+    write(&name, "one");
+    let target = p.root.join("target");
+    let build = || {
+        p.run(&["build"]);
+        success(&mut Command::new(target.join("debug/app"))).stdout
+    };
+    assert_eq!(build(), b"one");
+    p.clean();
+    assert_eq!(build(), b"one");
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+
+    // No compiler read the file itself. The listing is the dependency.
+    write(&name, "two");
+    make_old(&name);
+    assert_eq!(build(), b"two");
+    p.clean();
+    assert_eq!(build(), b"two");
+    assert_eq!(build(), b"two");
+    assert_eq!(build(), b"two");
+    let hits = p.count("build_hit");
+    assert!(hits > 1, "{}", p.stats());
+    let other = script_search_dir(&target, "two").join("another");
+    write(&other, "outside");
+    build();
+    assert_eq!(p.count("build_hit"), hits, "{}", p.stats());
+    write(&main, &format!("{source}\n"));
+    assert_eq!(build(), b"another,two");
+    assert_eq!(fs::read(other).unwrap(), b"outside");
+}
+
 #[test]
 fn a_library_rechecks_generated_source_in_a_search_directory() {
     if !observes() {
@@ -14954,6 +15990,57 @@ fn a_library_rechecks_generated_source_in_a_search_directory() {
         let out = p.run(&["run", "-q"]);
         assert_eq!(out.stdout, format!("{value}\n").as_bytes(), "{out:?}");
     }
+}
+
+#[test]
+fn native_compilers_with_different_edits_to_one_header_use_separate_queues() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let compile = |name: &str, value: u32| {
+        let dir = p.temp.path().join(name);
+        populate(&dir);
+        compile_c(&dir);
+        let header = dir.join("native/answer.h");
+        write(&header, &format!("#define ANSWER {value}\n"));
+        make_old(&header);
+        let log = p.temp.path().join(format!("{name}.log"));
+        let program = success(
+            p.command_in(&dir)
+                .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_PROFILE_DEV_DEBUG", "0")
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .env("JATO_COALESCE", "1")
+                .env("JATO_LOG", &log)
+                .args(["run", "-q"]),
+        );
+        assert_eq!(program.stdout, format!("{value}\n").as_bytes());
+        fs::read_to_string(log).unwrap()
+    };
+    // Give both checkouts the same previous compilation. The script also
+    // runs an unsuccessful feature probe which must still reach the compiler.
+    compile("original", 42);
+    let first = compile("first", 43);
+    let second = compile("second", 44);
+    let queue = |log: &str| {
+        assert!(
+            log.lines()
+                .any(|line| line.contains("[cc answer.c] miss:") && line.contains("answer.h")),
+            "{log}"
+        );
+        log.lines()
+            .find_map(|line| line.split_once("[cc answer.c] recipes.lock byte="))
+            .unwrap_or_else(|| panic!("{log}"))
+            .1
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert_ne!(queue(&first), queue(&second), "{first}\n{second}");
+    assert_eq!(p.count("tool_stored"), 3, "{}", p.stats());
+    compile("same", 43);
+    assert_eq!(p.count("tool_hit"), 1, "{}", p.stats());
+    assert_eq!(p.count("tool_miss"), 7, "{}", p.stats());
 }
 
 #[test]
@@ -16659,6 +17746,172 @@ fn main() {
             assert_eq!(run(), b"2672");
         }
     }
+}
+
+#[test]
+fn a_script_reads_an_archive_before_renaming_its_replacement() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let archive = out.join("libprior.a");
+    // Open the previous archive directly. There is no preceding stat or unlink.
+    let old = fs::read_to_string(&archive).unwrap_or_else(|_| "missing".into());
+    let new = out.join("temporary");
+    fs::write(&new, "original").unwrap();
+    fs::rename(new, archive).unwrap();
+    println!("cargo:rustc-env=PRIOR={old}");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() { print!("{}", env!("PRIOR")) }"#,
+        );
+        let target = p.root.join("target");
+        let build = |cache: &str, want: &[u8]| {
+            let out = success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-p", "app"]),
+            );
+            let trace = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(
+                success(&mut Command::new(target.join("debug/app"))).stdout,
+                want,
+                "{scripts}\n{trace}"
+            );
+            trace
+        };
+        build("populate", b"missing");
+        let recorded = build("cache", b"original");
+        assert_eq!(p.count("build_stored"), 1, "{scripts}\n{recorded}");
+        let hit = build("cache", b"original");
+        assert_eq!(p.count("build_hit"), 1, "{scripts}\n{hit}");
+
+        let archive = target.join(
+            files_of(&target)
+                .into_iter()
+                .find(|x| x.ends_with("libprior.a"))
+                .unwrap(),
+        );
+        write(&archive, "modified");
+        make_old(&archive);
+        let changed = build("cache", b"modified");
+        assert_eq!(p.count("build_hit"), 1, "{scripts}\n{changed}");
+        assert_eq!(fs::read(&archive).unwrap(), b"original");
+        assert!(
+            changed.contains("a build script runs again wherever a build starts from this one")
+                && changed.contains("libprior.a")
+                && changed.contains("proof=changed_bytes"),
+            "{scripts}\n{changed}"
+        );
+        build("cache", b"original");
+        write(&archive, "modified");
+        let alias = p.temp.path().join("alias");
+        fs::hard_link(&archive, &alias).unwrap();
+        let linked = build("linked", b"modified");
+        assert_eq!(fs::read(alias).unwrap(), b"modified");
+        assert!(
+            linked.contains("[cargo] not stored:"),
+            "{scripts}\n{linked}"
+        );
+        p.clean();
+        build("cache", b"missing");
+    }
+}
+
+#[test]
+fn a_script_reads_and_truncates_a_file_the_compiler_may_also_read() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env,fs,path::PathBuf};
+fn main(){
+    let path=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("result");
+    let prior=fs::read_to_string(&path).unwrap_or_else(|_| "missing".into());
+    fs::write(&path,"new").unwrap();
+    println!("cargo:rustc-env=PRIOR={prior}");
+}"#,
+    );
+    let target = p.root.join("target");
+    let main = p.root.join("src/main.rs");
+    let build = |cache: &str, want: &[u8]| {
+        let out = success(
+            p.command()
+                .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                .env("JATO_LOG", "debug")
+                .arg("build"),
+        );
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            success(&mut Command::new(target.join("debug/app"))).stdout,
+            want,
+            "{log}"
+        );
+        log
+    };
+    write(&main, r#"fn main(){print!("{}",env!("PRIOR"));}"#);
+    build("layout", b"missing");
+    let file = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|f| f.ends_with("result"))
+            .unwrap(),
+    );
+    p.clean();
+    write(&file, "old");
+    let script = build("script", b"old");
+    assert!(
+        script.contains("a build script runs again wherever a build starts from this one")
+            && script.contains("proof=changed_bytes"),
+        "{script}"
+    );
+    // rustc also consumes what the script has changed. Keeping a record
+    // with only the script's promise to rerun would lose that dependency.
+    write(
+        &main,
+        r#"fn main(){print!("{} {}",env!("PRIOR"),include_str!(concat!(env!("OUT_DIR"),"/result")));}"#,
+    );
+    p.clean();
+    write(&file, "old");
+    let compiler = build("both", b"old new");
+    assert!(
+        compiler.contains("[cargo] not stored:") && compiler.contains("proof=changed_bytes"),
+        "{compiler}"
+    );
+    p.clean();
+    write(&file, "alt");
+    build("both", b"alt new");
+
+    // An earlier metadata probe must not hide the additional reader.
+    let script = p.root.join("build.rs");
+    let source = fs::read_to_string(&script).unwrap();
+    write(
+        &script,
+        &source.replace("let prior=", "let _=fs::metadata(&path); let prior="),
+    );
+    p.clean();
+    write(&file, "old");
+    let compiler = build("probe", b"old new");
+    assert!(
+        compiler.contains("[cargo] not stored:") && compiler.contains("proof=changed_bytes"),
+        "{compiler}"
+    );
 }
 
 #[test]
@@ -19628,6 +20881,386 @@ fn check_output_listing(p: &Project, dir: &Path, initial: &[u8]) {
     assert_eq!(p.count("build_hit"), hits, "{}", p.stats());
 }
 
+/// A program above three libraries in a row. The lowest takes far
+/// longer to turn into code than its metadata takes, and the metadata is
+/// all Cargo waits for before it starts the libraries above.
+fn slow_library_chain(p: &Project) {
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nearly={path='early'}\n\
+         [profile.dev]\nincremental=false\ncodegen-units=1\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { println!(\"{}\", early::count(3)); }",
+    );
+    for (name, below) in [("early", "mid"), ("mid", "base")] {
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{below}={{path='../{below}'}}\n"
+            ),
+        );
+        write(
+            p.root.join(name).join("src/lib.rs"),
+            &format!("pub fn count(x: u64) -> usize {{ {below}::count(x) }}"),
+        );
+    }
+    write(
+        p.root.join("base/Cargo.toml"),
+        "[package]\nname='base'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("base/src/lib.rs"), &slow_library(0));
+}
+
+fn slow_library(more: usize) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for i in 0..2000 {
+        writeln!(
+            text,
+            "pub fn f{i}(x: u64) -> String {{ let mut v = vec![x; 3]; v.push({i}); \
+             format!(\"{{}}-{{:?}}-{{}}\", x.wrapping_mul({i}), v, \"abc{i}\") }}"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "pub fn count(x: u64) -> usize {{ f1(x).len() + f2(x).len() + {more} }}"
+    )
+    .unwrap();
+    text
+}
+
+/// With a directory to each unit, Cargo has rustc search the directory
+/// of every library further down the graph, and rustc reads the names
+/// there before it opens the source. The library two below is still
+/// being compiled then: its archive comes after its metadata. The program
+/// is linked when everything is there, and searches the same directory.
+/// Neither went by more than the files it opened.
+#[test]
+fn a_build_is_recorded_when_compilers_search_a_library_still_being_written() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    slow_library_chain(&p);
+    let trace = p.temp.path().join("trace");
+    let build = || {
+        let _ = fs::remove_file(&trace);
+        success(p.command().env("JATO_LOG", &trace).arg("build"));
+        fs::read_to_string(&trace).unwrap()
+    };
+    let program = || success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+    // In an empty target, where the build makes the directory.
+    let (stored, hits) = (p.count("build_stored"), p.count("build_hit"));
+    let report = build();
+    assert_eq!(p.count("build_stored"), stored + 1, "{report}");
+    let first = program();
+    // The same build again.
+    let report = build();
+    assert_eq!(
+        (p.count("build_stored"), p.count("build_hit")),
+        (stored + 1, hits + 1),
+        "{report}"
+    );
+
+    // Put back in an empty target, every file is as it was.
+    let target = p.root.join("target");
+    let files = || {
+        files_of(&target)
+            .into_iter()
+            .filter(|file| {
+                let name = file.file_name().unwrap().to_string_lossy();
+                !name.starts_with(".cargo-") && name != ".rustc_info.json"
+            })
+            .map(|file| {
+                let bytes = fs::read(target.join(&file)).unwrap();
+                (file, bytes)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let made = files();
+    assert!(
+        made.keys().any(|file| file
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("libbase-")),
+        "{made:?}"
+    );
+    p.clean();
+    let report = build();
+    assert_eq!(
+        (p.count("build_stored"), p.count("build_hit")),
+        (stored + 1, hits + 2),
+        "{report}"
+    );
+    let back = files();
+    assert_eq!(
+        back.keys().collect::<Vec<_>>(),
+        made.keys().collect::<Vec<_>>(),
+        "{report}"
+    );
+    for (file, bytes) in &made {
+        assert!(back[file] == *bytes, "{}\n{report}", file.display());
+    }
+    assert_eq!(program(), first, "{report}");
+}
+
+/// The same in a target that holds the library's directory: the library
+/// is written again after an edit while the compilers above search it.
+#[test]
+fn a_build_is_recorded_when_compilers_search_a_library_being_written_again() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    slow_library_chain(&p);
+    let trace = p.temp.path().join("trace");
+    let build = || {
+        let _ = fs::remove_file(&trace);
+        success(p.command().env("JATO_LOG", &trace).arg("build"));
+        fs::read_to_string(&trace).unwrap()
+    };
+    let program = || {
+        let out = success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+        String::from_utf8(out)
+            .unwrap()
+            .trim()
+            .parse::<usize>()
+            .unwrap()
+    };
+    // A target nothing is recorded of as a whole.
+    success(p.command().env("JATO_WHOLE_BUILDS", "0").arg("build"));
+    let first = program();
+    let (stored, hits) = (p.count("build_stored"), p.count("build_hit"));
+    write(p.root.join("base/src/lib.rs"), &slow_library(5));
+    let report = build();
+    assert_eq!(p.count("build_stored"), stored + 1, "{report}");
+    assert_eq!(program(), first + 5, "{report}");
+    // A build that goes on from the recorded one.
+    write(p.root.join("base/src/lib.rs"), &slow_library(7));
+    let report = build();
+    assert_eq!(p.count("build_stored"), stored + 2, "{report}");
+    assert_eq!(program(), first + 7, "{report}");
+    // The same build again, and put back in an empty target.
+    let report = build();
+    assert_eq!(p.count("build_hit"), hits + 1, "{report}");
+    p.clean();
+    let report = build();
+    assert_eq!(
+        (p.count("build_stored"), p.count("build_hit")),
+        (stored + 2, hits + 2),
+        "{report}"
+    );
+    assert_eq!(program(), first + 7, "{report}");
+}
+
+/// The library in the middle of the row above was compiled while the one
+/// below it was being written. Its compilation is answered again when
+/// all of that library is there.
+#[test]
+fn a_compiler_is_answered_after_it_searched_a_library_still_being_written() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    slow_library_chain(&p);
+    p.run(&["build"]);
+    let first = success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+    p.clean();
+    let trace = p.temp.path().join("trace");
+    let (hits, misses) = p.during(|| {
+        success(p.command().env("JATO_LOG", &trace).arg("build"));
+    });
+    let report = fs::read_to_string(&trace).unwrap();
+    assert_eq!((hits, misses), (4, 0), "{report}");
+    assert_eq!(
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+        first
+    );
+}
+
+/// A macro that lists a library's directory goes by the names there.
+/// Two crates use it on one directory, each when the library is complete,
+/// and the build is recorded. A file that nobody of the build wrote and
+/// that appears there between the two leaves nothing to record: nothing
+/// says which names another build would show to each.
+#[test]
+fn a_stray_file_between_two_macro_listings_of_a_library_directory_is_not_recorded() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant};
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_directory_macro(&p);
+    // The second crate's macro takes its time before it looks.
+    write(
+        p.root.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+        fn list(dir: TokenStream) -> TokenStream {
+            let path = dir.to_string();
+            let mut names = std::fs::read_dir(path.trim_matches('"')).unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("fixture-"))
+                .collect::<Vec<_>>();
+            names.sort();
+            format!("{:?}", names.join(",")).parse().unwrap()
+        }
+        #[proc_macro]
+        pub fn names(dir: TokenStream) -> TokenStream { list(dir) }
+        #[proc_macro]
+        pub fn names_later(dir: TokenStream) -> TokenStream {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            list(dir)
+        }"#,
+    );
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nbefore={path='before'}\nafter={path='after'}\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("{};{}", before::names(), after::names()); }"#,
+    );
+    write(
+        p.root.join("base/Cargo.toml"),
+        "[package]\nname='base'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("base/src/lib.rs"), "pub fn base() {}");
+    // A build script is linked with all of the library it uses, so the
+    // library is complete before the first crate is compiled.
+    write(
+        p.root.join("before/Cargo.toml"),
+        "[package]\nname='before'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}\n[build-dependencies]\nbase={path='../base'}\n",
+    );
+    write(
+        p.root.join("before/build.rs"),
+        "fn main() { base::base(); println!(\"cargo:rerun-if-changed=build.rs\"); }",
+    );
+    write(
+        p.root.join("after/Cargo.toml"),
+        "[package]\nname='after'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}\nbefore={path='../before'}\n",
+    );
+    let sources = |dir: Option<&Path>, round: usize| {
+        let names = |name: &str| match dir {
+            Some(dir) => format!(r#"leaf::{name}!("{}")"#, dir.display()),
+            None => r#""""#.to_owned(),
+        };
+        write(
+            p.root.join("before/src/lib.rs"),
+            &format!(
+                "// {round}\npub fn names() -> &'static str {{ {} }}",
+                names("names")
+            ),
+        );
+        write(
+            p.root.join("after/src/lib.rs"),
+            &format!(
+                "// {round}\npub fn names() -> &'static str {{ let _ = before::names(); {} }}",
+                names("names_later")
+            ),
+        );
+    };
+    // Learn the directories, which depend on the Cargo version.
+    sources(None, 0);
+    success(p.command().env("JATO_WHOLE_BUILDS", "0").arg("build"));
+    let target = p.root.join("target");
+    let library = |name: &str| {
+        files_of(&target)
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("lib{name}-"))
+                    && path.extension().is_some_and(|ext| ext == "rlib")
+            })
+            .unwrap()
+    };
+    let dir = Path::new("target").join(library("base").parent().unwrap());
+    // Where every unit writes to one directory, the first crate's own
+    // files come between the two, and no such build is recorded.
+    if dir.ends_with("deps") {
+        return;
+    }
+    // The first crate's archive is written when its macro has looked.
+    let first = target.join(library("before"));
+
+    let trace = p.temp.path().join("trace");
+    let build = || {
+        let _ = fs::remove_file(&trace);
+        success(p.command().env("JATO_LOG", &trace).arg("build"));
+        fs::read_to_string(&trace).unwrap()
+    };
+    let program = || success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+    let counts = || (p.count("build_stored"), p.count("build_hit"));
+
+    // Nothing appears: recorded, and put back in an empty target.
+    sources(Some(&dir), 1);
+    p.clean();
+    let (stored, hits) = counts();
+    let report = build();
+    assert_eq!(program(), b";\n", "{report}");
+    assert_eq!(counts(), (stored + 1, hits), "{report}");
+    p.clean();
+    let report = build();
+    assert_eq!(program(), b";\n", "{report}");
+    assert_eq!(counts(), (stored + 1, hits + 1), "{report}");
+
+    // A file appears once the first crate is compiled. Whether the second
+    // saw it is told by what the program prints.
+    let stray = p.root.join(&dir).join("fixture-stray");
+    let with_stray = |round: usize, populated: bool| {
+        sources(Some(&dir), round);
+        if populated {
+            let _ = fs::remove_file(&stray);
+        } else {
+            p.clean();
+        }
+        let made = |file: &Path| fs::metadata(file).ok().map(|m| (m.ino(), m.ctime_nsec()));
+        let was = made(&first);
+        let counted = counts();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let report = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let give_up = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < give_up && !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let now = made(&first);
+                    if now.is_some() && now != was {
+                        write(&stray, "");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let report = build();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            report
+        });
+        (program() == b";fixture-stray\n").then_some((report, counted))
+    };
+    for populated in [false, true] {
+        let (report, counted) = (0..5)
+            .find_map(|attempt| with_stray(10 + attempt + 10 * usize::from(populated), populated))
+            .expect("the file never came between the two crates");
+        assert_eq!(counts(), counted, "{report}");
+        let refusal = report
+            .lines()
+            .find(|line| line.contains("[cargo] not stored: "))
+            .unwrap_or_else(|| panic!("{report}"));
+        let place = dir.strip_prefix("target").unwrap().to_str().unwrap();
+        assert!(
+            refusal.contains(place)
+                && (refusal.contains("listing -> listing")
+                    || refusal.contains("a compiler listed an uncertain output directory")),
+            "{refusal}"
+        );
+    }
+}
+
 #[test]
 fn what_a_proc_macro_reads_is_an_input_of_the_crate_using_it() {
     if !observes() {
@@ -20057,9 +21690,13 @@ fn generated_sources_follow_their_build_script() {
         p.root.join("leaf/src/value.rs"),
         "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\")); pub fn value() -> String { SEED.to_owned() }",
     );
-    assert_eq!(p.run(&["run", "-q"]).stdout, b"alpha\n");
-    // Only the consumer of the absolute OUT_DIR has to compile in t2.
-    // A fresh restore at the same location can reuse that compilation.
+    let first = success(p.command().env("JATO_LOG", "debug").args(["run", "-q"]));
+    assert_eq!(first.stdout, b"alpha\n");
+    // Only the consumer of the absolute OUT_DIR has to compile in t2,
+    // and not even that one where its compiler was not told where the
+    // directory is. A fresh restore at the same location can reuse that
+    // compilation.
+    let tied = usize::from(!hid_the_target(&first));
     let other = p.temp.path().join("t2");
     let run_other = || {
         let out = success(
@@ -20070,7 +21707,7 @@ fn generated_sources_follow_their_build_script() {
         assert_eq!(out.stdout, b"alpha\n");
     };
     let (hits, misses) = p.during(run_other);
-    assert_eq!(misses, 1, "{}", p.stats());
+    assert_eq!(misses, tied as u64, "{}", p.stats());
     assert!(hits >= 2, "{}", p.stats());
     fs::remove_dir_all(&other).unwrap();
     let (hits, misses) = p.during(run_other);
@@ -21195,6 +22832,34 @@ fn a_small_budget_keeps_only_recent_results() {
     write(p.root.join("leaf/src/text file"), &first);
     let out = p.run(&["run", "-q"]);
     assert!(String::from_utf8_lossy(&out.stdout).starts_with(&first[..64]));
+    // Giving the first revision up was a mistake, and Jato remembers it:
+    // the same inputs were compiled again, to the same bytes. Records of
+    // that command line are kept longer from now on.
+    let learned: Value = serde_json::from_slice(&p.run(&["stats", "--retention"]).stdout).unwrap();
+    assert!(learned["regrets"].as_u64().unwrap() >= 1, "{learned}");
+    assert!(learned["regrets_exact"].as_u64().unwrap() >= 1, "{learned}");
+    assert!(learned["ghosts"].as_u64().unwrap() >= 1, "{learned}");
+    assert!(
+        learned["regretted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|class| class["name"]
+                .as_str()
+                .is_some_and(|name| name.contains("leaf"))
+                && class["regrets"].as_f64().unwrap() > 0.9),
+        "{learned}"
+    );
+    let text = String::from_utf8(p.run(&["stats"]).stdout).unwrap();
+    assert!(
+        text.contains("given up for room and made again from the same inputs"),
+        "{text}"
+    );
+    // Nothing is given up by looking at what would be next.
+    let before = p.stats()["entries"].as_u64().unwrap();
+    let next: Value = serde_json::from_slice(&p.run(&["stats", "--victims"]).stdout).unwrap();
+    assert!(next.is_array(), "{next}");
+    assert_eq!(p.stats()["entries"].as_u64().unwrap(), before);
 }
 
 #[test]
@@ -23996,18 +25661,20 @@ fn main() {
     );
     run_tests("normal, supplied=false");
     let report = why();
-    // The script wrote over a file it had examined, so it runs again
-    // wherever a build starts from this one. The target holds that build:
-    // it goes on where it stands, and nothing is put back for the script.
+    // The script wrote its marker again with the bytes it had read, and its
+    // compilers left the probe's output as the script had found it. Both
+    // were compared, old with new, so the record says what each file held
+    // and the script changed nothing it had examined. The same command
+    // finds its build whole: nothing is put back, and neither Cargo nor
+    // the script runs.
+    assert!(report.contains("restored the complete build"), "{report}");
+    assert!(report.contains("whole restore files=0/"), "{report}");
+    assert!(!report.contains("Cargo ran cargo_ms="), "{report}");
     assert!(
-        report.contains("continuing in-place from recorded build"),
+        !report.contains("a build script runs again wherever a build starts from this one"),
         "{report}"
     );
-    assert!(
-        !report.contains("starting from an earlier build"),
-        "{report}"
-    );
-    assert!(report.contains("compilations to make again"), "{report}");
+    assert_eq!(p.count("build_hit"), 1, "{report}");
     assert_eq!(p.count("test_build_rechecked"), rechecked, "{report}");
 
     let target = p.root.join("target");
@@ -24023,6 +25690,29 @@ fn main() {
     fs::write(output("librust_out.rmeta"), []).unwrap();
     fs::write(output("probe.marker"), "supplied").unwrap();
     run_tests("empty, supplied=true");
+    let changed = why();
+    assert_eq!(p.count("test_build_rechecked"), rechecked, "{changed}");
+    // This time the script wrote other bytes over the marker it had read.
+    // That is no condition a record could state: the script runs again
+    // wherever a build starts from this one, and it is never put back whole.
+    assert!(
+        changed.contains("a build script runs again wherever a build starts from this one")
+            && changed.contains("probe.marker"),
+        "{changed}"
+    );
+    assert_eq!(p.count("build_hit"), 1, "{changed}");
+
+    // Both files are as the first build found them once more. What the
+    // script made of the changed ones is not kept for these.
+    run_tests("normal, supplied=false");
+    assert_eq!(p.count("test_build_rechecked"), rechecked, "{}", why());
+
+    // Either file alone has the script run again, in a target that holds
+    // everything else of the build.
+    fs::write(output("probe.marker"), "supplied").unwrap();
+    run_tests("normal, supplied=true");
+    fs::write(output("librust_out.rmeta"), []).unwrap();
+    run_tests("empty, supplied=false");
     assert_eq!(p.count("test_build_rechecked"), rechecked, "{}", why());
 }
 

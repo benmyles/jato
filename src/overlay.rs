@@ -788,7 +788,9 @@ pub(crate) fn watched_env(
                     || k.starts_with(b"CLIPPY_")
                     || k.starts_with(b"RUSTC")
                     || matches!(k, b"CARGO" | b"OUT_DIR" | b"LD_LIBRARY_PATH" | b"PATH"));
-            !from_cargo && !script.contains(k)
+            // Where a compiler was shown its target directory is nothing
+            // the caller set.
+            !from_cargo && !script.contains(k) && k != crate::manifest::MOUNT_AT
         })
         // Compiler records store marked paths. Direct plans check the
         // literal caller environment, even at the original location.

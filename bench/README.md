@@ -10,6 +10,12 @@ Rust uses the standard library supplied with the compiler. Preparing Go's standa
 
 ## Concurrent builds
 
+Use `--command check` to measure concurrent checks. The default is `--command build`. Only a build produces a program for `--verify`. With `--post-cargo`, `index_writers` reports each active writer’s cumulative counters for the full group. Compare the wait and hold times in microseconds with the per-target phases in milliseconds. Waits in separate processes can overlap.
+
+Each target’s `recordings` array breaks down attempts to record a whole build, including attempts that stopped before publication. The time in `record_ms` is already part of `publish_build_ms`. A pass can skip recording, so the two arrays can differ in length. A small `join_sync_ms` means little time was left to wait for the worker at that point. Check `index_writers` for sync time while the worker held the lock and other writers could have waited.
+
+Use each target’s `index_leases` to find the longest wait and the longest time holding the index lock in microseconds. The two can be from different writes. The commit and sync timings here describe the longest hold. Use `index_writers` for totals across all holds in the group.
+
 Run `python3 bench/concurrent.py --project /path/to/project --verify program --tools jato jato-unlimited --builds 4 --runs 2 --post-cargo`. Each group starts with a private empty cache shared by all four builds. Each checkout gets a distinct compiler setting. The two modes use Jato's default compiler limit and `JATO_JOBS=0`, respectively. Add `--jato-max-size 16MiB` to limit each private cache. Check `evicted` to see whether it actually filled. A budget smaller than twice the size of an entry can cause Jato to skip storing it.
 
 The benchmark drains stderr independently and reports completion times in ascending order in `each`. With `--post-cargo`, `targets` gives each checkout's elapsed seconds in launch order and the consecutive phases from its `jato why --target-dir` report in milliseconds. Reports are read outside the timed interval. An empty `passes` array means the report contained no phase timings. A retry can have more than one pass. Index counters cover the entire shared cache, so waits from different processes can overlap.

@@ -591,8 +591,22 @@ impl Access {
     /// saved compiler warnings. A read and a removal together still
     /// leave the build out.
     pub(crate) fn rewritten_whole_by_nested_cargo(&self) -> bool {
-        self.nested_cargo
-            && self.kind == Kind::File
+        self.nested_cargo && self.rewritten_whole_by_one_script()
+    }
+
+    /// A script or one of its tools read a file before overwriting it
+    /// directly or renaming a new file over it. Keep unlink separate.
+    pub(crate) fn read_then_replaced_by_one_script(&self) -> bool {
+        !self.nested_cargo
+            && self.read
+            && self.written
+            && self.wrote != 0
+            && !self.mixed_owner
+            && self.rewritten_whole_by_one_script()
+    }
+
+    fn rewritten_whole_by_one_script(&self) -> bool {
+        self.kind == Kind::File
             && self.link.is_none()
             && self.origin.is_none()
             && self.created
@@ -600,7 +614,8 @@ impl Access {
             && !self.exclusive_create
             && !self.removed
             && !self.appeared
-            && (!self.tried_removal || (!self.read && !self.probed && !self.mixed_owner))
+            && (!self.tried_removal
+                || (self.nested_cargo && !self.read && !self.probed && !self.mixed_owner))
             && !self.executed
             && !self.stray
             && !self.own_read
@@ -1366,7 +1381,7 @@ pub struct Config {
     pub test_event_limit: Option<u64>,
     /// Nothing at or beneath these paths is recorded.
     pub ignore: Vec<PathBuf>,
-    /// Directories whose enumeration is not an input.
+    /// Directories whose enumeration is not an input, in order.
     pub unlisted: Vec<PathBuf>,
     /// One of the ignored directories, for which the names used directly
     /// inside it are noted all the same.
@@ -1403,6 +1418,10 @@ const SHIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libjato_fast.so"))
     not(any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 const SHIM: &[u8] = &[];
+
+/// How a record begins to say that a program went up out of the directory
+/// its target directory was mounted on.
+pub const LEFT_MOUNT: &str = "a program left the directory its target directory is mounted on";
 
 /// Whether a path names a copy of that library, wherever it is kept.
 pub fn is_fast_library(path: &Path) -> bool {
@@ -2473,16 +2492,26 @@ mod imp {
                         read: true
                     }
                 );
+            let replace = matches!(
+                how,
+                Use::Write {
+                    mode: WriteMode::Replace,
+                    ..
+                }
+            );
+            // In a separate script or tool scope the owner will be
+            // known only when the report is absorbed. Capture now and
+            // require a single script in the combined report.
+            let after_read = others
+                && replace
+                && access.read
+                && !access.nested_cargo
+                && !access.own_read
+                && access.by.len() <= 1;
             if (update
                 || matches!(how, Use::Remove { by_cargo: false })
-                || (access.probed
-                    && matches!(
-                        how,
-                        Use::Write {
-                            mode: WriteMode::Replace,
-                            ..
-                        }
-                    )))
+                || (access.probed && replace)
+                || after_read)
                 && access.kind == Kind::File
                 && !access.written
                 && !access.removed
@@ -2494,12 +2523,12 @@ mod imp {
                 // Snapshot the same inode before the first possible write.
                 // A coarse timestamp that only settled after the first
                 // read cannot verify the contents of that read.
-                // A linker may also open an old object for reading and
-                // then unlink it. Capture the same, already settled inode
-                // at removal. A match still needs its replacement checked.
+                // Linkers may unlink an old object and archivers may
+                // replace it directly. Capture the settled inode before
+                // either operation. Recording checks the replacement.
                 && (!access.read
                     || (!access.executed
-                        && (update || (others && matches!(how, Use::Remove { by_cargo: false })))
+                        && (update || after_read || (others && matches!(how, Use::Remove { by_cargo: false })))
                         && crate::stamps::stamp_at_rest_by(stamp, files.started)))
             {
                 if !update
@@ -2562,6 +2591,23 @@ mod imp {
         }
 
         fn touch_named(&mut self, path: &Path, how: Use, absolute: bool) {
+            // The directory above the mountpoint is not the one above the
+            // target directory. A program that goes up from where it was
+            // told its target directory is finds nothing of what it would
+            // have found, and nothing it did is to be kept.
+            if let Some((mp, _)) = &self.config.mount
+                && let Some(around) = mp.parent()
+                && path != around
+                && match path.strip_prefix(mp) {
+                    // The cache may itself be named by a way that goes up.
+                    Ok(rest) => rest
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir)),
+                    Err(_) => path.starts_with(around),
+                }
+            {
+                self.incomplete(&format!("{LEFT_MOUNT} at {}", path.display()));
+            }
             let mapped = self.recorded_path(path);
             let path = mapped.as_deref().unwrap_or(path);
             if self.config.test_event_limit.is_some()
@@ -2585,10 +2631,12 @@ mod imp {
                 }
                 return;
             }
-            // Older rustc scans Cargo's shared deps directory before
-            // opening the source. Other jobs write there during that
-            // scan. It opens each crate it uses, and a macro can list
-            // the directory itself once it is compiling the source.
+            // rustc scans the directories Cargo has it search before
+            // opening the source: the shared deps directory, or one for
+            // each library further down the graph. Other jobs write
+            // there during that scan. It opens each crate it uses, and a
+            // macro can list the directory itself once it is compiling
+            // the source.
             if !self.config.unlisted.is_empty()
                 && matches!(how, Use::Read)
                 && path.extension() == Some(OsStr::new("rs"))
@@ -2664,7 +2712,7 @@ mod imp {
                     && access.listing.is_none()
                     && !access.created
                     && access.kind == Kind::Dir
-                    && !self.config.unlisted.iter().any(|p| p == path)
+                    && !Self::unlisted(&self.config, path)
                 {
                     need_listing = true;
                 } else {
@@ -2750,7 +2798,7 @@ mod imp {
             };
             let listing = if matches!(how, Use::List)
                 && kind == Kind::Dir
-                && !self.config.unlisted.iter().any(|p| p == path)
+                && !Self::unlisted(&self.config, path)
             {
                 self.snapshot(path)
             } else {
@@ -2960,6 +3008,15 @@ mod imp {
                     }
                 }
             }
+        }
+
+        /// Cargo can have one compiler search hundreds of directories.
+        /// They are given in order.
+        fn unlisted(config: &Config, path: &Path) -> bool {
+            config
+                .unlisted
+                .binary_search_by(|dir| dir.as_path().cmp(path))
+                .is_ok()
         }
 
         fn snapshot(&mut self, dir: &Path) -> Option<Vec<ListedEntry>> {
@@ -5199,6 +5256,42 @@ mod tests {
             created: true,
             made: at,
             ..seen(first, there)
+        }
+    }
+
+    #[test]
+    fn a_replacement_after_reading_needs_a_single_script_and_a_single_name() {
+        let from_script = || Access {
+            read: true,
+            others: true,
+            by: vec![2],
+            wrote: 2,
+            ..made(4, true, 5)
+        };
+        let one = from_script();
+        assert!(one.read_then_replaced_by_one_script());
+        assert!(!one.rewritten_whole_by_nested_cargo());
+        for change in [
+            (|a: &mut Access| a.by.push(1)) as fn(&mut Access),
+            |a| a.wrote = 1,
+            |a| a.stray = true,
+            |a| a.mixed_owner = true,
+            |a| a.own_read = true,
+            |a| a.own_wrote = true,
+            |a| a.nested_cargo = true,
+            |a| a.read = false,
+            |a| a.written = false,
+            |a| a.created = false,
+            |a| a.made = a.first,
+            |a| a.links = 2,
+            |a| a.origin = Some("alias".into()),
+            |a| a.updated = true,
+            |a| a.executed = true,
+            |a| a.tried_removal = true,
+        ] {
+            let mut access = from_script();
+            change(&mut access);
+            assert!(!access.read_then_replaced_by_one_script(), "{access:?}");
         }
     }
 

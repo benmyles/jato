@@ -263,7 +263,7 @@ fn variants_for_record<'a>(
 /// Refresh an entry's LRU timestamp on hit once it is older than 5 minutes so
 /// hot shared dependencies stay fresh even under high turnover, while still
 /// keeping >99% of hits strictly read-only.
-const LRU_TOUCH_INTERVAL_US: i64 = 300_000_000;
+const LRU_TOUCH_INTERVAL_US: i64 = index::TOUCH_INTERVAL_US;
 /// Outputs up to this size are read whole to see whether they are text that
 /// names a root.
 const TEXT_LIMIT: u64 = 1 << 20;
@@ -564,6 +564,7 @@ impl Submission<'_> {
                     saved: &saved,
                     build,
                     pinned,
+                    inputs: [0; 16],
                 },
                 entry: &entry,
                 files: Files::Offered(&staged),
@@ -905,6 +906,60 @@ pub struct PruneReport {
 pub struct BuildNotes {
     pub unrecorded: Option<(u64, String)>,
     pub only_there: Option<(u64, String)>,
+}
+
+/// What the results of one kind of command hold in the cache.
+#[derive(Serialize, Default)]
+pub struct Holding {
+    pub producer: &'static str,
+    pub entries: u64,
+    /// What the results are charged against the budget.
+    pub charged_bytes: u64,
+    /// How long the commands took whose results these are.
+    pub cost_ms: u64,
+    /// Stored content any of these results refers to.
+    pub referenced_bytes: u64,
+    /// Stored content only results of this kind refer to.
+    pub exclusive_bytes: u64,
+    /// Stored content exactly one result refers to, which is of this kind.
+    pub sole_bytes: u64,
+    /// The same by how long ago a result was last used.
+    pub idle: [Idle; Holdings::IDLE.len() + 1],
+}
+
+#[derive(Serialize, Default, Clone, Copy)]
+pub struct Idle {
+    pub entries: u64,
+    pub charged_bytes: u64,
+    pub sole_bytes: u64,
+}
+
+/// Stored content by the kinds of result that refer to it together.
+#[derive(Serialize)]
+pub struct Shared {
+    pub producers: Vec<&'static str>,
+    pub objects: u64,
+    pub bytes: u64,
+}
+
+#[derive(Serialize)]
+pub struct Holdings {
+    pub entries: u64,
+    pub objects: u64,
+    pub stored_bytes: u64,
+    pub unreferenced_objects: u64,
+    pub unreferenced_bytes: u64,
+    /// The upper bounds in seconds of all but the last idle class.
+    pub idle_limits_seconds: [u64; 6],
+    pub kinds: Vec<Holding>,
+    pub shared: Vec<Shared>,
+    /// The content only one whole build refers to, for the builds with
+    /// the most of it: (rank, bytes).
+    pub whole_build_sole: Vec<(u64, u64)>,
+}
+
+impl Holdings {
+    pub const IDLE: [u64; 6] = [600, 3600, 6 * 3600, 24 * 3600, 3 * 86400, 7 * 86400];
 }
 
 #[derive(Serialize)]
@@ -1265,11 +1320,37 @@ impl HitPlans {
     ) -> Option<(HitBatch, std::sync::MutexGuard<'_, ()>)> {
         let mut pending = self.pending.try_lock().ok()?;
         let order = self.publishing.try_lock().ok()?;
-        let batch = pending.take_if(|hits| {
-            hits.env.same_index(&writer.env)
-                && hits.joined.len() + writer.joined.len() <= PlanBatch::MAX_JOINED
-                && hits.bytes <= PlanBatch::MAX_BYTES - writer.bytes
-        })?;
+        let hits = pending.as_mut()?;
+        if !hits.env.same_index(&writer.env) {
+            return None;
+        }
+        let slots = PlanBatch::MAX_JOINED - writer.joined.len();
+        let room = PlanBatch::MAX_BYTES - writer.bytes;
+        if hits.joined.len() <= slots && hits.bytes <= room {
+            return Some((pending.take()?, order));
+        }
+        // A full queue has sixteen units. Even a writer with no
+        // followers can take only fifteen. Keep both plan families of
+        // each unit together, and never pass an earlier replacement.
+        let mut bytes = 0;
+        let mut count = 0;
+        for plans in hits.joined.iter().take(slots) {
+            let size = PlanWrite::size(plans);
+            if size > room - bytes {
+                break;
+            }
+            bytes += size;
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let batch = HitBatch {
+            env: hits.env.clone(),
+            bytes,
+            joined: hits.joined.drain(..count).collect(),
+        };
+        hits.bytes -= bytes;
         Some((batch, order))
     }
 
@@ -3619,10 +3700,10 @@ impl Store {
             anyhow::bail!("an output was evicted while adopting a remote entry");
         };
         let entry_stored_bytes = links.stored;
-        let lru_bytes = if record.is_build_manifest() {
+        let lru_bytes = if record.is_build_manifest() && !crate::retain::enabled() {
             metadata
         } else {
-            entry_stored_bytes
+            entry_stored_bytes.max(metadata)
         };
         index::set_entry_lru_bytes(
             &mut wg.tx,
@@ -3634,6 +3715,21 @@ impl Store {
             cost_ms,
             lru_bytes,
         )?;
+        if crate::retain::enabled() {
+            let named: storage::Record<'_> = record.into();
+            crate::retain::published(
+                &mut wg.tx,
+                &self.tables,
+                entry_id,
+                key,
+                recipe,
+                &linked,
+                &named.inputs,
+                &storage::label(named),
+                cost_ms,
+                time,
+            )?;
+        }
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
         storage::note(
             &mut wg.tx,
@@ -5996,7 +6092,7 @@ impl Store {
         // Which results were used lately decides what is evicted. Five minutes
         // keeps hot shared dependencies fresh even under high churn while
         // keeping repeated reuses read-only.
-        if now() - candidate.used > LRU_TOUCH_INTERVAL_US {
+        if now() - candidate.used > LRU_TOUCH_INTERVAL_US || self.never_used(candidate) {
             self.used.push(candidate.key);
         }
         Ok(Some(Restored {
@@ -6359,6 +6455,32 @@ impl Store {
             self.count("hashed_bytes", total_hashed);
         }
         (mismatch.into_inner(), total_hashed)
+    }
+
+    /// A first use is always written: it is what says that records of
+    /// this kind are used again, however soon after they were stored.
+    fn never_used(&self, candidate: &Candidate) -> bool {
+        crate::retain::enabled()
+            && !self.used.contains(&candidate.key)
+            && self
+                .env
+                .begin_ro()
+                .ok()
+                .and_then(|ro| crate::retain::unused(&ro, &self.tables, candidate.id).ok())
+                .unwrap_or(false)
+    }
+
+    /// What the cache has learned to keep.
+    pub fn retention(&self) -> Result<crate::retain::Summary> {
+        let ro = self.env.begin_ro()?;
+        crate::retain::summary(&ro, &self.tables, now())
+    }
+
+    /// The records that would be given up next for room, worst first.
+    /// Nothing is changed: the transaction that scores them is dropped.
+    pub fn next_victims(&self, all: bool) -> Result<Vec<crate::retain::Victim>> {
+        let ro = self.env.begin_ro()?;
+        crate::retain::preview(&ro, &self.tables, now(), all)
     }
 
     /// Count a record as used now, when the index is next written.
@@ -7402,10 +7524,14 @@ impl Store {
         )?;
         wg.mark(|p| &mut p.link);
         let entry_stored_bytes = links.stored;
-        let lru_bytes = if record.build {
+        // A recorded build is weighed by the files only it holds when it
+        // is considered (`retain.rs`). This row is what a Jato from before
+        // that reads: everything the build names, never its metadata
+        // alone, which kept every build for a day whatever it held.
+        let lru_bytes = if record.build && !crate::retain::enabled() {
             metadata
         } else {
-            entry_stored_bytes
+            entry_stored_bytes.max(metadata)
         };
         index::set_entry_lru_bytes(
             &mut wg.tx,
@@ -7417,6 +7543,20 @@ impl Store {
             cost_ms,
             lru_bytes,
         )?;
+        if crate::retain::enabled() {
+            crate::retain::published(
+                &mut wg.tx,
+                &self.tables,
+                entry_id,
+                &key,
+                recipe,
+                linked,
+                &record.inputs,
+                &storage::label(record),
+                cost_ms,
+                time,
+            )?;
+        }
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
         storage::note(
             &mut wg.tx,
@@ -7796,6 +7936,167 @@ impl Store {
     #[cfg(test)]
     pub fn stats(&self, recent: bool) -> Result<Stats> {
         self.stats_with_target(recent, None)
+    }
+
+    /// What the cache holds, by the kind of command that produced each
+    /// result and by how long ago it was last used: how many results, what
+    /// they are charged, and how much of the stored content nothing else
+    /// refers to. Read from one snapshot of the index.
+    pub fn holdings(&self) -> Result<Holdings> {
+        struct Object {
+            stored: u64,
+            kinds: u16,
+            refs: u32,
+            owner: u64,
+        }
+        let ro = self.env.begin_ro()?;
+        let now = now();
+        let mut objects: HashMap<Digest, Object> = HashMap::new();
+        {
+            let mut cur = ro.cursor(self.tables.objects)?;
+            let mut item = cur.first()?;
+            while let Some((k, v)) = item {
+                if let (Ok(digest), Some(row)) = (Digest::try_from(k), index::ObjectRow::decode(v))
+                {
+                    objects.insert(
+                        digest,
+                        Object {
+                            stored: row.stored,
+                            kinds: 0,
+                            refs: 0,
+                            owner: 0,
+                        },
+                    );
+                }
+                item = cur.next()?;
+            }
+        }
+        // id -> (kind, idle bucket, charged bytes, cost)
+        let mut entries: HashMap<u64, (usize, usize, u64, u64)> = HashMap::new();
+        {
+            let mut cur = ro.cursor(self.tables.entries_by_lru)?;
+            let mut item = cur.first()?;
+            while let Some((k, v)) = item {
+                if k.len() == 16 && (v.len() == 72 || v.len() == 80) {
+                    let used =
+                        u64::from_be_bytes(k[0..8].try_into().unwrap()).min(i64::MAX as u64) as i64;
+                    let id = u64::from_be_bytes(k[8..16].try_into().unwrap());
+                    let cost = i64::from_le_bytes(v[64..72].try_into().unwrap()).max(0) as u64;
+                    let outputs = ro
+                        .get(self.tables.entry_outputs, &id.to_be_bytes())?
+                        .unwrap_or_default();
+                    let (digests, tag) = outputs.split_at(outputs.len() - outputs.len() % 32);
+                    let kind = match tag {
+                        [code] => crate::stamps::producer_index(*code),
+                        _ if digests.len() >= 64 * 32 => {
+                            crate::stamps::producer_code("whole build") as usize
+                        }
+                        _ => 0,
+                    };
+                    let charged = if v.len() == 80 {
+                        u64::from_le_bytes(v[72..80].try_into().unwrap())
+                    } else {
+                        0
+                    };
+                    let idle = now.saturating_sub(used).max(0) as u64 / 1_000_000;
+                    let bucket = Holdings::IDLE
+                        .iter()
+                        .position(|&limit| idle < limit)
+                        .unwrap_or(Holdings::IDLE.len());
+                    entries.insert(id, (kind, bucket, charged, cost));
+                    for digest in digests.as_chunks::<32>().0 {
+                        if let Some(object) = objects.get_mut(digest) {
+                            object.kinds |= 1 << kind;
+                            if object.refs == 0 {
+                                object.owner = id;
+                            }
+                            object.refs += 1;
+                        }
+                    }
+                }
+                item = cur.next()?;
+            }
+        }
+        drop(ro);
+        let names = crate::stamps::producer_names();
+        let mut kinds: Vec<Holding> = names
+            .iter()
+            .map(|name| Holding {
+                producer: name,
+                ..Holding::default()
+            })
+            .collect();
+        for (kind, bucket, charged, cost) in entries.values() {
+            let holding = &mut kinds[*kind];
+            holding.entries += 1;
+            holding.charged_bytes += charged;
+            holding.cost_ms += cost;
+            holding.idle[*bucket].entries += 1;
+            holding.idle[*bucket].charged_bytes += charged;
+        }
+        let mut combinations: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
+        let mut unreferenced = (0u64, 0u64);
+        let mut sole: HashMap<u64, u64> = HashMap::new();
+        for object in objects.values() {
+            if object.refs == 0 {
+                unreferenced.0 += 1;
+                unreferenced.1 += object.stored;
+                continue;
+            }
+            let combination = combinations.entry(object.kinds).or_default();
+            combination.0 += 1;
+            combination.1 += object.stored;
+            for (kind, holding) in kinds.iter_mut().enumerate() {
+                if object.kinds & (1 << kind) != 0 {
+                    holding.referenced_bytes += object.stored;
+                    if object.kinds == 1 << kind {
+                        holding.exclusive_bytes += object.stored;
+                    }
+                }
+            }
+            if object.refs == 1 {
+                *sole.entry(object.owner).or_default() += object.stored;
+            }
+        }
+        let mut largest: Vec<(u64, u64)> = Vec::new();
+        for (id, bytes) in &sole {
+            if let Some((kind, bucket, ..)) = entries.get(id) {
+                kinds[*kind].sole_bytes += bytes;
+                kinds[*kind].idle[*bucket].sole_bytes += bytes;
+                if names[*kind] == "whole build" {
+                    largest.push((*bytes, *id));
+                }
+            }
+        }
+        largest.sort_unstable_by(|a, b| b.cmp(a));
+        let whole_build_sole = [0, 1, 10, 100, 1000]
+            .iter()
+            .filter_map(|&at| largest.get(at).map(|(bytes, _)| (at as u64, *bytes)))
+            .collect();
+        kinds.retain(|holding| holding.entries > 0);
+        Ok(Holdings {
+            entries: entries.len() as u64,
+            objects: objects.len() as u64,
+            stored_bytes: objects.values().map(|object| object.stored).sum(),
+            unreferenced_objects: unreferenced.0,
+            unreferenced_bytes: unreferenced.1,
+            idle_limits_seconds: Holdings::IDLE,
+            kinds,
+            shared: combinations
+                .into_iter()
+                .map(|(mask, (count, bytes))| Shared {
+                    producers: names
+                        .iter()
+                        .enumerate()
+                        .filter(|(kind, _)| mask & (1 << kind) != 0)
+                        .map(|(_, name)| *name)
+                        .collect(),
+                    objects: count,
+                    bytes,
+                })
+                .collect(),
+            whole_build_sole,
+        })
     }
 
     pub fn stats_with_target(&self, recent: bool, target: Option<&Path>) -> Result<Stats> {
@@ -12507,14 +12808,16 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn publications_drain_only_matching_hit_batches_that_fit_and_retry_on_abort() {
+    fn publications_take_the_hit_plans_that_fit_in_order_and_retry_on_abort() {
         for (count, bytes, invalid, different, joined) in [
-            (1, 8, false, false, true),
-            (15, 8, false, false, true),
-            (16, 8, false, false, false),
-            (1, PlanBatch::MAX_BYTES - 1, false, false, false),
-            (2, 8, false, true, false),
-            (3, 8, true, false, true),
+            (1, 8, false, false, 1),
+            (15, 8, false, false, 15),
+            (16, 8, false, false, 15),
+            (2, PlanBatch::MAX_BYTES / 2 - 1, false, false, 1),
+            (1, PlanBatch::MAX_BYTES - 1, false, false, 0),
+            (2, 8, false, true, 0),
+            (3, 8, true, false, 3),
+            (16, 8, true, false, 15),
         ] {
             let root = tempfile::tempdir().unwrap();
             let dir = root.path().join("cache");
@@ -12550,8 +12853,23 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(store.entry(&key).unwrap().is_some());
-            assert_eq!(store.get_check_plan(&[0]).is_some(), joined);
-            assert_eq!(shared.hit_plans.pending.lock().unwrap().is_none(), joined);
+            for id in 0..count {
+                assert_eq!(
+                    store.get_check_plan(&[id]).is_some(),
+                    id < joined && !(invalid && id == 1)
+                );
+            }
+            let left = count - joined;
+            assert_eq!(
+                shared
+                    .hit_plans
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|q| (q.joined.len(), q.bytes)),
+                (left > 0).then_some((usize::from(left), usize::from(left) * (1 + bytes)))
+            );
             shared.hit_plans.flush(&reader);
             for id in 0..count {
                 let plan = reader.get_check_plan(&[id]);
@@ -12563,7 +12881,7 @@ mod tests {
             let stats = reader.stamps.index_writers();
             assert_eq!(
                 stats["check_plans"].writes,
-                if invalid { 2 } else { u64::from(!joined) }
+                u64::from(left > 0) + if invalid { u64::from(joined - 1) } else { 0 }
             );
             let counters: BTreeMap<_, _> = store.stamps.read_counters().into_iter().collect();
             assert_eq!(
@@ -12575,9 +12893,54 @@ mod tests {
                     })
                     .copied()
                     .unwrap_or(0),
-                if joined { u64::from(count) } else { 0 }
+                u64::from(joined)
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_short_plan_batch_cannot_skip_a_replacement_or_its_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("cache")).unwrap();
+        let hits = HitPlans::default();
+        let write = |key: u8, val: u8| PlanWrite {
+            keys: vec![vec![key]],
+            encoded: vec![val],
+            ..Default::default()
+        };
+        hits.add(&store, [write(0, 1), write(1, 1)]);
+        hits.add(&store, [write(0, 2), write(1, 2)]);
+        hits.add(
+            &store,
+            [
+                PlanWrite {
+                    deletes: vec![vec![1]],
+                    ..Default::default()
+                },
+                write(2, 3),
+            ],
+        );
+        let mut writer = PlanBatch {
+            env: store.env.clone(),
+            bytes: PlanBatch::MAX_BYTES - 7,
+            joined: Vec::new(),
+        };
+        // Three bytes would fit the last unit. It must stay behind
+        // the four-byte unit that replaces both of the first two keys.
+        let (batch, order) = hits.take_for(&writer).unwrap();
+        assert_eq!((batch.bytes, batch.joined.len()), (4, 1));
+        writer.bytes = 0;
+        assert!(hits.take_for(&writer).is_none());
+        HitPlans::publish(&store, batch, None);
+        assert_eq!(store.get_check_plan(&[1]), Some(vec![1]));
+        drop(order);
+        let (batch, _order) = hits.take_for(&writer).unwrap();
+        assert_eq!((batch.bytes, batch.joined.len()), (7, 2));
+        HitPlans::publish(&store, batch, None);
+        assert_eq!(store.get_check_plan(&[0]), Some(vec![2]));
+        assert!(store.get_check_plan(&[1]).is_none());
+        assert_eq!(store.get_check_plan(&[2]), Some(vec![3]));
     }
 
     #[cfg(target_os = "linux")]
@@ -14058,6 +14421,18 @@ mod tests {
 
     #[test]
     fn capacity_trimming_shares_the_cushion_across_publishers() {
+        capacity_trimming_shares_the_cushion(false);
+    }
+
+    /// Scored records come a few to a sample. A publication takes as many
+    /// samples as its share of the cushion needs.
+    #[test]
+    fn scored_capacity_trimming_shares_the_cushion_across_publishers() {
+        capacity_trimming_shares_the_cushion(true);
+    }
+
+    fn capacity_trimming_shares_the_cushion(scored: bool) {
+        crate::retain::OFF.with(|off| off.set(!scored));
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("cache");
         let store = Store::at(cache.clone()).unwrap();
@@ -14134,8 +14509,10 @@ mod tests {
         assert_eq!(trim(limit), (64, false));
         assert_eq!(trim(limit), (14, true));
         assert_eq!(trim(limit), (0, false));
-        assert!(!object_path(&cache, &key(205), false).exists());
-        assert!(object_path(&cache, &key(206), false).exists());
+        // The window takes the oldest. Among records worth the same, a
+        // sample takes the oldest it happened on.
+        assert!(scored || !object_path(&cache, &key(205), false).exists());
+        assert!(scored || object_path(&cache, &key(206), false).exists());
         // The hard ceiling is met, but the trim to 90% is still pending.
         assert_eq!(trim(1600 * COST), (243, false));
         assert_eq!(
@@ -14676,6 +15053,184 @@ mod tests {
             !store.entry_still_present(&big_key_again),
             "4 MiB one-off blob must be evicted first"
         );
+    }
+
+    /// A library's result, the recorded build that holds the library and
+    /// a program of its own, and a result nobody else holds.
+    #[test]
+    fn a_result_outlives_the_recorded_build_that_holds_its_files() {
+        if !crate::retain::enabled() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let target = dir.path().join("target");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let roots = Roots {
+            work: crate::roots::Root::new(&work),
+            target: crate::roots::Root::new(&target),
+        };
+        let file = |name: &str, len: usize| {
+            let mut data = vec![0u8; len];
+            blake3::Hasher::new()
+                .update(name.as_bytes())
+                .finalize_xof()
+                .fill(&mut data);
+            fs::write(target.join(name), &data).unwrap();
+            target.join(name)
+        };
+        let output = |name: &str, st: &Staged| crate::manifest::Output {
+            root: crate::roots::TARGET,
+            path: PathBuf::from(name),
+            digest: st.digest,
+            size: st.size,
+            mode: st.mode,
+            encoding: Encoding::Raw,
+        };
+        let recipe = |name: &str| *blake3::hash(name.as_bytes()).as_bytes();
+        const MIB: usize = 1 << 20;
+
+        let library = file("liblib.rlib", 2 * MIB);
+        let mut staged = vec![store.stage(&library, &roots).unwrap()];
+        let library_manifest = Manifest {
+            outputs: vec![output("liblib.rlib", &staged[0])],
+            ..Default::default()
+        };
+        let library_key = store
+            .commit(
+                "Rust compiler",
+                &recipe("library"),
+                &library_manifest,
+                b"ok",
+                2000,
+                &mut staged,
+            )
+            .unwrap()
+            .unwrap();
+
+        let program = file("program", 3 * MIB);
+        let mut staged = vec![
+            store.stage(&library, &roots).unwrap(),
+            store.stage(&program, &roots).unwrap(),
+        ];
+        let mut build_manifest = Manifest {
+            outputs: vec![
+                output("liblib.rlib", &staged[0]),
+                output("program", &staged[1]),
+            ],
+            ..Default::default()
+        };
+        build_manifest.own.push(0);
+        let build_key = store
+            .commit(
+                "whole build",
+                &recipe("build"),
+                &build_manifest,
+                b"ok",
+                2000,
+                &mut staged,
+            )
+            .unwrap()
+            .unwrap();
+
+        let other = file("libother.rlib", 2 * MIB);
+        let mut staged = vec![store.stage(&other, &roots).unwrap()];
+        let other_manifest = Manifest {
+            outputs: vec![output("libother.rlib", &staged[0])],
+            ..Default::default()
+        };
+        let other_key = store
+            .commit(
+                "Rust compiler",
+                &recipe("other"),
+                &other_manifest,
+                b"ok",
+                2000,
+                &mut staged,
+            )
+            .unwrap()
+            .unwrap();
+
+        // Seven megabytes, all idle for half an hour, and room for six.
+        let trim = |store: &Store, limit: u64| {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+            let evicted = index::evict_entries(
+                &mut wg.tx,
+                &store.tables,
+                &store.dir,
+                limit,
+                limit,
+                now(),
+                false,
+            )
+            .unwrap();
+            let entries = evicted.entries;
+            wg.record_removals(Default::default(), evicted);
+            wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
+            entries
+        };
+        let old = now() - 1_800_000_000;
+        {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+            index::touch_entry(&mut wg.tx, &store.tables, &library_key, old).unwrap();
+            index::touch_entry(&mut wg.tx, &store.tables, &build_key, old + 2).unwrap();
+            index::touch_entry(&mut wg.tx, &store.tables, &other_key, old + 1).unwrap();
+            wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
+        }
+        // The library's result is the oldest and would give back nothing:
+        // the build holds its file. The build is the youngest and answers
+        // for the library and its own program, more than either result.
+        assert_eq!(trim(&store, 6 << 20), 1);
+        assert!(!store.entry_still_present(&build_key));
+        assert!(store.entry_still_present(&library_key));
+        assert!(store.entry_still_present(&other_key));
+
+        // Now each result holds its own two megabytes at the same cost.
+        // The one that was used again is kept.
+        {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+            crate::retain::used(&mut wg.tx, &store.tables, &library_key, old + 3).unwrap();
+            wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
+        }
+        assert_eq!(trim(&store, 3 << 20), 1);
+        assert!(store.entry_still_present(&library_key));
+        assert!(!store.entry_still_present(&other_key));
+        let summary = store.retention().unwrap();
+        assert_eq!((summary.ghosts, summary.regrets), (2, 0));
+
+        // Made again from the same inputs, the one given up was a mistake,
+        // and one that produced the same bytes.
+        let mut staged = vec![store.stage(&other, &roots).unwrap()];
+        let again = store
+            .commit(
+                "Rust compiler",
+                &recipe("other"),
+                &other_manifest,
+                b"ok",
+                2500,
+                &mut staged,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(again, other_key);
+        let summary = store.retention().unwrap();
+        assert_eq!(
+            (
+                summary.ghosts,
+                summary.regrets,
+                summary.regrets_exact,
+                summary.regret_ms
+            ),
+            (1, 1, 1, 2500)
+        );
+        let mistaken = &summary.regretted[0];
+        assert_eq!(
+            (mistaken.name.as_str(), mistaken.kind),
+            ("libother.rlib", "Rust compiler")
+        );
+        assert_eq!(store.next_victims(false).unwrap().len(), 1);
     }
 
     #[test]

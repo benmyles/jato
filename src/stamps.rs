@@ -356,6 +356,19 @@ fn churn_start(code: usize) -> usize {
     MAX_COUNTERS - (code + 1) * PER_KIND
 }
 
+/// The position among the producers that a stored code stands for.
+pub(crate) fn producer_index(code: u8) -> usize {
+    if (code as usize) < PRODUCERS.len() {
+        code as usize
+    } else {
+        0
+    }
+}
+
+pub(crate) fn producer_names() -> &'static [&'static str] {
+    PRODUCERS
+}
+
 pub(crate) fn producer_code(producer: &str) -> u8 {
     PRODUCERS
         .iter()
