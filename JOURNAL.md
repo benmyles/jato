@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.267
+
+The first cache cleanup waiting for all three slots could sleep on one while both others became free. The regression held that slot and released each alternative in turn. It timed out with the previous code. On Linux, queue returning batches before they ask for a slot. Only the first checks again, once per millisecond while all three are busy. Release the queue before asking for the index writer. The recheck of index ownership, reservations for each name and limit of three batches stay in place.
+
+Compared release binaries with 0.22.266 on Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 with 32 cores and 64 threads, 251 GiB RAM. In nine simultaneous pairs of dev builds with two jobs, debug info and incremental compilation off, a script generated 192 files per edit. Each private cache shrank to a 2 MiB budget for the fourth build, which retired 602 objects. Held all three slots until a batch queued and kept the dedicated one for an extra 500 ms. Median slot wait fell from 501 to 1 ms at load 94–117. Ran each program after every build and again after deleting and rebuilding the executable.
+
+Without delayed slots, ran four rounds of five simultaneous builds per version and compiler limit setting using `bench/concurrent.py` on the same project with distinct compiler flags, a 2 MiB budget and the default limit or `JATO_JOBS=0`. At load 73–98 only five batches waited in all 80 builds. Every program checked its answer. The elapsed times were mixed.
+
 ## 2026-12-18 · Jato 0.22.266
 
 Check whole builds in parallel from 512 inputs. Count the caller as a reader, use up to four below 2,048 inputs and scale up to 24 above that. If a helper cannot start, the remaining readers drain the queue. A panic invalidates the check. With thread creation refused, the caller alone checked all 9,695 items in a queue test. A Cargo regression runs the program after backdating edits at both ends of a 512-file set and outside the checkout.

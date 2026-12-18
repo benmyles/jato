@@ -205,9 +205,9 @@ impl OfdLock {
 /// Byte 1 serializes new writers. Byte 0 still excludes every older writer,
 /// including while a committed batch unlinks files under a shared lock.
 /// Bytes 2 and 3 bound outstanding publications. Only a short batch
-/// returning after commit can take byte 4. Byte 5 queues batches that
-/// found all three slots occupied, before any writer lock. No batch
-/// acquires a lock after it starts unlinking.
+/// returning after commit can take byte 4. Byte 5 queues returning batches
+/// before any writer lock. No batch acquires a lock after it starts
+/// unlinking.
 pub(crate) struct IndexLock {
     #[cfg(target_os = "linux")]
     file: File,
@@ -279,15 +279,23 @@ impl IndexLock {
     }
 
     #[cfg(target_os = "linux")]
-    fn queue_retirement(&self) -> io::Result<()> {
-        // Only the first waiter sleeps on the dedicated slot. When it
-        // gets one, let the next try all three again. Otherwise an
-        // entire burst can be serialized on 4 while 2 and 3 sit idle.
-        fcntl_ofd(&self.file, F_OFD_SETLKW, 5)?;
-        if !self.try_retirement_slot()? {
-            fcntl_ofd(&self.file, F_OFD_SETLKW, 4)?;
+    fn queue_retirement(&self) -> io::Result<bool> {
+        // A blocking lock on 4 alone can leave both publication slots
+        // idle for the rest of a slow removal. Give just the first
+        // waiter a chance at every slot. Queue even new arrivals on 5
+        // so they cannot take 4 ahead of the sleeping waiter.
+        let mut waited = !self.try_byte(libc::F_WRLCK as _, 5)?;
+        if waited {
+            fcntl_ofd(&self.file, F_OFD_SETLKW, 5)?;
         }
-        fcntl_ofd_type(&self.file, F_OFD_SETLK, libc::F_UNLCK as _, 5)
+        // OFD locks cannot wait for any one of several ranges. Only
+        // the queue head retries, at most once a millisecond.
+        while !self.try_retirement_slot()? {
+            waited = true;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fcntl_ofd_type(&self.file, F_OFD_SETLK, libc::F_UNLCK as _, 5)?;
+        Ok(waited)
     }
 
     fn acquire(dir: &Path, retiring: bool) -> Result<(Self, bool)> {
@@ -296,10 +304,9 @@ impl IndexLock {
             let mut lock = Self::open(dir)?;
             let mut waited = false;
             if retiring && lock.objects().is_some() {
-                if !lock.try_retirement_slot()? {
-                    waited = true;
-                    let start = std::time::Instant::now();
-                    lock.queue_retirement()?;
+                let start = std::time::Instant::now();
+                waited = lock.queue_retirement()?;
+                if waited {
                     lock.retire_slot_wait = Some(start.elapsed());
                 }
                 lock.reserved_slot = true;
@@ -613,6 +620,51 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn the_first_waiting_batch_can_take_a_publication_slot_that_opens() -> Result<()> {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        for freed in [2, 3] {
+            std::thread::scope(|scope| -> Result<()> {
+                let a = IndexLock::lock(dir)?.0;
+                assert!(a.defer(&[[2; 33]; 16], &[]));
+                let b = IndexLock::lock(dir)?.0;
+                assert!(b.defer(&[[3; 33]; 16], &[]));
+                let dedicated = IndexLock::for_retirement(dir, 16)?.0;
+                assert!(dedicated.defer(&[[4; 33]; 16], &[]));
+                let (first, other) = if freed == 2 { (a, b) } else { (b, a) };
+                let (tx, rx) = mpsc::channel();
+                scope.spawn(move || {
+                    let _ = tx.send(IndexLock::for_retirement(dir, 16));
+                });
+                let vacant = |byte| OfdLock::try_lock(dir, "index-writer", byte);
+                let until = Instant::now() + Duration::from_secs(10);
+                while vacant(5)?.is_some() {
+                    assert!(Instant::now() < until, "no batch entered the queue");
+                    std::thread::yield_now();
+                }
+                assert!(vacant(1)?.is_some());
+                // Only one of the two publications completes. The batch
+                // on 4 may have hundreds of slow file removals left.
+                drop(first);
+                let (resumed, waited) = rx.recv_timeout(Duration::from_secs(5))??;
+                assert!(waited && resumed.retirement_wait().is_some());
+                assert!(vacant(freed)?.is_none());
+                assert!(vacant(5)?.is_some());
+                assert!(resumed.defer(&[[7; 33]; 16], &[]));
+                assert!(vacant(1)?.is_some());
+                drop((resumed, other, dedicated));
+                assert!(IndexLock::try_lock(dir)?.is_some());
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn queued_retirements_recheck_vacated_publication_slots_before_taking_the_writer() -> Result<()>
     {
         use std::sync::mpsc;
@@ -644,7 +696,7 @@ mod tests {
             assert!(!next.try_retirement_slot()?);
             let (tx, rx) = mpsc::channel();
             scope.spawn(move || {
-                let result = next.queue_retirement().map(|()| next);
+                let result = next.queue_retirement().map(|_| next);
                 let _ = tx.send(result);
             });
             drop(a);
