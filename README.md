@@ -24,6 +24,8 @@ The same applies when a relative symbolic link below the target leads above it. 
 
 When you switch Cargo commands in one target directory, Jato can keep verified files from the previous command. If its latest cache entry was evicted, Jato checks the target’s recent history for an earlier result that still matches.
 
+From 0.22.260, if another command replaced a library in that target, Jato can ask Cargo to remake the library and the units that read it. Jato checks the rest of the build in place. When a dependency has the same bytes and a later timestamp, Jato can also keep Cargo from recompiling a chain of verified libraries just because the dependency now looks newer. See [the upgrade notes](docs/upgrading.md) for a measured example and the messages in `jato why`.
+
 When a check of the existing target fails, `jato why` identifies Cargo’s saved build-script output as `script_stdout`, `script_stderr`, `script_root` or `script_timestamp`. `output_change=marked_contents` means the file still differed after substituting paths for the current checkout.
 
 For builds that read thousands of files, Jato classifies each observed path once. It reuses that classification when checking inputs in parallel and when writing the final record. It reuses a buffer for file names reported by the kernel and checks every path, including repeated link probes.

@@ -1,5 +1,15 @@
 # Upgrading Jato
 
+## Returning to a package after Clippy and other tests in 0.22.260
+
+Keep your cache and target directories. Existing records still work.
+
+Another command can replace a library in your target with a different build of the same crate. On returning to a command you ran earlier, Jato can now leave just that library and its readers for Cargo to rebuild alongside your edit. It checks the other inputs and outputs, requires a single known compiler for each replacement, and checks that Cargo made the missing files. A change that also requires running a build script or planning the build again still takes the usual path.
+
+In `jato why`, `replaced_outputs` counts files and `replaced_producers` counts additional compilations. If a dependency was rebuilt with identical bytes but a later timestamp, you may also see `aligned verified dependency times`. Jato advances the times of older, verified libraries and build-script products that depend on it. Cargo’s source freshness markers stay untouched. A backdated edit makes Jato skip this step if advancing a timestamp could hide it.
+
+We saw this after testing one package, editing a dependency, running Clippy and testing two other packages in a 158-package workspace. After adding one test, `jato test -p` with that test’s name used to ask Cargo for 374 compilations. The candidate asked for two in 12.6 s and none on a repeat in 2.8 s. These are single runs in the test profile with eight jobs on a shared EPYC 9354 with 32 cores, 64 threads, 251 GiB of RAM and Btrfs, at load 76 to 93. See the [work journal](../JOURNAL.md) for the file comparisons.
+
 ## One command after another in one target in 0.22.259
 
 Keep your cache and targets. Records of earlier builds are still used: nothing is recorded again after this upgrade.

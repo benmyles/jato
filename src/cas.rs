@@ -6139,17 +6139,18 @@ impl Store {
         skip: &[bool],
         roots: &Roots,
     ) -> (Option<OutputMismatch>, u64) {
-        self.check_outputs(outputs, skip, roots, |_| false)
+        self.check_outputs(outputs, skip, roots, |_, _| false)
     }
 
-    /// A caller may defer a missing file for a separate check, never
-    /// a file found with changed bytes, permissions or identity.
+    /// A caller may defer a file for a separate check by what is wrong
+    /// with it: one that is missing, or a compiler's that holds other
+    /// bytes. Whatever it does not take is the mismatch reported.
     pub(crate) fn check_outputs(
         &mut self,
         outputs: &[crate::manifest::Output],
         skip: &[bool],
         roots: &Roots,
-        defer_missing: impl Fn(usize) -> bool + Sync,
+        defer: impl Fn(usize, &'static str) -> bool + Sync,
     ) -> (Option<OutputMismatch>, u64) {
         let checks: Vec<_> = (0..outputs.len())
             .filter(|&i| !skip.get(i).copied().unwrap_or(false))
@@ -6178,7 +6179,7 @@ impl Store {
                 };
                 hashed += h;
                 if let Err(change) = result {
-                    if change == "missing" && defer_missing(i) {
+                    if defer(i, change) {
                         continue;
                     }
                     let _ = mismatch.set(OutputMismatch {

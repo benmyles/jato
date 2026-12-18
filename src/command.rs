@@ -7,8 +7,8 @@
 use crate::cas::{RecordIndex, Staged, Store, TestSelection, UpdateScope};
 use crate::facts::{Facts, keyed};
 use crate::manifest::{
-    Difference, Encoding, Env, Here, Input, Manifest, Output, Part, Place, Script, Stale, State,
-    Walk, path_dirs, which,
+    CompilerChange, Difference, Encoding, Env, Here, Input, Manifest, Output, Part, Place, Script,
+    Stale, State, Walk, path_dirs, which,
 };
 use crate::observe::{self, Kind, Report, Stamp};
 use crate::roots::{self, Roots, Surroundings};
@@ -5616,7 +5616,14 @@ fn try_near(
             && !inherited_fingerprints(&manifest)
             && current_script_candidate(job, recipe, &candidate.key);
         if current_script {
-            match continue_live_edit(job, store, &mut manifest, &mut here, Reuse::LiveScript) {
+            match continue_live_edit(
+                job,
+                store,
+                &mut manifest,
+                &mut here,
+                Reuse::LiveScript,
+                Some(time),
+            ) {
                 Ok(start) => return Ok(Some(start)),
                 Err(miss) => {
                     let line = format!("live script continuation skipped reason={}", miss.reason);
@@ -5630,8 +5637,14 @@ fn try_near(
                     if miss.stage == "script"
                         && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0")
                     {
-                        match continue_live_edit(job, store, &mut manifest, &mut here, Reuse::Same)
-                        {
+                        match continue_live_edit(
+                            job,
+                            store,
+                            &mut manifest,
+                            &mut here,
+                            Reuse::Same,
+                            Some(time),
+                        ) {
                             Ok(start) => return Ok(Some(start)),
                             Err(miss) => {
                                 let line = format!(
@@ -5881,6 +5894,65 @@ impl Omissions {
     }
 }
 
+/// Identify one program that looked for a missing input. Prefer a build
+/// script because the record can name its executable.
+fn looked_for(manifest: &Manifest, roots: &Roots, position: usize) -> String {
+    let index = position as u32;
+    if let Some(script) = manifest
+        .scripts
+        .iter()
+        .find(|script| script.inputs.binary_search(&index).is_ok())
+        && let Some(program) = manifest.outputs.get(script.program as usize)
+    {
+        let program = roots
+            .join(program.root, &program.path)
+            .unwrap_or_else(|| program.path.clone());
+        return format!("the build script {} or a child process", program.display());
+    }
+    let listed = |group: &Vec<u32>| group.binary_search(&index).is_ok();
+    if listed(&manifest.strays) {
+        "a program outside any build script".into()
+    } else if manifest
+        .parts
+        .iter()
+        .any(|part| part.inputs.binary_search(&index).is_ok())
+    {
+        "a compiler".into()
+    } else if listed(&manifest.read) || listed(&manifest.cargos) || listed(&manifest.asked) {
+        "Cargo".into()
+    } else {
+        "a program of the build".into()
+    }
+}
+
+/// The files one compiler of the build wrote and nobody else: no build
+/// script, and not Cargo itself.
+fn compiler_files(manifest: &Manifest) -> Vec<bool> {
+    let mut writers = vec![0u8; manifest.outputs.len()];
+    for part in &manifest.parts {
+        for &at in &part.outputs {
+            let n = &mut writers[at as usize];
+            *n = n.saturating_add(1);
+        }
+    }
+    let mut files: Vec<bool> = manifest
+        .outputs
+        .iter()
+        .zip(&writers)
+        .map(|(out, &n)| n == 1 && out.root == roots::TARGET)
+        .collect();
+    for script in &manifest.scripts {
+        files[script.program as usize] = false;
+        for &at in &script.outputs {
+            files[at as usize] = false;
+        }
+    }
+    for &at in &manifest.ours {
+        files[at as usize] = false;
+    }
+    files
+}
+
 /// Cargo publishes compiler products under a second name in the
 /// profile. If only that name is missing, let Cargo publish it again.
 /// A matching compiler copy must still pass the ordinary output checks.
@@ -5908,14 +5980,15 @@ fn cargo_product_copy(manifest: &Manifest, out: &Output) -> bool {
     })
 }
 
-/// Current targets only. Never restore a file from this record. If the
-/// missing name is a Cargo dep marker or copy, leave it out of the verified set
-/// and require Cargo to make it again. A missing compiler file instead
-/// invalidates its producer and the compilers that consumed its outputs.
-fn leave_missing(
+/// In a live target, Cargo can replace a missing dep marker or copy
+/// directly. A missing or changed compiler file needs its producer and
+/// all observed consumers. Make both decisions together so that missing
+/// markers remain owed when a library also needs to be made again.
+fn leave_incomplete(
     manifest: &Manifest,
     stale: &Stale,
     missing: &[usize],
+    replaced: &[(usize, &'static str)],
 ) -> Option<(Stale, Omissions)> {
     let mut next = stale.clone();
     for &index in missing {
@@ -5939,13 +6012,20 @@ fn leave_missing(
         {
             continue;
         }
-        next = manifest.without_compiler_file(&next, index)?;
+        next = manifest.without_compiler_file(&next, index, CompilerChange::Missing)?;
+    }
+    for &(index, _) in replaced {
+        next = manifest.without_compiler_file(&next, index, CompilerChange::Replaced)?;
     }
     let mut retry = omissions(manifest, &next.again, &next.scripts, false, &next.light);
-    if !retry.compilers_only(manifest) {
+    if !retry.compilers_only(manifest) || replaced.iter().any(|&(i, _)| !retry.leave[i]) {
         return None;
     }
-    for &index in missing {
+    for index in missing
+        .iter()
+        .copied()
+        .chain(replaced.iter().map(|&(i, _)| i))
+    {
         // Including dependencies from another command. Withhold these
         // names from the verified set. Start::unmade checks every one.
         retry.leave[index] = true;
@@ -6858,6 +6938,7 @@ fn continue_in_target(
     cache: Option<&mut LookupCache>,
     reuse: Reuse,
 ) -> std::result::Result<Start, ContinuationMiss> {
+    let time = restore_time(&job.roots, cache.as_deref());
     let seen = cache
         .map(|c| std::mem::take(&mut c.seen))
         .unwrap_or_default();
@@ -6869,7 +6950,7 @@ fn continue_in_target(
         job.facts.ansi,
         seen,
     );
-    continue_live_edit(job, store, &mut manifest, &mut here, reuse)
+    continue_live_edit(job, store, &mut manifest, &mut here, reuse, time)
 }
 
 fn live_script_paths(
@@ -6910,6 +6991,7 @@ fn continue_live_edit(
     manifest: &mut Manifest,
     here: &mut Here<'_>,
     reuse: Reuse,
+    time: Option<libc::timespec>,
 ) -> std::result::Result<Start, ContinuationMiss> {
     let nested = nested_script_locks(job, manifest, reuse)?;
     let mut existing = live_script_paths(job, store, manifest, nested.as_ref(), reuse, None);
@@ -6936,7 +7018,15 @@ fn continue_live_edit(
     {
         existing_nested_roots(job, store, manifest, profiles, &mut existing);
     }
-    let result = continue_checked(job, store, manifest, here, reuse, &mut existing, proven);
+    let result = continue_checked(
+        job,
+        store,
+        manifest,
+        here,
+        reuse,
+        (&mut existing, proven),
+        time,
+    );
     if result.is_err() {
         for (i, original) in existing {
             manifest.inputs[i].state = original;
@@ -7070,14 +7160,180 @@ fn live_script_mismatch(
     log(job.name(), line);
 }
 
+/// In Cargo's per-package layout, the compiler products and the
+/// transcripts Cargo keeps for a package are in separate unit directories.
+/// This is only a grouping for timestamps of already verified outputs.
+#[cfg(target_os = "linux")]
+fn product_package<'a>(file: &'a Path, subdir: &str) -> Option<&'a Path> {
+    let dir = file.parent()?;
+    if dir.file_name()? != subdir {
+        return None;
+    }
+    let unit = dir.parent()?;
+    let package = unit.parent()?;
+    let build = package.parent()?;
+    (unit_hash(unit.file_name()?.as_bytes())
+        && build.ends_with("build")
+        && crate::target_lock::profile(file) == Some(build.parent()?)
+        && file
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_))))
+    .then_some(package)
+}
+
+/// A second command can have made a dependency again byte for byte.
+/// Cargo compares its time with the time of the library built from it.
+/// Under the profile locks, give verified readers that are now older
+/// the latest such dependency time. A script's compiler and the output
+/// Cargo kept from running it must agree too. Cargo can pass that output
+/// to another script without either script opening a file of the other.
+///
+/// Never use a time to decide what to keep. Every input and retained
+/// output has already passed the ordinary checks. Leave Cargo its own
+/// decision wherever we cannot safely advance a file.
+#[cfg(target_os = "linux")]
+fn advance_products(
+    job: &Job,
+    store: &mut Store,
+    manifest: &Manifest,
+    cleanup: &crate::target_cleanup::Target<'_>,
+    leave: &[bool],
+    differences: &[Difference],
+    before: libc::timespec,
+) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::UNIX_EPOCH;
+
+    let Some(target) = job.roots.path(roots::TARGET) else {
+        return 0;
+    };
+    let limit = before.tv_sec * 1_000_000_000 + before.tv_nsec;
+    let mut stamps = vec![None; manifest.outputs.len()];
+    let mut readers = vec![Vec::new(); stamps.len()];
+    let mut packages = HashMap::<&Path, Vec<u32>>::new();
+    let programs: HashSet<_> = manifest.scripts.iter().map(|s| s.program).collect();
+    let mut include = |at: u32, transcript: bool| {
+        let i = at as usize;
+        let out = &manifest.outputs[i];
+        if leave[i] || out.root != roots::TARGET {
+            return;
+        }
+        let Some(package) = product_package(&out.path, if transcript { "run" } else { "out" })
+        else {
+            return;
+        };
+        if transcript {
+            if !out.path.ends_with("stdout") {
+                return;
+            }
+        } else if !programs.contains(&at)
+            && !matches!(
+                out.path.extension().and_then(OsStr::to_str),
+                Some("rlib" | "rmeta" | "so")
+            )
+        {
+            return;
+        }
+        let Ok(meta) = target.join(&out.path).symlink_metadata() else {
+            return;
+        };
+        let stamp = Stamp::of(&meta);
+        if meta.is_file() && (1..=limit).contains(&stamp.mtime) {
+            stamps[i] = Some(stamp);
+            packages.entry(package).or_default().push(at);
+        }
+    };
+    for (i, part) in manifest.parts.iter().enumerate() {
+        if part.outputs.iter().any(|&at| leave[at as usize]) {
+            continue;
+        }
+        for &at in &part.reads {
+            readers[at as usize].push(i);
+        }
+        for &at in &part.outputs {
+            include(at, false);
+        }
+    }
+    for &at in &manifest.ours {
+        include(at, true);
+    }
+
+    let mut pending = Vec::new();
+    let mut queued = vec![false; manifest.parts.len()];
+    let mut moment = 0;
+    let mtime = |&at: &u32| stamps[at as usize].map(|stamp| stamp.mtime);
+    for (i, part) in manifest.parts.iter().enumerate() {
+        if let Some(latest) = part.reads.iter().filter_map(mtime).max()
+            && part.outputs.iter().filter_map(mtime).any(|t| t < latest)
+        {
+            moment = moment.max(latest);
+            queued[i] = true;
+            pending.extend_from_slice(&part.outputs);
+        }
+    }
+    // Cargo may have asked about a changed file on a script's behalf.
+    // Do not let a transcript overtake it, even for a backdated edit.
+    if moment == 0
+        || differences.iter().any(|d| {
+            let input = &manifest.inputs[d.input as usize];
+            job.roots
+                .join(input.root, &input.path)
+                .and_then(|p| p.metadata().ok())
+                .is_none_or(|meta| !meta.is_file() || Stamp::of(&meta).mtime <= moment)
+        })
+    {
+        return 0;
+    }
+
+    let time = UNIX_EPOCH + Duration::from_nanos(moment as u64);
+    let mut count = 0;
+    while let Some(at) = pending.pop() {
+        let i = at as usize;
+        let Some(stamp) = stamps[i].take() else {
+            continue;
+        };
+        if stamp.mtime >= moment {
+            continue;
+        }
+        let out = &manifest.outputs[i];
+        let path = target.join(&out.path);
+        let Ok(file) = cleanup.open_predecessor(&path) else {
+            continue;
+        };
+        // Recheck the descriptor after checking the path. It must still
+        // point to the verified file and have no other name.
+        if !store.holds(out, &path, &job.roots)
+            || !file
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.nlink() == 1 && Stamp::of(&meta) == stamp)
+            || file.set_modified(time).is_err()
+        {
+            continue;
+        }
+        count += 1;
+        if programs.contains(&at)
+            && let Some(package) = product_package(&out.path, "out")
+            && let Some(files) = packages.remove(package)
+        {
+            pending.extend(files);
+        }
+        for reader in readers[i].drain(..) {
+            if !std::mem::replace(&mut queued[reader], true) {
+                pending.extend_from_slice(&manifest.parts[reader].outputs);
+            }
+        }
+    }
+    count
+}
+
 fn continue_checked(
     job: &Job,
     store: &mut Store,
     manifest: &mut Manifest,
     here: &mut Here<'_>,
     reuse: Reuse,
-    existing: &mut Vec<(usize, State)>,
-    proven: usize,
+    (existing, proven): (&mut Vec<(usize, State)>, usize),
+    _time: Option<libc::timespec>,
 ) -> std::result::Result<Start, ContinuationMiss> {
     let other = reuse == Reuse::Other;
     let Some(target) = job.roots.path(roots::TARGET) else {
@@ -7275,20 +7531,42 @@ fn continue_checked(
     // missing. In an otherwise verified live build, let Cargo remake a
     // few missing compiler files or dep markers. Bound the graph walks
     // when the target is empty or has been substantially pruned.
-    const MAX_MISSING: usize = 16;
+    const MAX_GAPS: usize = 16;
     let mut missing = Vec::new();
+    let mut replaced = Vec::new();
+    // Another command can have compiled a shared library differently.
+    // Only try to remake it for this same command, with no replanning
+    // and no script to run. A different mode, type or link still fails.
+    let repair = !other
+        && job.mixed_target.is_none()
+        && elsewhere.is_none()
+        && replanned.is_empty()
+        && outputs.compilers_only(manifest);
+    let live_script = reuse == Reuse::LiveScript;
     let (mut mismatch, hashed) = if !inputs_hold {
         (None, 0)
-    } else if reuse == Reuse::LiveScript {
-        let pending = std::sync::Mutex::new(&mut missing);
-        store.check_outputs(&manifest.outputs, &outputs.leave, &job.roots, |index| {
-            let mut list = pending.lock().unwrap();
-            if list.len() == MAX_MISSING {
-                return false;
-            }
-            list.push(index);
-            true
-        })
+    } else if live_script || repair {
+        let compilers = repair.then(|| compiler_files(manifest));
+        let pending = std::sync::Mutex::new((&mut missing, &mut replaced));
+        store.check_outputs(
+            &manifest.outputs,
+            &outputs.leave,
+            &job.roots,
+            |index, change| {
+                let mut lists = pending.lock().unwrap();
+                if lists.0.len() + lists.1.len() >= MAX_GAPS {
+                    return false;
+                }
+                match change {
+                    "missing" if live_script => lists.0.push(index),
+                    "contents" | "size" if compilers.as_ref().is_some_and(|files| files[index]) => {
+                        lists.1.push((index, change))
+                    }
+                    _ => return false,
+                }
+                true
+            },
+        )
     } else {
         store.holds_all_parallel(&manifest.outputs, &outputs.leave, &job.roots)
     };
@@ -7304,6 +7582,7 @@ fn continue_checked(
         && !differences.is_empty()
         && replanned.is_empty()
         && missing.is_empty()
+        && replaced.is_empty()
         && outputs.compilers_only(manifest)
         && let Some(verified) =
             active_compiler_cache(job, store, manifest, failure, &outputs.leave, &cargo_locks)
@@ -7317,42 +7596,53 @@ fn continue_checked(
         && elsewhere.is_none()
         && differences.is_empty()
         && missing.is_empty()
+        && replaced.is_empty()
         && !outputs.leave.iter().any(|&skip| skip)
         && let Some((bytes, _)) = switch_compiler_cache(job, store, manifest, failure, &cargo_locks)
     {
         store.count("restored_bytes", bytes);
         mismatch = None;
     }
-    if mismatch.is_none() && !missing.is_empty() {
+    if mismatch.is_none() && (!missing.is_empty() || !replaced.is_empty()) {
         missing.sort_unstable();
-        let failure = crate::cas::OutputMismatch {
-            index: Some(missing[0]),
-            change: "missing",
+        replaced.sort_unstable();
+        let first = |index, change| crate::cas::OutputMismatch {
+            index: Some(index),
+            change,
         };
-        if let Some((next, mut retry)) = leave_missing(manifest, &stale, &missing) {
-            let line = format!(
-                "rechecking in-place with missing outputs missing_outputs={}{}",
-                missing.len(),
-                output_mismatch_fields(manifest, failure)
-            );
-            job.explain(&line);
-            log(job.name(), line);
-            live_tests = keep_live_tests(manifest, target, &mut retry.leave);
-            // The scan checked every retained output under these profile
-            // locks. The new plan may only remove files from that set.
-            if outputs
-                .leave
-                .iter()
-                .zip(&retry.leave)
-                .all(|(old, new)| !*old || *new)
-            {
-                outputs = retry;
-                stale = next;
-            } else {
-                mismatch = Some(failure);
+        let gap = missing
+            .first()
+            .map(|&i| ("missing", missing.len(), first(i, "missing")));
+        let different = replaced
+            .first()
+            .map(|&(i, change)| ("replaced", replaced.len(), first(i, change)));
+        let retry = leave_incomplete(manifest, &stale, &missing, &replaced).and_then(
+            |(next, mut retry)| {
+                let tests = keep_live_tests(manifest, target, &mut retry.leave);
+                // These locks cover the files already checked. The new
+                // plan may only remove files from that verified set.
+                outputs
+                    .leave
+                    .iter()
+                    .zip(&retry.leave)
+                    .all(|(old, new)| !*old || *new)
+                    .then_some((next, retry, tests))
+            },
+        );
+        if let Some((next, retry, tests)) = retry {
+            for (kind, count, failure) in gap.into_iter().chain(different) {
+                let line = format!(
+                    "rechecking in-place with {kind} outputs {kind}_outputs={count}{}",
+                    output_mismatch_fields(manifest, failure)
+                );
+                job.explain(&line);
+                log(job.name(), line);
             }
+            live_tests = tests;
+            outputs = retry;
+            stale = next;
         } else {
-            mismatch = Some(failure);
+            mismatch = gap.or(different).map(|(_, _, failure)| failure);
         }
     }
     let Stale {
@@ -7431,9 +7721,17 @@ fn continue_checked(
             && let Some(path) = job.roots.join(found.root, &found.path)
         {
             let named = if matches!(found.state, State::Absent | State::RequiresAbsence) {
+                // Whose file it is and who looked for it decide what can
+                // be done about it, and the path alone says neither.
+                let whose = if manifest.output_at(found.root, &found.path).is_some() {
+                    "the build later wrote it"
+                } else {
+                    "the build recorded no output there"
+                };
                 format!(
-                    "one recorded build cannot go on in this target: {} was not there for it",
-                    path.display()
+                    "one recorded build cannot go on in this target: {} was not there for it ({} looked for it and {whose})",
+                    path.display(),
+                    looked_for(manifest, &job.roots, input.position())
                 )
             } else {
                 format!(
@@ -7550,6 +7848,22 @@ fn continue_checked(
         }
         if !probed.contains(directory) {
             let _ = cleanup.remove_dir(directory);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !replaced.is_empty()
+        && !differences.is_empty()
+        && !inherited_fingerprints(manifest)
+        && let Some(time) = _time
+        && let Some(key) = manifest.verified_key
+        && current_script_candidate(job, &job.recipe(), &key)
+    {
+        timing.next("alignment");
+        let aligned = advance_products(job, store, manifest, &cleanup, &leave, &differences, time);
+        if aligned > 0 {
+            let line = format!("aligned verified dependency times outputs={aligned}");
+            job.explain(&line);
+            log(job.name(), line);
         }
     }
     let now = manifest.current_probes(&differences);
@@ -15581,6 +15895,32 @@ mod tests {
             "nested/a/triple/release/deps/inner-0123abcd4567ef89",
         ] {
             assert_eq!(named(none), [], "{none}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn product_package_only_groups_direct_outputs_in_a_locked_profile() {
+        let file = Path::new("debug/build/lib/0123abcd4567ef89/out/libx.rlib");
+        assert_eq!(
+            product_package(file, "out"),
+            Some(Path::new("debug/build/lib"))
+        );
+        assert_eq!(product_package(file, "run"), None);
+        let stdout = Path::new("host/dev/build/lib/0123abcd4567ef89/run/stdout");
+        assert_eq!(
+            product_package(stdout, "run"),
+            Some(Path::new("host/dev/build/lib"))
+        );
+        for path in [
+            "build/lib/0123abcd4567ef89/out/f",
+            "debug/build/lib/0123abcd4567ef89/out/deeper/f",
+            "debug/build/lib/short/out/f",
+            "debug/build/../0123abcd4567ef89/out/f",
+            "debug/build/script/target/debug/build/lib/0123abcd4567ef89/out/f",
+            "debug/build/lib-0123abcd4567ef89/out/f",
+        ] {
+            assert_eq!(product_package(Path::new(path), "out"), None, "{path}");
         }
     }
 

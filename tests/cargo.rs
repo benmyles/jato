@@ -10075,6 +10075,18 @@ fn main() {
         fs::create_dir(made.join("host/found")).unwrap();
         write(p.root.join("inner/src/bin/inner.rs"), &program("four"));
         let foreign = run(b"four!?");
+        if command[0] == "build" {
+            // The in-place check names the script and the path. The
+            // partial restore for a test reports only the kind of input.
+            assert!(
+                foreign.lines().any(|line| {
+                    line.contains("host/found was not there for it")
+                        && line.contains("the build script ")
+                        && line.contains("the build recorded no output there")
+                }),
+                "{command:?}\n{foreign}"
+            );
+        }
         assert!(
             !foreign.contains("continuing in-place from recorded build"),
             "{command:?}\n{foreign}"
@@ -44471,7 +44483,19 @@ fn a_warm_test_refuses_an_unrelated_changed_output() {
     warm_test_gap(TestGap::Changed);
 }
 
+#[test]
+fn a_warm_test_rechecks_a_replaced_library() {
+    warm_test_gap(TestGap::Replaced);
+}
+
+#[test]
+fn a_warm_test_rechecks_a_replaced_library_and_a_missing_marker_together() {
+    warm_test_gap(TestGap::Both);
+}
+
 enum TestGap {
+    Both,
+    Replaced,
     Compiler,
     Borrowed,
     Several,
@@ -44585,7 +44609,25 @@ fn warm_test_gap(gap: TestGap) {
         }
         assert_eq!(removed.len(), 2);
     }
-    fs::remove_file(target.join(&lib)).unwrap();
+    if matches!(gap, TestGap::Both) {
+        let marker = files_of(&target)
+            .into_iter()
+            .find(|p| p.ends_with("dep-lib-leaf"))
+            .unwrap();
+        fs::remove_file(target.join(&marker)).unwrap();
+        removed.push(marker);
+    }
+    if matches!(gap, TestGap::Replaced | TestGap::Both) {
+        // A different library under the same name, length and mode.
+        let name = target.join(&lib);
+        let mut other = fs::read(&name).unwrap();
+        other[0] ^= 1;
+        fs::remove_file(&name).unwrap();
+        fs::write(&name, &other).unwrap();
+        make_old(&name);
+    } else {
+        fs::remove_file(target.join(&lib)).unwrap();
+    }
     if matches!(gap, TestGap::Changed) {
         let header = files_of(&target)
             .into_iter()
@@ -44622,6 +44664,17 @@ fn warm_test_gap(gap: TestGap) {
             );
             return;
         }
+        TestGap::Replaced | TestGap::Both => {
+            if matches!(gap, TestGap::Both) {
+                check("missing_outputs=1");
+                assert!(target.join(&removed[0]).is_file(), "{text}");
+            }
+            check("rechecking in-place with replaced outputs replaced_outputs=1");
+            check(
+                "output_root=target output_kind=rlib output_change=contents output_producer=compiler",
+            );
+            assert!(text.contains("replaced_producers=1"), "{text}");
+        }
         TestGap::Several => {
             check("missing_outputs=3");
             assert!(text.contains("missing_producers=1"), "{text}");
@@ -44644,7 +44697,9 @@ fn warm_test_gap(gap: TestGap) {
             "output_root=target output_kind=dep_marker output_change=missing output_producer=cargo",
         ),
     }
-    check("rechecking in-place with missing outputs");
+    if !matches!(gap, TestGap::Replaced) {
+        check("rechecking in-place with missing outputs");
+    }
     assert!(
         text.contains("continuing in-place") && !text.contains("Cargo runs once more"),
         "{text}"
@@ -49763,4 +49818,230 @@ fn a_script_that_runs_again_has_cargo_make_again_what_it_asks_about_of_another_c
     success(p.command().args(build));
     assert_eq!(value(), "two other\n");
     assert_eq!(said(&success(p.command().args(test))), "said two");
+}
+
+#[test]
+fn a_build_goes_on_in_place_where_another_command_replaced_a_library() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_side(&p.root);
+    let build = || success(p.command().env("JATO_LOG", "debug").args(["build", "-q"]));
+    build();
+    let hits = p.count("build_hit");
+    build();
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+
+    let target = p.root.join("target");
+    let paths = files_of(&target);
+    let library = |stem: &str| {
+        target.join(
+            paths
+                .iter()
+                .find(|path| {
+                    path.file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|n| n.starts_with(stem) && n.ends_with(".rlib"))
+                })
+                .unwrap(),
+        )
+    };
+    let (leaf, side) = (library("libleaf-"), library("libside-"));
+    let made = fs::read(&leaf).unwrap();
+    let side_was = fs::metadata(&side).unwrap().modified().unwrap();
+    // A different library under the same name with a size of its own.
+    fs::remove_file(&leaf).unwrap();
+    fs::write(&leaf, b"another selection").unwrap();
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("edited {} {}",leaf::value(),side::side());}"#,
+    );
+    let stored = p.count("build_stored");
+    let edited = build();
+    let trace = String::from_utf8_lossy(&edited.stderr);
+    assert!(
+        trace.contains("rechecking in-place with replaced outputs replaced_outputs=1")
+            && trace.contains("output_kind=rlib output_change=size")
+            && trace.contains("continuing in-place from recorded build")
+            && trace.contains("replaced_producers=1"),
+        "{trace}"
+    );
+    assert_eq!(p.count("build_stored"), stored + 1, "{}", p.stats());
+    assert_eq!(fs::read(&leaf).unwrap(), made);
+    assert_eq!(fs::metadata(&side).unwrap().modified().unwrap(), side_was);
+    let program = target.join("debug/app");
+    assert_eq!(
+        success(&mut Command::new(&program)).stdout,
+        b"edited one:none 5\n"
+    );
+    let before = fs::read(&program).unwrap();
+    let hits = p.count("build_hit");
+    build();
+    fs::remove_dir_all(&target).unwrap();
+    build();
+    assert_eq!(p.count("build_hit"), hits + 2, "{}", p.stats());
+    assert_eq!(fs::read(leaf).unwrap(), made);
+    assert_eq!(fs::read(program).unwrap(), before);
+}
+
+#[test]
+fn an_identical_newer_build_dependency_keeps_its_verified_readers() {
+    newer_build_dependency(DependencyEdit::Ordinary);
+}
+
+#[test]
+fn a_backdated_edit_keeps_cargo_in_charge_of_script_times() {
+    newer_build_dependency(DependencyEdit::Backdated);
+}
+
+#[test]
+fn a_newer_build_dependency_cannot_hide_a_change_watched_by_cargo() {
+    newer_build_dependency(DependencyEdit::Watched);
+}
+
+#[test]
+fn a_newer_build_dependency_never_retimes_a_link_outside_the_target() {
+    newer_build_dependency(DependencyEdit::Linked);
+}
+
+enum DependencyEdit {
+    Ordinary,
+    Backdated,
+    Watched,
+    Linked,
+}
+
+fn newer_build_dependency(change: DependencyEdit) {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_side(&p.root);
+    write(
+        p.root.join("side/Cargo.toml"),
+        "[package]\nname='side'\nversion='0.1.0'\nedition='2021'\n[build-dependencies]\nhelper={path='../helper'}\n",
+    );
+    write(
+        p.root.join("helper/Cargo.toml"),
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("helper/src/lib.rs"),
+        "pub fn number() -> u32 { 5 }",
+    );
+    write(
+        p.root.join("side/build.rs"),
+        r#"fn main() {
+        println!("cargo:rerun-if-changed=watch");
+        println!("cargo:rustc-env=NUMBER={}", helper::number());
+    }"#,
+    );
+    write(p.root.join("side/watch"), "before");
+    make_old(&p.root.join("side/watch"));
+    write(
+        p.root.join("side/src/lib.rs"),
+        r#"pub fn side() -> u32 { env!("NUMBER").parse().unwrap() }"#,
+    );
+    let build = || success(p.command().env("JATO_LOG", "debug").args(["build"]));
+    build();
+    let target = p.root.join("target");
+    let files = files_of(&target);
+    let find = |name: &str, suffix: &str| {
+        files
+            .iter()
+            .find(|p| {
+                p.to_str()
+                    .is_some_and(|s| s.contains(name) && s.ends_with(suffix))
+            })
+            .map(|p| target.join(p))
+    };
+    let Some(program) = find("/side/", "/out/build_script_build") else {
+        // The older Cargo does not group a package's units together.
+        return;
+    };
+    let transcript = find("/side/", "/run/stdout").unwrap();
+    let marker = find("/side/", "/dep-lib-side").unwrap();
+    let library = find("/libside-", ".rlib").unwrap();
+    let old_marker = fs::metadata(&marker).unwrap().modified().unwrap();
+    // Both of the helper's outputs have the same bytes as before. Give
+    // them a newer time than the script and its library, without sleeping.
+    let set = |file: &Path, secs| {
+        fs::File::open(file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    };
+    set(&program, 1_100_000_000);
+    set(&transcript, 1_100_000_001);
+    set(&library, 1_100_000_002);
+    for ext in [".rlib", ".rmeta"] {
+        set(&find("/libhelper-", ext).unwrap(), 1_200_000_000);
+    }
+    let leaf = find("/libleaf-", ".rlib").unwrap();
+    fs::remove_file(&leaf).unwrap();
+    fs::write(leaf, b"another selection").unwrap();
+    let edit = p.root.join("src/main.rs");
+    write(
+        &edit,
+        r#"fn main(){println!("edited {} {}",leaf::value(),side::side());}"#,
+    );
+    let alias = p.temp.path().join("second-name");
+    match change {
+        DependencyEdit::Ordinary => (),
+        DependencyEdit::Backdated => make_old(&edit),
+        DependencyEdit::Watched => {
+            // Cargo asked about this file on behalf of the script. Its
+            // new time falls between the transcript and the dependency.
+            let watch = p.root.join("side/watch");
+            write(&watch, "after");
+            set(&watch, 1_150_000_000);
+        }
+        DependencyEdit::Linked => fs::hard_link(&library, &alias).unwrap(),
+    }
+    let edited = build();
+    let log = String::from_utf8_lossy(&edited.stderr);
+    assert!(
+        log.contains("rechecking in-place with replaced outputs"),
+        "{log}"
+    );
+    assert_eq!(
+        success(&mut Command::new(target.join("debug/app"))).stdout,
+        b"edited one:none 5\n"
+    );
+    if matches!(change, DependencyEdit::Linked) {
+        assert_eq!(
+            fs::metadata(alias).unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_100_000_002),
+            "{log}"
+        );
+    } else if matches!(change, DependencyEdit::Backdated | DependencyEdit::Watched) {
+        assert!(!log.contains("aligned verified dependency times"), "{log}");
+        if matches!(change, DependencyEdit::Watched) {
+            assert!(log.contains("Compiling side "), "{log}");
+            assert!(
+                fs::metadata(transcript).unwrap().modified().unwrap()
+                    > std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_200_000_000),
+                "{log}"
+            );
+        }
+    } else {
+        assert!(log.contains("aligned verified dependency times"), "{log}");
+        assert!(
+            !log.contains("Compiling side ") && !log.contains("Compiling helper "),
+            "{log}"
+        );
+        assert_eq!(
+            fs::metadata(marker).unwrap().modified().unwrap(),
+            old_marker,
+            "{log}"
+        );
+        for path in [&program, &transcript, &library] {
+            assert_eq!(
+                fs::metadata(path).unwrap().modified().unwrap(),
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_200_000_000),
+                "{path:?} {log}"
+            );
+        }
+    }
 }

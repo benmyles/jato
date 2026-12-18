@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.260
+
+The 374 compilations in the previous entry had two causes. A library in the target differed from the package’s recorded build, so Jato started from another command. Asking Cargo to regenerate just that library and its observed readers still left 246 compilations. Cargo’s fingerprint log showed why. Other commands had rebuilt dependencies byte for byte with later times than the libraries and build scripts made from them.
+
+Jato now verifies the rest of the build under Cargo’s profile locks and leaves out the writers and readers of replaced compiler products. For an edit in that same target, verified libraries and build-script products can take the time of a newer verified dependency. No timestamp decides whether a file is valid. Cargo still sees its original source freshness markers. Regression tests cover a watched file changed between the two times, a backdated edit, a second hard link and a missing marker alongside a changed library.
+
+On the 158-package clone, the test after Clippy and two other packages’ tests asked for two of 680 compilations. One was the new test and one the library. One replay of the saved target and cache took 12.6 s, the repeat 2.8 s and an empty-target restore 2.9 s. These were test-profile runs with eight jobs, Rust 1.100.1, Linux 7.3.4, Btrfs, an EPYC 9354 with 32 cores and 64 threads, 251 GiB of RAM and load 76 to 93.
+
+An independent build with a fresh cache left 6,344 corresponding files. Of 710 differences, 680 were cache mount paths in dependency files and 25 were random object suffixes. Two native archives had identical members in different orders. The rest were Rust archive metadata, warning order and executable metadata. The warnings, source locations, code and data agreed. In a controlled replay with script caching and seeding off, a changed library, an identical newer build dependency and an edited assertion, all 928 individual lookups hit. `bench/same.py` matched all 6,344 files in place and all 6,342 restored files. Cargo creates the other two lock files.
+
 ## 2026-12-17 · Jato 0.22.259
 
 The Olo lead sent a measured build an hour after 0.22.258 went in: an agent edited one test in one file and ran `jato test -p` for that package with a test’s name, in a target that had built and run the same tests minutes before. 387 s inside Cargo, and `jato why` said `starting from an earlier build … 508 of its 680 compilations to make again … with 103 build scripts to run again`, and below it `inputs=1 script_programs=1 … borrowed=196 consumers=310 scripts_with_changed_inputs=1`. One compilation read the file. One build script read it too, under another name. The other 506 were made again for a rule.

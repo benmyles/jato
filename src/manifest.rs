@@ -667,6 +667,10 @@ impl InputMismatch {
             })
     }
 
+    pub(crate) fn position(&self) -> usize {
+        self.position
+    }
+
     fn new(input: &Input, change: Changed, position: usize) -> Self {
         let kind = if matches!(input.state, State::Dir(..)) {
             "directory"
@@ -720,6 +724,13 @@ pub struct Script {
     pub started: Vec<u32>,
 }
 
+/// Why an otherwise retained compiler product needs to be made again.
+#[derive(Clone, Copy)]
+pub(crate) enum CompilerChange {
+    Missing,
+    Replaced,
+}
+
 /// What a build that starts from another has to do about the inputs that
 /// differ.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -754,6 +765,7 @@ pub(crate) struct RebuildCauses {
     inputs: usize,
     programs: usize,
     missing: usize,
+    replaced: usize,
     pinned: usize,
     scripts: usize,
     widest: Option<(u32, usize)>,
@@ -767,8 +779,13 @@ impl RebuildCauses {
         if count == 0 || (count == 1 && self.inputs == 1 && self.scripts == 0) {
             return None;
         }
-        let consumers =
-            count - self.inputs - self.programs - self.pinned - self.missing - self.selection;
+        let consumers = count
+            - self.inputs
+            - self.programs
+            - self.pinned
+            - self.missing
+            - self.replaced
+            - self.selection;
         let mut line = format!(
             "compilations left out inputs={} script_programs={} location={} consumers={consumers} scripts_with_changed_inputs={}",
             self.inputs, self.programs, self.pinned, self.scripts,
@@ -778,6 +795,9 @@ impl RebuildCauses {
         }
         if self.missing != 0 {
             line.push_str(&format!(" missing_producers={}", self.missing));
+        }
+        if self.replaced != 0 {
+            line.push_str(&format!(" replaced_producers={}", self.replaced));
         }
         if let Some((at, breadth)) = self.widest {
             let input = &manifest.inputs[at as usize];
@@ -3548,12 +3568,18 @@ impl Manifest {
         Ok(stale)
     }
 
-    /// When one local compiler file is missing, Cargo can regenerate its
-    /// producer and all consumers. Never infer ownership from a filename.
+    /// Cargo can regenerate the compiler file and all its consumers
+    /// whether the file disappeared or now holds different bytes.
+    /// Never infer ownership from a filename.
     /// Require an observed chain into this selection before asking Cargo
     /// to make another command's output again. A script must keep the
     /// answers it observed in its current output directory.
-    pub(crate) fn without_compiler_file(&self, stale: &Stale, file: usize) -> Option<Stale> {
+    pub(crate) fn without_compiler_file(
+        &self,
+        stale: &Stale,
+        file: usize,
+        change: CompilerChange,
+    ) -> Option<Stale> {
         let output = self.outputs.get(file)?;
         let index = u32::try_from(file).ok()?;
         if output.root != crate::roots::TARGET
@@ -3573,7 +3599,7 @@ impl Manifest {
         if writers.next().is_some() || self.ours.contains(&index) {
             return None;
         }
-        // Another missing file may already have selected this producer.
+        // Another file may already have selected this producer.
         if stale.again[writer] {
             return Some(stale.clone());
         }
@@ -3583,6 +3609,9 @@ impl Manifest {
         next.again.fill(false);
         next.again[writer] = true;
         self.invalidate_consumers(&mut next);
+        // A compiler of a script's own Cargo can run only if the
+        // script does. Check those units as for a change to their inputs.
+        self.scripts_of_stale_units(&mut next, false, 0).ok()?;
         if next.scripts.iter().any(|dirty| *dirty)
             || !next
                 .again
@@ -3595,7 +3624,10 @@ impl Manifest {
         for (needed, prior) in next.again.iter_mut().zip(&stale.again) {
             *needed |= *prior;
         }
-        next.causes.missing += 1;
+        match change {
+            CompilerChange::Missing => next.causes.missing += 1,
+            CompilerChange::Replaced => next.causes.replaced += 1,
+        }
         Some(next)
     }
 
@@ -4370,6 +4402,86 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_compiler_file_has_its_compiler_and_its_readers_made_again() {
+        let mut build = Manifest {
+            outputs: (0u8..5)
+                .map(|n| Output {
+                    root: crate::roots::TARGET,
+                    path: format!("debug/{n}").into(),
+                    digest: [n; 32],
+                    size: 1,
+                    mode: 0o644,
+                    encoding: Encoding::Raw,
+                })
+                .collect(),
+            // A library, the library made from it, a test made from that,
+            // one nobody of them read, and a build script's program.
+            parts: (0u32..5)
+                .map(|id| Part {
+                    reads: match id {
+                        1 => vec![0],
+                        2 => vec![1],
+                        _ => vec![],
+                    },
+                    outputs: vec![id],
+                    ..Default::default()
+                })
+                .collect(),
+            scripts: vec![Script {
+                program: 4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut stale = build.stale_parts(&[], false).unwrap();
+        stale.again[2] = true;
+        stale.causes.inputs = 1;
+        let retry = build
+            .without_compiler_file(&stale, 0, CompilerChange::Replaced)
+            .unwrap();
+        assert_eq!(retry.again, [true, true, true, false, false]);
+        assert_eq!(retry.scripts, [false]);
+        assert_eq!((retry.causes.replaced, retry.causes.missing), (1, 0));
+        let line = retry.causes.explain(&build, 3).unwrap();
+        assert!(
+            line.contains("inputs=1") && line.contains("consumers=1"),
+            "{line}"
+        );
+        assert!(line.ends_with(" replaced_producers=1"), "{line}");
+        // Selected already for another replaced file, it is counted once.
+        let both = build
+            .without_compiler_file(&retry, 1, CompilerChange::Replaced)
+            .unwrap();
+        assert_eq!(both.again, retry.again);
+        assert_eq!(both.causes.replaced, 1);
+        // A build script's program is no compiler's file to make again
+        // without the script, and what is not in the record is nobody's.
+        assert!(
+            build
+                .without_compiler_file(&stale, 4, CompilerChange::Replaced)
+                .is_none()
+        );
+        assert!(
+            build
+                .without_compiler_file(&stale, 5, CompilerChange::Replaced)
+                .is_none()
+        );
+        // A Cargo started by the script owns this compiler. Even if
+        // the outer command used its result, only the script could
+        // have that Cargo make it again.
+        build.outputs[0].path = "inner/debug/deps/libleaf-1234567890abcdef.rlib".into();
+        build.outputs.push(Output {
+            path: "inner/debug/.fingerprint/leaf-1234567890abcdef/dep-lib-leaf".into(),
+            digest: [5; 32],
+            ..build.outputs[0].clone()
+        });
+        build.scripts[0].outputs.push(5);
+        for change in [CompilerChange::Missing, CompilerChange::Replaced] {
+            assert!(build.without_compiler_file(&stale, 0, change).is_none());
+        }
+    }
+
+    #[test]
     fn missing_compiler_files_need_an_observed_consumer_in_the_selection() {
         let mut build = Manifest {
             outputs: (0u8..4)
@@ -4399,29 +4511,59 @@ mod tests {
         let mut stale = build.stale_parts(&[], false).unwrap();
         stale.again[2] = true;
         stale.causes.inputs = 1;
-        let retry = build.without_compiler_file(&stale, 0).unwrap();
+        let retry = build
+            .without_compiler_file(&stale, 0, CompilerChange::Missing)
+            .unwrap();
         assert_eq!(retry.again, [true, true, true, false]);
         assert_eq!(retry.causes.missing, 1);
-        assert!(build.without_compiler_file(&stale, 3).is_none());
-        assert!(build.without_compiler_file(&stale, 4).is_none());
+        assert!(
+            build
+                .without_compiler_file(&stale, 3, CompilerChange::Missing)
+                .is_none()
+        );
+        assert!(
+            build
+                .without_compiler_file(&stale, 4, CompilerChange::Missing)
+                .is_none()
+        );
         build.ours.push(0);
-        assert!(build.without_compiler_file(&stale, 0).is_none());
+        assert!(
+            build
+                .without_compiler_file(&stale, 0, CompilerChange::Missing)
+                .is_none()
+        );
         build.ours.clear();
         build.outputs[0].root = crate::roots::WORK;
-        assert!(build.without_compiler_file(&stale, 0).is_none());
+        assert!(
+            build
+                .without_compiler_file(&stale, 0, CompilerChange::Missing)
+                .is_none()
+        );
         build.outputs[0].root = crate::roots::TARGET;
         build.parts[1].outputs.push(0);
-        assert!(build.without_compiler_file(&stale, 0).is_none());
+        assert!(
+            build
+                .without_compiler_file(&stale, 0, CompilerChange::Missing)
+                .is_none()
+        );
         build.parts[1].outputs.pop();
         build.scripts.push(Script {
             program: 1,
             ..Default::default()
         });
         let stale = build.stale_parts(&[], false).unwrap();
-        assert!(build.without_compiler_file(&stale, 0).is_none());
+        assert!(
+            build
+                .without_compiler_file(&stale, 0, CompilerChange::Missing)
+                .is_none()
+        );
         build.scripts[0].program = 3;
         build.scripts[0].outputs.push(0);
-        assert!(build.without_compiler_file(&stale, 0).is_none());
+        assert!(
+            build
+                .without_compiler_file(&stale, 0, CompilerChange::Missing)
+                .is_none()
+        );
     }
 
     #[test]
