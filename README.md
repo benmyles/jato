@@ -80,7 +80,7 @@ For large binary outputs, the same readers can also check for embedded workspace
 | Run a test suite | `jato test` can run test binaries in parallel and reuse passing results. A change to a fixture can invalidate even a test that only checked whether it existed. Jato never caches tests that use the network. |
 | Repeat a focused test | After a Rust edit, Jato can rebuild just the affected crates without waiting for Cargo’s build lock. |
 | Navigate code | With `jato rust-analyzer`, terminal queries can see unsaved edits in your editor. |
-| Run several agents at once | Jato limits how many compilers run across builds using the same local cache. Two builds that need the same compilation can share its result as soon as the index transaction commits, even during cache cleanup. Compilers finishing together can also share an index write for their incremental state. |
+| Run several agents at once | Jato limits how many compilers run across builds using the same local cache. When one compilation finishes, waiting Linux builds can check and restore the result in parallel, even during cache cleanup. Each build checks its own inputs, including files read by macros. Compilers finishing together can also share an index write for their incremental state. |
 
 ## Install
 

@@ -23,7 +23,7 @@ const F_OFD_SETLK: libc::c_int = libc::F_OFD_SETLK;
 #[cfg(target_os = "linux")]
 const F_OFD_SETLKW: libc::c_int = libc::F_OFD_SETLKW;
 
-/// Guard holding a 1-byte exclusive OFD range lock until dropped.
+/// Guard holding a 1-byte OFD range lock until dropped.
 pub struct OfdLock {
     file: File,
     #[cfg(target_os = "linux")]
@@ -172,6 +172,16 @@ impl OfdLock {
     where
         F: FnOnce(),
     {
+        Self::acquire(cache_dir, pool, offset, on_wait, false)
+    }
+
+    fn acquire(
+        cache_dir: &Path,
+        pool: &str,
+        offset: i64,
+        on_wait: impl FnOnce(),
+        share_after_wait: bool,
+    ) -> Result<(Self, bool)> {
         let file = open_pool_file(cache_dir, pool)?;
         #[cfg(target_os = "linux")]
         {
@@ -179,7 +189,12 @@ impl OfdLock {
                 Ok(()) => Ok((Self { file, offset }, false)),
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) => {
                     on_wait();
-                    fcntl_ofd(&file, F_OFD_SETLKW, offset)
+                    let kind = if share_after_wait {
+                        libc::F_RDLCK
+                    } else {
+                        libc::F_WRLCK
+                    };
+                    fcntl_ofd_type(&file, F_OFD_SETLKW, kind as _, offset)
                         .with_context(|| format!("locking {pool}:{offset}"))?;
                     Ok((Self { file, offset }, true))
                 }
@@ -188,7 +203,7 @@ impl OfdLock {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = offset;
+            let _ = (offset, share_after_wait);
             match file.try_lock() {
                 Ok(()) => Ok((Self { file }, false)),
                 Err(fs::TryLockError::WouldBlock) => {
@@ -199,6 +214,42 @@ impl OfdLock {
                 Err(e) => Err(e).with_context(|| format!("locking {pool}")),
             }
         }
+    }
+}
+
+/// The first compiler takes the byte exclusively. On Linux, waiters
+/// can check and restore the published result together. Keep the guard
+/// private until the caller has an exclusive lock for compilation.
+pub(crate) struct RecipeLock {
+    lock: OfdLock,
+    pub waited: bool,
+}
+
+impl RecipeLock {
+    pub fn take(dir: &Path, offset: i64, on_wait: impl FnOnce()) -> Result<Self> {
+        let (lock, waited) = OfdLock::acquire(dir, "recipes", offset, on_wait, true)?;
+        Ok(Self { lock, waited })
+    }
+
+    /// Return the exclusive lock and whether another compiler could
+    /// have published a result since this caller checked.
+    pub fn for_run(self) -> Result<(OfdLock, bool)> {
+        let lock = self.lock;
+        #[cfg(target_os = "linux")]
+        if self.waited {
+            match fcntl_ofd(&lock.file, F_OFD_SETLK, lock.offset) {
+                Ok(()) => (),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) => {
+                    // Two readers can both miss. Never block on an
+                    // upgrade with either reader's lock still held.
+                    fcntl_ofd_type(&lock.file, F_OFD_SETLK, libc::F_UNLCK as _, lock.offset)?;
+                    fcntl_ofd(&lock.file, F_OFD_SETLKW, lock.offset)?;
+                    return Ok((lock, true));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok((lock, false))
     }
 }
 
@@ -497,6 +548,61 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn waiters_can_check_one_publication_together_but_only_one_can_compile() -> Result<()> {
+        use std::sync::mpsc;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let offset = 23;
+        let timeout = Duration::from_secs(10);
+        std::thread::scope(|scope| -> Result<()> {
+            let writer = OfdLock::lock(dir, "recipes", offset)?;
+            let (waiting, queued) = mpsc::channel();
+            let (checking, guards) = mpsc::channel();
+            for _ in 0..2 {
+                let waiting = waiting.clone();
+                let checking = checking.clone();
+                scope.spawn(move || {
+                    let lock = RecipeLock::take(dir, offset, || {
+                        let _ = waiting.send(());
+                    });
+                    let _ = checking.send(lock);
+                });
+            }
+            queued.recv_timeout(timeout)?;
+            queued.recv_timeout(timeout)?;
+            assert!(guards.try_recv().is_err());
+            drop(writer);
+
+            // Neither lookup needs to finish for the other to start.
+            let a = guards.recv_timeout(timeout)??;
+            let b = guards.recv_timeout(timeout)??;
+            assert!(a.waited && b.waited);
+            assert!(OfdLock::try_lock(dir, "recipes", offset)?.is_none());
+            assert!(OfdLock::try_lock(dir, "recipes", offset + 1)?.is_some());
+
+            // Both lookups miss. One must let go and check again after
+            // the other compiler finishes, even if it wanted to run first.
+            let (started, running) = mpsc::channel();
+            for ticket in [a, b] {
+                let started = started.clone();
+                scope.spawn(move || {
+                    let _ = started.send(ticket.for_run());
+                });
+            }
+            let (first, _) = running.recv_timeout(timeout)??;
+            assert!(OfdLock::try_lock(dir, "recipes", offset)?.is_none());
+            assert!(running.try_recv().is_err());
+            drop(first);
+            let (second, recheck) = running.recv_timeout(timeout)??;
+            assert!(recheck);
+            drop(second);
+            assert!(OfdLock::try_lock(dir, "recipes", offset)?.is_some());
+            Ok(())
+        })
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -37638,6 +37638,206 @@ fn diag_ignores_vendored_crate_plans_from_sibling_worktree() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn concurrent_compilers_check_their_own_included_files_after_waiting() {
+    use std::io::{Seek, SeekFrom};
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let root = p.temp.path();
+    let log = root.join("wait.log");
+    let command = |checkout: &Path| {
+        let mut cmd = p.command_in(checkout);
+        cmd.env("JATO_LOG", &log)
+            .env("JATO_COALESCE", "1")
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .env_remove("LEAF_ENV")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(["run", "--quiet"]);
+        cmd
+    };
+    let lib = "mod value; pub use value::value; fn warning_from_leaf() {}";
+    write(p.root.join("leaf/src/lib.rs"), lib);
+    success(&mut command(&p.root));
+    let initial = fs::read_to_string(&log).unwrap();
+    let offset = initial
+        .lines()
+        .find_map(|l| l.split_once("[leaf] recipes.lock byte="))
+        .unwrap()
+        .1
+        .parse::<u64>()
+        .unwrap();
+    let mut gate = fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("cache/locks/recipes.lock"))
+        .unwrap();
+    gate.seek(SeekFrom::Start(offset)).unwrap();
+    // SAFETY: gate is open for writing at the leaf recipe offset.
+    assert_eq!(
+        unsafe { libc::lockf(gate.as_raw_fd(), libc::F_TLOCK, 1) },
+        0
+    );
+    let mut children = Vec::new();
+    // Only the bytes included by the leaf differ. They are observed at
+    // compilation and are deliberately absent from the scheduling key.
+    for (i, value) in ["red", "blue", "blue", "red", ""].into_iter().enumerate() {
+        let checkout = root.join(format!("copy-{i}"));
+        populate(&checkout);
+        let text = checkout.join("leaf/src/text file");
+        if value.is_empty() {
+            fs::remove_file(text).unwrap();
+        } else {
+            write(text, value);
+        }
+        write(checkout.join("leaf/src/lib.rs"), lib);
+        let child = spawn_retry_etxtbsy(&mut command(&checkout));
+        children.push((value, child));
+    }
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let queued = loop {
+        let events = fs::read_to_string(&log).unwrap_or_default();
+        let count = events
+            .matches("[leaf] waiting for another compilation")
+            .count();
+        if count == children.len()
+            || children
+                .iter_mut()
+                .any(|(_, child)| child.try_wait().unwrap().is_some())
+            || Instant::now() >= deadline
+        {
+            break count;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(gate);
+    let results: Vec<_> = children
+        .into_iter()
+        .map(|(value, child)| (value, child.wait_with_output().unwrap()))
+        .collect();
+    let events = fs::read_to_string(log).unwrap();
+    assert_eq!(queued, results.len(), "{events}");
+    for (value, output) in results {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if value.is_empty() {
+            assert!(
+                !output.status.success() && stderr.contains("text file"),
+                "{stderr}"
+            );
+        } else {
+            assert!(
+                output.status.success() && stderr.contains("warning_from_leaf"),
+                "{stderr}"
+            );
+            assert_eq!(output.stdout, format!("{value}:none\n").as_bytes());
+        }
+    }
+    assert_eq!(events.matches("[leaf] hit").count(), 2, "{events}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_publication_during_the_first_lookup_prevents_a_duplicate_compilation() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let root = p.temp.path();
+    let notes = root.join("recipes");
+    fs::create_dir(&notes).unwrap();
+    let run = |name: &str, value: &str| {
+        let checkout = root.join(name);
+        populate(&checkout);
+        write(checkout.join("leaf/src/text file"), value);
+        let mut cmd = p.command_in(&checkout);
+        cmd.env("JATO_COALESCE", "1")
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .env_remove("LEAF_ENV")
+            .args(["run", "--quiet"]);
+        cmd
+    };
+    let seed = success(run("seed", "old").env("JATO_RECIPES", &notes));
+    assert_eq!(seed.stdout, b"old:none\n");
+
+    // Jato writes its recipe trace immediately after reading the
+    // candidates. Pause only the leaf there, before it takes the lock.
+    let name = fs::read_dir(&notes)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .find(|file| file.as_encoded_bytes().starts_with(b"leaf."))
+        .unwrap();
+    let dir = root.join("pause");
+    fs::create_dir(&dir).unwrap();
+    let trace = dir.join(name);
+    success(Command::new("mkfifo").arg(&trace));
+    let mut pipe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&trace)
+        .unwrap();
+    let mut bytes = [0u8; 4096];
+    let mut filled = 0;
+    loop {
+        match pipe.write(&bytes) {
+            Ok(0) => panic!("no progress filling the recipe pipe"),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(filled >= bytes.len());
+    let mut watch = inotify::Inotify::init().unwrap();
+    watch
+        .watches()
+        .add(&trace, inotify::WatchMask::OPEN)
+        .unwrap();
+    let mut child = spawn_retry_etxtbsy(
+        run("first", "new")
+            .env("JATO_RECIPES", &dir)
+            .env("JATO_LOG", "debug")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    let until = Instant::now() + Duration::from_secs(90);
+    loop {
+        match watch.read_events(&mut bytes) {
+            Ok(_) => break,
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => panic!("{e}"),
+            _ => (),
+        }
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let other = success(&mut run("other", "new"));
+    assert_eq!(other.stdout, b"new:none\n");
+    fs::rename(&trace, root.join("paused")).unwrap();
+    while filled > 0 {
+        let n = filled.min(bytes.len());
+        pipe.read_exact(&mut bytes[..n]).unwrap();
+        filled -= n;
+    }
+    let result = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert_eq!(result.stdout, b"new:none\n");
+    assert!(stderr.contains("[leaf] hit"), "{stderr}");
+}
+
 #[test]
 fn divergent_worktrees_compile_same_crate_in_parallel_without_false_coalescing() {
     if !observes() {

@@ -994,16 +994,19 @@ impl Server {
             && job.facts.compiles()
             && std::env::var_os("JATO_ASYNC_RECORD").is_none_or(|v| v != "0");
         let mut pending = async_cargo.then(Default::default);
-        let mut found = match command::reuse_unit(&job, &mut store, &recipe, pending.as_mut()) {
-            Ok(found) => found,
-            Err(e) => {
-                log(job.name(), format_args!("lookup failed: {e:#}"));
-                None
-            }
-        };
+        let mut checked = Vec::new();
+        let mut found =
+            match command::reuse_unit(&job, &mut store, &recipe, &mut checked, pending.as_mut()) {
+                Ok(found) => found,
+                Err(e) => {
+                    log(job.name(), format_args!("lookup failed: {e:#}"));
+                    None
+                }
+            };
         let mut lock = None;
         if found.is_none() {
-            (lock, found) = command::before_running(&job, &mut store, &recipe, pending.as_mut());
+            (lock, found) =
+                command::before_running(&job, &mut store, &recipe, checked, pending.as_mut());
         }
         let run = UnitRun {
             cargo,
@@ -2687,7 +2690,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         job, store, recipe, ..
     } = &mut prepared;
     let mut cache = LookupCache::new(&job.roots);
-    match command::reuse_cached(job, store, recipe, true, Some(&mut cache)) {
+    match command::reuse_cached(job, store, recipe, &mut cache) {
         Ok(Some((outcome, manifest))) => {
             let lookup_done = Instant::now();
             let Some(display) = replay_display(job, &outcome.stderr) else {
@@ -3235,7 +3238,7 @@ pub fn ready(
         job, store, recipe, ..
     } = &mut prepared;
     let mut cache = LookupCache::new(&job.roots);
-    match command::reuse_cached(job, store, recipe, true, Some(&mut cache)) {
+    match command::reuse_cached(job, store, recipe, &mut cache) {
         Ok(Some((outcome, manifest))) => {
             let lookup_done = Instant::now();
             let ready_exec = if outcome.code == 0 && can_replay(job, &outcome.stderr) {

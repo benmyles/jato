@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Start several different builds of one project at the same moment.
+"""Start several builds of one project at the same moment.
 
-Each build has its own copy of the project and its own target directory,
-and compiles everything with a compiler setting of its own, so no build
-can use what another one compiled: this measures how the builds share
-the machine, not the cache. All the builds of one contender share that
-contender's store and daemon, as they would on a developer's machine.
+Each build has its own copy of the project and its own target directory.
+By default each build uses a distinct compiler setting to measure how
+the builds share the machine. With --same-flags they can also reuse one
+another's compilations. All builds of one contender share its store and
+daemon, as they would on a developer's machine.
 
 Reported per contender: seconds until the last build finished, processor
 seconds used by all of them, the largest number of compilers running at
@@ -109,6 +109,8 @@ def main():
                         help="a program under the profile directory to run from each build, with its arguments, as one word")
     parser.add_argument("--profile-dir", default="debug")
     parser.add_argument("--builds", type=int, default=4)
+    parser.add_argument("--same-flags", action="store_true",
+                        help="use the project's compiler settings in every checkout so builds can share results")
     parser.add_argument("--tools", nargs="+", choices=TOOLS, default=["cargo", "jato", "jato-unlimited"])
     parser.add_argument("--jato", default="jato")
     parser.add_argument("--post-cargo", action="store_true",
@@ -182,10 +184,11 @@ def main():
                         project = private / f"checkout-{n}"
                         subprocess.run(["cp", "-a", "--reflink=auto", source, project], check=True)
                         shutil.rmtree(project / "target", ignore_errors=True)
-                        # A setting no crate looks at, which makes every compilation this build's own.
-                        setting = f"target.'cfg(all())'.rustflags=[\"--cfg=jato_bench_build_{trial}_{n}\"]"
-                        command = [*front, "build", "--locked", "--config", setting,
-                                   *[a for p in options.package for a in ("-p", p)]]
+                        command = [*front, "build", "--locked"]
+                        if not options.same_flags:
+                            setting = f"target.'cfg(all())'.rustflags=[\"--cfg=jato_bench_build_{trial}_{n}\"]"
+                            command.extend(["--config", setting])
+                        command.extend(a for p in options.package for a in ("-p", p))
                         builds.append((project, command))
                     watched = daemon_pids(private) if tool == "kache" else []
                     served = sum(processes([pid]).get(pid, {}).get("cpu", 0) for pid in watched)
@@ -237,6 +240,8 @@ def main():
                         stats = json.loads(subprocess.check_output([jato, "stats", "--json"], env=env, cwd=source))
                         sample.update((key, value) for key, value in stats["counters"].items()
                                       if key.startswith("index_"))
+                        for key in ("hit", "miss", "coalesce_waits", "coalesce_wait_ms", "coalesced"):
+                            sample[key] = stats["counters"].get(key, 0)
                         if options.jato_max_size:
                             sample["jato_max_size"] = options.jato_max_size
                             sample["evicted"] = stats["counters"].get("evicted", 0)
@@ -249,7 +254,8 @@ def main():
                         subprocess.run([kache, "daemon", "stop"], env=env, cwd=source, capture_output=True)
                 shutil.rmtree(private, ignore_errors=True)
 
-    print(json.dumps(dict(project=source.name, packages=options.package, builds=options.builds, versions=versions,
+    print(json.dumps(dict(project=source.name, packages=options.package, builds=options.builds,
+                          same_flags=options.same_flags, versions=versions,
                           processors=os.cpu_count(), kernel=platform.release(), runs=options.runs, samples=samples), indent=2))
 
 

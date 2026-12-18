@@ -1555,9 +1555,10 @@ pub fn reuse_unit(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
+    checked: &mut Vec<crate::cas::Candidate>,
     pending: Option<&mut [crate::cas::PlanWrite; 2]>,
 ) -> Result<Option<(Outcome, Manifest)>> {
-    let found = reuse_cached(job, store, recipe, false, None)?;
+    let found = lookup(job, store, recipe, Lookup::Unit(checked))?;
     #[cfg(target_os = "linux")]
     if let Some((_, manifest)) = &found
         && job.scope == Scope::Unit
@@ -1582,22 +1583,27 @@ pub fn reuse_cached(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    tree: bool,
-    mut cache: Option<&mut LookupCache>,
+    cache: &mut LookupCache,
+) -> Result<Option<(Outcome, Manifest)>> {
+    lookup(job, store, recipe, Lookup::Build(cache))
+}
+
+enum Lookup<'a> {
+    Build(&'a mut LookupCache),
+    // Keep exactly the variants seen by a missed lookup. Asking again
+    // after the miss can hide a publication that landed during the check.
+    Unit(&'a mut Vec<crate::cas::Candidate>),
+}
+
+fn lookup(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    mut lookup: Lookup<'_>,
 ) -> Result<Option<(Outcome, Manifest)>> {
     let lookup_start = Instant::now();
     let mut forget = Vec::new();
-    let mut found = store.read(|s| {
-        search(
-            job,
-            s,
-            recipe,
-            tree,
-            &mut forget,
-            cache.as_deref_mut(),
-            lookup_start,
-        )
-    });
+    let mut found = store.read(|s| search(job, s, recipe, &mut lookup, &mut forget, lookup_start));
     for key in forget {
         store.forget(key);
     }
@@ -1610,7 +1616,7 @@ pub fn reuse_cached(
             job.facts.ansi,
         );
         if store.pull_remote(recipe, &mut here, &job.roots, true) {
-            if let Some(c) = cache.as_deref_mut() {
+            if let Lookup::Build(c) = &mut lookup {
                 c.candidates = None;
                 c.manifests.clear();
             }
@@ -1620,9 +1626,8 @@ pub fn reuse_cached(
                     job,
                     s,
                     recipe,
-                    tree,
+                    &mut lookup,
                     &mut forget_remote,
-                    cache,
                     lookup_start,
                 )
             });
@@ -1881,11 +1886,18 @@ fn search(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    tree: bool,
+    lookup: &mut Lookup<'_>,
     forget: &mut Vec<crate::cas::Rejected>,
-    mut cache: Option<&mut LookupCache>,
     lookup_start: Instant,
 ) -> Result<Option<(Outcome, Manifest)>> {
+    let mut cache = match lookup {
+        Lookup::Build(c) => Some(&mut **c),
+        Lookup::Unit(checked) => {
+            checked.clear();
+            None
+        }
+    };
+    let tree = cache.is_some();
     let candidates = if let Some(cached) = cache.as_ref().and_then(|c| c.candidates.as_ref()) {
         cached.clone()
     } else {
@@ -2233,6 +2245,9 @@ fn search(
         job.name(),
         format_args!("miss: {} (of {} recorded)", why, candidates.len()),
     );
+    if let Lookup::Unit(checked) = lookup {
+        **checked = candidates;
+    }
     Ok(None)
 }
 
@@ -15144,15 +15159,19 @@ fn coalesce_key(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Digest>
 /// Wait for another process that is running this same command on the same
 /// inputs, so that its result can be reused. Uses a byte-range OFD lock in
 /// `<cache>/locks/recipes.lock` so zero per-key lock files accumulate.
-fn queue(
-    job: &Job,
-    store: &mut Store,
-    recipe: &Digest,
-) -> Option<(crate::ofd_lock::OfdLock, bool)> {
+fn queue(job: &Job, store: &mut Store, recipe: &Digest) -> Option<crate::ofd_lock::RecipeLock> {
     let key = coalesce_key(job, store, recipe)?;
     let offset = crate::ofd_lock::key_offset("jato recipe coalesce v2", &key);
+    log(job.name(), format_args!("recipes.lock byte={offset}"));
     let dir = store.dir.clone();
-    crate::ofd_lock::OfdLock::lock_with_wait_hook(&dir, "recipes", offset, || store.flush()).ok()
+    crate::ofd_lock::RecipeLock::take(&dir, offset, || {
+        log(
+            job.name(),
+            "waiting for another compilation of this command",
+        );
+        store.flush();
+    })
+    .ok()
 }
 
 /// The steps between finding no result and running the command: take this
@@ -15161,40 +15180,59 @@ pub fn before_running(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    pending: Option<&mut [crate::cas::PlanWrite; 2]>,
+    mut checked: Vec<crate::cas::Candidate>,
+    mut pending: Option<&mut [crate::cas::PlanWrite; 2]>,
 ) -> (
     Option<crate::ofd_lock::OfdLock>,
     Option<(Outcome, Manifest)>,
 ) {
-    let version = store.data_version();
-    let before_keys: Vec<Digest> = store
-        .candidates(recipe)
-        .map(|c| c.into_iter().map(|x| x.key).collect())
-        .unwrap_or_default();
-    let wait_start = std::time::Instant::now();
-    let lock = queue(job, store, recipe);
-    let waited = lock.as_ref().is_some_and(|(_, waited)| *waited);
-    if waited {
+    let wait_start = Instant::now();
+    let Some(ticket) = queue(job, store, recipe) else {
+        return (None, None);
+    };
+    if ticket.waited {
         store.count("coalesce_waits", 1);
         store.count("coalesce_wait_ms", wait_start.elapsed().as_millis() as u64);
     }
-    let lock = lock.map(|(file, _)| file);
-    let new_candidate = !waited
-        && store.data_version() != version
-        && store
-            .candidates(recipe)
-            .is_ok_and(|c| c.iter().any(|x| !before_keys.contains(&x.key)));
-    if waited || new_candidate {
-        match reuse_unit(job, store, recipe, pending) {
+    let retry = ticket.waited
+        || store.candidates(recipe).is_ok_and(|now| {
+            now.iter().any(|new| {
+                !checked
+                    .iter()
+                    .any(|old| old.key == new.key && old.id == new.id)
+            })
+        });
+    let mut lookup = |store: &mut Store| {
+        match reuse_unit(job, store, recipe, &mut checked, pending.as_deref_mut()) {
             Ok(Some(found)) => {
                 store.count("coalesced", 1);
-                return (lock, Some(found));
+                return Some(found);
             }
             Ok(None) => (),
             Err(e) => log(job.name(), format_args!("lookup failed: {e:#}")),
         }
+        None
+    };
+    if retry && let Some(found) = lookup(store) {
+        return (None, Some(found));
     }
-    (lock, None)
+    // When another reader also misses, dropping our shared lock lets
+    // it publish before we can run. A third lookup is only useful if
+    // the index could have changed in that interval.
+    let version = ticket.waited.then(|| store.data_version());
+    let start = Instant::now();
+    let Ok((writer, recheck)) = ticket.for_run() else {
+        return (None, None);
+    };
+    if recheck {
+        store.count("coalesce_wait_ms", start.elapsed().as_millis() as u64);
+        if version.is_none_or(|v| v == 0 || v != store.data_version())
+            && let Some(found) = lookup(store)
+        {
+            return (None, Some(found));
+        }
+    }
+    (Some(writer), None)
 }
 
 /// Only an explicit request for native edit handling or an unsafe
@@ -15552,7 +15590,8 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         io::stderr().write_all(&outcome.stderr)?;
         Ok(outcome.code)
     };
-    match reuse_unit(&job, &mut store, &recipe, None) {
+    let mut checked = Vec::new();
+    match reuse_unit(&job, &mut store, &recipe, &mut checked, None) {
         Ok(Some((outcome, _))) => return print(outcome),
         Ok(None) => (),
         Err(e) => log(job.name(), format_args!("lookup failed: {e:#}")),
@@ -15573,7 +15612,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         drop(store);
         return passthrough(original(program, args));
     }
-    let mut lock = match before_running(&job, &mut store, &recipe, None) {
+    let mut lock = match before_running(&job, &mut store, &recipe, checked, None) {
         (_, Some((outcome, _))) => return print(outcome),
         (lock, None) => lock,
     };

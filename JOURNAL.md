@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.268
+
+On Linux, let the callers waiting for one compiler check and restore a published result together. Every reader checks its own inputs. After a miss, a reader requests an exclusive lock to compile. If two readers miss, a reader that drops its lock to get the exclusive one checks again when the index has changed. Also fixed a duplicate compilation when another build published a matching result during the first lookup. The regression pauses that lookup after reading its candidates. A separate test queues five checkouts with two different included texts and one missing file and checks the warnings, outputs and failure.
+
+Compared release binaries with 0.22.267 on Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 with 32 cores and 64 threads, 251 GiB RAM. Ran `bench/concurrent.py --same-flags` on eight libraries in a chain and a program that checks the answer, dev profile with incremental compilation and debug info off. Each version built six copies with fresh targets and one private cache per trial. Ran the versions together for six trials with the default compiler limit and six without it at load 80–121. Ran every program. Both versions recorded 45 compiler hits and 9 misses per trial. Combined waits fell in all 12 pairs, by a median 505 ms with the limit and 368 ms without it. The waits overlap. The last build finished sooner in six pairs. With distinct flags, three pairs per setting and four copies at load 89–94, both had 36 misses and no compiler hits each time.
+
+In seven alternating pairs at load 108–118, six checkouts waited for the same compiled program. Paused the first reader for 500 ms during its second lookup. On 0.22.267 no other reader got a hit during the pause. All five did on 0.22.268 in every pair. Each program printed the changed included text.
+
 ## 2026-12-18 · Jato 0.22.267
 
 The first cache cleanup waiting for all three slots could sleep on one while both others became free. The regression held that slot and released each alternative in turn. It timed out with the previous code. On Linux, queue returning batches before they ask for a slot. Only the first checks again, once per millisecond while all three are busy. Release the queue before asking for the index writer. The recheck of index ownership, reservations for each name and limit of three batches stay in place.
