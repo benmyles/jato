@@ -1358,8 +1358,10 @@ impl Server {
                         w.optional(mount_mp);
                         let done =
                             wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
-                        if done.as_ref().is_ok_and(|msg| msg.first() == Some(&1)) {
-                            job.finish_dep_outputs(watch.as_mut());
+                        if let Ok(msg) = &done
+                            && let Some(status @ (0 | 1)) = msg.first().copied()
+                        {
+                            job.finish_dep_outputs(watch.as_mut(), status == 1);
                         }
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         // Closing the inotify queue can wait for readers.

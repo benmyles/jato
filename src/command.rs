@@ -75,9 +75,11 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// Before v52 a script could read another script's output and carry
 /// its answer into a smaller build without that file.
 /// Before v53 Make rules could name the compiler's private target.
+/// Before v54 a compiler could read a default from Cargo and the
+/// build would not depend on the caller leaving the variable unset.
 macro_rules! whole_build_version {
     () => {
-        "v53"
+        "v54"
     };
 }
 
@@ -985,10 +987,14 @@ impl Job {
             // Cargo reads its configuration from variables that never reach
             // the compiler except as arguments.
             // And Cargo makes the compilers' library path out of its own.
+            // RUST_LOG configures programs run after the build. Like a
+            // compiler or script record, the build still checks env! and
+            // rerun-if-env-changed inputs and declarations in JATO_KEY_ENV.
             Scope::Build => {
                 !matches!(
                     name,
                     b"CARGO_MAKEFLAGS"
+                        | b"RUST_LOG"
                         | b"RUSTC_WRAPPER"
                         | b"CARGO_TARGET_DIR"
                         | b"CARGO_BUILD_TARGET_DIR"
@@ -2773,7 +2779,7 @@ impl Job {
     /// inputs, even for a script's short-lived, nonincremental probe.
     /// Restore the caller's spelling before handing over the result.
     pub(crate) fn name_dep_outputs(&self, ran: &Ran, report: &mut Report) {
-        if !ran.success || report.incomplete.is_some() {
+        if report.incomplete.is_some() {
             return;
         }
         let Some((from, to)) = self.dep_directories() else {
@@ -2796,10 +2802,15 @@ impl Job {
                 || access.removed
                 || file.extension() != Some(OsStr::new("d"))
                 || file.parent() != Some(out)
+                || (!ran.success
+                    && (!self.facts.dep_info
+                        || file.file_name() != Some(OsStr::new(&dep_filename(&self.facts)))))
             {
                 continue;
             }
-            if let Err(e) = name_dep_file(target, file, &from, &to, |name| wrote(&out.join(name))) {
+            if let Err(e) = name_dep_file(target, file, &from, &to, ran.success, |name| {
+                wrote(&out.join(name))
+            }) {
                 report.incomplete.get_or_insert_with(|| {
                     format!(
                         "could not put the output names back in {}: {e}",
@@ -2873,12 +2884,12 @@ impl Job {
         }
     }
 
-    pub(crate) fn finish_dep_outputs(&self, watch: Option<&mut DepWatch>) {
+    pub(crate) fn finish_dep_outputs(&self, watch: Option<&mut DepWatch>, success: bool) {
         #[cfg(not(target_os = "linux"))]
-        let _ = watch;
+        let _ = (watch, success);
         #[cfg(target_os = "linux")]
         if let Some(watch) = watch
-            && let Err(e) = watch.finish(self)
+            && let Err(e) = watch.finish(self, success)
         {
             log(
                 self.name(),
@@ -2890,7 +2901,7 @@ impl Job {
 
 #[cfg(target_os = "linux")]
 impl DepWatch {
-    fn finish(&mut self, job: &Job) -> Result<()> {
+    fn finish(&mut self, job: &Job, success: bool) -> Result<()> {
         use inotify::EventMask as Mask;
         let out = job.facts.hint.as_deref().context("no output directory")?;
         let name = dep_filename(&job.facts);
@@ -2904,7 +2915,7 @@ impl DepWatch {
                     if written.contains(OsStr::new(&name)) && self.directory.still_named(out) {
                         let target = job.roots.path(roots::TARGET).context("no target")?;
                         let (from, to) = job.dep_directories().context("no alias")?;
-                        name_dep_file(target, &out.join(name), &from, &to, |n| {
+                        name_dep_file(target, &out.join(name), &from, &to, success, |n| {
                             written.contains(n)
                         })?;
                     }
@@ -2955,14 +2966,17 @@ fn can_name_dep_file(target: &Path, out: &Path, facts: &Facts) -> bool {
     }
 }
 
-/// The first rule names this very file. Only translate rule heads for
-/// files we saw the compiler write beside it. Even a literal occurrence
-/// of the alias in a prerequisite or an env-dep is data.
+/// The first rule names this very file. A successful compilation
+/// must have written the products beside it. Before a type or link
+/// error, rustc can write rules for products it never got to make.
+/// Those rules repeat the first rule's prerequisites exactly. Never
+/// translate the prerequisites themselves or any env-dep.
 fn dep_output_names(
     input: &[u8],
     file: &OsStr,
     from: &Path,
     to: &Path,
+    success: bool,
     wrote: impl Fn(&OsStr) -> bool,
 ) -> Result<Option<Vec<u8>>> {
     let first = from.join(file);
@@ -2974,6 +2988,7 @@ fn dep_output_names(
     }
     let mut result = Vec::with_capacity(input.len());
     let mut rest = input;
+    let mut prerequisites = None;
     while let Some(rule) = rest
         .strip_prefix(from.as_os_str().as_bytes())
         .and_then(|r| r.strip_prefix(b"/"))
@@ -2983,11 +2998,15 @@ fn dep_output_names(
             break;
         };
         let name = OsStr::from_bytes(&line[..end]);
-        if Path::new(name).file_name() != Some(name) || !wrote(name) {
+        if Path::new(name).file_name() != Some(name) {
             break;
         }
         let body = &rule[end..];
         let len = memchr::memmem::find(body, b"\n\n").map_or(body.len(), |n| n + 2);
+        if !wrote(name) && (success || prerequisites != Some(&body[..len])) {
+            break;
+        }
+        prerequisites.get_or_insert(&body[..len]);
         let requested = to.join(name);
         anyhow::ensure!(
             result.len() + requested.as_os_str().len() + body.len() <= MAX_DEP_INFO as usize,
@@ -3039,6 +3058,7 @@ fn name_dep_file(
     path: &Path,
     from: &Path,
     to: &Path,
+    success: bool,
     wrote: impl Fn(&OsStr) -> bool,
 ) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -3065,7 +3085,7 @@ fn name_dep_file(
         bytes.len() as u64 == meta.len(),
         "dependency file size changed"
     );
-    let Some(new) = dep_output_names(&bytes, name, from, to, wrote)? else {
+    let Some(new) = dep_output_names(&bytes, name, from, to, success, wrote)? else {
         return Ok(());
     };
     // Usually this is a small file just written by rustc. The parent
@@ -13164,13 +13184,16 @@ fn record(
         }
         // A variable a compiler read with the value this command was
         // started with is this command's to depend on. Keep it even if
-        // Cargo supplied a different value to another compiler. PATH is
+        // Cargo supplied a different value to another compiler. When
+        // the caller supplied nothing, Cargo may have filled in a
+        // default from [env]. An override on the next invocation must
+        // reach Cargo even if no compiler saw the variable unset. PATH is
         // special: we offer Cargo the stand-ins, then remove them before
         // starting rustc. A crate reading the path depends on both.
         for (name, values) in &parts.env {
             let ours = job.request.env.get(OsStr::from_bytes(name));
             let ours = ours.map(|v| roots.mark_os(v).into_owned());
-            if values.contains(&ours) || name == b"PATH" {
+            if ours.is_none() || values.contains(&ours) || name == b"PATH" {
                 manifest.env.push((name.clone(), ours));
             }
         }
@@ -16100,9 +16123,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
             if setup && let Some(ref mut watch) = watch {
                 let status = cmd.status().context("starting the compiler")?;
                 drop(place);
-                if status.success() {
-                    job.finish_dep_outputs(Some(watch));
-                }
+                job.finish_dep_outputs(Some(watch), status.success());
                 return Ok(exit_code(status));
             }
             return passthrough(cmd);
@@ -16146,8 +16167,8 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
             };
             let elapsed_ms = run_started.elapsed().as_millis() as u64;
             drop(place);
+            job.finish_dep_outputs(watch.as_mut(), status.success());
             if status.success() {
-                job.finish_dep_outputs(watch.as_mut());
                 keep_state(
                     &job,
                     &mut store,
@@ -17496,19 +17517,42 @@ mod tests {
         let to = Path::new("requested/out");
         let name = OsStr::new("unit.d");
         let original = b"/cache here/mnt/target/out/unit.d: src/a\\ b.rs /cache here/mnt/target/out/a\n\n/cache here/mnt/target/out/libunit.rlib: src/a\\ b.rs\n\n/cache here/mnt/target/out/a:\nsrc/a\\ b.rs:\n\n# env-dep:FILE=/cache here/mnt/target/out/unit.d\n";
-        let result = dep_output_names(original, name, from, to, |p| {
+        let result = dep_output_names(original, name, from, to, true, |p| {
             p == name || p == "libunit.rlib"
         })?
         .unwrap();
         assert_eq!(result, b"requested/out/unit.d: src/a\\ b.rs /cache here/mnt/target/out/a\n\nrequested/out/libunit.rlib: src/a\\ b.rs\n\n/cache here/mnt/target/out/a:\nsrc/a\\ b.rs:\n\n# env-dep:FILE=/cache here/mnt/target/out/unit.d\n");
-        assert!(dep_output_names(original, name, from, to, |_| false)?.is_none());
+        assert!(dep_output_names(original, name, from, to, true, |_| false)?.is_none());
         assert!(
-            dep_output_names(original, OsStr::new("different.d"), from, to, |_| true)?.is_none()
+            dep_output_names(original, OsStr::new("different.d"), from, to, true, |_| {
+                true
+            })?
+            .is_none()
         );
         let sibling = b"/cache here/mnt/target/out/unit.d: file\n\n/cache here/mnt/target/out/../another: file\n";
         assert_eq!(
-            dep_output_names(sibling, name, from, to, |_| true)?.unwrap(),
+            dep_output_names(sibling, name, from, to, true, |_| true)?.unwrap(),
             b"requested/out/unit.d: file\n\n/cache here/mnt/target/out/../another: file\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dep_info_for_a_failed_run_requires_the_same_prerequisites() -> Result<()> {
+        let from = Path::new("/alias");
+        let to = Path::new("out");
+        let name = OsStr::new("toy.d");
+        let input = b"/alias/toy.d: /alias/source.rs\n\n/alias/toy: /alias/source.rs\n\n/alias/unrelated: other\n\n/alias/source.rs:\n\n# env-dep:FILE=/alias/toy\n";
+        let wrote = |p: &OsStr| p == name;
+        assert_eq!(
+            dep_output_names(input, name, from, to, false, wrote)?.unwrap(),
+            b"out/toy.d: /alias/source.rs\n\nout/toy: /alias/source.rs\n\n/alias/unrelated: other\n\n/alias/source.rs:\n\n# env-dep:FILE=/alias/toy\n"
+        );
+        assert!(dep_output_names(input, name, from, to, false, |_| false)?.is_none());
+        assert!(
+            dep_output_names(input, name, from, to, true, wrote)?
+                .unwrap()
+                .starts_with(b"out/toy.d: /alias/source.rs\n\n/alias/toy: ")
         );
         Ok(())
     }
@@ -17544,9 +17588,14 @@ mod tests {
         fs::write(&other, original)?;
         let path = out.join("unit.d");
         let fix = |file: &Path| {
-            name_dep_file(&target, file, Path::new("/from"), Path::new("out"), |_| {
-                true
-            })
+            name_dep_file(
+                &target,
+                file,
+                Path::new("/from"),
+                Path::new("out"),
+                true,
+                |_| true,
+            )
         };
         symlink(&other, &path)?;
         assert!(fix(&path).is_err());

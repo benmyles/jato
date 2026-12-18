@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Keep a local test build when only runtime logging changes. Recheck variables the compiler or a script used, including caller overrides of Cargo defaults.
+- [ ] Measure reuse when a build option changes between a prebuild and a test run. Compare a populated target with the nearest record from a different checkout and check the package roles Cargo selected.
 - [x] Let Cargo check the next crate while a full batch of captured metadata waits for the writer. Verify every result in a fresh target and run diagnostics immediately.
 - [x] Free a worker after staging a small linked unit. Share the limit with checks, keep large units within the worker count, and take a worker again before restaging anything evicted.
 - [x] Measure writer waits on a workspace with both metadata and linked units in flight. Count small and large results separately and compare time spent after Cargo returns.
@@ -34,6 +36,7 @@
 - [ ] Have a record hold in the target that made it where a build script’s archiver removed a file that was not there. The record says the file has to be absent, the file is its own output, and the next command runs Cargo once to find nothing to do and records again: 2 to 3 s after every build from nothing on the 158-package workspace, 150 ms on a two-crate one with the `cc` crate.
 - [x] Recheck native archives and generated source a library reads under `-L`. Check listings a macro uses there, including Cargo’s shared dependency directory. Exercise changes in place and a fresh target.
 - [x] Give rustc’s Make rules the target names Cargo requested. Check the compiler’s stable output directory, an external target, paths with spaces, a busy edit and a clean restore.
+- [x] Preserve the requested Make rule heads after a compiler error, including rules for outputs rustc never finished. Leave a file from an earlier run alone.
 - [ ] Reduce the cost of naming compiler outputs during busy edits. Compare small and large dependency files with two compilers using the same output directory.
 - [x] Keep the last script result Cargo confirmed for this checkout in a target several workspaces have used. Check repeated builds, the warning and executable, a generated file replaced with older bytes of the same length, and source and script input edits across checkouts.
 - [ ] Measure how often shared targets need a new confirmation after replacing Jato or switching commands on a large workspace. Separate changed inputs from missing files and changes of executable identity.
@@ -509,6 +512,7 @@
 - [ ] Measure remaining refusals to store nested tool inputs after script hits. Check separate directories for probes, headers and compiler outputs.
 
 - [x] Split large reserved removals among bounded workers after commit. Join them before releasing any name. Exercise both encodings, linked directories, replacements and a short last group.
+- [x] Share one cleanup slot across workers for reserved batches from 128 files. Recheck a partial batch with raw and packed files that another writer claimed.
 - [ ] Compare reserved removal times and writer waits per thousand files during shared capacity trims. Account for changes in filesystem load, syncs and re-publication of retired objects.
 
 - [x] Keep a live build after losing compiler outputs or Cargo markers. Check borrowed libraries, missing siblings, generated headers and edits with older timestamps.

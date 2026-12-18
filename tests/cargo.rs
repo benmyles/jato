@@ -18748,6 +18748,88 @@ fn the_compilers_make_rules_keep_cargos_names_during_an_edit_spell() {
     }
 }
 
+#[test]
+fn failed_compilations_leave_cargos_make_rules_for_the_missing_outputs() {
+    if !observes() {
+        return;
+    }
+    for busy in [false, true] {
+        let p = Project::whole();
+        let target = p.root.join("target");
+        write(
+            p.root.join("leaf/src/value.rs"),
+            "pub fn value() -> String { false }",
+        );
+        let compile = |cmd: &mut Command| {
+            let out = output_retry_etxtbsy(
+                cmd.env("JATO_EDIT_WINDOW", if busy { "600" } else { "0" })
+                    .env("JATO_BUSY", if busy { "0.001" } else { "0" })
+                    .args(["build", "-q"]),
+            );
+            assert!(!out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("E0308"), "{err}");
+            let dep = files_of(&target)
+                .into_iter()
+                .find(|path| path.extension().is_some_and(|e| e == "d"))
+                .unwrap();
+            let rules = fs::read_to_string(target.join(dep)).unwrap();
+            assert!(rules.contains(".rlib: "), "{rules}");
+            rules
+        };
+        let expected = compile(&mut p.command_with(Path::new(env!("CARGO")), &p.root));
+        fs::rename(&target, p.temp.path().join("plain")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(compile(&mut p.command()), expected, "busy={busy}");
+        }
+        assert_eq!(p.count("build_stored"), 0, "{}", p.stats());
+        edit_leaf(&p.root, "fixed");
+        success(p.command().args(["build", "-q"]));
+        check_rustc_rules(&target);
+    }
+}
+
+#[test]
+fn failed_standalone_rustc_changes_only_the_make_rules_it_wrote() {
+    if !observes() {
+        return;
+    }
+    let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
+    for busy in [false, true] {
+        let p = Project::new();
+        let dep = p.root.join("target/real/toy.d");
+        let source = p.root.join("toy.rs");
+        write(p.root.join("target/CACHEDIR.TAG"), "");
+        write(&source, "fn main() { let _: u8 = true; }");
+        write(&dep, "old");
+        let compile = |cmd: &mut Command| {
+            let result = output_retry_etxtbsy(
+                cmd.env("JATO_EDIT_WINDOW", if busy { "600" } else { "0" })
+                    .env("JATO_BUSY", if busy { "0.001" } else { "0" })
+                    .env("JATO_MOUNT", "0")
+                    .env("JATO_REMAP", "1")
+                    .args(["--crate-name=toy", "toy.rs", "--out-dir=target/real"])
+                    .args(["--emit=dep-info,metadata,link", "-Cincremental=target/inc"]),
+            );
+            assert!(!result.status.success());
+            (
+                result.status.code(),
+                result.stdout,
+                result.stderr,
+                fs::read_to_string(&dep).unwrap(),
+            )
+        };
+        let expected = compile(&mut p.command_with(&rustc, &p.root));
+        assert!(expected.3.contains("target/real/toy: "), "{expected:?}");
+        write(&dep, "old");
+        assert_eq!(compile(p.command().arg(&rustc)), expected);
+        write(&source, "fn main( {");
+        let untouched = "/proc/self/cwd/target/real/toy.d: old.rs\n";
+        write(&dep, untouched);
+        assert_eq!(compile(p.command().arg(&rustc)).3, untouched);
+    }
+}
+
 fn standalone_make_rules(out: &str, dep: &str, emit: &str, name: bool) {
     if !observes() {
         return;
@@ -45410,6 +45492,143 @@ fn main(){
         p.clean();
         let out = run(&["--", "--nocapture"]);
         assert!(String::from_utf8_lossy(&out.stdout).contains("result=edited:false"));
+    }
+}
+
+#[test]
+fn runtime_logging_keeps_the_test_build_from_the_current_checkout() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let old = p.temp.path().join("old");
+    populate(&old);
+    let command = |root: &Path| {
+        let mut cmd = p.command_in(root);
+        cmd.env("JATO_DIRECT_TEST", "0")
+            .env_remove("CARGO_PRIMARY_PACKAGE")
+            .env_remove("RUST_LOG");
+        cmd
+    };
+    for (root, value) in [(&old, "first"), (&p.root, "second")] {
+        edit_leaf(root, value);
+        write(
+            root.join("tests/evals.rs"),
+            &format!(
+                r#"#[test] #[ignore] fn answer() {{
+                    assert!(option_env!("CARGO_PRIMARY_PACKAGE").is_some());
+                    assert_eq!(leaf::value(), "{value}");
+                    println!("{{}} {{}}", leaf::value(), std::env::var("RUST_LOG").unwrap());
+                }}"#
+            ),
+        );
+    }
+    let prebuild = ["test", "-p", "app", "--test", "evals", "--no-run"];
+    success(command(&old).env("RUST_LOG", "info").args(prebuild));
+    success(command(&p.root).args(prebuild).arg("-q"));
+    let hits = p.count("build_hit");
+    let near = p.count("build_near");
+    let (hit, miss) = p.during(|| {
+        for setting in ["info", "warn"] {
+            let out = success(command(&p.root).env("RUST_LOG", setting).args([
+                "test",
+                "-p",
+                "app",
+                "--test",
+                "evals",
+                "--",
+                "--ignored",
+                "answer",
+                "--exact",
+                "--nocapture",
+            ]));
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains(&format!("second {setting}")), "{text}");
+        }
+    });
+    assert_eq!(p.count("build_near"), near, "{}", p.stats());
+    assert_eq!((hit, miss), (0, 0), "{}", p.stats());
+    assert_eq!(p.count("build_hit"), hits + 2, "{}", p.stats());
+}
+
+#[test]
+fn a_compiler_variable_from_cargo_settings_can_be_overridden_by_the_caller() {
+    if !observes() {
+        return;
+    }
+    for name in ["APP_LEVEL", "RUST_LOG"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join(".cargo/config.toml"),
+            &format!("[env]\n{name}='warn'\n"),
+        );
+        write(
+            p.root.join("src/main.rs"),
+            &format!(
+                r#"fn main() {{ println!("{{}}", env!("{name}")); }}
+                #[test] fn print_level() {{ main(); }}"#
+            ),
+        );
+        let command = |value: Option<&str>| {
+            let mut cmd = p.command();
+            cmd.env_remove(name);
+            if let Some(level) = value {
+                cmd.env(name, level);
+            }
+            cmd
+        };
+        for value in [None, Some("info"), Some("debug"), None] {
+            let expected = value.unwrap_or("warn");
+            let test = success(command(value).args(["test", "--", "--nocapture"]));
+            let output = String::from_utf8_lossy(&test.stdout);
+            assert!(output.contains(expected), "{name} {output}");
+            let run = success(command(value).arg("run"));
+            assert_eq!(run.stdout, format!("{expected}\n").as_bytes(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn logging_read_during_compilation_is_still_a_build_input() {
+    if !observes() {
+        return;
+    }
+    for script in [false, true] {
+        let p = Project::whole();
+        if script {
+            write(
+                p.root.join("build.rs"),
+                r#"fn main() {
+                    println!("cargo:rerun-if-env-changed=RUST_LOG");
+                    let value = std::env::var("RUST_LOG").unwrap_or_else(|_| "none".into());
+                    println!("cargo:rustc-env=LEVEL={value}");
+                }"#,
+            );
+        }
+        let name = if script { "LEVEL" } else { "RUST_LOG" };
+        write(
+            p.root.join("tests/level.rs"),
+            &format!(
+                r#"#[test] fn level() {{
+                    assert_eq!(option_env!("{name}").unwrap_or("none"),
+                        std::env::var("RUST_LOG").as_deref().unwrap_or("none"));
+                }}"#
+            ),
+        );
+        for setting in [None, Some("info"), Some("warn"), None] {
+            let mut cmd = p.command();
+            cmd.env("JATO_DIRECT_TEST", "0")
+                .env("JATO_CACHE_TESTS", "0")
+                .env_remove("RUST_LOG");
+            if let Some(value) = setting {
+                cmd.env("RUST_LOG", value);
+            }
+            success(cmd.args(["test", "--test", "level"]));
+        }
     }
 }
 

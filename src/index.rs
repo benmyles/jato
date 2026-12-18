@@ -1907,9 +1907,10 @@ impl PendingUnlinks {
     ) {
         // Reservations require a soft file descriptor limit of at least
         // 128. Two regular slots and a retirement slot can overlap.
-        let workers = if reserved && records.len() >= 1024 {
-            // A full retirement batch can use all four workers without
-            // taking another publication slot or another index lease.
+        let workers = if reserved && records.len() >= 128 {
+            // A trim often removes only a few hundred files. A full
+            // batch also shrinks when another publisher reclaims a name.
+            // Share one reservation until the last worker finishes.
             std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
         } else {
             1
@@ -4157,6 +4158,61 @@ mod tests {
         }
         for path in names {
             assert_eq!(fs::read(path)?, b"new");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_retirement_skips_readopted_objects_and_finishes_under_one_lease() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        fs::create_dir_all(dir.join("objects/01"))?;
+        let mut files = PendingUnlinks {
+            dir: dir.to_owned(),
+            ..Default::default()
+        };
+        let mut writer = WriteGuard::begin(&env, dir, "publish")?;
+        let mut names = Vec::new();
+        // Two names were taken back after the trim. The remaining 129
+        // leave a short final range on a machine with four workers.
+        for n in 0..131u8 {
+            let mut key = [1; 32];
+            key[1] = n;
+            let packed = n % 2 == 1;
+            let path = object_path(dir, &key, packed);
+            files.push(&key, packed)?;
+            if n == 33 || n == 98 {
+                let row = ObjectRow {
+                    size: 4,
+                    stored: 4,
+                    refcount: 1,
+                    packed,
+                };
+                writer.tx.put(tables.objects, &key, &row.encode())?;
+                fs::write(&path, b"kept")?;
+                names.push((path, true));
+            } else if matches!(n, 0 | 32 | 34 | 66 | 67 | 100 | 101 | 130) {
+                fs::write(&path, b"old")?;
+                names.push((path, false));
+            }
+        }
+        writer.commit_synced(&env, &stamps)?;
+        files.resume(&env, &stamps);
+        assert_eq!(stamps.index_writers()["retire"].writes, 1);
+        let counters: HashMap<_, _> = stamps.read_counters().into_iter().collect();
+        assert_eq!(counters["index_unlinks"], 129);
+        for (path, kept) in &names {
+            if *kept {
+                assert_eq!(fs::read(path)?, b"kept");
+            } else {
+                assert!(!path.exists());
+                fs::write(path, b"kept")?;
+            }
+        }
+        for (path, _) in names {
+            assert_eq!(fs::read(path)?, b"kept");
         }
         Ok(())
     }
