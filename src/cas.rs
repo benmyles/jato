@@ -322,20 +322,41 @@ fn now() -> i64 {
 /// take them for up to date.
 pub fn just_before_now(beside: &Path) -> Option<libc::timespec> {
     use std::os::unix::fs::MetadataExt;
-    let written = tempfile::tempfile_in(beside.parent()?)
-        .ok()?
-        .metadata()
-        .ok()?;
-    // One edited within the same tick gets this very time, so step back.
-    let (mut sec, mut nsec) = (written.mtime(), written.mtime_nsec() - 1);
-    if nsec < 0 {
-        sec -= 1;
-        nsec = 999_999_999;
+    let dir = beside.parent()?;
+    // Linux gives Btrfs files at least the coarse realtime tick, with
+    // nanosecond granularity. A multigrain timestamp can be later. Ask
+    // about the destination mount, which may differ from the cache.
+    #[cfg(target_os = "linux")]
+    if filesystem(dir).is_some_and(|s| s.f_type == libc::BTRFS_SUPER_MAGIC)
+        && let Some(time) = just_before_tick()
+    {
+        return Some(time);
     }
-    Some(libc::timespec {
-        tv_sec: sec as _,
-        tv_nsec: nsec as _,
+    let written = tempfile::tempfile_in(dir).ok()?.metadata().ok()?;
+    preceding_nanosecond(libc::timespec {
+        tv_sec: written.mtime() as _,
+        tv_nsec: written.mtime_nsec() as _,
     })
+}
+
+pub fn just_before_tick() -> Option<libc::timespec> {
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: now is writable for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &raw mut now) } != 0 {
+        return None;
+    }
+    preceding_nanosecond(now)
+}
+
+// A source edited in the same tick may get exactly this timestamp.
+fn preceding_nanosecond(mut time: libc::timespec) -> Option<libc::timespec> {
+    if time.tv_nsec == 0 {
+        time.tv_sec = time.tv_sec.checked_sub(1)?;
+        time.tv_nsec = 999_999_999;
+    } else {
+        time.tv_nsec -= 1;
+    }
+    Some(time)
 }
 
 /// Publication data prepared without occupying the index writer. A group
@@ -8492,6 +8513,47 @@ fn remove_earlier_formats_checked(dir: &Path, min_age_secs: Option<u64>) -> (u64
 mod tests {
     use super::*;
     use crate::stamps::COARSE_TEST;
+
+    #[test]
+    fn the_restore_time_precedes_the_tick_even_at_a_second_boundary() {
+        for (sec, nsec, expected) in [(4, 0, (3, 999_999_999)), (7, 1, (7, 0)), (8, 77, (8, 76))] {
+            let earlier = preceding_nanosecond(libc::timespec {
+                tv_sec: sec,
+                tv_nsec: nsec,
+            })
+            .unwrap();
+            assert_eq!((earlier.tv_sec, earlier.tv_nsec), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sampling_btrfs_time_does_not_create_a_file_and_precedes_a_new_write() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        if filesystem(dir.path()).is_none_or(|s| s.f_type != libc::BTRFS_SUPER_MAGIC) {
+            return Ok(());
+        }
+        let dest = dir.path().join("file");
+        let mut file = File::create(&dest)?;
+        let mut watch = inotify::Inotify::init()?;
+        watch.watches().add(
+            dir.path(),
+            inotify::WatchMask::OPEN | inotify::WatchMask::CREATE,
+        )?;
+        for _ in 0..64 {
+            let t = just_before_now(&dest).unwrap();
+            file.write_all(b"x")?;
+            let meta = file.metadata()?;
+            assert!((t.tv_sec, t.tv_nsec) < (meta.mtime(), meta.mtime_nsec()));
+        }
+        let mut bytes = [0; 4096];
+        assert!(matches!(
+            watch.read_events(&mut bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        Ok(())
+    }
 
     #[test]
     fn a_new_kernel_does_not_make_every_filesystem_multigrain() {

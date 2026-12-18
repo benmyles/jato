@@ -8319,18 +8319,7 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
     if target.is_dir() {
         return crate::cas::just_before_now(&target.join("time"));
     }
-    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
-    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &raw mut now) } != 0 {
-        return None;
-    }
-    // One edited within the same tick gets this very time, so step back.
-    if now.tv_nsec == 0 {
-        now.tv_sec -= 1;
-        now.tv_nsec = 999_999_999;
-    } else {
-        now.tv_nsec -= 1;
-    }
-    Some(now)
+    crate::cas::just_before_tick()
 }
 
 /// The name of the file in a target directory in which Jato notes the

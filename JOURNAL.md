@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.269
+
+A hit that wrote nothing still created a temporary file to sample the target filesystem’s time. On Linux Btrfs, read the kernel’s coarse realtime clock and step back one nanosecond before checking inputs. Keep the filesystem sample for other existing targets. Tested the second boundary, watched for file opens and creations across 64 samples, and checked edits made during a restore and immediately afterwards.
+
+Compared release binaries with 0.22.268 on Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 with 32 cores and 64 threads, 251 GiB RAM. In 500 trials at load 116 the anonymous file cost a median 1.02 ms. The clock read alone cost 0.81 µs, excluding the filesystem check.
+
+Ran both versions together in private Git clones with separate targets and caches, four jobs, dev profile without debug info or incremental compilation. Warmed the workspace, selected one package and edited a separate branch of the dependency graph before each pair. In order of check, build, Clippy on all targets and library tests, median paired savings were 3.9, 3.0, 3.2 and 4.0 ms on seven packages without scripts (101 pairs each, load 102–115). On 61 packages with 13 scripts they were 1.5, 3.3, 9.7 and 7.2 ms (71 pairs each, load 104–138). Both versions hit in all 688 pairs and 0.22.269 finished first in 461. Ran the tests each time and checked their output. Editing a selected dependency then caused the same number of compilations on each version.
+
 ## 2026-12-18 · Jato 0.22.268
 
 On Linux, let the callers waiting for one compiler check and restore a published result together. Every reader checks its own inputs. After a miss, a reader requests an exclusive lock to compile. If two readers miss, a reader that drops its lock to get the exclusive one checks again when the index has changed. Also fixed a duplicate compilation when another build published a matching result during the first lookup. The regression pauses that lookup after reading its candidates. A separate test queues five checkouts with two different included texts and one missing file and checks the warnings, outputs and failure.

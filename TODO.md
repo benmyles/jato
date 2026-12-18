@@ -3,7 +3,8 @@
 ## Unreleased
 
 - [x] Avoid two report replacements on repeated commands while keeping a separate file for each overlapping writer. Validate the workspace key before displaying a report.
-- [ ] Measure the cost of asking the target filesystem for a time on a hit that writes no files. A source edit during a restore must still be newer than the files put back.
+- [x] Avoid creating a temporary file on Linux Btrfs to sample the restore time. Verify that an edit during or just after a restore still reaches Cargo.
+- [ ] Measure the remaining setup and restore costs on filesystems without file cloning, including a populated target that needs no writes.
 - [x] Tune the number of readers for warm builds with fewer than 2,048 inputs, including CPU time and busy workspaces where a worker can be preempted.
 - [x] Reuse either publication slot as soon as it opens for a waiting cleanup. Recheck ownership under the index writer before reserving names for removal.
 - [x] Let waiting worktrees check one published compilation together. Serialize compilers on a miss and catch a publication during the first lookup.
