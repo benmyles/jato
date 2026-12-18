@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.266
+
+Check whole builds in parallel from 512 inputs. Count the caller as a reader, use up to four below 2,048 inputs and scale up to 24 above that. If a helper cannot start, the remaining readers drain the queue. A panic invalidates the check. With thread creation refused, the caller alone checked all 9,695 items in a queue test. A Cargo regression runs the program after backdating edits at both ends of a 512-file set and outside the checkout.
+
+On 1,440 inputs, 61 randomized trials per setting at load 54–56 gave median elapsed and CPU times of 12.0 and 11.6 ms serially, 8.2 and 11.2 ms with four readers and 8.0 and 12.6 ms with eight. Used an instrumented release build for this comparison.
+
+Compared release binaries against 0.22.265 in simultaneous pairs of Git clones with private targets and caches. Used the same commands and settings as in the 0.22.265 trial below on the same host at load 102–125. Both versions hit after all 852 unrelated edits. Median paired savings in ms for check, build, Clippy and test were as follows.
+
+| Packages | Scripts | Inputs | Pairs per command | Check | Build | Clippy | Test |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 61 | 13 | 1,418–1,626 | 71 | 5.0 | 4.3 | 4.8 | 3.7 |
+| 16 | 6 | 799–884 | 81 | 3.5 | −0.2 | 4.0 | 4.4 |
+| 16 | 6 | 3,850–3,935 | 61 | −0.7 | 0.9 | 2.5 | 1.7 |
+
+In another 23 pairs per command on 16 packages, each edit changed the selected chain and looked older than the outputs. Both versions rebuilt the same number of units and the tests printed the new answer. Results were mixed, with 50 of 92 commands faster.
+
 ## 2026-12-18 · Jato 0.22.265
 
 A warm hit still replaced the two reports for `jato why`. Each rename could take over 20 ms on busy Btrfs. Reuse a private report only when its key and file attribute match and no reader, writer or child still holds it. Otherwise publish a new file as before. A misplaced workspace report used to show another checkout’s build. Check its token before displaying it.

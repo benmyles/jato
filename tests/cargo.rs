@@ -49280,6 +49280,49 @@ fn main() {
 }
 
 #[test]
+fn a_whole_hit_checks_both_workspace_and_external_inputs_after_backdated_edits() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let lib = p.root.join("leaf/src");
+    let other = p.temp.path().join("other file");
+    write(&other, "a");
+    let mut code = String::from("pub fn value() -> usize { let bytes = [");
+    for i in 0..512 {
+        write(lib.join(format!("data/{i}")), "a");
+        code.push_str(&format!(r#"include_bytes!("data/{i}")[0],"#));
+    }
+    code.push_str(r#"]; bytes.iter().filter(|&&b| b != b'a').count() + 10 * usize::from(include_bytes!(env!("OTHER_FILE"))[0] != b'a') }"#);
+    write(lib.join("lib.rs"), &code);
+    let build = |expected: &str| {
+        success(p.command().env("OTHER_FILE", &other).args(["build", "-q"]));
+        let output = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(output.stdout, expected.as_bytes());
+    };
+    let edit = |file: &Path, value: &str| {
+        let old = fs::metadata(file).unwrap().modified().unwrap();
+        write(file, value);
+        fs::File::open(file).unwrap().set_modified(old).unwrap();
+    };
+    build("0\n");
+    let hits = p.count("build_hit");
+    build("0\n");
+    assert_eq!(p.count("build_hit"), hits + 1);
+    edit(&other, "b");
+    build("10\n");
+    edit(&lib.join("data/511"), "b");
+    edit(&lib.join("data/0"), "b");
+    edit(&other, "a");
+    build("2\n");
+    edit(&lib.join("data/511"), "a");
+    edit(&lib.join("data/0"), "a");
+    let hits = p.count("build_hit");
+    build("0\n");
+    assert_eq!(p.count("build_hit"), hits + 1);
+}
+
+#[test]
 fn many_observed_sources_keep_backdated_edits_in_tests_and_diagnostics() {
     if !observes() {
         return;

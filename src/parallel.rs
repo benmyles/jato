@@ -16,6 +16,29 @@ pub fn join_all<T>(handles: Vec<ScopedJoinHandle<'_, T>>) -> Option<Vec<T>> {
     (!failed).then_some(results)
 }
 
+/// Run a check whose workers claim their own ranges from a shared queue.
+/// The caller takes a share. If a helper cannot start, the other workers
+/// still drain the queue. A panic can lose an already claimed range, so
+/// discard the whole check on any panic, including one in the caller.
+pub fn share<T: Send>(
+    threads: usize,
+    work: impl Fn() -> T + Sync + std::panic::RefUnwindSafe,
+) -> Option<Vec<T>> {
+    std::thread::scope(|scope| {
+        let mut helpers = Vec::with_capacity(threads.saturating_sub(1));
+        for _ in 1..threads {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, &work) else {
+                break;
+            };
+            helpers.push(worker);
+        }
+        let own = std::panic::catch_unwind(&work);
+        let mut results = join_all(helpers)?;
+        results.push(own.ok()?);
+        Some(results)
+    })
+}
+
 /// Preserve position when each worker supplies a consecutive slice.
 pub fn join_chunks<T>(handles: Vec<ScopedJoinHandle<'_, Vec<T>>>) -> Option<Vec<T>> {
     let chunks = join_all(handles)?;
@@ -30,6 +53,23 @@ pub fn join_chunks<T>(handles: Vec<ScopedJoinHandle<'_, Vec<T>>>) -> Option<Vec<
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn the_caller_checks_inputs_and_no_failed_range_counts_as_verified() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let caller = thread::current().id();
+        let count = AtomicUsize::new(0);
+        let workers = share(4, || {
+            count.fetch_add(1, Ordering::Relaxed);
+            thread::current().id()
+        })
+        .unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), workers.len());
+        assert!(workers.contains(&caller));
+        assert_eq!(share(1, || thread::current().id()).unwrap(), [caller]);
+        assert!(share(3, || assert_ne!(thread::current().id(), caller)).is_none());
+        assert!(share(3, || assert_eq!(thread::current().id(), caller)).is_none());
+    }
 
     #[test]
     fn failed_workers_cannot_report_a_clean_check_or_shift_positional_results() {

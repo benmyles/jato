@@ -2018,6 +2018,14 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
     inspect(path, roots).map_err(|e| format!("{} cannot be examined: {e}", path.display()))
 }
 
+/// Count the caller as one reader. On medium builds four readers
+/// already keep up with much larger groups. Reserve the full pool
+/// for the many thousands of inputs in a large workspace.
+fn input_threads(inputs: usize, available: usize) -> usize {
+    let limit = if inputs < 2_048 { 4 } else { 24 };
+    inputs.div_ceil(256).min(available).clamp(1, limit)
+}
+
 impl Manifest {
     /// A build script may write outside its OUT_DIR. Do not force a
     /// rerun or restore files after a link redirected any saved output.
@@ -2083,10 +2091,11 @@ impl Manifest {
 
     pub(crate) fn holds_detailed(&self, here: &mut Here<'_>, store: &mut Store) -> HoldResult {
         self.settled(here).map_err(|why| (why, None))?;
-        // Large manifests benefit from parallel stat + lock-free mmap stamp
-        // lookups across up to 24 worker threads (WORK checked first so edits
-        // fail fast without touching TARGET or ABSOLUTE).
-        if self.inputs.len() >= 2_048 {
+        // On whole builds the read-only check avoids keeping a path and
+        // observation for each input of a hit. Leave small compiler and
+        // script lookups on the serial path, which saves those observations
+        // for subsequent candidates.
+        if self.inputs.len() >= 2_048 || (self.inputs.len() >= 512 && self.is_build_manifest()) {
             return self.holds_parallel(here, store);
         }
         // What is in the workspace changes most often, and what is outside
@@ -2275,9 +2284,10 @@ impl Manifest {
                 }
             }
         }
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(2, 24);
+        let threads = input_threads(
+            self.inputs.len(),
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+        );
         let dir_own_ref = &dir_own;
         for wave in [&work_wave, &rest_wave] {
             if wave.is_empty() {
@@ -2291,54 +2301,48 @@ impl Manifest {
             let failed = AtomicBool::new(false);
             let chunk = 64usize;
             type Lane = (Option<(usize, String, Changed)>, u64);
-            let lanes: Vec<Lane> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..threads.min(wave.len().div_ceil(chunk)))
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut err = None;
-                            let mut hashed = 0u64;
-                            let mut path_buf = PathBuf::with_capacity(256);
-                            loop {
-                                if failed.load(Ordering::Relaxed) {
+            let lanes: Vec<Lane> =
+                crate::parallel::share(threads.min(wave.len().div_ceil(chunk)), || {
+                    let mut err = None;
+                    let mut hashed = 0u64;
+                    let mut path_buf = PathBuf::with_capacity(256);
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let start = next.fetch_add(chunk, Ordering::Relaxed);
+                        if start >= wave.len() {
+                            break;
+                        }
+                        let end = (start + chunk).min(wave.len());
+                        for (pos, &idx) in wave.iter().enumerate().take(end).skip(start) {
+                            if failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let input = &self.inputs[idx];
+                            match self.check_readonly(
+                                input,
+                                roots,
+                                prior_seen,
+                                stamps,
+                                shared,
+                                dir_own_ref,
+                                &mut path_buf,
+                                None,
+                                &mut hashed,
+                            ) {
+                                Ok(()) => (),
+                                Err((why, change)) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    err = Some((pos, why, change));
                                     break;
-                                }
-                                let start = next.fetch_add(chunk, Ordering::Relaxed);
-                                if start >= wave.len() {
-                                    break;
-                                }
-                                let end = (start + chunk).min(wave.len());
-                                for (pos, &idx) in wave.iter().enumerate().take(end).skip(start) {
-                                    if failed.load(Ordering::Relaxed) {
-                                        break;
-                                    }
-                                    let input = &self.inputs[idx];
-                                    match self.check_readonly(
-                                        input,
-                                        roots,
-                                        prior_seen,
-                                        stamps,
-                                        shared,
-                                        dir_own_ref,
-                                        &mut path_buf,
-                                        None,
-                                        &mut hashed,
-                                    ) {
-                                        Ok(()) => (),
-                                        Err((why, change)) => {
-                                            failed.store(true, Ordering::Relaxed);
-                                            err = Some((pos, why, change));
-                                            break;
-                                        }
-                                    }
                                 }
                             }
-                            (err, hashed)
-                        })
-                    })
-                    .collect();
-                crate::parallel::join_all(handles)
-            })
-            .ok_or_else(|| ("an input verification worker failed".to_owned(), None))?;
+                        }
+                    }
+                    (err, hashed)
+                })
+                .ok_or_else(|| ("an input verification worker failed".to_owned(), None))?;
             let mut first_err: Option<(usize, String, Changed)> = None;
             let mut hashed_bytes = 0u64;
             for (err, hashed) in lanes {
@@ -2427,9 +2431,10 @@ impl Manifest {
                 rest_wave.push(i);
             }
         }
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(2, 24);
+        let threads = input_threads(
+            self.inputs.len(),
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+        );
         let dir_own_ref = &dir_own;
         let mut all_diffs: Vec<(Difference, String)> = Vec::new();
         for wave in [&work_wave, &rest_wave] {
@@ -2444,54 +2449,48 @@ impl Manifest {
             let diff_count = AtomicUsize::new(all_diffs.len());
             let chunk = 64usize;
             type Lane = (Vec<(Difference, String)>, Vec<(PathBuf, Seen)>, u64);
-            let lanes: Vec<Lane> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..threads.min(wave.len().div_ceil(chunk)))
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut diffs: Vec<(Difference, String)> = Vec::new();
-                            let mut seen_local: Vec<(PathBuf, Seen)> = Vec::new();
-                            let mut hashed = 0u64;
-                            let mut path_buf = PathBuf::with_capacity(256);
-                            loop {
-                                if diff_count.load(Ordering::Relaxed) > most {
-                                    break;
-                                }
-                                let start = next.fetch_add(chunk, Ordering::Relaxed);
-                                if start >= wave.len() {
-                                    break;
-                                }
-                                let end = (start + chunk).min(wave.len());
-                                for &at in &wave[start..end] {
-                                    if diff_count.load(Ordering::Relaxed) > most {
-                                        break;
-                                    }
-                                    let input = &self.inputs[at];
-                                    let sink = save_seen.then_some(&mut seen_local);
-                                    if let Err((why, changed)) = self.check_readonly(
-                                        input,
-                                        roots,
-                                        prior_seen,
-                                        stamps,
-                                        shared,
-                                        dir_own_ref,
-                                        &mut path_buf,
-                                        sink,
-                                        &mut hashed,
-                                    ) {
-                                        diff_count.fetch_add(1, Ordering::Relaxed);
-                                        diffs.push((Difference::new(at as u32, changed), why));
-                                    }
-                                }
+            let lanes: Vec<Lane> =
+                crate::parallel::share(threads.min(wave.len().div_ceil(chunk)), || {
+                    let mut diffs: Vec<(Difference, String)> = Vec::new();
+                    let mut seen_local: Vec<(PathBuf, Seen)> = Vec::new();
+                    let mut hashed = 0u64;
+                    let mut path_buf = PathBuf::with_capacity(256);
+                    loop {
+                        if diff_count.load(Ordering::Relaxed) > most {
+                            break;
+                        }
+                        let start = next.fetch_add(chunk, Ordering::Relaxed);
+                        if start >= wave.len() {
+                            break;
+                        }
+                        let end = (start + chunk).min(wave.len());
+                        for &at in &wave[start..end] {
+                            if diff_count.load(Ordering::Relaxed) > most {
+                                break;
                             }
-                            (diffs, seen_local, hashed)
-                        })
-                    })
-                    .collect();
-                crate::parallel::join_all(handles)
-            })
-            .ok_or_else(|| {
-                CheckFailure::new("worker", "an input comparison worker failed".into())
-            })?;
+                            let input = &self.inputs[at];
+                            let sink = save_seen.then_some(&mut seen_local);
+                            if let Err((why, changed)) = self.check_readonly(
+                                input,
+                                roots,
+                                prior_seen,
+                                stamps,
+                                shared,
+                                dir_own_ref,
+                                &mut path_buf,
+                                sink,
+                                &mut hashed,
+                            ) {
+                                diff_count.fetch_add(1, Ordering::Relaxed);
+                                diffs.push((Difference::new(at as u32, changed), why));
+                            }
+                        }
+                    }
+                    (diffs, seen_local, hashed)
+                })
+                .ok_or_else(|| {
+                    CheckFailure::new("worker", "an input comparison worker failed".into())
+                })?;
             let mut hashed_bytes = 0u64;
             for (diffs, seen_local, hashed) in lanes {
                 all_diffs.extend(diffs);
@@ -4834,6 +4833,23 @@ mod tests {
         check("hard_links");
         fs::remove_file(&file).unwrap();
         check("removed");
+    }
+
+    #[test]
+    fn input_readers_scale_with_both_the_manifest_and_the_host() {
+        for (inputs, readers) in [
+            (512, 2),
+            (620, 3),
+            (794, 4),
+            (1440, 4),
+            (2048, 8),
+            (4096, 16),
+            (44000, 24),
+        ] {
+            assert_eq!(input_threads(inputs, 64), readers);
+            assert_eq!(input_threads(inputs, 1), 1);
+            assert_eq!(input_threads(inputs, 2), 2);
+        }
     }
 
     #[test]
