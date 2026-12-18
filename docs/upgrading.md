@@ -1,5 +1,40 @@
 # Upgrading Jato
 
+## One command after another in one target in 0.22.259
+
+Keep your cache and targets. Records of earlier builds are still used: nothing is recorded again after this upgrade.
+
+This release is for anyone who runs `jato check`, `jato clippy`, `jato build` and `jato test` one after another in one target directory, in a workspace with build scripts. A command’s build there rests on what the earlier commands made. When a build script had to run again, because a file it reads had changed or because what it had written was no longer what the record held, earlier versions left out every compilation the command had taken over from another, and everything of its own made from those. On a workspace of 158 packages a one-file edit followed by `jato test -p` with a test’s name took 387 s that way: `jato why` said `starting from an earlier build … 508 of its 680 compilations to make again … with 103 build scripts to run again`, with `borrowed=196 consumers=310` in the line below.
+
+Nothing is left out for a build script now beyond its program and whatever read the files it wrote. Cargo finds the program missing and makes again what the script has a say in, of this command and of the other alike. What Cargo did not ask about of the other command’s goes out of the new record, and `jato why` says how many compilations that was:
+
+```text
+8 compilations of another command are no part of this build: a build script had to run again, and Cargo did not ask about them
+```
+
+The command that made them finds them in the cache on its next run. The line `compilations left out …` no longer has a `borrowed=` count.
+
+The record written after such an edit holds now. Before, it could name a file as a build script of the other command had read it before the edit, and the same command again started from the earlier build every time until the other command had run.
+
+Measured on a workspace of seven crates made to that pattern (`jato check --workspace`, `jato test -p` of one package, an edit to a file that a build script of a third crate reads, the test again; 64 cores, Btrfs, load about 100 from other projects’ builds, one run each):
+
+| `jato test -p` after the edit | 0.22.258 | 0.22.259 |
+| --- | --- | --- |
+| compilations to make again | 12 of 16, with 4 build scripts | 4 of 16, with 1 build script |
+| the same command again | starts from the earlier build again, 203 ms | a hit, 37 ms |
+
+And on a clone of the 158-package workspace the report came from, with the commands in the order they were run there: a package’s tests, an edit to a crate below it, Clippy for that crate and the tests of two other packages, each more than once in one target directory, then a test added to one file and `jato test -p` with its name (680 compilations and 124 build scripts; 64 cores, 251 GiB, Btrfs, 8 jobs, load 76 to 110 from other projects’ builds, both versions from one saved copy of the target and cache):
+
+| `jato test -p` with the new test’s name | 0.22.258 | 0.22.259 |
+| --- | --- | --- |
+| compilations to make again | 508 of 680, with 103 build scripts | 4 of 680, with 1 build script |
+| units Cargo asked for | 451, each answered from the cache | 3 |
+| time | 34.5 s and 26.8 s | 18.5 s and 17.9 s; 42.0 s at load 110 |
+
+What is left is the test crate’s own compilation and its link. Where the compilations that were left out are not all in the cache, the difference is theirs as well: the report was 387 s. Every step before that one took the same time in both versions.
+
+The build script that runs again there assembles an archive that is not the same twice, and each command’s record holds the archive it saw. That is why a build cannot always go on in place after another command’s (`in-place validation failed … output_kind=rlib output_change=contents`); it still costs that one script and the test crate, and is on the list.
+
 ## A script’s Cargo keeps what it compiled in 0.22.258
 
 Keep your cache and targets. Whole builds are recorded again once: a build recorded by an earlier version is not put back by this one. Compilations, build scripts and test runs recorded earlier are still found.

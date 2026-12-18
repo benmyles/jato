@@ -755,7 +755,6 @@ pub(crate) struct RebuildCauses {
     programs: usize,
     missing: usize,
     pinned: usize,
-    borrowed: usize,
     scripts: usize,
     widest: Option<(u32, usize)>,
     /// Record the first script input at the decision. A later scan of
@@ -768,16 +767,11 @@ impl RebuildCauses {
         if count == 0 || (count == 1 && self.inputs == 1 && self.scripts == 0) {
             return None;
         }
-        let consumers = count
-            - self.inputs
-            - self.programs
-            - self.pinned
-            - self.borrowed
-            - self.missing
-            - self.selection;
+        let consumers =
+            count - self.inputs - self.programs - self.pinned - self.missing - self.selection;
         let mut line = format!(
-            "compilations left out inputs={} script_programs={} location={} borrowed={} consumers={consumers} scripts_with_changed_inputs={}",
-            self.inputs, self.programs, self.pinned, self.borrowed, self.scripts,
+            "compilations left out inputs={} script_programs={} location={} consumers={consumers} scripts_with_changed_inputs={}",
+            self.inputs, self.programs, self.pinned, self.scripts,
         );
         if self.selection != 0 {
             line.push_str(&format!(" package_selection={}", self.selection));
@@ -3684,22 +3678,16 @@ impl Manifest {
             .enumerate()
             .filter_map(|(i, dirty)| dirty.then_some(i))
             .collect();
-        let mut borrowed = self.theirs.iter();
+        // Cargo passes what a build script printed to compilers in their
+        // environment and arguments: one can depend on a script without
+        // ever opening a file the script wrote. Cargo knows which, and
+        // makes each of them again once the script has run, because the
+        // script's program is left out. That holds for another command's
+        // compilations as for this one's where Cargo asks about them.
+        // The ones it never asks about are no part of the build that is
+        // recorded afterwards (`Start::dropped`): nothing is left out
+        // for them here, where nobody can say yet which they are.
         while let Some(i) = pending.pop() {
-            // Cargo passes script directives to rustc in its environment and
-            // arguments. A borrowed compiler can depend on those without ever
-            // opening a file the script wrote. This Cargo selection may never
-            // ask for it, so withhold borrowed parts when a script changes.
-            if i >= n {
-                for &part in borrowed.by_ref() {
-                    let j = part as usize;
-                    if !stale.again[j] {
-                        stale.causes.borrowed += 1;
-                        stale.again[j] = true;
-                        pending.push(j);
-                    }
-                }
-            }
             let outputs = if i < n {
                 &self.parts[i].outputs
             } else {
@@ -4334,6 +4322,51 @@ mod tests {
         build.invalidate_consumers(&mut stale);
         assert_eq!(stale.again, [false, true, false, true, false]);
         assert_eq!(stale.scripts, [false, true]);
+    }
+
+    /// A script that has to run again takes with it whoever read what it
+    /// wrote, and nothing else of another command's: Cargo makes again
+    /// what the script has a say in where it asks about it.
+    #[test]
+    fn a_script_to_run_again_leaves_another_commands_compilations_in() {
+        let build = Manifest {
+            outputs: (0u8..4)
+                .map(|n| Output {
+                    root: crate::roots::TARGET,
+                    path: format!("debug/{n}").into(),
+                    digest: [n; 32],
+                    size: 1,
+                    mode: 0o644,
+                    encoding: Encoding::Raw,
+                })
+                .collect(),
+            // The script's program, what it wrote, a reader of that and
+            // a compilation that read nothing of it.
+            parts: [(vec![], vec![0]), (vec![1], vec![2]), (vec![], vec![3])]
+                .into_iter()
+                .map(|(reads, outputs)| Part {
+                    reads,
+                    outputs,
+                    ..Default::default()
+                })
+                .collect(),
+            theirs: vec![0, 1, 2],
+            scripts: vec![Script {
+                program: 0,
+                inputs: Vec::new(),
+                outputs: vec![1],
+                started: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let mut stale = Stale {
+            again: vec![false; 3],
+            scripts: vec![true],
+            ..Stale::default()
+        };
+        build.invalidate_consumers(&mut stale);
+        assert_eq!(stale.again, [false, true, false]);
+        assert_eq!(stale.scripts, [true]);
     }
 
     #[test]

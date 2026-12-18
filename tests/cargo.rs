@@ -24023,7 +24023,7 @@ fn edits_in_a_built_target_record_a_whole_build_and_catch_hidden_inputs() {
         .find(|line| line.contains("compilations left out "))
         .unwrap_or_else(|| panic!("{report}"));
     assert!(
-        causes.contains("inputs=1 script_programs=0 location=0 borrowed=0 consumers=1"),
+        causes.contains("inputs=1 script_programs=0 location=0 consumers=1"),
         "{causes}"
     );
     assert!(
@@ -47229,15 +47229,23 @@ fn warm_session_uses_current_macro_listings_and_build_script_values() {
 
 #[test]
 fn replaying_an_unrelated_test_preserves_the_rebuilt_executable() {
-    verify_unrelated_replay(false);
+    verify_unrelated_replay(false, false);
 }
 
 #[test]
 fn an_unrelated_test_cannot_replay_an_old_build_script_directive() {
-    verify_unrelated_replay(true);
+    verify_unrelated_replay(true, false);
 }
 
-fn verify_unrelated_replay(script: bool) {
+/// What one build script says reaches another package's script through
+/// Cargo alone, in a variable, where the first package says what it
+/// links.
+#[test]
+fn an_unrelated_test_cannot_replay_what_a_linked_script_said() {
+    verify_unrelated_replay(true, true);
+}
+
+fn verify_unrelated_replay(script: bool, links: bool) {
     if !observes() {
         return;
     }
@@ -47270,6 +47278,38 @@ fn verify_unrelated_replay(script: bool) {
         write(
             p.root.join("leaf/src/value.rs"),
             r#"pub fn value() -> String { env!("PROBE").to_owned() }"#,
+        );
+    }
+    if links {
+        // The file is read by the script of a package the leaf needs and
+        // never names in its code. The leaf's own script reads nothing.
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nmembers=['leaf','probe','said']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+        );
+        write(
+            p.root.join("said/Cargo.toml"),
+            "[package]\nname='said'\nversion='0.1.0'\nedition='2021'\nlinks='said'\n",
+        );
+        write(p.root.join("said/src/lib.rs"), "");
+        write(
+            p.root.join("said/build.rs"),
+            r#"fn main(){
+            println!("cargo:rerun-if-changed=../leaf/src/text file");
+            println!("cargo:value={}", std::fs::read_to_string("../leaf/src/text file").unwrap());
+        }"#,
+        );
+        let leaf = fs::read_to_string(p.root.join("leaf/Cargo.toml")).unwrap();
+        assert!(!leaf.contains("[dependencies]"), "{leaf}");
+        write(
+            p.root.join("leaf/Cargo.toml"),
+            &format!("{leaf}\n[dependencies]\nsaid={{path='../said'}}\n"),
+        );
+        write(
+            p.root.join("leaf/build.rs"),
+            r#"fn main(){
+            println!("cargo:rustc-env=PROBE={}:none", std::env::var("DEP_SAID_VALUE").unwrap());
+        }"#,
         );
     }
     let build = ["build", "-q", "-p", "app", "--bin", "app"];
@@ -49519,4 +49559,208 @@ fn main() {
     carried_edit(&p.root, "three");
     let edited = went_on(b"three:n1:side+x2", Some("second"));
     assert_eq!(program("second", "extra"), second, "{edited}");
+}
+
+/// A test build made where a check of the whole workspace had been rests
+/// on the check. A build script of a crate that only the check compiles
+/// reads a file of the crate under test. After an edit to that file the
+/// test build is none of that script's any more: nobody ran it again, and
+/// what it read then is no input of the new record. The same command
+/// again is answered at once, and the record put back in an empty target
+/// leaves the check to find out what the script says now.
+#[test]
+fn a_build_resting_on_another_drops_the_others_script_whose_input_changed() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['kit','watch','sysa']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nkit={path='kit'}\nwatch={path='watch'}\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "fn main(){ println!(\"{} {}\", kit::kit(), watch::len()); }",
+    );
+    for name in ["kit", "watch", "sysa"] {
+        let needs = match name {
+            "kit" => "[dependencies]\nsysa={path='../sysa'}\n",
+            _ => "",
+        };
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{needs}"),
+        );
+    }
+    write(
+        p.root.join("sysa/build.rs"),
+        r#"fn main(){ println!("cargo:rerun-if-changed=build.rs"); println!("cargo:rustc-env=WHO=sysa"); }"#,
+    );
+    write(
+        p.root.join("sysa/src/lib.rs"),
+        r#"pub fn who() -> &'static str { env!("WHO") }"#,
+    );
+    write(
+        p.root.join("kit/src/lib.rs"),
+        "pub mod menu;\npub fn kit() -> usize { sysa::who().len() + menu::menu() }\n",
+    );
+    let menu = |lines: usize| {
+        let mut text = String::from("pub fn menu() -> usize { 1 }\n");
+        for line in 1..lines {
+            text.push_str(&format!("pub fn more{line}() {{}}\n"));
+        }
+        text.push_str(
+            "#[cfg(test)] mod tests { #[test] fn one() { assert_eq!(super::menu(), 1); } }\n",
+        );
+        write(p.root.join("kit/src/menu.rs"), &text);
+    };
+    // The script tells its crate how many lines the file has, and the
+    // crate compiles only where that number has one digit.
+    write(
+        p.root.join("watch/build.rs"),
+        r#"fn main(){
+            println!("cargo:rerun-if-changed=../kit/src/menu.rs");
+            let text = std::fs::read_to_string("../kit/src/menu.rs").unwrap();
+            println!("cargo:rustc-env=LEN={}", text.lines().count());
+        }"#,
+    );
+    write(
+        p.root.join("watch/src/lib.rs"),
+        "const _: [(); 0] = [(); env!(\"LEN\").len() - 1];\npub fn len() -> &'static str { env!(\"LEN\") }\n",
+    );
+    menu(2);
+    let check = ["check", "-q", "--workspace"];
+    let test = ["test", "-q", "-p", "kit", "--lib", "--no-run"];
+    success(p.command().args(check));
+    success(p.command().args(test));
+    let hits = p.count("build_hit");
+    success(p.command().args(test));
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+
+    menu(12);
+    let stored = p.count("build_stored");
+    success(p.command().args(test));
+    assert_eq!(p.count("build_stored"), stored + 1, "{}", p.stats());
+    let hits = p.count("build_hit");
+    success(p.command().args(test));
+    assert_eq!(
+        p.count("build_hit"),
+        hits + 1,
+        "the record still says what a script read that never ran again: {}",
+        p.stats()
+    );
+    // Put back alone, the test build brings nothing of the check's that
+    // went by what the script said before.
+    fs::remove_dir_all(p.root.join("target")).unwrap();
+    success(p.command().args(test));
+    assert_eq!(p.count("build_hit"), hits + 2, "{}", p.stats());
+    let checked = p.command().args(check).output().unwrap();
+    assert!(
+        !checked.status.success(),
+        "the check went by what the script said of the file before it changed"
+    );
+    menu(3);
+    success(p.command().args(check));
+    success(p.command().args(test));
+}
+
+/// A test build uses a library that a build in the same target made, of
+/// a package whose build script says what the library prints. When the
+/// script has to run again, the library is another command's and Cargo
+/// asks about it: Cargo makes it again, as it would its own. Nothing else
+/// of the other command is made again for that, and neither command puts
+/// back what the script said before.
+#[test]
+fn a_script_that_runs_again_has_cargo_make_again_what_it_asks_about_of_another_command() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['kit','said','other']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nkit={path='kit'}\nother={path='other'}\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "fn main(){ println!(\"{} {}\", kit::kit(), other::other()); }",
+    );
+    for (name, needs) in [
+        ("kit", "said={path='../said'}\nother={path='../other'}"),
+        ("said", ""),
+        ("other", ""),
+    ] {
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{needs}\n"
+            ),
+        );
+    }
+    write(
+        p.root.join("said/build.rs"),
+        r#"fn main(){
+            println!("cargo:rerun-if-changed=text");
+            println!("cargo:rustc-env=SAID={}", std::fs::read_to_string("text").unwrap());
+        }"#,
+    );
+    write(
+        p.root.join("said/src/lib.rs"),
+        r#"pub fn said() -> &'static str { env!("SAID") }"#,
+    );
+    write(
+        p.root.join("other/build.rs"),
+        r#"fn main(){ println!("cargo:rerun-if-changed=build.rs"); println!("cargo:rustc-env=OTHER=other"); }"#,
+    );
+    write(
+        p.root.join("other/src/lib.rs"),
+        r#"pub fn other() -> &'static str { env!("OTHER") }"#,
+    );
+    write(
+        p.root.join("kit/src/lib.rs"),
+        "pub fn kit() -> &'static str { said::said() }\npub fn other() -> &'static str { other::other() }\n#[test] fn says() { println!(\"said {}\", kit()); }\n",
+    );
+    write(p.root.join("said/text"), "one");
+    let build = ["build", "-p", "app", "--bin", "app"];
+    let built = ["test", "-p", "kit", "--lib", "--no-run"];
+    let test = ["test", "-p", "kit", "--lib", "--", "--nocapture"];
+    let exe = p.root.join("target/debug/app");
+    let value = || String::from_utf8(success(&mut Command::new(&exe)).stdout).unwrap();
+    let said = |ran: &Output| {
+        let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+        let line = out.lines().find(|line| line.starts_with("said "));
+        line.unwrap_or_else(|| panic!("{out}")).to_owned()
+    };
+    success(p.command().args(build));
+    assert_eq!(value(), "one other\n");
+    success(p.command().args(built));
+    assert_eq!(said(&success(p.command().args(test))), "said one");
+
+    write(p.root.join("said/text"), "two");
+    let ran = success(p.command().args(built));
+    let err = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert!(err.contains("Compiling said"), "{err}");
+    assert!(
+        !err.contains("Compiling other"),
+        "a script nothing changed for was run again: {err}"
+    );
+    let hits = p.count("build_hit");
+    success(p.command().args(built));
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    assert_eq!(said(&success(p.command().args(test))), "said two");
+    success(p.command().args(build));
+    assert_eq!(value(), "two other\n");
+    assert_eq!(said(&success(p.command().args(test))), "said two");
+
+    // Each record alone in an empty target, and then the other.
+    fs::remove_dir_all(p.root.join("target")).unwrap();
+    assert_eq!(said(&success(p.command().args(test))), "said two");
+    if exe.exists() {
+        assert_eq!(value(), "two other\n");
+    }
+    success(p.command().args(build));
+    assert_eq!(value(), "two other\n");
+    fs::remove_dir_all(p.root.join("target")).unwrap();
+    success(p.command().args(build));
+    assert_eq!(value(), "two other\n");
+    assert_eq!(said(&success(p.command().args(test))), "said two");
 }

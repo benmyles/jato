@@ -5317,19 +5317,30 @@ impl Start {
     /// Exclude only compilations whose files Cargo and its compilers
     /// never asked about. A new plan or a seed can leave out any such
     /// compilation. A build resting on another selection keeps the other
-    /// command's files except for readers of a replaced library.
+    /// command's files except for readers of a replaced library, and
+    /// except where a build script had to run again: what such a script
+    /// prints reaches compilers through Cargo, which made again every one
+    /// it asked about that the script has a say in. One of another
+    /// command's that it did not ask about may be one of those, and
+    /// nothing says which.
     fn dropped(&self, roots: &Roots, report: &Report, parts: Option<&Parts>) -> Vec<bool> {
         let borrowing = self.replanned.is_empty() && !self.prune_unused;
         let mut candidates = if borrowing {
-            let Some(parts) = parts.filter(|parts| self.other && !parts.outputs.is_empty()) else {
-                return vec![false; self.manifest.parts.len()];
+            let mut readers = match parts.filter(|parts| self.other && !parts.outputs.is_empty()) {
+                Some(parts) => self.manifest.displaced_readers(|prior| {
+                    parts
+                        .outputs
+                        .get(&(prior.root, prior.path.clone()))
+                        .is_some_and(|now| now.digest != prior.digest)
+                }),
+                None => vec![false; self.manifest.parts.len()],
             };
-            let readers = self.manifest.displaced_readers(|prior| {
-                parts
-                    .outputs
-                    .get(&(prior.root, prior.path.clone()))
-                    .is_some_and(|now| now.digest != prior.digest)
-            });
+            if !self.rerun.is_empty() {
+                for (at, reader) in readers.iter_mut().enumerate() {
+                    *reader |=
+                        self.other || self.manifest.theirs.binary_search(&(at as u32)).is_ok();
+                }
+            }
             if !readers.contains(&true) {
                 return readers;
             }
@@ -9682,6 +9693,20 @@ fn record(
     // would not have it.
     let dropped: Vec<bool> =
         start.map_or_else(Vec::new, |start| start.dropped(roots, report, parts));
+    if let Some(start) = start
+        && start.replanned.is_empty()
+        && !start.prune_unused
+        && !start.rerun.is_empty()
+    {
+        let unasked = dropped.iter().filter(|dropped| **dropped).count();
+        if unasked != 0 {
+            let line = format!(
+                "{unasked} compilations of another command are no part of this build: a build script had to run again, and Cargo did not ask about them"
+            );
+            job.explain(&line);
+            log(job.name(), line);
+        }
+    }
     let mut gone: HashSet<Place> = HashSet::new();
     let replaced = parts.map(Parts::replaced_companions).unwrap_or_default();
     if let (Some(start), Some(parts)) = (start, parts) {
