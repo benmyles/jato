@@ -72,9 +72,11 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// no input of the script, which runs again for what that Cargo compiled,
 /// and a record says what a script started: records from before v51 name
 /// those files as the script's and say nothing of what it ran.
+/// Before v52 a script could read another script's output and carry
+/// its answer into a smaller build without that file.
 macro_rules! whole_build_version {
     () => {
-        "v51"
+        "v52"
     };
 }
 
@@ -3979,6 +3981,109 @@ fn script_outputs(manifest: &Manifest) -> HashSet<u32> {
         .collect()
 }
 
+/// Two commands can run different builds of a script which starts
+/// Cargo in the same target. Cargo reads its own saved answers and
+/// fingerprints there. The script may also run a compiler product
+/// published in the profile. Those runs are recorded in Script::started.
+fn nested_cargo_use(
+    manifest: &Manifest,
+    script: &Script,
+    output: &Output,
+    access: &observe::Access,
+) -> bool {
+    if output.root != roots::TARGET || !(access.nested_cargo || access.executed) {
+        return false;
+    }
+    script.outputs.iter().any(|&at| {
+        let marker = &manifest.outputs[at as usize];
+        if marker.root != roots::TARGET {
+            return false;
+        }
+        let Some((profile, _)) = cargo_dep_unit(&marker.path) else {
+            return false;
+        };
+        let parent = output.path.parent();
+        if access.nested_cargo {
+            return (parent == profile.parent() && output.path.ends_with(".rustc_info.json"))
+                || (output.path.starts_with(profile)
+                    && script_dir_at(&output.path, profile).is_none());
+        }
+        parent == Some(profile)
+            && manifest
+                .parts
+                .iter()
+                .flat_map(|part| &part.outputs)
+                .any(|&at| {
+                    let product = &manifest.outputs[at as usize];
+                    product.root == roots::TARGET
+                        && product.path.starts_with(profile)
+                        && product.digest == output.digest
+                })
+    })
+}
+
+/// A script may look straight into a sibling package's OUT_DIR. Its
+/// result then depends on that run even if Cargo never asks about the
+/// sibling again. Script inputs refer to external files, so they cannot
+/// express that dependency on an output of this build. Keep the unit
+/// records and let Cargo make the selection.
+fn check_script_readers<'a>(
+    manifest: &Manifest,
+    roots: &Roots,
+    report: &Report,
+    children: &[Scripted],
+    produced: &[Option<u32>],
+    program: impl Fn(u16) -> &'a Path,
+) -> Result<(), String> {
+    if report.programs.is_empty() || manifest.scripts.is_empty() {
+        return Ok(());
+    }
+    // A tool or a script served from its record need never open the
+    // file in this run. Its recorded inputs still identify the output.
+    let mut cached: HashMap<u32, Vec<u16>> = HashMap::new();
+    for child in children {
+        for &n in &child.numbers {
+            if let Some(at) = produced[n as usize] {
+                cached.entry(at).or_default().push(child.under);
+            }
+        }
+    }
+    let mut path = PathBuf::new();
+    for script in &manifest.scripts {
+        let writer = &manifest.outputs[script.program as usize];
+        for &at in &script.outputs {
+            let output = &manifest.outputs[at as usize];
+            let check = |reader: u16, access: Option<&observe::Access>| {
+                let reader = program(reader);
+                if roots.split(reader) == (writer.root, &writer.path)
+                    || access.is_some_and(|a| nested_cargo_use(manifest, script, output, a))
+                {
+                    return Ok(());
+                }
+                Err(format!(
+                    "{} examined {} written by a different build script, {}",
+                    reader.display(),
+                    output.path.display(),
+                    writer.path.display(),
+                ))
+            };
+            if roots.join_into(output.root, &output.path, &mut path)
+                && let Some(access) = report.paths.get(&path)
+            {
+                for &reader in &access.by {
+                    check(reader, Some(access))?;
+                }
+            }
+            if let Some(readers) = cached.get(&at) {
+                for &reader in readers {
+                    check(reader, None)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Match a generated file to Cargo's script run in either top-level
 /// layout. A nested Cargo inside OUT_DIR has no lock of its own here.
 fn script_run_dir(rel: &Path) -> Option<PathBuf> {
@@ -4055,6 +4160,99 @@ fn script_run_markers(outputs: &[Output]) -> HashMap<&Path, Option<&Output>> {
         }
     }
     runs
+}
+
+/// The directives belong to the same run as the marker in both Cargo layouts.
+fn script_stdout(marker: &Path) -> Option<PathBuf> {
+    let profile = crate::target_lock::profile(marker)?;
+    let dir = marker.parent()?;
+    let parent = dir.parent()?;
+    if parent == profile.join(".fingerprint") {
+        Some(profile.join("build").join(dir.file_name()?).join("output"))
+    } else if dir.ends_with("fingerprint") && parent.parent()?.parent()? == profile.join("build") {
+        Some(parent.join("run/stdout"))
+    } else {
+        None
+    }
+}
+
+/// A crate can get a script's result from Cargo in an argument or
+/// environment variable. Look for Cargo reading the run marker and
+/// the saved directives, even when no compiler opened a generated
+/// file. Require one distinct recorded run per program, identified by
+/// what it wrote under OUT_DIR. A nested build, an ambiguous program
+/// or a script that wrote nothing keeps the larger build together.
+fn unused_scripts(
+    base: &Manifest,
+    target: &Path,
+    report: &Report,
+    dropped: &[bool],
+) -> Option<Vec<bool>> {
+    if base.scripts.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut runs = script_run_markers(&base.outputs);
+    if runs.len() != base.scripts.len() {
+        return None;
+    }
+    let mut programs = HashMap::new();
+    for (part, &unused) in base.parts.iter().zip(dropped) {
+        for &at in &part.outputs {
+            let file = &base.outputs[at as usize];
+            if file.root == roots::TARGET && file.mode & 0o111 != 0 && file.size > 0 {
+                programs
+                    .entry(file.digest)
+                    .and_modify(|p| *p = None)
+                    .or_insert(Some(unused));
+            }
+        }
+    }
+    let mut unused = Vec::with_capacity(runs.len());
+    for script in &base.scripts {
+        let program = &base.outputs[script.program as usize];
+        if program.root != roots::TARGET || !script.started.is_empty() {
+            return None;
+        }
+        let drop = (*programs.get(&program.digest)?)?;
+        if report.paths.contains_key(&target.join(&program.path)) == drop {
+            return None;
+        }
+        let mut dir = None;
+        for &at in &script.outputs {
+            let out = &base.outputs[at as usize];
+            if out.root != roots::TARGET
+                || drop && report.paths.contains_key(&target.join(&out.path))
+            {
+                return None;
+            }
+            let profile = crate::target_lock::profile(&out.path)?;
+            let (here, name) = script_output_at(&out.path, profile)?;
+            if name.components().count() != 1 || dir.get_or_insert_with(|| here.clone()) != &here {
+                return None;
+            }
+        }
+        let dir = dir?;
+        let marker = runs.remove(dir.as_path())??;
+        let stdout = script_stdout(&marker.path)?;
+        let stdout = base.output_at(roots::TARGET, &stdout)?;
+        if marker.size != 16 || marker.encoding != Encoding::Raw {
+            return None;
+        }
+        for file in [marker, stdout] {
+            let pos = base.outputs.binary_search(file).ok()?;
+            base.ours.binary_search(&(pos as u32)).ok()?;
+            let path = target.join(&file.path);
+            if drop {
+                if report.paths.contains_key(&path) {
+                    return None;
+                }
+            } else {
+                cargo_read_in_place(report, &path)?;
+            }
+        }
+        unused.push(drop);
+    }
+    Some(unused)
 }
 
 /// Cargo can reuse the script's stdout even after a file it generated
@@ -4749,20 +4947,11 @@ fn live_script_programs(
     // directories, also when the script only created a directory.
     let mut runs = HashSet::new();
     for (dir, marker) in script_run_markers(&manifest.outputs) {
-        let profile = crate::target_lock::profile(&marker?.path)?;
-        if !profiles.contains(profile) {
+        let path = &marker?.path;
+        if !profiles.contains(crate::target_lock::profile(path)?) {
             return None;
         }
-        let parent = dir.parent()?;
-        if parent == profile.join(".fingerprint") {
-            runs.insert(profile.join("build").join(dir.file_name()?));
-        } else if dir.ends_with("fingerprint")
-            && parent.parent()?.parent()? == profile.join("build")
-        {
-            runs.insert(parent.join("run"));
-        } else {
-            return None;
-        }
+        runs.insert(script_stdout(path)?.parent()?.to_owned());
         runs.insert(dir.to_owned());
     }
     if runs.is_empty()
@@ -5320,14 +5509,12 @@ impl Start {
     }
 
     /// When the whole previous build is still there and Cargo ran no
-    /// compiler, we can record just the selection it found fresh. Leave
-    /// scripts together with their consumers: Cargo passes their output
-    /// on in arguments and environment, without another file read.
+    /// compiler, we may be able to record just the selection it found
+    /// fresh. Check every script run and the retained producers below.
     fn fresh_selection(&self, parts: &Parts) -> bool {
         self.other
             && !self.prune_unused
             && self.replanned.is_empty()
-            && self.manifest.scripts.is_empty()
             && self.manifest.removed.is_empty()
             && !self.again.contains(&true)
             && self.rerun.is_empty()
@@ -5347,23 +5534,19 @@ impl Start {
     /// it asked about that the script has a say in. One of another
     /// command's that it did not ask about may be one of those, and
     /// nothing says which.
-    fn dropped(
-        &self,
-        roots: &Roots,
-        report: &Report,
-        parts: Option<&Parts>,
-        fresh_selection: bool,
-    ) -> Vec<bool> {
+    fn dropped(&self, roots: &Roots, report: &Report, parts: &Parts) -> (Vec<bool>, bool) {
+        let fresh_selection = self.fresh_selection(parts) && report.programs.is_empty();
         let borrowing = self.replanned.is_empty() && !self.prune_unused;
         let mut candidates = if borrowing {
-            let mut readers = match parts.filter(|parts| self.other && !parts.outputs.is_empty()) {
-                Some(parts) => self.manifest.displaced_readers(|prior| {
+            let mut readers = if self.other && !parts.outputs.is_empty() {
+                self.manifest.displaced_readers(|prior| {
                     parts
                         .outputs
                         .get(&(prior.root, prior.path.clone()))
                         .is_some_and(|now| now.digest != prior.digest)
-                }),
-                None => vec![fresh_selection; self.manifest.parts.len()],
+                })
+            } else {
+                vec![fresh_selection; self.manifest.parts.len()]
             };
             if !self.rerun.is_empty() {
                 for (at, reader) in readers.iter_mut().enumerate() {
@@ -5372,7 +5555,7 @@ impl Start {
                 }
             }
             if !readers.contains(&true) {
-                return readers;
+                return (readers, false);
             }
             readers
         } else {
@@ -5381,11 +5564,11 @@ impl Start {
         let touched = |output: u32| {
             let output = &self.manifest.outputs[output as usize];
             let place = (output.root, output.path.clone());
-            parts.is_some_and(|p| {
-                p.inputs.contains_key(&place) || (borrowing && p.outputs.contains_key(&place))
-            }) || roots
-                .join(output.root, &output.path)
-                .is_some_and(|path| report.paths.contains_key(&path))
+            parts.inputs.contains_key(&place)
+                || (borrowing && parts.outputs.contains_key(&place))
+                || roots
+                    .join(output.root, &output.path)
+                    .is_some_and(|path| report.paths.contains_key(&path))
         };
         // Any build script whose program or outputs were touched keeps the
         // part that built its program.
@@ -5437,10 +5620,16 @@ impl Start {
                 *candidate = false;
             }
         }
-        if fresh_selection && !self.manifest.keeps_producers(&candidates) {
+        if fresh_selection
+            && !roots
+                .path(roots::TARGET)
+                .and_then(|target| unused_scripts(&self.manifest, target, report, &candidates))
+                .is_some_and(|scripts| self.manifest.keeps_producers(&candidates, &scripts))
+        {
             candidates.fill(false);
+            return (candidates, false);
         }
-        candidates
+        (candidates, fresh_selection)
     }
 
     /// Take out of the target directory everything that was put in place,
@@ -6436,28 +6625,32 @@ fn run_markers_to_check(
         .collect()
 }
 
+/// Cargo alone read the original file, which still has the same identity.
+fn cargo_read_in_place(report: &Report, path: &Path) -> Option<Stamp> {
+    let a = report.paths.get(path)?;
+    let stamp = a.stamp?;
+    (a.kind == Kind::File
+        && a.own_read
+        && a.read
+        && !a.written
+        && !a.removed
+        && !a.tried_removal
+        && !a.others
+        && !a.stray
+        && a.by.is_empty()
+        && a.link.is_none()
+        && a.links == 1
+        && a.origin.is_none()
+        && !report.cargo_links.contains(path)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && Stamp::of(&m) == stamp))
+    .then_some(stamp)
+}
+
 fn cargo_kept_runs(report: &Report, markers: &[(PathBuf, Stamp)]) -> bool {
     !markers.is_empty()
-        && markers.iter().all(|(path, stamp)| {
-            report.paths.get(path).is_some_and(|a| {
-                a.kind == Kind::File
-                    && a.own_read
-                    && a.read
-                    && !a.written
-                    && !a.removed
-                    && !a.tried_removal
-                    && !a.others
-                    && !a.stray
-                    && a.by.is_empty()
-                    && a.link.is_none()
-                    && a.links == 1
-                    && a.origin.is_none()
-                    && a.stamp.as_ref() == Some(stamp)
-                    && !report.cargo_links.contains(path)
-                    && fs::symlink_metadata(path)
-                        .is_ok_and(|m| m.is_file() && Stamp::of(&m) == *stamp)
-            })
-        })
+        && markers
+            .iter()
+            .all(|(path, stamp)| cargo_read_in_place(report, path) == Some(*stamp))
 }
 
 /// A consumer can add a stat to the readlink probes of an ordinary
@@ -10187,12 +10380,11 @@ fn record(
     // again: what it had written before and did not write now. All of it
     // is taken out of the target directory, as a build from nothing
     // would not have it.
-    let fresh_selection = start
+    let (dropped, fresh_selection) = start
         .zip(parts)
-        .is_some_and(|(start, parts)| start.fresh_selection(parts));
-    let dropped: Vec<bool> = start.map_or_else(Vec::new, |start| {
-        start.dropped(roots, report, parts, fresh_selection)
-    });
+        .map_or_else(Default::default, |(start, parts)| {
+            start.dropped(roots, report, parts)
+        });
     if let Some(start) = start
         && start.replanned.is_empty()
         && !start.prune_unused
@@ -13512,6 +13704,14 @@ fn record(
         manifest.ours = ordered(ours.iter().filter_map(output_at).collect());
         manifest.own = theirs;
         manifest.parts = apart;
+        check_script_readers(
+            &manifest,
+            roots,
+            report,
+            &parts.scripted,
+            &produced,
+            program,
+        )?;
         // A script can produce independent, byte-identical files. Preserve
         // their identity even if the program itself could not be placed
         // in this manifest. Cargo also gives some of its outputs a
@@ -17231,6 +17431,116 @@ mod tests {
         std::os::unix::fs::symlink(&other, &name).unwrap();
         assert!(checks.witness(&path).is_none());
         assert!(checks.witness(&name).is_none());
+    }
+
+    #[test]
+    fn a_fresh_selection_needs_one_observed_run_per_script() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path();
+        for (out, transcript) in [
+            (
+                "debug/build/pkg-0123456789abcdef/out/file",
+                "debug/build/pkg-0123456789abcdef/output",
+            ),
+            (
+                "debug/build/pkg/0123456789abcdef/out/file",
+                "debug/build/pkg/0123456789abcdef/run/stdout",
+            ),
+        ] {
+            let product = Path::new(out);
+            let marker = script_run_dir(product)
+                .unwrap()
+                .join("run-build-script-build-script-custom");
+            let stdout = Path::new(transcript);
+            assert_eq!(script_stdout(&marker).as_deref(), Some(stdout));
+            let program = Path::new("debug/build/script");
+            let mut outputs: Vec<_> = [product, &marker, stdout, program]
+                .into_iter()
+                .map(|path| Output {
+                    root: roots::TARGET,
+                    path: path.to_owned(),
+                    digest: *blake3::hash(path.as_os_str().as_bytes()).as_bytes(),
+                    size: 16,
+                    mode: if path == program { 0o755 } else { 0o644 },
+                    encoding: Encoding::Raw,
+                })
+                .collect();
+            outputs.sort();
+            let at = |p: &Path| outputs.iter().position(|o| o.path == p).unwrap() as u32;
+            let mut base = Manifest {
+                scripts: vec![Script {
+                    program: at(program),
+                    inputs: vec![],
+                    outputs: vec![at(product)],
+                    started: vec![],
+                }],
+                parts: vec![Part {
+                    outputs: vec![at(program)],
+                    ..Part::default()
+                }],
+                ours: vec![at(&marker), at(stdout)],
+                outputs,
+                ..Manifest::default()
+            };
+            base.ours.sort_unstable();
+            let keep = |m: &Manifest, r: &Report| unused_scripts(m, target, r, &[false]);
+            let omit = |r: &Report| unused_scripts(&base, target, r, &[true]);
+            let mut report = Report::default();
+            assert_eq!(omit(&report), Some(vec![true]));
+            assert_eq!(keep(&base, &report), None);
+            for path in [program, &marker, stdout] {
+                let path = target.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"0123456789abcdef").unwrap();
+                let mut access = observe::test_access(1, true);
+                access.stamp = Some(Stamp::of(&fs::metadata(&path).unwrap()));
+                access.read = true;
+                access.own_read = true;
+                report.paths.insert(path, access);
+                assert_eq!(omit(&report), None);
+            }
+            assert_eq!(keep(&base, &report), Some(vec![false]));
+            for path in [program, &marker, stdout] {
+                let path = target.join(path);
+                let entry = report.paths.remove(&path).unwrap();
+                assert_eq!(keep(&base, &report), None);
+                let mut alone = Report::default();
+                alone.paths.insert(path.clone(), entry.clone());
+                assert_eq!(omit(&alone), None);
+                report.paths.insert(path, entry);
+            }
+            for alter in [
+                |m: &mut Manifest| m.ours.clear(),
+                |m: &mut Manifest| m.scripts[0].outputs.clear(),
+                |m: &mut Manifest| m.scripts[0].started.push(0),
+                |m: &mut Manifest| m.parts[0].outputs.clear(),
+                |m: &mut Manifest| m.parts[0].outputs.push(m.scripts[0].program),
+                |m: &mut Manifest| {
+                    m.outputs[m.scripts[0].outputs[0] as usize]
+                        .path
+                        .push("nested");
+                },
+            ] {
+                let mut changed = base.clone();
+                alter(&mut changed);
+                assert_eq!(keep(&changed, &report), None);
+            }
+            let mut changed = base.clone();
+            changed
+                .outputs
+                .iter_mut()
+                .find(|o| o.path == marker)
+                .unwrap()
+                .size = 12;
+            assert_eq!(keep(&changed, &report), None);
+            report
+                .paths
+                .get_mut(&target.join(stdout))
+                .unwrap()
+                .by
+                .push(1);
+            assert_eq!(keep(&base, &report), None);
+        }
     }
 
     #[test]

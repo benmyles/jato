@@ -10698,6 +10698,183 @@ fn a_smaller_selection_can_keep_every_compiler_without_every_copy() {
     assert_eq!(fs::read(depfile).unwrap(), rule);
 }
 
+/// The consumer can read a generated file through the target itself,
+/// without listing it as a Cargo dependency or rerun-if-changed input.
+#[test]
+fn a_script_read_of_another_scripts_output_cannot_outlive_its_producer() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nmembers=['side']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){ println!("{}",env!("VALUE")); }"#,
+        );
+        write(
+            p.root.join("side/Cargo.toml"),
+            "[package]\nname='side'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(p.root.join("side/src/lib.rs"), "");
+        write(p.root.join("side/watched"), "first");
+        write(
+            p.root.join("side/build.rs"),
+            r#"fn main(){
+        let dir=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let text=std::fs::read_to_string("watched").unwrap();
+        std::fs::write(dir.join("answer"),text).unwrap();
+        println!("cargo:rerun-if-changed=watched");
+    }"#,
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"fn main(){
+        let dir=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let path=std::fs::read_to_string("source-path").unwrap();
+        let value=std::fs::read_to_string(path).unwrap_or_else(|_| "absent".into());
+        std::fs::write(dir.join("copy"),&value).unwrap();
+        println!("cargo:rerun-if-changed=source-path");
+        println!("cargo:rustc-env=VALUE={value}");
+    }"#,
+        );
+        let target = p.root.join("target");
+        let run = |args: &[&str]| {
+            let out = success(
+                p.command()
+                    .env("JATO_LOG", "debug")
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .arg("build")
+                    .args(args),
+            );
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let answer = || success(&mut Command::new(target.join("debug/app"))).stdout;
+        run(&["-p", "side"]);
+        let path = target.join(
+            files_of(&target)
+                .into_iter()
+                .find(|p| p.ends_with("answer"))
+                .unwrap(),
+        );
+        write(p.root.join("source-path"), path.to_str().unwrap());
+        let initial = run(&["--workspace"]);
+        assert_eq!(answer(), b"first\n", "{initial}");
+        assert!(
+            initial.contains("written by a different build script") && initial.contains("answer"),
+            "{initial}"
+        );
+        if scripts == "1" {
+            p.clean();
+            run(&["-p", "side"]);
+            let before = p.count("script_hit");
+            let reused = run(&["--workspace"]);
+            assert_eq!(p.count("script_hit"), before + 1, "{reused}");
+            assert!(
+                reused.contains("written by a different build script") && reused.contains("answer"),
+                "{reused}"
+            );
+            assert_eq!(answer(), b"first\n", "{reused}");
+        }
+        let select = run(&["-p", "app"]);
+        assert_eq!(answer(), b"first\n", "{select}");
+        write(p.root.join("side/watched"), "second");
+        let after = run(&["-p", "app"]);
+        p.clean();
+        let clean = run(&["-p", "app"]);
+        assert!(!path.exists(), "{clean}");
+        assert_eq!(
+            answer(),
+            b"absent\n",
+            "{initial}\n{select}\n{after}\n{clean}"
+        );
+    }
+}
+
+#[test]
+fn a_fresh_package_keeps_its_scripts_directives_and_skips_the_other_run() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let manifest = p.root.join("Cargo.toml");
+    let mut workspace = fs::read_to_string(&manifest).unwrap();
+    workspace.push_str("[workspace]\nmembers=['leaf','side']\n");
+    write(&manifest, &workspace);
+    write(
+        p.root.join("side/Cargo.toml"),
+        "[package]\nname='side'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("side/src/lib.rs"),
+        "mod extra; pub use extra::text;",
+    );
+    let extra = p.root.join("side/src/extra.rs");
+    write(
+        &extra,
+        "pub fn text() -> &'static str { env!(\"LEAF_ENV\") }",
+    );
+    for name in ["leaf", "side"] {
+        let dir = p.root.join(name);
+        write(dir.join("watched"), name);
+        // Both scripts write identical files. Neither compiler reads one.
+        // Their answers reach the crates through Cargo alone.
+        write(
+            dir.join("build.rs"),
+            r#"fn main() {
+            println!("cargo:rerun-if-changed=watched");
+            let text = std::fs::read_to_string("watched").unwrap();
+            println!("cargo:rustc-env=LEAF_ENV={text}");
+            let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(dir.join("report.txt"), "same").unwrap();
+        }"#,
+        );
+    }
+    let profile = p.root.join("target/debug");
+    let reports = || {
+        files_of(&profile)
+            .into_iter()
+            .filter(|f| f.ends_with("report.txt"))
+            .count()
+    };
+    let app = || success(&mut Command::new(profile.join("app"))).stdout;
+    let run = |args: &[&str]| {
+        let out = success(p.command().env("JATO_LOG", "debug").arg("build").args(args));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let package = &["-p", "app"];
+    run(&["--workspace"]);
+    assert_eq!(reports(), 2);
+    let trace = run(package);
+    assert!(
+        trace.contains("resting on another command's build"),
+        "{trace}"
+    );
+    assert_eq!(reports(), 2);
+    assert_eq!(app(), b"one:leaf\n");
+
+    write(&extra, "compile_error!(\"unexpected side build\");");
+    make_old(&extra);
+    write(p.root.join("side/watched"), "different");
+    let trace = run(package);
+    assert!(trace.contains("[cargo] hit:"), "{trace}");
+    assert_eq!(reports(), 2);
+    p.clean();
+    let trace = run(package);
+    assert!(trace.contains("[cargo] hit:"), "{trace}");
+    assert_eq!(reports(), 1);
+    assert_eq!(app(), b"one:leaf\n");
+    let watched = p.root.join("leaf/watched");
+    write(&watched, "changed");
+    make_old(&watched);
+    let trace = run(package);
+    assert!(!trace.contains("[cargo] hit:"), "{trace}");
+    assert_eq!(app(), b"one:changed\n");
+}
+
 #[test]
 fn another_package_edit_does_not_invalidate_a_smaller_selection() {
     if !observes() {

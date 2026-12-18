@@ -3634,20 +3634,20 @@ impl Manifest {
     /// Cargo may accept a compilation without opening every file its
     /// compiler used. Only narrow a fresh selection when every retained
     /// compilation still has its producers, including through Cargo copies.
-    pub(crate) fn keeps_producers(&self, dropped: &[bool]) -> bool {
+    pub(crate) fn keeps_producers(&self, dropped: &[bool], scripts: &[bool]) -> bool {
         if !dropped.contains(&true) {
-            return true;
+            return !scripts.contains(&true);
         }
         if !dropped.contains(&false) {
             return false;
         }
         let mut stale = Stale {
             again: dropped.to_vec(),
-            scripts: vec![false; self.scripts.len()],
+            scripts: scripts.to_vec(),
             ..Stale::default()
         };
         self.invalidate_consumers(&mut stale);
-        stale.again == dropped && !stale.scripts.contains(&true)
+        stale.again == dropped && stale.scripts == scripts
     }
 
     /// Earlier readers of a file replaced by this selection, including
@@ -4296,11 +4296,11 @@ mod tests {
         });
         assert_eq!(calls.get(), 2);
         assert_eq!(stale, [false, true, true, true, false]);
-        assert!(build.keeps_producers(&stale));
-        assert!(build.keeps_producers(&[false, false, false, false, true]));
-        assert!(!build.keeps_producers(&[true, false, false, false, false]));
-        assert!(!build.keeps_producers(&[false, true, false, false, false]));
-        assert!(!build.keeps_producers(&[true; 5]));
+        assert!(build.keeps_producers(&stale, &[]));
+        assert!(build.keeps_producers(&[false, false, false, false, true], &[]));
+        assert!(!build.keeps_producers(&[true, false, false, false, false], &[]));
+        assert!(!build.keeps_producers(&[false, true, false, false, false], &[]));
+        assert!(!build.keeps_producers(&[true; 5], &[]));
         assert_eq!(build.displaced_readers(|_| false), [false; 5]);
     }
 
@@ -4351,6 +4351,11 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
+        // The second script's program, run and reader can go together.
+        // Never keep the reader alone or leave the script without its program.
+        assert!(build.keeps_producers(&[false, true, false, true, false], &[false, true]));
+        assert!(!build.keeps_producers(&[false, true, false, false, false], &[false, true]));
+        assert!(!build.keeps_producers(&[false, true, false, true, false], &[false, false]));
         let consumers = |scripts: [bool; 2]| {
             let mut stale = Stale {
                 again: vec![false; 5],

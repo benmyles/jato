@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.264
+
+A script read a sibling’s generated file without asking Cargo to watch it. After a workspace build and a package selection, a clean restore printed `first` where a clean Cargo build printed `absent`. Decline a whole record with that dependency, whether the consumer ran or came from its record. Keep the verified files of a nested Cargo and the programs its script ran. Retire earlier whole records with v52. Compiler records stay usable.
+
+For a fresh package selection, match each script’s program and generated files to its run. Check which run fingerprints and saved directives Cargo read before leaving a script out. Two scripts writing identical files can give the compiler different values through the environment.
+
+Compared release binaries in simultaneous pairs of Git clones with private caches and targets. The workspace had 12 chains of five libraries, one shared library and 13 build scripts. Ran each workspace command, selected the last crate of one chain, then edited a module in each other chain in turn. Used four jobs, dev and test profiles without debug info or incremental compilation, `--locked`, `JATO_EDIT_WINDOW=0`, `JATO_BUSY=0`, direct test execution and test caching off. Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 with 32 cores and 64 threads, 251 GiB RAM, load 52–69.
+
+All 44 unrelated edits hit, up from none. Over 11 pairs each, median paired savings for check, build, Clippy with all targets and the library test were 93, 87, 118 and 89 ms against 0.22.263 and 9, 8, 35 and 8 ms against Cargo. A check on an earlier candidate at load 80 took 6 ms longer than Cargo over 33 pairs. Editing the selected chain rebuilt five, five, six and five units respectively on both Jato versions. The test printed the changed answer.
+
+In a separate 41-package Git workspace with 11 scripts, broke an unrelated module and backdated the edit. Restored the package in an empty target, asked for its compilers individually and built it with an empty cache at the same path. All 65, 72, 72 and 69 restored files matched. Cargo also created empty locks.
+
 ## 2026-12-18 · Jato 0.22.263
 
 An edit to one package used to send another package back to Cargo once per edit. When Cargo finds a selection fresh in a complete workspace build without scripts or recorded removals, Jato now records just the compilations it needed. Keep all their producers and every source probe made this time. Leave the other package’s files in place. In an empty target the first attempt restored four extra library copies and their Make depfiles. Keep a published copy only where it was used. A regression exercises that distinction even when the new selection needs every compilation.
