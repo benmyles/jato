@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.277
+
+A script or compiler can return to Cargo after committing even when a periodic sync has to retire the last references to a few files. Transfer the writer lock with the files. A worker either reserves all the names it needs or finishes under that lock. Leave a batch that may have to acquire the writer again on the caller, since a later publisher can itself be waiting for the worker. Verified the last reference during a paused handoff, raw and packed files, two occupied cleanup slots and the boundary at 64 names per group on Linux.
+
+Compared release builds on Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 (32 cores, 64 threads), 251 GiB RAM. Ran two five-package Git clones together with private 8 MiB caches and targets, one job each, dev profile without debug info or incremental compilation. Each script wrote 2 MiB and generated source. In 11 pairs at load 76–154 with sync due on script publication and a 160 ms delay in both private binaries, median paired times fell by 331 ms from cold, 489 ms after script edits and 348 ms after backdating inputs. On the script edit a compiler started a lookup during 44 of 54 delayed syncs, up from 26 of 55. Later publications spent a median 177 ms more waiting.
+
+Nine pairs with unmodified binaries at load 102–151 showed mixed wall times. Each version removed 1,557 objects. All 240 programs across both comparisons gave the right answers, including in separate and emptied targets. In a separate seven-package test with nine delayed-sync pairs and incremental compilation at load 122–153, handing off 131 of 131 scheduled syncs during edits reduced cumulative saved-state publication time by about three seconds per build without a consistent change in elapsed time.
+
 ## 2026-12-18 · Jato 0.22.276
 
 After a build script or saved state commits, a worker can finish a scheduled index sync while Cargo continues. The script binding and state origin are visible with the result. The worker holds the writer lock until the sync ends. Replacing an entry that keeps all its objects can use this path too. Checked the last reference separately, with a real file to remove. Forced syncs and retries stay with the writer.

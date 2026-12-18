@@ -117,7 +117,7 @@ Use the actual Cargo target in place of DIR. The first report includes quiet bui
 
 Look for `metadata captured before index publication` on check or Clippy and `linked outputs captured before index publication` on small linked compilations. Up to 16 of these results per build can wait for the writer without occupying hashing workers. On a worktree restore, look for `refreshed hit plans`. Compare elapsed time and `join_recorders_ms` with the combined `publish` and `check_plans` waits. Those waits can overlap other compilations. You can run `jato diag` as soon as the command returns.
 
-When investigating a long index sync, compare `index_worker_syncs` with `index_syncs` in the counters. From 0.22.276 a worker can finish a scheduled sync for a build script or saved state. The transaction has committed. Other writers still wait for the sync, and the build waits for the worker before exiting.
+When investigating a long index sync, compare `index_worker_syncs` with `index_syncs` in the counters. From 0.22.276 a worker can finish a scheduled sync for a build script or saved state. From 0.22.277 this includes small cache trims. The transaction has committed. Other writers still wait for the sync, and the build waits for the worker before exiting. Check the waits on later publications as well as the time Cargo saved.
 
 ## Navigate without starting a build by hand
 
