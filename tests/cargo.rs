@@ -5763,6 +5763,111 @@ fn cargo_can_confirm_an_applied_script_for_the_same_intact_target() {
 }
 
 #[test]
+fn a_shared_target_keeps_the_script_result_cargo_confirmed_in_this_checkout() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let other = p.temp.path().join("other");
+    populate(&other);
+    let target = p.temp.path().join("shared");
+    let log = p.temp.path().join("script.log");
+    for root in [&p.root, &other] {
+        write(
+            root.join("build.rs"),
+            r#"fn main() {
+    let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("probe");
+    let color = if path.metadata().is_ok_and(|m| m.len() == 3) { "blue" } else { "red" };
+    std::fs::write(path, color).unwrap();
+    let value = std::fs::read_to_string("value").unwrap();
+    println!("cargo:rustc-env=COLOR={value}-{color}");
+    println!("cargo:warning=generated {value}-{color}");
+    println!("cargo:rerun-if-changed=value");
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+        );
+        write(
+            root.join("src/main.rs"),
+            r#"fn main(){ println!("{} {}", env!("COLOR"), leaf::value()); }"#,
+        );
+        write(root.join("value"), "first");
+    }
+    let build = |root: &Path| {
+        fs::write(&log, "").unwrap();
+        let out = success(
+            p.command_in(root)
+                .env("CARGO_TARGET_DIR", &target)
+                .env("JATO_LOG", &log)
+                .env_remove("LEAF_ENV")
+                .arg("build"),
+        );
+        let trace = fs::read_to_string(&log).unwrap();
+        let program = success(&mut Command::new(target.join("debug/app")));
+        let printed = String::from_utf8(program.stdout).unwrap();
+        let color = printed.split_whitespace().next().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("generated {color}")),
+            "{stderr}\n{trace}"
+        );
+        (printed, trace)
+    };
+    build(&p.root);
+    let (answer, _) = build(&other);
+    // The next script run would produce the opposite color. Cargo can
+    // keep the one it has. A repeat must not restore its predecessor.
+    let (confirmed, trace) = build(&other);
+    assert_eq!(answer, confirmed, "{trace}");
+    for _ in 0..3 {
+        let (again, trace) = build(&other);
+        assert_eq!(again, answer, "{trace}");
+        assert!(
+            trace.contains("verified previously applied script outputs in place"),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("; 0 of ") && trace.contains("files to put back"),
+            "{trace}"
+        );
+    }
+    // Replace just the generated file. Keep the length but change the
+    // bytes and backdate it so that neither can stand in for a check.
+    let probe = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|p| p.ends_with("probe"))
+            .unwrap(),
+    );
+    let previous = fs::read_to_string(&probe).unwrap();
+    let replacement = p.temp.path().join("replacement");
+    write(&replacement, &"x".repeat(previous.len()));
+    make_old(&replacement);
+    fs::rename(replacement, &probe).unwrap();
+    let (replaced, trace) = build(&other);
+    assert!(
+        !trace.contains("verified previously applied script outputs in place"),
+        "{trace}"
+    );
+    let next = if previous == "blue" { "red" } else { "blue" };
+    assert_eq!(fs::read_to_string(&probe).unwrap(), next, "{trace}");
+    assert_eq!(replaced, format!("first-{next} one:none\n"), "{trace}");
+    write(p.root.join("value"), "second");
+    write(p.root.join("leaf/src/text file"), "two");
+    make_old(&p.root.join("value"));
+    make_old(&p.root.join("leaf/src/text file"));
+    let (changed, trace) = build(&p.root);
+    assert!(
+        changed.starts_with("second-") && changed.ends_with(" two:none\n"),
+        "{changed}\n{trace}"
+    );
+    let (back, trace) = build(&other);
+    assert!(
+        back.starts_with("first-") && back.ends_with(" one:none\n"),
+        "{back}\n{trace}"
+    );
+}
+
+#[test]
 fn a_warm_run_keeps_the_script_result_from_its_restored_target() {
     if !observes() {
         return;

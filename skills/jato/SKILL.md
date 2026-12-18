@@ -25,6 +25,8 @@ Use the command the project needs next. A warm-up build, workspace check or `tes
 
 Keep one target per active checkout, including any project `[build] target-dir` setting. Keep that target across edits. Run one build command at a time per target. Separate worktrees can share the cache. Use an isolated target and `JATO_CACHE_DIR` for a clean comparison or when the project requires isolation. Repeating the same command with the same options gives Jato the best opportunity to reuse the whole result.
 
+If a target has already served another checkout, leave it intact. Cargo can confirm a build script’s current output once. On an unchanged repeat, `verified previously applied script outputs in place` in the log means Jato kept that result.
+
 - `jato watch` checks on save. Use `jato watch --help` for file selection and custom checks.
 - `jato dev run` and `jato dev test` use a separate `jato-dev` profile with workspace line tables. This changes the profile, so keep the project's required checks in their usual profile.
 - For tools that launch Cargo themselves, `RUSTC_WRAPPER="$(command -v jato)" COMMAND` enables compilation reuse. Keep an existing custom wrapper intact. Prefer the top-level Jato command for whole-build reuse.

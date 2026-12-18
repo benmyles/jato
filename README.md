@@ -56,6 +56,8 @@ In an unchanged target, Cargo can keep the script’s result after Jato verifies
 
 Cargo runs a build script again after a change of workspace or target location. A script can turn a directory name into a feature flag without printing the name itself. Jato can still reuse unrelated compilations.
 
+If two checkouts have used the same target, repeating a command can now keep the last script result that Cargo confirmed in the current checkout. Jato checks the command, its inputs and the files in place. This prevents two older results from taking turns replacing the program and its warnings. Use separate targets for active checkouts so they can build independently.
+
 If a script checked for a file before creating it, Cargo gets the first chance to accept that file on the next build. From 0.22.261 that next build can include a Rust edit. If Cargo reads the unchanged run marker and keeps the file directly under `OUT_DIR`, the first repeat can be a hit. Later Rust edits can retain that confirmation in the same target. When you replace or move Jato, Cargo verifies the script’s result again before Jato uses that confirmation. Jato checks the script, its inputs, its outputs and Cargo’s run markers. Files under one Cargo profile share a single lock name, even in large generated trees. A fresh target still needs to satisfy the original check. On Linux, Jato can reject links in any component of a generated path with a single lookup.
 
 A script can list an output directory, remove it and put the same files back. Jato checks the old directory mode, names and file contents before reusing that build. If a compiler makes an object and an archiver reads it, the compiler must have finished first and the file must still match what it wrote.

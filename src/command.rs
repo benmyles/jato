@@ -1816,6 +1816,17 @@ fn current_script_candidate(job: &Job, recipe: &Digest, key: &Digest) -> bool {
             .is_some_and(|(_, local)| &local == key)
 }
 
+/// In a shared target only consider the very last build, under this
+/// command's own recipe. History only chooses a candidate. All inputs
+/// and outputs must hold, and Cargo must confirm the script in place.
+fn script_to_confirm(job: &Job, recipe: &Digest, key: &Digest) -> bool {
+    if job.mixed_target.is_some() {
+        builds_here(&job.roots).last() == Some(&(*recipe, *key))
+    } else {
+        current_script_candidate(job, recipe, key)
+    }
+}
+
 /// Only answer for an unchanged target after Cargo already kept the
 /// generated files there. Restore the script's original conditions
 /// even on a miss, before any attempt to reuse part of the record.
@@ -1833,7 +1844,7 @@ fn applied_build(
         .lock_existing(target)
         .ok()?;
     let nested = nested_script_locks(job, manifest, Reuse::LiveScript).ok()?;
-    if nested.is_some() && inherited_fingerprints(manifest) {
+    if (nested.is_some() || job.mixed_target.is_some()) && inherited_fingerprints(manifest) {
         return None;
     }
     let existing = live_script_paths(
@@ -2081,7 +2092,7 @@ fn search(
             && let Err((_, Some(change))) = &matched
             && idx == 0
             && change.script_probe(&manifest)
-            && current_script_candidate(job, recipe, &candidate.key)
+            && script_to_confirm(job, recipe, &candidate.key)
         {
             if let Some(bytes) = tail.take()
                 && manifest.decode_tail(&bytes).is_err()
@@ -5859,7 +5870,7 @@ fn try_near(
             && source_recipe == recipe
             && has_live_script_inputs(&manifest)
             && !inherited_fingerprints(&manifest)
-            && current_script_candidate(job, recipe, &candidate.key);
+            && script_to_confirm(job, recipe, &candidate.key);
         if current_script {
             match continue_live_edit(
                 job,
@@ -5880,6 +5891,7 @@ fn try_near(
                     // go on from the build where it stands, as a build
                     // that is not checked unit by unit does.
                     if miss.stage == "script"
+                        && job.mixed_target.is_none()
                         && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0")
                     {
                         match continue_live_edit(
@@ -7822,7 +7834,10 @@ fn continue_checked(
         !replanned.is_empty(),
         &stale.light,
     );
-    if reuse != Reuse::Same && !outputs.compilers_only(manifest) {
+    let shared_run = reuse == Reuse::LiveScript && job.mixed_target.is_some();
+    if (reuse != Reuse::Same && !outputs.compilers_only(manifest))
+        || (shared_run && (!differences.is_empty() || outputs.leave.contains(&true)))
+    {
         if reuse == Reuse::LiveScript {
             live_script_mismatch(
                 job,
@@ -7909,7 +7924,7 @@ fn continue_checked(
         && elsewhere.is_none()
         && replanned.is_empty()
         && outputs.compilers_only(manifest);
-    let live_script = reuse == Reuse::LiveScript;
+    let live_script = reuse == Reuse::LiveScript && !shared_run;
     let (mut mismatch, hashed) = if !inputs_hold {
         (None, 0)
     } else if live_script || repair {
