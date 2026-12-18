@@ -555,6 +555,103 @@ fn cargo_can_replace_metadata_after_staging_while_the_writer_waits() {
 }
 
 #[cfg(target_os = "linux")]
+fn check_chain(root: &Path, count: usize) {
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['unit*']\nresolver='2'\n",
+    );
+    for i in 0..count {
+        let dir = root.join(format!("unit{i}"));
+        let mut manifest = format!("[package]\nname='unit{i}'\nversion='0.1.0'\nedition='2021'\n");
+        let expr = if i == 0 {
+            "1".to_owned()
+        } else {
+            let dep = format!("unit{}", i - 1);
+            manifest.push_str(&format!("[dependencies]\n{dep}={{path='../{dep}'}}\n"));
+            format!("{dep}::value() + 1")
+        };
+        write(dir.join("Cargo.toml"), &manifest);
+        write(
+            dir.join("src/lib.rs"),
+            &format!("pub fn value() -> u32 {{ {expr} }}"),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_batch_of_staged_checks_can_wait_while_cargo_compiles_the_next_crate() {
+    use std::time::{Duration, Instant};
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let source = p.temp.path().join("source");
+    check_chain(&source, 17);
+    let check = || {
+        let mut c = p.command_in(&source);
+        c.env("CARGO_INCREMENTAL", "0")
+            .args(["check", "--workspace", "-j1"]);
+        c
+    };
+    success(&mut check());
+    write(
+        source.join("unit0/src/lib.rs"),
+        "pub fn value() -> u32 { 80 }",
+    );
+    let gate = p.hold_index_writer();
+    let log = p.temp.path().join("staged.log");
+    let mut child = check()
+        .env("JATO_LOG", &log)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // With one job the last compiler cannot start until all sixteen of
+    // its dependencies have answered. None can have committed yet.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let reached = loop {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("[unit16] miss:")
+            || child.try_wait().unwrap().is_some()
+            || Instant::now() >= deadline
+        {
+            break text;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let early = child.try_wait().unwrap();
+    drop(gate);
+    assert!(child.wait().unwrap().success());
+    assert!(
+        early.is_none() && reached.contains("[unit16] miss:"),
+        "{reached}"
+    );
+    assert_eq!(
+        reached
+            .matches("metadata captured before index publication")
+            .count(),
+        16
+    );
+    let fresh = p.temp.path().join("fresh");
+    let restored = p.temp.path().join("restored.log");
+    success(
+        check()
+            .env("JATO_LOG", &restored)
+            .env("CARGO_TARGET_DIR", &fresh),
+    );
+    let trace = fs::read_to_string(restored).unwrap();
+    for i in 0..17 {
+        assert!(trace.contains(&format!("[unit{i}] hit")), "{trace}");
+    }
+    success(
+        p.command_in(&source)
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_TARGET_DIR", fresh)
+            .args(["diag", "--json", "--no-fallback", "-p", "unit16"]),
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_full_batch_of_restored_plans_can_wait_while_cargo_checks_the_next_crates() {
     use std::time::{Duration, Instant};
@@ -562,33 +659,10 @@ fn a_full_batch_of_restored_plans_can_wait_while_cargo_checks_the_next_crates() 
         return;
     }
     let p = Project::new();
-    let init = |root: &Path| {
-        write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers=['unit*']\nresolver='2'\n",
-        );
-        for i in 0..19 {
-            let dir = root.join(format!("unit{i}"));
-            let mut manifest =
-                format!("[package]\nname='unit{i}'\nversion='0.1.0'\nedition='2021'\n");
-            let expr = if i == 0 {
-                "1".to_owned()
-            } else {
-                let dep = format!("unit{}", i - 1);
-                manifest.push_str(&format!("[dependencies]\n{dep}={{path='../{dep}'}}\n"));
-                format!("{dep}::value() + 1")
-            };
-            write(dir.join("Cargo.toml"), &manifest);
-            write(
-                dir.join("src/lib.rs"),
-                &format!("pub fn value() -> u32 {{ {expr} }}"),
-            );
-        }
-    };
     let source = p.temp.path().join("source");
     let copy = p.temp.path().join("copy");
-    init(&source);
-    init(&copy);
+    check_chain(&source, 19);
+    check_chain(&copy, 19);
     let args = ["check", "--workspace", "-j1"];
     success(p.command_in(&source).args(args));
     let gate = p.hold_index_writer();

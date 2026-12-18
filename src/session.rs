@@ -25,7 +25,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -428,8 +428,9 @@ struct Server {
     shared: Arc<SharedStamps>,
     template: Store,
     stop: AtomicBool,
-    /// Requests still being served, some past the point where their
-    /// compiler was told it is done.
+    /// Checks that already staged their metadata and answered Cargo.
+    /// Waiting for the writer must not occupy a hashing worker.
+    staged_checks: AtomicUsize,
     /// Caps concurrent asynchronous unit recording while Cargo is running so
     /// background hashing and compression never starve active compilations,
     /// then expands to all cores once Cargo exits so tail recordings drain
@@ -444,6 +445,32 @@ struct Server {
 }
 
 struct RecorderSlot<'a>(&'a Server);
+
+/// Let one batch of checks proceed while publication waits. Individual
+/// transactions may be smaller if the records reach the byte limit.
+struct StagedCheck<'a>(&'a AtomicUsize);
+
+impl<'a> StagedCheck<'a> {
+    fn take(count: &'a AtomicUsize) -> Option<Self> {
+        use Ordering::Relaxed;
+        // This only counts permits. Each request retains its files,
+        // observations and recipe lock until publication finishes.
+        let mut n = count.load(Relaxed);
+        while n < crate::cas::PUBLICATIONS_PER_BATCH {
+            match count.compare_exchange_weak(n, n + 1, Relaxed, Relaxed) {
+                Ok(_) => return Some(Self(count)),
+                Err(now) => n = now,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for StagedCheck<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 impl Drop for RecorderSlot<'_> {
     fn drop(&mut self) {
@@ -465,17 +492,6 @@ impl Server {
         }
         state.0 += 1;
         RecorderSlot(self)
-    }
-
-    /// Do not queue a compiler reply for a background slot. Under
-    /// pressure, finish synchronously as before.
-    fn try_recorder(&self) -> Option<RecorderSlot<'_>> {
-        let mut state = self.recorders.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 >= state.1 {
-            return None;
-        }
-        state.0 += 1;
-        Some(RecorderSlot(self))
     }
 
     /// Expand background recording concurrency to all cores once Cargo exits.
@@ -1040,7 +1056,7 @@ impl Server {
                       report: &Report| {
             let mut sent = None;
             let mut reply = || {
-                if let Some(slot) = self.try_recorder() {
+                if let Some(slot) = StagedCheck::take(&self.staged_checks) {
                     let _ = wire::send(&mut stream, &[0]);
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     sent = Some(slot);
@@ -1240,7 +1256,7 @@ impl Server {
                     // Cargo has its answer and goes on. What the compiler
                     // saved for a next time is kept meanwhile.
                     if let Some((report, manifest)) = recorded {
-                        let _slot = sent.unwrap_or_else(|| self.acquire_recorder());
+                        let _slot = self.acquire_recorder();
                         let left = command::Left::Seen(&report.state, &manifest);
                         command::keep_state(&job, &mut store, &recipe, left, Some(ran.millis));
                     }
@@ -1393,7 +1409,7 @@ impl Server {
                                 let _ = stream.shutdown(std::net::Shutdown::Both);
                             }
                             if let Ok(manifest) = recorded {
-                                let _slot = sent.unwrap_or_else(|| self.acquire_recorder());
+                                let _slot = self.acquire_recorder();
                                 command::keep_state(
                                     &job,
                                     &mut store,
@@ -2969,6 +2985,7 @@ fn supervise_unwatched(
         shared,
         template: store.for_worker(),
         stop: AtomicBool::new(false),
+        staged_checks: AtomicUsize::new(0),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
         script_children: Mutex::new(std::collections::HashMap::new()),
         parent_env: command::own_environment().collect(),
@@ -3619,6 +3636,7 @@ fn supervise_once(
         shared,
         template: store.for_worker(),
         stop: AtomicBool::new(false),
+        staged_checks: AtomicUsize::new(0),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
         script_children: Mutex::new(std::collections::HashMap::new()),
         parent_env: command::own_environment().collect(),
@@ -3939,6 +3957,20 @@ fn supervise_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_checks_are_bounded_even_when_publication_stalls() {
+        let pending = AtomicUsize::new(0);
+        let mut batch: Vec<_> = (0..crate::cas::PUBLICATIONS_PER_BATCH)
+            .map(|_| StagedCheck::take(&pending).unwrap())
+            .collect();
+        assert!(StagedCheck::take(&pending).is_none());
+        drop(batch.pop());
+        let last = StagedCheck::take(&pending).unwrap();
+        assert!(StagedCheck::take(&pending).is_none());
+        drop((last, batch));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn linked_program_writeback_is_bounded_and_never_follows_links() {

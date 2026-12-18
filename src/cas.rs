@@ -1369,6 +1369,8 @@ fn aux_operation(kind: u8, empty: bool) -> &'static str {
 #[cfg(target_os = "linux")]
 type PlanBatch = Batch<JointWrite>;
 
+pub(crate) const PUBLICATIONS_PER_BATCH: usize = 16;
+
 struct Batch<T> {
     env: Env,
     bytes: usize,
@@ -1377,7 +1379,7 @@ struct Batch<T> {
 
 impl<T> Batch<T> {
     const MAX_BYTES: usize = 1024 * 1024;
-    const MAX_JOINED: usize = 15;
+    const MAX_JOINED: usize = PUBLICATIONS_PER_BATCH - 1;
 
     fn accepts(&self, env: &Env, bytes: usize) -> bool {
         self.env.same_index(env)

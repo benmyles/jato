@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.270
+
+When the cache writer stalled, eight checks waiting to publish occupied every recording worker. Give staged metadata a separate allowance of one batch (16). Keep the limit on background hashing, the recipe locks and the byte limit on each transaction. A single-job Cargo regression now reaches the seventeenth crate with the writer held, then restores all 17 results in a fresh target and runs diagnostics without falling back.
+
+Compared release binaries with 0.22.269 on Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 (32 cores, 64 threads), 251 GiB RAM, load 128–155. Ran both together in private Git clones and caches. Edited the first of 15 libraries in a chain ending in a binary, 11 pairs per command and condition, dev profile, one job, no debug info, incremental compilation or whole builds. Held each cache’s writer for the first 3.2 s. Median checks staged before the first write rose from 8 to 15 for check and 8 to 13 for Clippy. Median paired savings were 752 and 964 ms respectively, each faster in 9 pairs. Without the hold, median differences were under 1 ms. Both versions recorded all 16 results on every edit. After the last edit, each reused all 16 in a new target and the program printed 1236.
+
 ## 2026-12-18 · Jato 0.22.269
 
 A hit that wrote nothing still created a temporary file to sample the target filesystem’s time. On Linux Btrfs, read the kernel’s coarse realtime clock and step back one nanosecond before checking inputs. Keep the filesystem sample for other existing targets. Tested the second boundary, watched for file opens and creations across 64 samples, and checked edits made during a restore and immediately afterwards.

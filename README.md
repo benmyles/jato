@@ -213,7 +213,7 @@ Jato cleans up old entries automatically. If writers are waiting and there is ro
 
 On Linux, a small compiler result can share an index write with a diagnostic plan or build script update even when the update queued first. Jato groups requests already waiting for the same index. If the transaction fails, each caller retries separately.
 
-On Linux, a check or Clippy compilation can let Cargo start the next crate while Jato waits to publish the result. For a metadata check Jato first captures the compiler’s inputs, diagnostic plans and the bytes of its metadata and dependency files. Cargo can then replace those files safely. If the background workers are busy, Jato finishes the write inline.
+On Linux, Jato can let Cargo start the next crate while a check or Clippy result waits for the cache writer. Jato first captures the compiler’s inputs, diagnostic plans and the bytes of its metadata and dependency files. Cargo can then replace those files safely. From 0.22.270, up to 16 such checks per build can wait without occupying workers that hash and compress files. If all 16 places are taken, the next check finishes its write before replying. Jato waits for the pending results before returning.
 
 When a worktree restores compiler results, Jato refreshes up to 16 units or 1 MiB of diagnostic plans per batch. If the writer is busy, Cargo can continue while one full batch waits. Updates to the same plan stay in order. Jato finishes the writes before returning, so you can run `jato diag` immediately. Set `JATO_ASYNC_RECORD=0` for synchronous recording.
 
