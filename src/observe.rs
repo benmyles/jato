@@ -2583,6 +2583,17 @@ mod imp {
                 }
                 return;
             }
+            // Older rustc scans Cargo's shared deps directory before
+            // opening the source. Other jobs write there during that
+            // scan. It opens each crate it uses, and a macro can list
+            // the directory itself once it is compiling the source.
+            if !self.config.unlisted.is_empty()
+                && matches!(how, Use::Read)
+                && path.extension() == Some(OsStr::new("rs"))
+            {
+                self.config.unlisted.clear();
+            }
+
             // Cargo also discovers the outer package's targets when it
             // runs under a build script, and asks about every file a
             // compiler of its own told it of: whether it is there, when

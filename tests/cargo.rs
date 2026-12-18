@@ -14801,6 +14801,70 @@ fn compiled_c(target: &Path, name: &str) -> Vec<PathBuf> {
 }
 
 #[test]
+fn a_rust_library_rechecks_the_native_archive_it_bundled() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let leaf = p.root.join("leaf");
+    write(
+        leaf.join("build.rs"),
+        r#"use std::process::Command;
+        fn main() {
+            let out = std::env::var("OUT_DIR").unwrap();
+            let obj = format!("{out}/value.o");
+            let lib = format!("{out}/libvalue.a");
+            assert!(Command::new("cc").args(["-c", "value.c", "-o", &obj]).status().unwrap().success());
+            let _ = std::fs::remove_file(&lib);
+            assert!(Command::new("ar").args(["rcs", &lib, &obj]).status().unwrap().success());
+            println!("cargo:rustc-link-search=native={out}");
+            println!("cargo:rustc-link-lib=static=value");
+            println!("cargo:rerun-if-changed=value.c");
+        }"#,
+    );
+    write(
+        leaf.join("src/lib.rs"),
+        r#"unsafe extern "C" { fn answer() -> i32; }
+        pub fn value() -> i32 { unsafe { answer() } }"#,
+    );
+    for answer in [12, 13, 12] {
+        write(
+            leaf.join("value.c"),
+            &format!("int answer(void) {{ return {answer}; }}"),
+        );
+        let out = p.run(&["run", "-q"]);
+        assert_eq!(out.stdout, format!("{answer}\n").as_bytes(), "{out:?}");
+    }
+}
+
+#[test]
+fn a_library_rechecks_generated_source_in_a_search_directory() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let leaf = p.root.join("leaf");
+    write(
+        leaf.join("build.rs"),
+        r#"fn main() {
+            let out = std::env::var("OUT_DIR").unwrap();
+            std::fs::copy("value", format!("{out}/value.txt")).unwrap();
+            println!("cargo:rustc-link-search=dependency={out}");
+            println!("cargo:rerun-if-changed=value");
+        }"#,
+    );
+    write(
+        leaf.join("src/lib.rs"),
+        r#"pub fn value() -> &'static str { include_str!(concat!(env!("OUT_DIR"), "/value.txt")) }"#,
+    );
+    for value in ["old", "new", "old"] {
+        write(leaf.join("value"), value);
+        let out = p.run(&["run", "-q"]);
+        assert_eq!(out.stdout, format!("{value}\n").as_bytes(), "{out:?}");
+    }
+}
+
+#[test]
 fn c_that_a_build_script_compiles_is_remembered_like_rust() {
     if !observes() {
         return;
@@ -18483,6 +18547,238 @@ fn main() {{
 }
 
 #[test]
+fn the_compilers_make_rules_name_the_outputs_cargo_requested() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    // This literal in the environment is also the name of the private
+    // mount. Keep it and the escaped prerequisite exactly as rustc did.
+    let value = p.temp.path().join("cache/mnt/target/tag");
+    let check = |root: &Path, target: &Path, mount: &str, incremental: &str| {
+        let (hits, _) = p.during(|| {
+            success(
+                p.command_in(root)
+                    .env("CARGO_TARGET_DIR", target)
+                    .env("CARGO_INCREMENTAL", incremental)
+                    .env("LEAF_ENV", &value)
+                    .env("JATO_MOUNT", mount)
+                    .arg("build"),
+            );
+        });
+        let printed = success(&mut Command::new(target.join("debug/app")));
+        assert_eq!(
+            printed.stdout,
+            format!("one:{}\n", value.display()).as_bytes()
+        );
+        let mut checked = 0;
+        for path in files_of(target) {
+            let name = path.file_name().unwrap().to_string_lossy();
+            if !name.ends_with(".d") || !name.starts_with("leaf-") {
+                continue;
+            }
+            let file = target.join(path);
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(text.contains(r"text\ file"), "{text}");
+            assert!(
+                text.contains(&format!("# env-dep:LEAF_ENV={}", value.display())),
+                "{text}"
+            );
+            let mut rules = 0;
+            for rule in text.lines().filter(|line| !line.starts_with('#')) {
+                if let Some((output, _)) = rule.split_once(": ") {
+                    let path = Path::new(output);
+                    assert_eq!(path.parent(), file.parent(), "{text}");
+                    assert!(path.is_file(), "{text}");
+                    rules += 1;
+                }
+            }
+            assert!(rules >= 2, "{text}");
+            checked += 1;
+        }
+        assert_eq!(checked, 1);
+        hits
+    };
+    let copy = p.temp.path().join("copy");
+    populate(&copy);
+    check(&p.root, &p.root.join("target"), "1", "1");
+    fs::copy(p.root.join("Cargo.lock"), copy.join("Cargo.lock")).unwrap();
+    assert!(check(&copy, &p.temp.path().join("external"), "1", "1") >= 1);
+    check(&p.root, &p.root.join("local"), "0", "1");
+    check(&copy, &copy.join("with space"), "1", "1");
+    // Compilers without incremental state also use a stable output path.
+    check(&p.root, &p.root.join("plain"), "1", "0");
+    check(&copy, &copy.join("plain"), "0", "0");
+}
+
+fn check_rustc_rules(target: &Path) {
+    let mut leaf = false;
+    for file in files_of(target) {
+        let name = file.file_name().unwrap().to_string_lossy();
+        if !name.ends_with(".d") || file.parent() == Some(Path::new("debug")) {
+            continue;
+        }
+        let path = target.join(&file);
+        let text = fs::read_to_string(&path).unwrap();
+        let mut heads = 0;
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            if let Some((output, _)) = line.split_once(": ") {
+                let output = Path::new(output);
+                assert_eq!(output.parent(), path.parent(), "{text}");
+                assert!(output.is_file(), "{text}");
+                heads += 1;
+            }
+        }
+        assert!(heads >= 2, "{text}");
+        leaf |= name.starts_with("leaf-");
+    }
+    assert!(leaf);
+}
+
+#[test]
+fn the_compilers_make_rules_keep_cargos_names_during_an_edit_spell() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let target = p.root.join("target");
+    for (i, text) in ["first", "second"].iter().enumerate() {
+        edit_leaf(&p.root, text);
+        let out = success(
+            p.command()
+                .env("JATO_EDIT_WINDOW", "600")
+                .env("JATO_BUSY", "0.001")
+                .args(["run", "-q"]),
+        );
+        assert_eq!(out.stdout, format!("{text}\n").as_bytes());
+        assert_eq!(p.count("continued"), 2 * (i as u64 + 1), "{}", p.stats());
+        check_rustc_rules(&target);
+    }
+}
+
+fn standalone_make_rules(out: &str, dep: &str, emit: &str, name: bool) {
+    if !observes() {
+        return;
+    }
+    let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
+    for mount in ["0", "1"] {
+        for busy in [false, true] {
+            let p = Project::new();
+            write(p.root.join("target/CACHEDIR.TAG"), "");
+            fs::create_dir_all(p.root.join("target/real")).unwrap();
+            std::os::unix::fs::symlink("real", p.root.join("target/through")).unwrap();
+            let compile = |native: bool| {
+                let mut cmd = if native {
+                    p.command_with(&rustc, &p.root)
+                } else {
+                    let mut cmd = p.command();
+                    cmd.arg(&rustc);
+                    cmd
+                };
+                if name {
+                    cmd.args(["--crate-name", "toy"]);
+                }
+                cmd.env("JATO_REMAP", "1")
+                    .env("JATO_MOUNT", mount)
+                    .env("JATO_EDIT_WINDOW", if busy { "600" } else { "0" })
+                    .env("JATO_BUSY", if busy { "0.001" } else { "0" })
+                    .args(["--crate-type=lib", "toy.rs", "--emit", emit])
+                    .arg(format!("--out-dir={out}"))
+                    .arg("-Cincremental=target/inc");
+                success(&mut cmd);
+                fs::read_to_string(p.root.join(dep)).unwrap()
+            };
+            write(p.root.join("toy.rs"), "pub fn value() -> u32 { 1 }");
+            let expected = compile(true);
+            for value in [1, 2] {
+                write(
+                    p.root.join("toy.rs"),
+                    &format!("pub fn value() -> u32 {{ {value} }}"),
+                );
+                fs::remove_file(p.root.join(dep)).unwrap();
+                assert_eq!(compile(false), expected, "{dep} mount={mount} busy={busy}");
+            }
+        }
+    }
+}
+
+#[test]
+fn standalone_rustc_writes_linked_dependency_files_under_the_requested_names() {
+    if !observes() {
+        return;
+    }
+    let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
+    for symlink in [false, true] {
+        for busy in [false, true] {
+            let p = Project::new();
+            let target = p.root.join("target");
+            let out = target.join("real");
+            write(p.root.join("toy.rs"), "pub fn value() -> u32 { 42 }");
+            write(target.join("CACHEDIR.TAG"), "");
+            let dep = out.join("toy.d");
+            let other = out.join("other.d");
+            write(&other, "before");
+            if symlink {
+                std::os::unix::fs::symlink("other.d", &dep).unwrap();
+            } else {
+                fs::hard_link(&other, &dep).unwrap();
+            }
+            for _ in 0..2 {
+                success(
+                    p.command()
+                        .arg(&rustc)
+                        .env("JATO_REMAP", "1")
+                        .env("JATO_EDIT_WINDOW", if busy { "600" } else { "0" })
+                        .env("JATO_BUSY", if busy { "0.001" } else { "0" })
+                        .args(["--crate-name", "toy", "--crate-type=lib", "toy.rs"])
+                        .args(["--out-dir=target/real", "-Cincremental=target/inc"])
+                        .arg("--emit=dep-info,metadata"),
+                );
+                let rules = fs::read_to_string(&other).unwrap();
+                assert!(rules.starts_with("target/real/toy.d: toy.rs\n"), "{rules}");
+                assert!(
+                    rules.contains("\ntarget/real/libtoy.rmeta: toy.rs\n"),
+                    "{rules}"
+                );
+                assert_eq!(fs::read_to_string(&dep).unwrap(), rules);
+                assert_eq!(dep.is_symlink(), symlink);
+                write(&other, "before");
+            }
+        }
+    }
+}
+
+#[test]
+fn standalone_rustc_keeps_the_output_directory_link_in_its_make_rules() {
+    standalone_make_rules(
+        "target/through",
+        "target/real/toy.d",
+        "dep-info,metadata",
+        true,
+    );
+}
+
+#[test]
+fn standalone_rustc_keeps_the_output_names_in_a_custom_dependency_file() {
+    standalone_make_rules(
+        "target/real",
+        "target/list",
+        "dep-info=target/list,metadata",
+        true,
+    );
+}
+
+#[test]
+fn standalone_rustc_chooses_its_own_dependency_filename_without_a_crate_name() {
+    standalone_make_rules(
+        "target/real",
+        "target/real/toy.d",
+        "dep-info,metadata",
+        false,
+    );
+}
+
+#[test]
 fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
     if !observes() {
         return;
@@ -18546,6 +18842,7 @@ fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
             "iter {i} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        check_rustc_rules(&copy.join("target"));
     }
     assert!(p.count("state_given") >= 8, "{}", p.stats());
     assert!(p.count("continued") >= 8, "{}", p.stats());
@@ -18993,6 +19290,63 @@ fn an_absolute_macro_link_probe_is_distinct_from_rustcs_source_read() {
             "whole={whole}: {err}"
         );
     }
+}
+
+fn listing_a_search_directory(dir: &str) {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    add_macros(&p.root);
+    write(
+        p.root.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+        #[proc_macro]
+        pub fn names(dir: TokenStream) -> TokenStream {
+            let path = dir.to_string();
+            let mut names = std::fs::read_dir(path.trim_matches('"')).unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("fixture-"))
+                .collect::<Vec<_>>();
+            names.sort();
+            format!("{:?}", names.join(",")).parse().unwrap()
+        }"#,
+    );
+    write(
+        p.root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+    );
+    write(p.root.join("leaf/src/lib.rs"), "pub use macros::*;");
+    write(
+        p.root.join("build.rs"),
+        &format!(
+            r#"fn main() {{
+            println!("cargo:rustc-link-search=native={{}}/{dir}", env!("CARGO_MANIFEST_DIR"));
+            println!("cargo:rerun-if-changed=build.rs");
+        }}"#
+        ),
+    );
+    write(
+        p.root.join("src/main.rs"),
+        &format!(r#"fn main() {{ println!("{{}}", leaf::names!("{dir}")); }}"#),
+    );
+    let path = p.root.join(dir);
+    write(path.join("fixture-a"), "");
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"fixture-a\n");
+    p.clean();
+    write(path.join("fixture-a"), "");
+    write(path.join("fixture-b"), "");
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"fixture-a,fixture-b\n");
+}
+
+#[test]
+fn a_macro_can_list_a_directory_rustc_searches_for_libraries() {
+    listing_a_search_directory("assets");
+}
+
+#[test]
+fn a_macro_can_list_cargos_shared_dependencies_after_rustc_searched_them() {
+    listing_a_search_directory("target/debug/deps");
 }
 
 #[test]

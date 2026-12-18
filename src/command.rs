@@ -74,9 +74,10 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// those files as the script's and say nothing of what it ran.
 /// Before v52 a script could read another script's output and carry
 /// its answer into a smaller build without that file.
+/// Before v53 Make rules could name the compiler's private target.
 macro_rules! whole_build_version {
     () => {
-        "v52"
+        "v53"
     };
 }
 
@@ -189,6 +190,7 @@ const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "jato command v24"
 };
+const MAKE_RULE_EPOCH: &[u8] = b"jato rustc output names v1";
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
 const WORK_ALIAS: &str = "/proc/self/cwd";
@@ -795,11 +797,12 @@ impl Job {
         // aliased_out_dir sees that argument joined to cwd.
         let escapes = aliases
             && roots.path(roots::TARGET).is_some_and(|target| {
-                crate::mount::target_unit_escapes_target(
-                    &request.args,
-                    facts.out_dir_at.and(facts.hint.as_deref()),
-                    target,
-                )
+                let out = facts.out_dir_at.and(facts.hint.as_deref());
+                crate::mount::target_unit_escapes_target(&request.args, out, target)
+                    || (facts.dep_info
+                        && out.is_some_and(|out| {
+                            out.starts_with(target) && !can_name_dep_file(target, out, &facts)
+                        }))
             });
         let remap = aliases && !escapes;
         let mut job = Self {
@@ -1075,6 +1078,12 @@ impl Job {
         // it already exists. Earlier tool records could omit that probe.
         if self.tool {
             field(&mut hash, b"native output probes v2");
+        } else if self.scope == Scope::Unit && self.remap && self.facts.out_dir_at.is_some() {
+            field(&mut hash, MAKE_RULE_EPOCH);
+        }
+        // Old records can omit files and listings under -L.
+        if self.scope == Scope::Unit && !self.facts.search.is_empty() {
+            field(&mut hash, b"library search inputs v2");
         }
         if let Some(identity) = roots.link_identity() {
             field(&mut hash, &identity);
@@ -1185,25 +1194,24 @@ impl Job {
 
     fn aliased_out_dir(&self) -> Option<(usize, OsString, Option<&Path>)> {
         let at = self.facts.out_dir_at?;
-        self.facts.incremental.as_ref()?;
-        if !self.remap {
+        if !self.remap || self.tool || self.scope != Scope::Unit {
             return None;
         }
         let out = self.facts.hint.as_ref()?;
-        let (alias, rest, held) = if let Some((target, mp)) = self.mounted() {
-            (mp, out.strip_prefix(target).ok()?, None)
+        // Only alias a directory we can reach through the target root
+        // after the compiler exits. Paths Cargo must escape, for example,
+        // are deliberately not treated as portable roots.
+        let target = self.roots.path(roots::TARGET)?;
+        let relative = out.strip_prefix(target).ok()?;
+        let (alias, rest, held) = if let Some((_, mp)) = self.mounted() {
+            (mp, relative, None)
         } else if let Ok(rest) = out.strip_prefix(&self.request.cwd) {
             (Path::new(WORK_ALIAS), rest, None)
         } else {
-            let target = self.roots.path(roots::TARGET)?;
-            if self.facts.links || !self.descriptor {
+            if self.facts.incremental.is_none() || self.facts.links || !self.descriptor {
                 return None;
             }
-            (
-                Path::new(HELD_ALIAS),
-                out.strip_prefix(target).ok()?,
-                Some(target),
-            )
+            (Path::new(HELD_ALIAS), relative, Some(target))
         };
         if rest.as_os_str().is_empty() || crate::mount::has_parent(rest) || self.escapes {
             return None;
@@ -1224,7 +1232,7 @@ impl Job {
 
     /// Whether what the compiler saves here is of use anywhere else.
     pub(crate) fn state_travels(&self) -> bool {
-        self.aliased_out_dir().is_some()
+        self.facts.incremental.is_some() && self.aliased_out_dir().is_some()
     }
 
     /// Identifies the output directory as the compiler is given it.
@@ -1282,6 +1290,11 @@ impl Job {
         let arg = |i: usize| {
             if let Some((_, new)) = replaced.iter().find(|(at, _)| *at == i) {
                 return new.clone();
+            }
+            // Keep output redirection and the translation of Make rules
+            // in agreement. A compiler with no alias sees the original.
+            if self.facts.out_dir_at == Some(i) {
+                return args[i].clone();
             }
             let prev = i.checked_sub(1).map(|p| args[p].as_os_str());
             let dirs = mounted.or_else(|| {
@@ -1423,6 +1436,31 @@ impl Job {
         }
     }
 
+    fn cargo_deps(&self, path: &Path) -> bool {
+        if !path.ends_with("deps")
+            || !self
+                .request
+                .env
+                .contains_key(OsStr::new("CARGO_CRATE_NAME"))
+        {
+            return false;
+        }
+        // A script can give Cargo a directory it made several levels
+        // below the outer target. With --target, rustc also searches
+        // the host profile beside the directory for that machine.
+        // Match the profile to the compiler's output in either layout.
+        let Some(profile) = path.parent() else {
+            return false;
+        };
+        let (Some(root), Some(out)) = (profile.parent(), self.facts.hint.as_deref()) else {
+            return false;
+        };
+        out.strip_prefix(root)
+            .ok()
+            .and_then(crate::target_lock::profile)
+            .is_some_and(|p| p.file_name() == profile.file_name())
+    }
+
     pub fn observer(&self, store: &Store) -> observe::Config {
         let mut ignore = vec![store.dir.clone()];
         ignore.extend(crate::roots::own_jato_paths().iter().cloned());
@@ -1442,9 +1480,15 @@ impl Job {
             test_event_limit: None,
             fast: observe::fast_library(&store.dir),
             ignore,
-            // rustc enumerates every search directory to find crates by
-            // name. The files it settles on are opened, and recorded.
-            unlisted: self.facts.search.clone(),
+            // Only older rustc's initial scan of Cargo's shared deps
+            // directory. A macro can use a listing there too.
+            unlisted: self
+                .facts
+                .search
+                .iter()
+                .filter(|path| self.facts.source.is_some() && self.cargo_deps(path))
+                .cloned()
+                .collect(),
             state: self.facts.incremental.clone(),
             programs_in: None,
             vouched: Default::default(),
@@ -2707,6 +2751,359 @@ pub(crate) fn harmless_socket(path: &Path) -> bool {
         || path.starts_with("/run/systemd/userdb")
 }
 
+impl Job {
+    fn dep_directories(&self) -> Option<(PathBuf, PathBuf)> {
+        if self.tool || self.scope != Scope::Unit {
+            return None;
+        }
+        let (at, alias, _) = self.aliased_out_dir()?;
+        let directory = |arg: &OsStr| {
+            let bytes = arg.as_bytes();
+            PathBuf::from(OsStr::from_bytes(
+                bytes.strip_prefix(b"--out-dir=").unwrap_or(bytes),
+            ))
+        };
+        let from = directory(&alias);
+        let to = directory(&self.request.args[at]);
+        (from != to).then_some((from, to))
+    }
+
+    /// The stable --out-dir lets rustc reuse incremental state. It also
+    /// distinguishes lookups under this target from literal absolute
+    /// inputs, even for a script's short-lived, nonincremental probe.
+    /// Restore the caller's spelling before handing over the result.
+    pub(crate) fn name_dep_outputs(&self, ran: &Ran, report: &mut Report) {
+        if !ran.success || report.incomplete.is_some() {
+            return;
+        }
+        let Some((from, to)) = self.dep_directories() else {
+            return;
+        };
+        let (Some(target), Some(out)) =
+            (self.roots.path(roots::TARGET), self.facts.hint.as_deref())
+        else {
+            return;
+        };
+        let wrote = |file: &Path| {
+            report
+                .paths
+                .get(file)
+                .is_some_and(|a| a.written && a.created && !a.removed)
+        };
+        for (file, access) in &report.paths {
+            if !access.written
+                || !access.created
+                || access.removed
+                || file.extension() != Some(OsStr::new("d"))
+                || file.parent() != Some(out)
+            {
+                continue;
+            }
+            if let Err(e) = name_dep_file(target, file, &from, &to, |name| wrote(&out.join(name))) {
+                report.incomplete.get_or_insert_with(|| {
+                    format!(
+                        "could not put the output names back in {}: {e}",
+                        file.display()
+                    )
+                });
+                break;
+            }
+        }
+    }
+}
+
+const MAX_DEP_INFO: u64 = 64 << 20;
+
+/// A compiler left to rustc during an edit spell has no observer report.
+/// Watch just its output directory for the duration of the compilation.
+/// No input or cache decision is based on these events. Older Cargos
+/// share the directory, so only consider this crate's exact dep-info name.
+pub(crate) struct DepWatch {
+    #[cfg(target_os = "linux")]
+    queue: inotify::Inotify,
+    #[cfg(target_os = "linux")]
+    directory: crate::target_cleanup::Directory,
+}
+
+impl Job {
+    /// An edit with no observation report needs a watch to put back
+    /// Make rule heads. If the watch cannot be set up, let rustc use
+    /// the caller's paths and keep its state local to this target.
+    pub(crate) fn compiler_invocation(&self, run: Run) -> (Run, Vec<OsString>, Option<DepWatch>) {
+        if run == Run::Recorded || !self.facts.dep_info || self.dep_directories().is_none() {
+            return (run, self.argv(), None);
+        }
+        if let Some(watch) = self.watch_dep_outputs() {
+            return (run, self.argv(), Some(watch));
+        }
+        log(
+            self.name(),
+            "using the original output directory without a dependency file watch",
+        );
+        let argv = std::iter::once(&self.request.program)
+            .chain(&self.request.args)
+            .cloned()
+            .collect();
+        (Run::Continued, argv, None)
+    }
+
+    fn watch_dep_outputs(&self) -> Option<DepWatch> {
+        #[cfg(not(target_os = "linux"))]
+        return None;
+        #[cfg(target_os = "linux")]
+        {
+            use inotify::WatchMask as Mask;
+            let target =
+                crate::target_cleanup::Target::open(self.roots.path(roots::TARGET)?).ok()?;
+            let directory = target.directory(self.facts.hint.as_deref()?).ok()?;
+            let queue = inotify::Inotify::init().ok()?;
+            queue
+                .watches()
+                .add(
+                    directory.anchored(),
+                    Mask::ONLYDIR
+                        | Mask::CLOSE_WRITE
+                        | Mask::MOVED_TO
+                        | Mask::CREATE
+                        | Mask::DELETE
+                        | Mask::MOVED_FROM,
+                )
+                .ok()?;
+            Some(DepWatch { queue, directory })
+        }
+    }
+
+    pub(crate) fn finish_dep_outputs(&self, watch: Option<&mut DepWatch>) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = watch;
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = watch
+            && let Err(e) = watch.finish(self)
+        {
+            log(
+                self.name(),
+                format_args!("could not put the output names back: {e}"),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DepWatch {
+    fn finish(&mut self, job: &Job) -> Result<()> {
+        use inotify::EventMask as Mask;
+        let out = job.facts.hint.as_deref().context("no output directory")?;
+        let name = dep_filename(&job.facts);
+        let mut written = HashSet::new();
+        // Bound the work even if other processes are still writing.
+        let mut buffer = [0; 8192];
+        for _ in 0..32 {
+            let events = match self.queue.read_events(&mut buffer) {
+                Ok(events) => events,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if written.contains(OsStr::new(&name)) && self.directory.still_named(out) {
+                        let target = job.roots.path(roots::TARGET).context("no target")?;
+                        let (from, to) = job.dep_directories().context("no alias")?;
+                        name_dep_file(target, &out.join(name), &from, &to, |n| {
+                            written.contains(n)
+                        })?;
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            for event in events {
+                anyhow::ensure!(
+                    !event.mask.intersects(Mask::Q_OVERFLOW | Mask::IGNORED),
+                    "lost output events"
+                );
+                let Some(file) = event.name else { continue };
+                if event.mask.intersects(Mask::DELETE | Mask::MOVED_FROM) {
+                    written.remove(file);
+                } else if !event.mask.contains(Mask::ISDIR)
+                    && (file != OsStr::new(&name) || !event.mask.contains(Mask::CREATE))
+                {
+                    written.insert(file.to_owned());
+                }
+            }
+        }
+        anyhow::bail!("too many output events")
+    }
+}
+
+fn dep_filename(facts: &Facts) -> String {
+    format!("{}{}.d", facts.name, facts.extra_filename)
+}
+
+// Only alias an output directory if we can put back the requested names.
+// rustc follows links and writes through other names for the same inode.
+// Replacing a linked file would leave the other names with private paths.
+fn can_name_dep_file(target: &Path, out: &Path, facts: &Facts) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let name = dep_filename(facts);
+    if Path::new(&name).file_name() != Some(OsStr::new(&name)) {
+        return false;
+    }
+    let Ok(directory) =
+        crate::target_cleanup::Target::open(target).and_then(|root| root.directory(out))
+    else {
+        return false;
+    };
+    match fs::symlink_metadata(directory.anchored().join(name)) {
+        Ok(m) => m.is_file() && m.nlink() == 1,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// The first rule names this very file. Only translate rule heads for
+/// files we saw the compiler write beside it. Even a literal occurrence
+/// of the alias in a prerequisite or an env-dep is data.
+fn dep_output_names(
+    input: &[u8],
+    file: &OsStr,
+    from: &Path,
+    to: &Path,
+    wrote: impl Fn(&OsStr) -> bool,
+) -> Result<Option<Vec<u8>>> {
+    let first = from.join(file);
+    if !input
+        .strip_prefix(first.as_os_str().as_bytes())
+        .is_some_and(|suffix| suffix.starts_with(b": "))
+    {
+        return Ok(None);
+    }
+    let mut result = Vec::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(rule) = rest
+        .strip_prefix(from.as_os_str().as_bytes())
+        .and_then(|r| r.strip_prefix(b"/"))
+    {
+        let line = &rule[..memchr::memchr(b'\n', rule).unwrap_or(rule.len())];
+        let Some(end) = memchr::memmem::find(line, b": ") else {
+            break;
+        };
+        let name = OsStr::from_bytes(&line[..end]);
+        if Path::new(name).file_name() != Some(name) || !wrote(name) {
+            break;
+        }
+        let body = &rule[end..];
+        let len = memchr::memmem::find(body, b"\n\n").map_or(body.len(), |n| n + 2);
+        let requested = to.join(name);
+        anyhow::ensure!(
+            result.len() + requested.as_os_str().len() + body.len() <= MAX_DEP_INFO as usize,
+            "expanded dependency file too large"
+        );
+        result.extend_from_slice(requested.as_os_str().as_bytes());
+        result.extend_from_slice(&body[..len]);
+        rest = &body[len..];
+    }
+    if result.is_empty() {
+        return Ok(None);
+    }
+    result.extend_from_slice(rest);
+    Ok(Some(result))
+}
+
+/// Complete a single write while Cargo still waits for rustc. If the
+/// kernel accepted only a prefix or could not shorten the file, put
+/// back the original rules before declining to record the compilation.
+fn finish_dep_write(
+    file: &fs::File,
+    original: &[u8],
+    wanted: usize,
+    written: usize,
+    time: std::time::SystemTime,
+) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let result = if written != wanted {
+        Err(io::ErrorKind::WriteZero.into())
+    } else if wanted < original.len() {
+        file.set_len(wanted as u64)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = result {
+        file.write_all_at(original, 0)?;
+        if written > original.len() {
+            file.set_len(original.len() as u64)?;
+        }
+        file.set_modified(time)?;
+        return Err(e.into());
+    }
+    file.set_modified(time)?;
+    Ok(())
+}
+
+fn name_dep_file(
+    target: &Path,
+    path: &Path,
+    from: &Path,
+    to: &Path,
+    wrote: impl Fn(&OsStr) -> bool,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let parent = path.parent().context("no output directory")?;
+    let name = path.file_name().context("no output name")?;
+    let directory = crate::target_cleanup::Target::open(target)?.directory(parent)?;
+    let base = directory.anchored();
+    let leaf = base.join(name);
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&leaf)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.len() <= MAX_DEP_INFO
+            && meta.mode() & 0o7000 == 0,
+        "unsupported dependency file"
+    );
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&file).take(meta.len() + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 == meta.len(),
+        "dependency file size changed"
+    );
+    let Some(new) = dep_output_names(&bytes, name, from, to, wrote)? else {
+        return Ok(());
+    };
+    // Usually this is a small file just written by rustc. The parent
+    // has not received its answer yet. Avoid an extra directory entry
+    // and waiting on the filesystem to retire the original inode.
+    if bytes.len().max(new.len()) <= 4096
+        && meta.uid() == unsafe { libc::geteuid() }
+        && let Ok(output) = fs::File::options()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&leaf)
+    {
+        use std::os::unix::fs::FileExt;
+        let now = output.metadata()?;
+        anyhow::ensure!(
+            directory.still_named(parent)
+                && now.nlink() == 1
+                && Stamp::of(&now) == Stamp::of(&meta)
+                && Stamp::of(&fs::symlink_metadata(&leaf)?) == Stamp::of(&meta),
+            "dependency file changed"
+        );
+        let modified = meta.modified()?;
+        let written = output.write_at(&new, 0)?;
+        return finish_dep_write(&output, &bytes, new.len(), written, modified);
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(base)?;
+    tmp.write_all(&new)?;
+    tmp.as_file().set_permissions(meta.permissions())?;
+    tmp.as_file().set_modified(meta.modified()?)?;
+    anyhow::ensure!(
+        directory.still_named(parent)
+            && Stamp::of(&fs::symlink_metadata(&leaf)?) == Stamp::of(&meta),
+        "dependency file changed"
+    );
+    tmp.persist(leaf)?;
+    Ok(())
+}
+
 /// Match Cargo's Make rule by its target. Only the prefix is needed,
 /// however many source files appear on the right of the colon.
 fn cargo_depfile_names(depfile: &Path, artifacts: &[PathBuf]) -> bool {
@@ -2743,7 +3140,6 @@ fn cargo_depfile_names(depfile: &Path, artifacts: &[PathBuf]) -> bool {
 fn env_deps(path: &Path) -> Result<Vec<Vec<u8>>> {
     use std::io::BufRead;
     use std::os::unix::fs::OpenOptionsExt;
-    const MAX_SIZE: u64 = 64 << 20;
     const MAX_LINE: u64 = 256 << 10;
     let file = fs::File::options()
         .read(true)
@@ -2751,7 +3147,7 @@ fn env_deps(path: &Path) -> Result<Vec<Vec<u8>>> {
         .open(path)?;
     let meta = file.metadata()?;
     anyhow::ensure!(
-        meta.is_file() && meta.len() <= MAX_SIZE,
+        meta.is_file() && meta.len() <= MAX_DEP_INFO,
         "unsupported dep-info file"
     );
     let mut input = io::BufReader::with_capacity(
@@ -10826,7 +11222,6 @@ fn record(
     let mut recreated_dirs = Vec::new();
     let mut repopulated = HashMap::new();
     let mut watched: BTreeSet<Vec<u8>> = BTreeSet::new();
-    let siblings = job.scope == Scope::Unit && job.facts.compiles() && !job.facts.links;
     let repositories = match job.scope {
         Scope::Build => git_directories(report),
         Scope::Unit => Vec::new(),
@@ -11055,22 +11450,17 @@ fn record(
         if passed && leads_to(path, &homes) {
             continue;
         }
-        // For a Rust library the compiler takes only metadata from other
-        // crates. Those named on its command line are recorded. Any other
-        // it loads through them it checks against the hash they carry, so
-        // it cannot have used a different one; and whether a sibling's
-        // library file was there yet depends on how far the sibling's own
-        // compilation had got.
-        if siblings
-            && !access.written
-            && path
-                .parent()
-                .is_some_and(|dir| job.facts.search.iter().any(|d| d == dir))
-            && !job.facts.externs.contains(path)
+        if passed
+            && job.scope == Scope::Unit
+            && job.cargo_deps(path)
+            && job.facts.search.contains(path)
         {
             continue;
         }
-
+        // A search directory can hold a native archive rustc bundled,
+        // source it included or a file a procedural macro read. None
+        // need be named by --extern. Check each observed file.
+        //
         // A generated file can use the current checkout's absolute
         // name, while a literal in source can keep using the old one.
         // Verify the original path too whenever it takes the same
@@ -11865,9 +12255,6 @@ fn record(
             }
             Kind::Absent => State::Absent,
             Kind::Failed(cause) => State::Failed(cause),
-            // The compiler was told to search this directory. What it took
-            // from there is recorded; that the directory exists adds nothing.
-            Kind::Dir if listing.is_none() && job.facts.search.contains(path) => continue,
             Kind::Dir => {
                 if let Some(names) = listing {
                     listings.insert((root, rel.to_owned()), names.clone());
@@ -15638,7 +16025,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
     } else {
         None
     };
-    let argv = job.argv();
+    let (run, argv, mut watch) = job.compiler_invocation(run);
     match run {
         Run::Continued => {
             log(job.name(), "left to rustc, unwatched and unrecorded");
@@ -15665,6 +16052,14 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
                 cmd = original(program, args);
             }
             crate::jobs::Place::attach(place.as_ref(), &mut cmd);
+            if setup && let Some(ref mut watch) = watch {
+                let status = cmd.status().context("starting the compiler")?;
+                drop(place);
+                if status.success() {
+                    job.finish_dep_outputs(Some(watch));
+                }
+                return Ok(exit_code(status));
+            }
             return passthrough(cmd);
         }
         Run::Seeding => {
@@ -15707,6 +16102,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
             let elapsed_ms = run_started.elapsed().as_millis() as u64;
             drop(place);
             if status.success() {
+                job.finish_dep_outputs(watch.as_mut());
                 keep_state(
                     &job,
                     &mut store,
@@ -15721,7 +16117,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         Run::Recorded => (),
     }
     store.count(job.counter("miss"), 1);
-    let (ran, report) = match run_piped(
+    let (ran, mut report) = match run_piped(
         &argv,
         Some((&job, &store)),
         job.held(),
@@ -15741,6 +16137,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         }
     };
     drop(place);
+    job.name_dep_outputs(&ran, &mut report);
     if let Ok(manifest) = finish(
         &job,
         &mut store,
@@ -17032,6 +17429,85 @@ mod tests {
     }
 
     #[test]
+    fn dep_info_changes_only_written_rule_heads() -> Result<()> {
+        let from = Path::new("/cache here/mnt/target/out");
+        let to = Path::new("requested/out");
+        let name = OsStr::new("unit.d");
+        let original = b"/cache here/mnt/target/out/unit.d: src/a\\ b.rs /cache here/mnt/target/out/a\n\n/cache here/mnt/target/out/libunit.rlib: src/a\\ b.rs\n\n/cache here/mnt/target/out/a:\nsrc/a\\ b.rs:\n\n# env-dep:FILE=/cache here/mnt/target/out/unit.d\n";
+        let result = dep_output_names(original, name, from, to, |p| {
+            p == name || p == "libunit.rlib"
+        })?
+        .unwrap();
+        assert_eq!(result, b"requested/out/unit.d: src/a\\ b.rs /cache here/mnt/target/out/a\n\nrequested/out/libunit.rlib: src/a\\ b.rs\n\n/cache here/mnt/target/out/a:\nsrc/a\\ b.rs:\n\n# env-dep:FILE=/cache here/mnt/target/out/unit.d\n");
+        assert!(dep_output_names(original, name, from, to, |_| false)?.is_none());
+        assert!(
+            dep_output_names(original, OsStr::new("different.d"), from, to, |_| true)?.is_none()
+        );
+        let sibling = b"/cache here/mnt/target/out/unit.d: file\n\n/cache here/mnt/target/out/../another: file\n";
+        assert_eq!(
+            dep_output_names(sibling, name, from, to, |_| true)?.unwrap(),
+            b"requested/out/unit.d: file\n\n/cache here/mnt/target/out/../another: file\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dep_info_short_writes_restore_the_rules_and_timestamp() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let original = b"/from/unit.d: src/lib.rs\n";
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(42);
+        let mut file = tempfile::tempfile()?;
+        file.write_all_at(original, 0)?;
+        for written in [1, original.len() + 1] {
+            file.write_all_at(&vec![b'a'; written], 0)?;
+            assert!(finish_dep_write(&file, original, written + 1, written, time).is_err());
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            assert_eq!(bytes, original);
+            assert_eq!(file.metadata()?.modified()?, time);
+            std::io::Seek::rewind(&mut file)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dep_info_replacement_checks_links_and_keeps_the_original_time() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("target");
+        let out = target.join("debug");
+        fs::create_dir_all(&out)?;
+        let original = b"/from/unit.d: file\n\nfile:\n";
+        let other = dir.path().join("unit.d");
+        fs::write(&other, original)?;
+        let path = out.join("unit.d");
+        let fix = |file: &Path| {
+            name_dep_file(&target, file, Path::new("/from"), Path::new("out"), |_| {
+                true
+            })
+        };
+        symlink(&other, &path)?;
+        assert!(fix(&path).is_err());
+        fs::remove_file(&path)?;
+        fs::hard_link(&other, &path)?;
+        assert!(fix(&path).is_err());
+        fs::remove_file(&path)?;
+        symlink(dir.path(), target.join("alias"))?;
+        assert!(fix(&target.join("alias/unit.d")).is_err());
+        assert_eq!(fs::read(&other)?, original);
+        fs::write(&path, original)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+        fs::File::open(&path)?.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(42))?;
+        let time = fs::metadata(&path)?.modified()?;
+        fix(&path)?;
+        assert_eq!(fs::read(&path)?, b"out/unit.d: file\n\nfile:\n");
+        let meta = fs::metadata(&path)?;
+        assert_eq!(meta.modified()?, time);
+        assert_eq!(observe::file_mode(&meta), 0o640);
+        Ok(())
+    }
+
+    #[test]
     fn dep_info_reads_bounded_comments_across_buffers_and_refuses_truncation() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("unit.d");
@@ -18311,6 +18787,45 @@ mod tests {
             script_env_deps(printed),
             vec![b"CC".to_vec(), b"ZLIB".to_vec()]
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_edit_without_a_watch_keeps_the_original_command_and_local_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("target");
+        let out = target.join("deps");
+        fs::create_dir_all(&out).unwrap();
+        let job = Job::unit(
+            Request {
+                program: "rustc".into(),
+                args: [
+                    "--crate-name=lib",
+                    "x.rs",
+                    "--emit=dep-info,metadata",
+                    "--out-dir=target/deps",
+                    "-Cincremental=target/inc",
+                ]
+                .map(OsString::from)
+                .into(),
+                cwd: root.to_owned(),
+                env: Env::default(),
+                spare: true,
+            },
+            Some(&target),
+        );
+        if !job.remap {
+            return;
+        }
+        assert!(job.dep_directories().is_some());
+        fs::rename(out, target.join("old")).unwrap();
+        for run in [Run::Continued, Run::Seeding] {
+            let (run, argv, watch) = job.compiler_invocation(run);
+            assert_eq!(run, Run::Continued);
+            assert!(watch.is_none());
+            assert_eq!(&argv[1..], job.request.args);
+        }
     }
 
     #[test]

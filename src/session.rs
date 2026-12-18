@@ -216,7 +216,11 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             let mut w = Writer(Vec::new());
             w.0.push(status.success().into());
             w.number(waited);
-            let _ = wire::send(&mut stream, &w.0);
+            if wire::send(&mut stream, &w.0).is_ok() {
+                // The supervisor closes the stream once Cargo can read
+                // the dependency file, before saving incremental state.
+                let _ = wire::receive(&mut stream);
+            }
             Ok(Some(command::exit_code(status)))
         }
         RUN_OWN => {
@@ -1159,6 +1163,7 @@ impl Server {
                 // critical-path wait while we hash, stage, and commit the unit
                 // in the background. The supervisor joins recorders before
                 // publishing the whole build.
+                job.name_dep_outputs(&ran, &mut report);
                 let async_record = async_cargo
                     && ran.success
                     && job.facts.emits_link
@@ -1264,24 +1269,29 @@ impl Server {
             }
             Mode::Unwatched { .. } => {
                 let run = command::choose(&job, &mut store, &recipe, false, false);
-                let argv = job.argv();
+                let (run, argv, mut watch) = job.compiler_invocation(run);
                 let compiles = slot_kind(&job);
                 let held = job.held().map(|dir| dir.as_os_str().as_bytes());
                 let mounted = job.mounted();
                 let mount_real = mounted.map(|(real, _)| real.as_os_str().as_bytes());
                 let mount_mp = mounted.map(|(_, mp)| mp.as_os_str().as_bytes());
                 match run {
-                    Run::Continued => {
+                    Run::Continued if watch.is_none() => {
                         log(job.name(), "left to rustc, unwatched and unrecorded");
                         store.count("continued", 1);
                         drop(lock);
                         let _ = continue_compiler(stream, &job, &argv);
                     }
-                    Run::Seeding => {
-                        log(
-                            job.name(),
-                            "left to rustc, unwatched and unrecorded; the state it saves is kept",
-                        );
+                    Run::Seeding | Run::Continued => {
+                        if run == Run::Continued {
+                            drop(lock.take());
+                            log(job.name(), "left to rustc, unwatched and unrecorded");
+                        } else {
+                            log(
+                                job.name(),
+                                "left to rustc, unwatched and unrecorded; the state it saves is kept",
+                            );
+                        }
                         store.count("continued", 1);
                         let since = std::time::SystemTime::now();
                         let run_started = std::time::Instant::now();
@@ -1296,7 +1306,13 @@ impl Server {
                         w.optional(mount_mp);
                         let done =
                             wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
+                        if done.as_ref().is_ok_and(|msg| msg.first() == Some(&1)) {
+                            job.finish_dep_outputs(watch.as_mut());
+                        }
                         let _ = stream.shutdown(std::net::Shutdown::Both);
+                        // Closing the inotify queue can wait for readers.
+                        // Cargo can already use the finished file.
+                        drop(watch);
                         if let Ok(done) = done {
                             let mut r = Reader(&done);
                             let success = r.byte().unwrap_or(0) != 0;
@@ -1309,7 +1325,7 @@ impl Server {
                                     std::time::Duration::from_millis(w_ms),
                                 );
                             }
-                            if success {
+                            if success && run == Run::Seeding {
                                 let compile_ms = run_started
                                     .elapsed()
                                     .as_millis()
@@ -1368,7 +1384,8 @@ impl Server {
                             millis: r.number()?,
                         };
                         let waited_ms = r.number()?;
-                        let report = Report::decode(&mut r)?;
+                        let mut report = Report::decode(&mut r)?;
+                        job.name_dep_outputs(&ran, &mut report);
                         command::waited(
                             &job,
                             &mut store,

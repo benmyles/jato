@@ -25,6 +25,8 @@ Use the command the project needs next. A warm-up build, workspace check or `tes
 
 Keep one target per active checkout, including any project `[build] target-dir` setting. Keep that target across edits. Run one build command at a time per target. Separate worktrees can share the cache. Use an isolated target and `JATO_CACHE_DIR` for a clean comparison or when the project requires isolation. Repeating the same command with the same options gives Jato the best opportunity to reuse the whole result.
 
+When checking a compiler’s `.d` file, compare the names to the left of `: ` with the files in Cargo’s target directory. Report a private mount name there with the command and target location. A source name or environment value can legitimately contain the same text.
+
 If a target has already served another checkout, leave it intact. Cargo can confirm a build script’s current output once. On an unchanged repeat, `verified previously applied script outputs in place` in the log means Jato kept that result.
 
 - `jato watch` checks on save. Use `jato watch --help` for file selection and custom checks.
@@ -46,6 +48,8 @@ If a direct Clippy check disagrees with the full run, record whether a local dep
 - Jato can retry a compiler crash with fresh incremental state. Save the toolchain version, command, affected crate, crash report and `direct_compiler_error` if present. Keep the target and cache for diagnosis.
 
 ## Reuse and upgrades
+
+If a command run before 0.22.272 depended on a changed native archive, generated source, or a directory listing in a library search path, repeat it in a fresh target directory after upgrading. Keep the same Jato cache. With `JATO_WHOLE_BUILDS=0`, Cargo can still consider a stale library in the old target fresh.
 
 With 0.22.128, repeat an earlier diagnostic that passed with `JATO_WHOLE_BUILDS=0` if a dependency had changed while retaining an old timestamp. Cargo could have reused an old artifact.
 

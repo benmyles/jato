@@ -30,7 +30,9 @@
 - [x] Let the first Rust edit confirm the script’s earlier run in this target when Cargo reads its exact marker and keeps the files the script looked for before writing. Exercise a watched file change and a missing marker.
 - [ ] Measure the first repeat after an edit with scripts that generate directory trees or run a Cargo inside their own output directory. A marker in an outer profile alone cannot confirm the inner Cargo’s decisions.
 - [ ] Have a record hold in the target that made it where a build script’s archiver removed a file that was not there. The record says the file has to be absent, the file is its own output, and the next command runs Cargo once to find nothing to do and records again: 2 to 3 s after every build from nothing on the 158-package workspace, 150 ms on a two-crate one with the `cc` crate.
-- [ ] Write the target’s own name into the dependency files rustc leaves beside its output where the target is mounted for it: they name the mount below the cache directory (`<cache>/mnt/target/…`), so two caches leave 680 files that differ on the 158-package workspace. Cargo reads the sources they list and not the names in front.
+- [x] Recheck native archives and generated source a library reads under `-L`. Check listings a macro uses there, including Cargo’s shared dependency directory. Exercise changes in place and a fresh target.
+- [x] Give rustc’s Make rules the target names Cargo requested. Check the compiler’s stable output directory, an external target, paths with spaces, a busy edit and a clean restore.
+- [ ] Reduce the cost of naming compiler outputs during busy edits. Compare small and large dependency files with two compilers using the same output directory.
 - [x] Keep the last script result Cargo confirmed for this checkout in a target several workspaces have used. Check repeated builds, the warning and executable, a generated file replaced with older bytes of the same length, and source and script input edits across checkouts.
 - [ ] Measure how often shared targets need a new confirmation after replacing Jato or switching commands on a large workspace. Separate changed inputs from missing files and changes of executable identity.
 - [x] Record a build whose scripts’ Cargos replace more than 128 MiB of what they linked. One build may read 2 GiB of files such a Cargo removes before its compilers write them again, and the refusal says which check failed.
@@ -83,7 +85,7 @@
 
 - [ ] Find what GitHub’s runner says of a name forty links away while its first link is replaced. Two of 20,000 answers were not the file on Ubuntu 24.04 with ext4; here, on Fedora 44 with Btrfs, every answer is the file or a refusal for too many links. The test tells what was said when something of Jato’s is wrong.
 
-- [ ] Translate the mount point in a compiler’s own dependency file. Under the target’s mount rustc writes `<cache>/mnt/target/…/out/NAME.d: …` where Cargo alone has the real target directory. Cargo reads only the sources after the colon, so nothing has gone wrong by it, but the file is not the one Cargo alone would leave, and it names the cache.
+- [ ] Compare a complete build against Cargo on the next large workspace with linkable libraries. Separate compiler metadata from path differences and check the dependency files of edited crates.
 
 - [ ] Show the stale Clippy answer end to end in the suite. With a Cargo home of its own every build of the look-alike is recorded, and the answer only showed where Clippy’s build after the edit was not. The suite fails without the fix by what the check’s record holds.
 

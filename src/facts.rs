@@ -40,6 +40,9 @@ pub struct Facts {
     pub has_crate_type: bool,
     /// Whether `--emit` was specified explicitly on the command line.
     pub has_emit: bool,
+    /// The ordinary dep-info output in --out-dir, with its codegen suffix.
+    pub dep_info: bool,
+    pub extra_filename: String,
     /// Whether `--emit` includes `link` (code generation / archive / binary)
     /// rather than metadata-only `cargo check` / `clippy`.
     pub emits_link: bool,
@@ -101,6 +104,7 @@ const TAKES_VALUE: &[&str] = &[
 impl Facts {
     pub fn parse(args: &[OsString], cwd: &Path) -> Self {
         let mut facts = Facts::default();
+        let mut named_output = false;
         let mut widths = 0;
         let mut width_tokens = Vec::new();
         let mut i = 0;
@@ -129,6 +133,8 @@ impl Facts {
                 } else if arg == "--test" {
                     facts.links = true;
                     facts.test_harness = true;
+                } else if arg.starts_with("-o") {
+                    named_output = true;
                 } else if !arg.starts_with('-') && arg.ends_with(".rs") && facts.source.is_none() {
                     facts.source = Some(cwd.join(arg));
                     facts.source_at = Some(at);
@@ -145,6 +151,10 @@ impl Facts {
                 }
                 "--emit" => {
                     facts.has_emit = true;
+                    for item in value.split(',') {
+                        facts.dep_info |= item == "dep-info" || item.starts_with("dep-info=");
+                        named_output |= item.contains('=');
+                    }
                     facts.emits_link |= value
                         .split(',')
                         .any(|item| item == "link" || item.starts_with("link="));
@@ -158,8 +168,11 @@ impl Facts {
                     facts.hint = Some(cwd.join(value));
                     facts.out_dir_at = tokens.last().copied();
                 }
-                "-o" if facts.hint.is_none() => {
-                    facts.hint = cwd.join(value).parent().map(Path::to_owned)
+                "-o" => {
+                    named_output = true;
+                    if facts.hint.is_none() {
+                        facts.hint = cwd.join(value).parent().map(Path::to_owned);
+                    }
                 }
                 "-L" => {
                     let dir = value.split_once('=').map_or(value, |(_, dir)| dir);
@@ -170,6 +183,8 @@ impl Facts {
                         facts.incremental = Some(cwd.join(dir));
                         facts.incremental_at = tokens.last().copied();
                         facts.skipped.extend(tokens);
+                    } else if let Some(extra) = value.strip_prefix("extra-filename=") {
+                        facts.extra_filename = extra.to_owned();
                     } else if let Some(kind) = value.strip_prefix("split-debuginfo=") {
                         facts.unpacked_debug = kind == "unpacked";
                     } else if value == "target-cpu=native" {
@@ -238,6 +253,12 @@ impl Facts {
             facts.width = None;
         }
         facts.skipped.sort_unstable();
+        // Only the ordinary crate outputs have rule heads we can put
+        // back reliably. An explicit output can be anywhere, even on
+        // stdout, and only rustc knows the default crate name.
+        if facts.dep_info && (named_output || facts.name.is_empty()) {
+            facts.keeps_real_paths = true;
+        }
         if facts.name.is_empty() {
             facts.name = "rustc".into();
         }
