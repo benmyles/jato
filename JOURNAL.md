@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.261
+
+After a build script looked for a file and created it, a Rust edit could make Cargo accept the previous script run. Jato still asked Cargo to accept it a second time. Count the first acceptance when Cargo alone reads the unchanged run marker and retains the same script, inputs, programs and products. Require a file directly under `OUT_DIR` and a single script that probed the name. The original absence condition still holds for a fresh target.
+
+Paired optimized builds against 0.22.260 on 15 fresh pairs of Git clones of a two-package workspace using `cc` 1.13.0. Each ran `test --locked -p cgram --lib` from scratch, after adding a backdated Rust test, then twice more. Each side had a private target and cache, four jobs and the default test profile. With `JATO_DIRECT_TEST=0` and `JATO_CACHE_TESTS=0` all 120 test binaries ran. On Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 with 32 cores and 64 threads, 251 GiB of RAM and load 118–149, the median first repeat fell from 99 ms to 21 ms. It hit in all 15 trials, up from none. Both versions hit on every second repeat. The edit and first repeat together took less time in 13 pairs, with a median paired saving of 56 ms.
+
 ## 2026-12-18 · Jato 0.22.260
 
 The 374 compilations in the previous entry had two causes. A library in the target differed from the package’s recorded build, so Jato started from another command. Asking Cargo to regenerate just that library and its observed readers still left 246 compilations. Cargo’s fingerprint log showed why. Other commands had rebuilt dependencies byte for byte with later times than the libraries and build scripts made from them.

@@ -3988,6 +3988,11 @@ fn script_run_dir(rel: &Path) -> Option<PathBuf> {
 /// The script directory is meaningful relative to a locked profile.
 /// A profile can be deeper when a build script invokes Cargo itself.
 fn script_dir_at(rel: &Path, profile: &Path) -> Option<PathBuf> {
+    script_output_at(rel, profile).map(|(dir, _)| dir)
+}
+
+/// Return the run's fingerprint directory and the name below OUT_DIR.
+fn script_output_at<'a>(rel: &'a Path, profile: &Path) -> Option<(PathBuf, &'a Path)> {
     use std::path::Component::Normal;
     let mut tail = rel
         .strip_prefix(profile)
@@ -4020,7 +4025,7 @@ fn script_dir_at(rel: &Path, profile: &Path) -> Option<PathBuf> {
     if tail.as_path().as_os_str().is_empty() || !rel.components().all(|c| matches!(c, Normal(_))) {
         return None;
     }
-    Some(dir)
+    Some((dir, tail.as_path()))
 }
 
 /// Cargo names the marker after the build script, which need not be
@@ -6314,12 +6319,98 @@ fn needs_script_outputs(manifest: &Manifest) -> bool {
     })
 }
 
-/// A first confirmation needs an unchanged Cargo pass. After a
-/// compiler edit Cargo can retain an earlier confirmation, but only
-/// for the same scripts in the same intact target.
+/// Cargo may keep a script's products on an unchanged pass, or
+/// while recompiling a consumer. In the latter case we need either
+/// a prior confirmation or a read of each exact, unchanged run marker.
 enum ScriptConfirmation {
     Unchanged(Digest),
     FromPreviousBuild(Digest),
+    OnEdit(Digest, Vec<(PathBuf, Stamp)>),
+}
+
+/// existing_script_paths has matched the probes against files their
+/// script made, under Cargo's profile locks. A first confirmation on an
+/// edit is only for such regular files in the outer build. Directories,
+/// nested profiles and replaced inputs still need an unchanged pass.
+fn run_markers_to_check(
+    manifest: &Manifest,
+    existing: &[(usize, State)],
+    target: &Path,
+) -> Option<Vec<(PathBuf, Stamp)>> {
+    let markers = script_run_markers(&manifest.outputs);
+    let readers = script_readers(manifest);
+    let mut runs = BTreeMap::new();
+    for &(i, ref state) in existing {
+        let input = &manifest.inputs[i];
+        if *state != State::RequiresAbsence
+            || input.root != roots::TARGET
+            || readers[i] != 1
+            || manifest.output_at(input.root, &input.path).is_none()
+        {
+            return None;
+        }
+        let profile = crate::target_lock::profile(&input.path)?;
+        let (dir, name) = script_output_at(&input.path, profile)?;
+        if name.components().count() != 1 {
+            return None;
+        }
+        let marker = markers.get(dir.as_path())?.as_ref()?;
+        runs.insert(&marker.path, marker);
+    }
+    runs.into_iter()
+        .map(|(path, output)| {
+            let index = manifest.outputs.binary_search(output).ok()?;
+            manifest.ours.binary_search(&(index as u32)).ok()?;
+            if output.encoding != Encoding::Raw || output.size != 16 {
+                return None;
+            }
+            let path = target.join(path);
+            let stamp = restored_file_stamp(&path, output)?;
+            let (digest, observed, _) = crate::scan::digest_file(&path, &[]).ok()?;
+            (digest == output.digest && observed == stamp).then_some((path, stamp))
+        })
+        .collect()
+}
+
+fn cargo_kept_runs(report: &Report, markers: &[(PathBuf, Stamp)]) -> bool {
+    !markers.is_empty()
+        && markers.iter().all(|(path, stamp)| {
+            report.paths.get(path).is_some_and(|a| {
+                a.kind == Kind::File
+                    && a.own_read
+                    && a.read
+                    && !a.written
+                    && !a.removed
+                    && !a.tried_removal
+                    && !a.others
+                    && !a.stray
+                    && a.by.is_empty()
+                    && a.link.is_none()
+                    && a.links == 1
+                    && a.origin.is_none()
+                    && a.stamp.as_ref() == Some(stamp)
+                    && !report.cargo_links.contains(path)
+                    && fs::symlink_metadata(path)
+                        .is_ok_and(|m| m.is_file() && Stamp::of(&m) == *stamp)
+            })
+        })
+}
+
+/// A consumer can add a stat to the readlink probes of an ordinary
+/// workspace directory, or vice versa. Both require the same directory
+/// and permissions. Keep the distinction outside the workspace, where
+/// a link probe can describe the route to a named tool directory.
+fn same_script_input(a: &Input, b: &Input) -> bool {
+    a == b
+        || (a.root == roots::WORK
+            && b.root == a.root
+            && a.link.is_none()
+            && b.link.is_none()
+            && a.path.as_os_str() == b.path.as_os_str()
+            && a.path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && matches!((&a.state, &b.state), (State::Dir(None, x), State::Dir(None, y)) if x.mode == y.mode))
 }
 
 fn same_script_runs(before: &Manifest, after: &Manifest) -> bool {
@@ -6327,11 +6418,15 @@ fn same_script_runs(before: &Manifest, after: &Manifest) -> bool {
         && before.scripts.len() == after.scripts.len()
         && before.scripts.iter().zip(&after.scripts).all(|(old, new)| {
             before.outputs[old.program as usize] == after.outputs[new.program as usize]
+                && old.inputs.len() == new.inputs.len()
+                && old.inputs.iter().zip(&new.inputs).all(|(&i, &j)| {
+                    same_script_input(&before.inputs[i as usize], &after.inputs[j as usize])
+                })
                 && old
-                    .inputs
+                    .started
                     .iter()
-                    .map(|i| &before.inputs[*i as usize])
-                    .eq(new.inputs.iter().map(|i| &after.inputs[*i as usize]))
+                    .map(|&i| &before.outputs[i as usize])
+                    .eq(new.started.iter().map(|&i| &after.outputs[i as usize]))
                 && old
                     .outputs
                     .iter()
@@ -7670,10 +7765,19 @@ fn continue_checked(
         && mismatch.is_none()
         && let Some(key) = manifest.verified_key
         && current_script_candidate(job, &job.recipe(), &key)
-        && let Some(stamp) = crate::direct_exec::applied_paths(store, manifest)
-        && Some(stamp) == script_paths_stamp(&job.roots, manifest, existing)
     {
-        Some(ScriptConfirmation::FromPreviousBuild(stamp))
+        match crate::direct_exec::applied_paths(store, manifest) {
+            Some(stamp) if Some(stamp) == script_paths_stamp(&job.roots, manifest, existing) => {
+                Some(ScriptConfirmation::FromPreviousBuild(stamp))
+            }
+            None if !inherited_fingerprints(manifest) => {
+                run_markers_to_check(manifest, existing, target).and_then(|paths| {
+                    let stamp = script_paths_stamp(&job.roots, manifest, existing)?;
+                    Some(ScriptConfirmation::OnEdit(stamp, paths))
+                })
+            }
+            _ => None,
+        }
     } else {
         None
     };
@@ -13362,6 +13466,17 @@ fn record(
                 let start = p.start.as_ref()?;
                 match start.applied_paths.as_ref()? {
                     ScriptConfirmation::Unchanged(stamp) if p.units.is_empty() => Some(*stamp),
+                    ScriptConfirmation::OnEdit(stamp, paths)
+                        if !p.units.is_empty()
+                            && cargo_kept_runs(report, paths)
+                            && same_script_runs(&start.manifest, &manifest) =>
+                    {
+                        log(
+                            job.name(),
+                            "Cargo kept the same build script outputs during the edit",
+                        );
+                        Some(*stamp)
+                    }
                     ScriptConfirmation::FromPreviousBuild(stamp)
                         if same_script_runs(&start.manifest, &manifest) =>
                     {
@@ -16964,6 +17079,167 @@ mod tests {
     }
 
     #[test]
+    fn first_marker_belongs_to_cargo_and_the_direct_script_product() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"a123456789abcdef";
+        let file = |path: PathBuf| Output {
+            root: roots::TARGET,
+            path,
+            digest: *blake3::hash(bytes).as_bytes(),
+            size: bytes.len() as u64,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        for rel in [
+            "debug/build/pkg-0123456789abcdef/out",
+            "debug/build/pkg/0123456789abcdef/out",
+        ] {
+            let product = Path::new(rel).join("probe");
+            let marker = script_run_dir(&product)
+                .unwrap()
+                .join("run-build-script-build-script-main");
+            let path = dir.path().join(&marker);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut manifest = Manifest {
+                inputs: vec![Input {
+                    root: roots::TARGET,
+                    path: product.clone(),
+                    link: None,
+                    state: State::Absent,
+                }],
+                outputs: vec![
+                    file(marker),
+                    file(product),
+                    file("debug/build/script".into()),
+                ],
+                scripts: vec![Script {
+                    program: 2,
+                    inputs: vec![0],
+                    outputs: vec![1],
+                    started: vec![],
+                }],
+                ours: vec![0],
+                ..Manifest::default()
+            };
+            let check =
+                |m: &Manifest| run_markers_to_check(m, &[(0, State::RequiresAbsence)], dir.path());
+            assert_eq!(
+                check(&manifest),
+                Some(vec![(
+                    path.clone(),
+                    Stamp::of(&fs::metadata(&path).unwrap())
+                )])
+            );
+            for alter in [
+                |m: &mut Manifest| m.ours.clear(),
+                |m: &mut Manifest| m.scripts.push(m.scripts[0].clone()),
+                |m: &mut Manifest| m.asked.push(0),
+                |m: &mut Manifest| m.outputs[0].encoding = Encoding::Text,
+                |m: &mut Manifest| m.outputs[0].size -= 1,
+                |m: &mut Manifest| m.outputs[1].path.push("nested"),
+                |m: &mut Manifest| {
+                    m.outputs[1]
+                        .path
+                        .push("debug/build/pkg-0123456789abcdef/out/file");
+                    m.inputs[0].path = m.outputs[1].path.clone();
+                },
+            ] {
+                let mut changed = manifest.clone();
+                alter(&mut changed);
+                assert!(check(&changed).is_none());
+            }
+            fs::write(&path, b"b123456789abcdef").unwrap();
+            assert!(check(&manifest).is_none());
+            manifest.outputs[0].digest = *blake3::hash(b"b123456789abcdef").as_bytes();
+            assert!(check(&manifest).is_some());
+            fs::hard_link(&path, path.with_extension("other")).unwrap();
+            assert!(check(&manifest).is_none());
+        }
+    }
+
+    #[test]
+    fn cargo_kept_runs_requires_each_marker_in_place_through_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut report = Report::default();
+        let mut markers = Vec::new();
+        for name in ["first", "second"] {
+            let path = dir.path().join(name);
+            fs::write(&path, "0123456789abcdef").unwrap();
+            let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+            markers.push((path.clone(), stamp));
+            // A missing observation of any run precludes confirmation.
+            assert!(!cargo_kept_runs(&report, &markers));
+            let mut a = observe::test_access(1, true);
+            a.stamp = Some(stamp);
+            a.read = true;
+            a.own_read = true;
+            report.paths.insert(path, a);
+            assert!(cargo_kept_runs(&report, &markers));
+        }
+        let path = &markers[0].0;
+        let original = report.paths[path].clone();
+        for alter in [
+            |a: &mut observe::Access| a.own_read = false,
+            |a: &mut observe::Access| a.stamp = None,
+            |a: &mut observe::Access| a.links = 2,
+            |a: &mut observe::Access| a.others = true,
+            |a: &mut observe::Access| a.written = true,
+            |a: &mut observe::Access| a.tried_removal = true,
+        ] {
+            let mut changed = original.clone();
+            alter(&mut changed);
+            report.paths.insert(path.clone(), changed);
+            assert!(!cargo_kept_runs(&report, &markers));
+        }
+        report.paths.insert(path.clone(), original);
+        assert!(cargo_kept_runs(&report, &markers));
+        let replacement = dir.path().join("copy");
+        fs::copy(path, &replacement).unwrap();
+        fs::rename(replacement, path).unwrap();
+        assert!(!cargo_kept_runs(&report, &markers));
+    }
+
+    #[test]
+    fn script_input_matches_only_equivalent_workspace_directory_probes() {
+        let mut access = observe::test_access(1, true);
+        access.kind = Kind::Dir;
+        access.mode = 0o755;
+        access.link_only = true;
+        let mut probe = Input {
+            root: roots::WORK,
+            path: "crate/src".into(),
+            link: None,
+            state: State::observed_directory(&access),
+        };
+        let mut stat = probe.clone();
+        stat.state = State::directory(None, 0o755);
+        assert_ne!(probe, stat);
+        assert!(same_script_input(&probe, &stat));
+        assert!(same_script_input(&stat, &probe));
+        for state in [
+            State::directory(None, 0o750),
+            State::directory(Some([1; 32]), 0o755),
+        ] {
+            let mut other = stat.clone();
+            other.state = state;
+            assert!(!same_script_input(&probe, &other));
+        }
+        for root in [roots::ORIGINAL, roots::ABSOLUTE, roots::TARGET] {
+            probe.root = root;
+            stat.root = root;
+            assert!(!same_script_input(&probe, &stat));
+        }
+        probe.root = roots::WORK;
+        stat.root = roots::WORK;
+        probe.path = "../crate/src".into();
+        stat.path = probe.path.clone();
+        assert!(!same_script_input(&probe, &stat));
+    }
+
+    #[test]
     fn a_script_confirmation_compares_records_across_index_changes() {
         let output = |name: &str| Output {
             root: roots::TARGET,
@@ -17017,6 +17293,9 @@ mod tests {
             changed.outputs[i].digest = [9; 32];
             assert!(!same_script_runs(&old, &changed));
         }
+        let mut changed = edited.clone();
+        changed.scripts[0].started.push(2);
+        assert!(!same_script_runs(&old, &changed));
         let mut removed = edited.clone();
         removed.removed.push((roots::TARGET, "old".into()));
         assert!(!same_script_runs(&old, &removed));

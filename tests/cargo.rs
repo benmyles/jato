@@ -5239,6 +5239,114 @@ fn a_compiler_edit_can_keep_the_same_confirmed_script_run() {
 }
 
 #[test]
+fn a_first_rust_edit_can_confirm_a_script_cargo_kept_in_place() {
+    if !observes() {
+        return;
+    }
+    for verb in ["check", "build", "test"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf};
+fn main() {
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("file.o");
+    let existed = path.exists();
+    fs::write(path, "content").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/parser.c");
+    println!("cargo:rustc-env=BEFORE={existed}");
+    println!("cargo:warning=first probe {existed}");
+}"#,
+        );
+        write(p.root.join("src/parser.c"), "int x;");
+        let log = p.temp.path().join("first-edit.log");
+        let target = p.root.join("target");
+        let edit = |n| {
+            let src = p.root.join("src/main.rs");
+            write(
+                &src,
+                &format!(
+                    r#"fn main() {{println!("n={n} probe={{}}",env!("BEFORE"));}}
+#[test] fn show(){{main();}}"#
+                ),
+            );
+            make_old(&src);
+        };
+        let run = |n, existed| {
+            let mut cmd = p.command();
+            cmd.env("JATO_LOG", &log)
+                .env("JATO_DIRECT_TEST", "0")
+                .env("JATO_CACHE_TESTS", "0")
+                .args([verb, "-p", "app", "--bin", "app"]);
+            if verb == "test" {
+                cmd.args(["--", "--nocapture"]);
+            }
+            let out = success(&mut cmd);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains(&format!("first probe {existed}")),
+                "{verb}\n{err}"
+            );
+            if verb != "check" {
+                let got = if verb == "build" {
+                    success(&mut Command::new(target.join("debug/app"))).stdout
+                } else {
+                    out.stdout
+                };
+                let stdout = String::from_utf8_lossy(&got);
+                assert!(
+                    stdout.contains(&format!("n={n} probe={existed}")),
+                    "{verb}\n{stdout}"
+                );
+            }
+        };
+        edit(1);
+        run(1, false);
+        edit(2);
+        run(2, false);
+        let history = || fs::read_to_string(&log).unwrap();
+        assert_eq!(p.count("build_hit"), 0, "{verb}\n{}", history());
+        assert!(
+            history().contains("Cargo kept the same build script outputs during the edit"),
+            "{verb}\n{}",
+            history()
+        );
+        run(2, false);
+        assert_eq!(p.count("build_hit"), 1, "{verb}\n{}", history());
+        // Cargo alone watches this file. Confirming the first edit
+        // must preserve its rerun-if-changed condition.
+        if verb == "test" {
+            write(p.root.join("src/parser.c"), "int y;");
+            run(2, true);
+            assert_eq!(p.count("build_hit"), 1, "{verb}\n{}", history());
+            p.clean();
+            run(2, false);
+            continue;
+        }
+        // A missing marker makes Cargo run the script. It sees the
+        // previous file. A new target still has to start without it.
+        let marker = files_of(&target)
+            .into_iter()
+            .find(|p| p.ends_with("run-build-script-build-script-build"))
+            .unwrap();
+        fs::remove_file(target.join(marker)).unwrap();
+        edit(3);
+        run(3, true);
+        assert_eq!(p.count("build_hit"), 1, "{verb}\n{}", history());
+        assert_eq!(
+            history()
+                .matches("Cargo kept the same build script outputs during the edit")
+                .count(),
+            1,
+            "{verb}\n{}",
+            history()
+        );
+        p.clean();
+        run(3, false);
+    }
+}
+
+#[test]
 fn cargo_can_confirm_an_applied_script_for_the_same_intact_target() {
     if !observes() {
         return;
