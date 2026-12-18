@@ -10462,11 +10462,35 @@ fn non_text_input(path: &Path, stamp: Option<Stamp>) -> bool {
         && file.metadata().is_ok_and(|m| Some(Stamp::of(&m)) == stamp)
 }
 
+/// A linked compiler has already answered Cargo. Once its files are
+/// staged, a worker can process another result while this one waits.
+#[cfg(target_os = "linux")]
+pub(crate) trait Recorder {
+    fn staged(&mut self);
+    fn resume(&mut self);
+}
+
+/// Keep large sets of private files within the normal worker limit.
+/// At most one batch of 16 smaller units (128 MiB) can wait separately.
+#[cfg(target_os = "linux")]
+fn small_linked_unit(outputs: &[Output]) -> bool {
+    outputs.len() <= 32
+        && outputs
+            .iter()
+            .try_fold(8u64 << 20, |room, f| room.checked_sub(f.size))
+            .is_some()
+}
+
 /// A whole build brings its constituent commands. A compiler or tool
 /// may instead own a queue of peers waiting for this specific result.
 pub enum Recording<'a> {
     Build(&'a Parts),
     Unit(&'a mut Option<crate::ofd_lock::OfdLock>),
+    #[cfg(target_os = "linux")]
+    Linked(
+        &'a mut Option<crate::ofd_lock::OfdLock>,
+        &'a mut dyn Recorder,
+    ),
     /// Let Cargo proceed once the compiler's complete metadata and
     /// diagnostic plans have been captured, before waiting for the writer.
     #[cfg(target_os = "linux")]
@@ -10709,9 +10733,16 @@ fn record(
     let mut no_queue = None;
     #[cfg(target_os = "linux")]
     let mut staged_reply = None;
+    #[cfg(target_os = "linux")]
+    let mut linked = None;
     let (parts, queue) = match recording {
         Recording::Build(parts) => (Some(parts), &mut no_queue),
         Recording::Unit(queue) => (None, queue),
+        #[cfg(target_os = "linux")]
+        Recording::Linked(queue, recorder) => {
+            linked = Some(recorder);
+            (None, queue)
+        }
         #[cfg(target_os = "linux")]
         Recording::Metadata(queue, reply) => {
             staged_reply = Some(reply);
@@ -14258,6 +14289,16 @@ fn record(
     {
         reply();
     }
+    #[cfg(target_os = "linux")]
+    if let Some(recorder) = &mut linked
+        && small_linked_unit(&manifest.outputs)
+    {
+        recorder.staged();
+        log(
+            job.name(),
+            "linked outputs captured before index publication",
+        );
+    }
     timing.next("publish");
     let mut stored = Err("an output was evicted while it was being recorded".into());
     for attempt in 0..3 {
@@ -14280,6 +14321,10 @@ fn record(
                 break;
             }
             Ok(crate::cas::CommitOutcome::Missing(missing)) if attempt < 2 => {
+                #[cfg(target_os = "linux")]
+                if let Some(recorder) = &mut linked {
+                    recorder.resume();
+                }
                 if !restage_evicted(store, roots, &manifest.outputs, &missing, &mut staged) {
                     break;
                 }
@@ -17426,6 +17471,23 @@ mod tests {
             assert!(unproven.inputs.contains_key(&at));
             assert!(unproven.conditional_outputs.contains(&at));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_linked_units_limits_both_file_count_and_bytes() {
+        let file = |size| Output {
+            root: roots::TARGET,
+            path: "foo.rlib".into(),
+            digest: [0; 32],
+            size,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        assert!(small_linked_unit(&vec![file(256 << 10); 32]));
+        assert!(!small_linked_unit(&vec![file(0); 33]));
+        assert!(!small_linked_unit(&[file(8 << 20), file(1)]));
+        assert!(!small_linked_unit(&[file(1), file(u64::MAX)]));
     }
 
     #[test]

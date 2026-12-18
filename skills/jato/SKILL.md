@@ -112,7 +112,7 @@ Use the actual Cargo target in place of DIR. The first report includes quiet bui
 5. Since 0.22.126 several publications can share a commit. Count additional publications with `index_publish_joined` and separate retries with `index_publish_retry`. A `null` permit count means that the queue could not be sampled. Check again before inferring that a queue is empty.
 6. For concurrent builds, compare `coalesce_waits` and `coalesce_wait_ms` with `coalesced` in the counters. From 0.22.268, several Linux builds waiting for a compilation can check the result together. Their waits overlap. A build can also reuse a result published during its first lookup without waiting.
 
-During check or Clippy, `metadata captured before index publication` means Jato staged the compiler’s files. From 0.22.270, up to 16 such checks can let Cargo continue while they wait for the cache writer. On a worktree restore, look for `refreshed hit plans`. Compare elapsed time and `join_recorders_ms` with the combined `publish` and `check_plans` waits. Those waits can overlap other compilations. You can run `jato diag` as soon as the command returns.
+Look for `metadata captured before index publication` on check or Clippy and `linked outputs captured before index publication` on small linked compilations. Up to 16 of these results per build can wait for the writer without occupying hashing workers. On a worktree restore, look for `refreshed hit plans`. Compare elapsed time and `join_recorders_ms` with the combined `publish` and `check_plans` waits. Those waits can overlap other compilations. You can run `jato diag` as soon as the command returns.
 
 ## Navigate without starting a build by hand
 

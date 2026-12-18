@@ -3,6 +3,8 @@
 ## Unreleased
 
 - [x] Let Cargo check the next crate while a full batch of captured metadata waits for the writer. Verify every result in a fresh target and run diagnostics immediately.
+- [x] Free a worker after staging a small linked unit. Share the limit with checks, keep large units within the worker count, and take a worker again before restaging anything evicted.
+- [x] Measure writer waits on a workspace with both metadata and linked units in flight. Count small and large results separately and compare time spent after Cargo returns.
 - [ ] Measure the remaining wait for publication after Cargo finishes a long chain of checks with other builders using the same index.
 - [x] Avoid two report replacements on repeated commands while keeping a separate file for each overlapping writer. Validate the workspace key before displaying a report.
 - [x] Avoid creating a temporary file on Linux Btrfs to sample the restore time. Verify that an edit during or just after a restore still reaches Cargo.

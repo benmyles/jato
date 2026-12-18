@@ -9,7 +9,7 @@
 //! up or to record it, so the wrappers stay small and the observer can tell
 //! one compiler's file accesses from another's.
 use crate::cas::{OutputScope, SharedStamps, Store};
-use crate::command::{self, Job, LookupCache, Outcome, Parts, Ran, Request, Run, log};
+use crate::command::{self, Job, LookupCache, Outcome, Parts, Ran, Recorder, Request, Run, log};
 use crate::manifest::{Env, Manifest};
 use crate::observe::{self, Report, Scopes};
 use crate::roots::{Root, Roots, canonical_target};
@@ -432,14 +432,7 @@ struct Server {
     shared: Arc<SharedStamps>,
     template: Store,
     stop: AtomicBool,
-    /// Checks that already staged their metadata and answered Cargo.
-    /// Waiting for the writer must not occupy a hashing worker.
-    staged_checks: AtomicUsize,
-    /// Caps concurrent asynchronous unit recording while Cargo is running so
-    /// background hashing and compression never starve active compilations,
-    /// then expands to all cores once Cargo exits so tail recordings drain
-    /// immediately. Tuple is `(active, limit)`.
-    recorders: (Mutex<(usize, usize)>, Condvar),
+    recorders: Recorders,
     /// Nested compiler/tool manifests produced inside active build-script scopes,
     /// keyed by the build-script wrapper PID.
     script_children: Mutex<std::collections::HashMap<u32, crate::scripts_cache::ScriptChildren>>,
@@ -448,13 +441,26 @@ struct Server {
     parent_env: crate::manifest::Env,
 }
 
-struct RecorderSlot<'a>(&'a Server);
+/// Compilers share one allowance for staged files waiting for the
+/// index writer. Linked units also need a background worker for
+/// hashing and compression.
+struct Recorders {
+    staged: AtomicUsize,
+    /// Active workers and their limit while Cargo is running.
+    workers: Mutex<(usize, usize)>,
+    available: Condvar,
+}
 
-/// Let one batch of checks proceed while publication waits. Individual
+struct RecorderSlot<'a> {
+    pool: &'a Recorders,
+    pending: Option<StagedUnit<'a>>,
+}
+
+/// Let one batch of compilers proceed while publication waits. Individual
 /// transactions may be smaller if the records reach the byte limit.
-struct StagedCheck<'a>(&'a AtomicUsize);
+struct StagedUnit<'a>(&'a AtomicUsize);
 
-impl<'a> StagedCheck<'a> {
+impl<'a> StagedUnit<'a> {
     fn take(count: &'a AtomicUsize) -> Option<Self> {
         use Ordering::Relaxed;
         // This only counts permits. Each request retains its files,
@@ -470,44 +476,87 @@ impl<'a> StagedCheck<'a> {
     }
 }
 
-impl Drop for StagedCheck<'_> {
+impl Drop for StagedUnit<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-impl Drop for RecorderSlot<'_> {
-    fn drop(&mut self) {
-        let mut state = self.0.recorders.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 = state.0.saturating_sub(1);
-        self.0.recorders.1.notify_one();
+impl Recorder for RecorderSlot<'_> {
+    fn staged(&mut self) {
+        if self.pending.is_none()
+            && let Some(slot) = StagedUnit::take(&self.pool.staged)
+        {
+            self.pending = Some(slot);
+            self.pool.release();
+        }
+    }
+
+    fn resume(&mut self) {
+        // The staged files still count against the batch while we wait
+        // for a worker to replace an evicted object.
+        if self.pending.is_some() {
+            self.pool.claim();
+            self.pending = None;
+        }
     }
 }
 
-impl Server {
-    fn acquire_recorder(&self) -> RecorderSlot<'_> {
-        let mut state = self.recorders.0.lock().unwrap_or_else(|e| e.into_inner());
+impl Drop for RecorderSlot<'_> {
+    fn drop(&mut self) {
+        if self.pending.is_none() {
+            self.pool.release();
+        }
+    }
+}
+
+impl Recorders {
+    fn new() -> Self {
+        let limit = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
+        Self {
+            staged: AtomicUsize::new(0),
+            workers: Mutex::new((0, limit)),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> RecorderSlot<'_> {
+        self.claim();
+        RecorderSlot {
+            pool: self,
+            pending: None,
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 -= 1;
+        self.available.notify_one();
+    }
+
+    fn claim(&self) {
+        let mut state = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         while state.0 >= state.1 {
             state = self
-                .recorders
-                .1
+                .available
                 .wait(state)
                 .unwrap_or_else(|e| e.into_inner());
         }
         state.0 += 1;
-        RecorderSlot(self)
     }
 
     /// Expand background recording concurrency to all cores once Cargo exits.
-    fn boost_recorders(&self) {
+    fn boost(&self) {
         let all = std::thread::available_parallelism()
             .map_or(16, |n| n.get())
             .max(16);
-        let mut state = self.recorders.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         state.1 = all;
-        self.recorders.1.notify_all();
+        self.available.notify_all();
     }
+}
 
+impl Server {
     fn store(&self) -> Store {
         let spare = self.stores.lock().unwrap_or_else(|e| e.into_inner()).pop();
         spare.unwrap_or_else(|| self.template.for_worker())
@@ -1060,7 +1109,7 @@ impl Server {
                       report: &Report| {
             let mut sent = None;
             let mut reply = || {
-                if let Some(slot) = StagedCheck::take(&self.staged_checks) {
+                if let Some(slot) = StagedUnit::take(&self.recorders.staged) {
                     let _ = wire::send(&mut stream, &[0]);
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     sent = Some(slot);
@@ -1188,7 +1237,7 @@ impl Server {
                     report.absent_verified = true;
                     let _ = wire::send(&mut stream, &[0]);
                     let _ = stream.shutdown(std::net::Shutdown::Both);
-                    let _slot = self.acquire_recorder();
+                    let mut slot = self.recorders.acquire();
                     let result = std::thread::scope(|scope| {
                         if store.supports_clones()
                             && let Some(target) = job.roots.path(crate::roots::TARGET)
@@ -1207,7 +1256,7 @@ impl Server {
                             &recipe,
                             &ran,
                             &report,
-                            command::Recording::Unit(&mut lock),
+                            command::Recording::Linked(&mut lock, &mut slot),
                         )
                     });
                     let recorded = match result {
@@ -1221,7 +1270,10 @@ impl Server {
                         }
                     };
                     drop(lock);
-                    if let Some((report, manifest)) = recorded {
+                    if let Some((report, manifest)) = recorded
+                        && job.facts.incremental.is_some()
+                    {
+                        slot.resume();
                         let left = command::Left::Seen(&report.state, &manifest);
                         command::keep_state(&job, &mut store, &recipe, left, Some(ran.millis));
                     }
@@ -1261,7 +1313,7 @@ impl Server {
                     // Cargo has its answer and goes on. What the compiler
                     // saved for a next time is kept meanwhile.
                     if let Some((report, manifest)) = recorded {
-                        let _slot = self.acquire_recorder();
+                        let _slot = self.recorders.acquire();
                         let left = command::Left::Seen(&report.state, &manifest);
                         command::keep_state(&job, &mut store, &recipe, left, Some(ran.millis));
                     }
@@ -1331,7 +1383,7 @@ impl Server {
                                     .as_millis()
                                     .saturating_sub(u128::from(waited_ms))
                                     as u64;
-                                let _slot = self.acquire_recorder();
+                                let _slot = self.recorders.acquire();
                                 command::keep_state(
                                     &job,
                                     &mut store,
@@ -1399,15 +1451,20 @@ impl Server {
                         {
                             let _ = wire::send(&mut stream, &[0]);
                             let _ = stream.shutdown(std::net::Shutdown::Both);
-                            let _slot = self.acquire_recorder();
-                            if let Ok(manifest) = command::finish(
+                            let mut slot = self.recorders.acquire();
+                            let recorded = command::finish(
                                 &job,
                                 &mut store,
                                 &recipe,
                                 &ran,
                                 &report,
-                                command::Recording::Unit(&mut lock),
-                            ) {
+                                command::Recording::Linked(&mut lock, &mut slot),
+                            );
+                            drop(lock);
+                            if let Ok(manifest) = recorded
+                                && job.facts.incremental.is_some()
+                            {
+                                slot.resume();
                                 command::keep_state(
                                     &job,
                                     &mut store,
@@ -1416,7 +1473,6 @@ impl Server {
                                     Some(ran.millis),
                                 );
                             }
-                            drop(lock);
                         } else {
                             let (recorded, sent) =
                                 finish(stream, &mut store, &mut lock, &ran, &report);
@@ -1426,7 +1482,7 @@ impl Server {
                                 let _ = stream.shutdown(std::net::Shutdown::Both);
                             }
                             if let Ok(manifest) = recorded {
-                                let _slot = self.acquire_recorder();
+                                let _slot = self.recorders.acquire();
                                 command::keep_state(
                                     &job,
                                     &mut store,
@@ -2986,8 +3042,6 @@ fn supervise_unwatched(
     let cargo_exe = observe::running(pid);
     let shared = Arc::new(SharedStamps::for_cargo());
     store.set_shared_stamps(shared.clone());
-    let recorder_limit =
-        (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let server = Arc::new(Server {
         run_probe: None,
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
@@ -3002,8 +3056,7 @@ fn supervise_unwatched(
         shared,
         template: store.for_worker(),
         stop: AtomicBool::new(false),
-        staged_checks: AtomicUsize::new(0),
-        recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
+        recorders: Recorders::new(),
         script_children: Mutex::new(std::collections::HashMap::new()),
         parent_env: command::own_environment().collect(),
     });
@@ -3013,7 +3066,7 @@ fn supervise_unwatched(
     let mut after = note_cargo_exit(job.name(), cargo_started, status);
     drop(tokens);
     server.stop.store(true, Ordering::Release);
-    server.boost_recorders();
+    server.recorders.boost();
     if let Ok(addr) = address(OsStr::new(&socket)) {
         let _ = UnixStream::connect_addr(&addr);
     }
@@ -3632,8 +3685,6 @@ fn supervise_once(
     drop(cmd);
     let shared = Arc::new(SharedStamps::for_cargo());
     store.set_shared_stamps(shared.clone());
-    let recorder_limit =
-        (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let in_place_edit = start.as_ref().is_some_and(|s| s.in_place);
     let mut prior_exec = start
         .as_ref()
@@ -3653,8 +3704,7 @@ fn supervise_once(
         shared,
         template: store.for_worker(),
         stop: AtomicBool::new(false),
-        staged_checks: AtomicUsize::new(0),
-        recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
+        recorders: Recorders::new(),
         script_children: Mutex::new(std::collections::HashMap::new()),
         parent_env: command::own_environment().collect(),
     });
@@ -3699,7 +3749,7 @@ fn supervise_once(
     let mut after = note_cargo_exit(name, cargo_started, status);
     drop(tokens);
     server.stop.store(true, Ordering::Release);
-    server.boost_recorders();
+    server.recorders.boost();
     let _ = UnixStream::connect_addr(&address(OsStr::new(&socket))?);
     accept
         .join()
@@ -3976,17 +4026,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn staged_checks_are_bounded_even_when_publication_stalls() {
+    fn staged_units_are_bounded_even_when_publication_stalls() {
         let pending = AtomicUsize::new(0);
         let mut batch: Vec<_> = (0..crate::cas::PUBLICATIONS_PER_BATCH)
-            .map(|_| StagedCheck::take(&pending).unwrap())
+            .map(|_| StagedUnit::take(&pending).unwrap())
             .collect();
-        assert!(StagedCheck::take(&pending).is_none());
+        assert!(StagedUnit::take(&pending).is_none());
         drop(batch.pop());
-        let last = StagedCheck::take(&pending).unwrap();
-        assert!(StagedCheck::take(&pending).is_none());
+        let last = StagedUnit::take(&pending).unwrap();
+        assert!(StagedUnit::take(&pending).is_none());
         drop((last, batch));
         assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn staged_units_share_room_and_reclaim_the_worker_before_restaging() {
+        let pool = Recorders::new();
+        let counts = || {
+            let active = pool.workers.lock().unwrap().0;
+            (active, pool.staged.load(Ordering::Relaxed))
+        };
+        let limit = crate::cas::PUBLICATIONS_PER_BATCH;
+        let mut checks: Vec<_> = (0..limit)
+            .map(|_| StagedUnit::take(&pool.staged).unwrap())
+            .collect();
+        let mut linked = pool.acquire();
+        // A full batch of metadata keeps this worker on its original permit.
+        linked.staged();
+        assert_eq!(counts(), (1, limit));
+        drop(checks.pop());
+        linked.staged();
+        assert_eq!(counts(), (0, limit));
+        assert!(StagedUnit::take(&pool.staged).is_none());
+        let other = pool.acquire();
+        linked.resume();
+        assert_eq!(counts(), (2, limit - 1));
+        linked.resume();
+        assert_eq!(counts(), (2, limit - 1));
+        linked.staged();
+        drop(linked);
+        assert_eq!(counts(), (1, limit - 1));
+        drop((other, checks));
+        assert_eq!(counts(), (0, 0));
     }
 
     #[test]

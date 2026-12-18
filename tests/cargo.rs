@@ -653,6 +653,98 @@ fn a_full_batch_of_staged_checks_can_wait_while_cargo_compiles_the_next_crate() 
 
 #[cfg(target_os = "linux")]
 #[test]
+fn linked_libraries_can_stage_a_full_batch_before_cargo_finishes() {
+    use std::time::{Duration, Instant};
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let source = p.temp.path().join("source");
+    check_chain(&source, 16);
+    let app = source.join("unit_app");
+    write(
+        app.join("Cargo.toml"),
+        "[package]\nname='unit_app'\nversion='0.1.0'\nedition='2021'\n[build-dependencies]\nunit15={path='../unit15'}\n",
+    );
+    // Keep Cargo running until we see all the libraries. After Cargo
+    // returns the supervisor raises its normal recording limit.
+    write(
+        app.join("build.rs"),
+        r#"fn main() {
+    let value = unit15::value();
+    if value == 95 {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::path::Path::new("wait").exists() {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    println!("cargo:rustc-env=ANSWER={value}");
+}"#,
+    );
+    write(
+        app.join("src/main.rs"),
+        r#"fn main(){println!("{}",env!("ANSWER"));}"#,
+    );
+    let build = || {
+        let mut c = p.command_in(&source);
+        c.env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .args(["build", "-p", "unit_app", "-j1"]);
+        c
+    };
+    success(&mut build());
+    write(
+        source.join("unit0/src/lib.rs"),
+        "pub fn value() -> u32 { 80 }",
+    );
+    write(app.join("wait"), "");
+    let gate = p.hold_index_writer();
+    let log = p.temp.path().join("linked.log");
+    let mut child = build()
+        .env("JATO_LOG", &log)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let all_captured = |text: &str| {
+        (0..16).all(|i| {
+            text.contains(&format!(
+                "[unit{i}] linked outputs captured before index publication"
+            ))
+        })
+    };
+    let reached = loop {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        if all_captured(&text) || child.try_wait().unwrap().is_some() || Instant::now() >= deadline
+        {
+            break text;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    fs::remove_file(app.join("wait")).unwrap();
+    drop(gate);
+    assert!(child.wait().unwrap().success());
+    assert!(all_captured(&reached), "{reached}");
+    let fresh = p.temp.path().join("fresh");
+    let restored = p.temp.path().join("restored.log");
+    success(
+        build()
+            .env("JATO_LOG", &restored)
+            .env("CARGO_TARGET_DIR", &fresh),
+    );
+    let trace = fs::read_to_string(restored).unwrap();
+    for i in 0..16 {
+        assert!(trace.contains(&format!("[unit{i}] hit")), "{trace}");
+    }
+    assert_eq!(
+        success(&mut Command::new(fresh.join("debug/unit_app"))).stdout,
+        b"95\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_full_batch_of_restored_plans_can_wait_while_cargo_checks_the_next_crates() {
     use std::time::{Duration, Instant};
     if !observes() {
