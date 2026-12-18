@@ -1553,7 +1553,7 @@ pub fn reuse_unit(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    pending: Option<&crate::cas::HitPlans>,
+    pending: Option<&mut [crate::cas::PlanWrite; 2]>,
 ) -> Result<Option<(Outcome, Manifest)>> {
     let found = reuse_cached(job, store, recipe, false, None)?;
     #[cfg(target_os = "linux")]
@@ -1562,8 +1562,8 @@ pub fn reuse_unit(
         && job.selected_by_caller
     {
         let plans = prepare_unit_plans(job, store, manifest, None, recipe);
-        if let Some(queue) = pending {
-            queue.add(store, plans);
+        if let Some(output) = pending {
+            *output = plans;
         } else {
             store.refresh_unit_plans(plans);
         }
@@ -9795,6 +9795,13 @@ fn non_text_input(path: &Path, stamp: Option<Stamp>) -> bool {
 pub enum Recording<'a> {
     Build(&'a Parts),
     Unit(&'a mut Option<crate::ofd_lock::OfdLock>),
+    /// Let Cargo proceed once the compiler's complete metadata and
+    /// diagnostic plans have been captured, before waiting for the writer.
+    #[cfg(target_os = "linux")]
+    Metadata(
+        &'a mut Option<crate::ofd_lock::OfdLock>,
+        &'a mut dyn FnMut(),
+    ),
 }
 
 /// A Cargo run started by a script can read before replacing a file.
@@ -10028,9 +10035,16 @@ fn record(
     timing: &mut RecordMetrics,
 ) -> Result<Manifest, String> {
     let mut no_queue = None;
+    #[cfg(target_os = "linux")]
+    let mut staged_reply = None;
     let (parts, queue) = match recording {
         Recording::Build(parts) => (Some(parts), &mut no_queue),
         Recording::Unit(queue) => (None, queue),
+        #[cfg(target_os = "linux")]
+        Recording::Metadata(queue, reply) => {
+            staged_reply = Some(reply);
+            (None, queue)
+        }
     };
     if let Some(why) = &report.incomplete {
         timing.tool_decline = crate::stamps::Counter::tool_declined_incomplete;
@@ -13497,6 +13511,26 @@ fn record(
     } else {
         RecordIndex::Plans(plans)
     };
+    // Cargo can replace the .rmeta as soon as we answer. The files,
+    // inputs, plan guards and diagnostics are fixed now. An eviction
+    // retry must still match the recorded digest and encoding.
+    #[cfg(target_os = "linux")]
+    if let Some(reply) = staged_reply
+        && manifest.removed.is_empty()
+        && manifest
+            .outputs
+            .iter()
+            .any(|o| o.path.extension().is_some_and(|e| e == "rmeta"))
+        && manifest.outputs.iter().all(|o| {
+            o.root == roots::TARGET
+                && matches!(
+                    o.path.extension().and_then(OsStr::to_str),
+                    Some("rmeta" | "d")
+                )
+        })
+    {
+        reply();
+    }
     timing.next("publish");
     let mut stored = Err("an output was evicted while it was being recorded".into());
     for attempt in 0..3 {
@@ -14806,7 +14840,7 @@ pub fn before_running(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    pending: Option<&crate::cas::HitPlans>,
+    pending: Option<&mut [crate::cas::PlanWrite; 2]>,
 ) -> (
     Option<crate::ofd_lock::OfdLock>,
     Option<(Outcome, Manifest)>,

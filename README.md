@@ -84,7 +84,7 @@ Building from source requires Rust 1.89 or newer and a C compiler.
 cargo install --locked --git https://github.com/benmyles/jato
 ```
 
-[Linux binaries](https://github.com/benmyles/jato/releases/latest) are available for x86_64 and ARM64 with glibc 2.35 or newer. Verify the archive against `SHA256SUMS`, then put the `jato` executable on your `PATH`.
+[Linux binaries](https://github.com/benmyles/jato/releases/latest) are available for x86_64 and ARM64 with glibc 2.35 or newer. Verify the archive against `SHA256SUMS`, then put the `jato` executable on your `PATH`. Release archives come from a tested Git tag. A push to `main` can be ahead of the latest binary release.
 
 For a shared Linux account, run `./scripts/install-bin` or `just install` in a Jato checkout. The installer builds first, then lets Cargo publish the new version without the network, so that the registry index stays as it is under builds that are running. Running builds and tests keep their own Jato executable. New commands pick up the update. See [shared-account upgrades](docs/upgrading.md#shared-account-upgrades-in-022220) to keep one version across a sequence of commands.
 
@@ -202,6 +202,10 @@ If you edit or close a file while rust-analyzer starts or loads the workspace, J
 Jato cleans up old entries automatically. If writers are waiting and there is room, Jato can skip one optional cleanup batch before resuming where it left off. On Linux it can remove large groups of files in parallel once their names are reserved and the index writer is free. Each full batch of 1,024 files can use up to four workers. A batch waiting for a cleanup slot leaves the writer available to other builds. A single resumed batch prefers its own slot so both shared slots remain available for publications. When all three slots are busy, waiting batches check again for an available slot as the queue advances. In `jato why`, `retire_slot_wait_us` shows how much of the retirement wait was spent in that queue.
 
 On Linux, a small compiler result can share an index write with a diagnostic plan or build script update even when the update queued first. Jato groups requests already waiting for the same index. If the transaction fails, each caller retries separately.
+
+On Linux, a check or Clippy compilation can let Cargo start the next crate while Jato waits to publish the result. For a metadata check Jato first captures the compiler’s inputs, diagnostic plans and the bytes of its metadata and dependency files. Cargo can then replace those files safely. If the background workers are busy, Jato finishes the write inline.
+
+When a worktree restores compiler results, Jato refreshes up to 16 units or 1 MiB of diagnostic plans per batch. If the writer is busy, Cargo can continue while one full batch waits. Updates to the same plan stay in order. Jato finishes the writes before returning, so you can run `jato diag` immediately. Set `JATO_ASYNC_RECORD=0` for synchronous recording.
 
 When several builds share the cache, `jato stats` shows how often diagnostic updates share a write and how many entries Jato examines to free space. It counts index syncs by trigger and shows how many ran on a worker. After a compiler result or diagnostic plan commits, Cargo can start the next compilation while the worker keeps the writer lock through the scheduled sync. Set `JATO_ASYNC_RECORD=0` to finish that sync inline. Use `jato limit 20GiB` to set a cache budget or `jato remote URL` to share a cache across machines.
 

@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.262
+
+Release checks now run on the build server. Removed the workflow and its publication scripts. A push only updates the repository. Each release still needs both Linux archives and their checksums.
+
+A busy writer held up the next crate on a check and every seventeenth compiler hit on a worktree restore. Let Cargo proceed after a metadata check has captured its files, observations and plans. Keep the recipe locked through commit. On hits, let one full batch of plans wait for a busy writer after the reply. Keep successive replacements in order, including an oversized update. A regression overwrites a library’s metadata in place after its consumer finishes, while publication is blocked. A fresh target gets the original bytes and the next direct diagnostic succeeds.
+
+Compared optimized binaries against 0.22.261 in simultaneous pairs of Git clones with private caches and targets. Each edit changed a constant at the start of an eight-library chain and the expected array length in its program. Ran `check -p unit7` and `clippy -p unit7 --all-targets` with `--locked`, `JATO_WHOLE_BUILDS=1`, `JATO_BUSY=0`, four jobs and the dev profile with debug info and incremental compilation disabled. The final direct diagnostic and program passed on both sides of each series. Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 with 32 cores and 64 threads, 251 GiB RAM, load 101–118.
+
+With each private writer locked for 185 ms at a time with 4 ms gaps, the candidate finished sooner in all 11 pairs for each command. Median paired savings were 942 ms for check and 757 ms for Clippy. Median publication counts fell from ten to six for both. In 11 pairs each without that extra writer, median paired savings were 15 ms and 23 ms. A separate 21-unit Git worktree with one Cargo job reached all 21 compiler hits before the writer was released, up from 17.
+
 ## 2026-12-18 · Jato 0.22.261
 
 After a build script looked for a file and created it, a Rust edit could make Cargo accept the previous script run. Jato still asked Cargo to accept it a second time. Count the first acceptance when Cargo alone reads the unchanged run marker and retains the same script, inputs, programs and products. Require a file directly under `OUT_DIR` and a single script that probed the name. The original absence condition still holds for a fresh target.

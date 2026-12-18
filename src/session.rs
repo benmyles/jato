@@ -127,8 +127,8 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             w.optional(ran.stderr.as_deref());
             w.number(ran.millis);
             w.number(waited);
-            // The result is stored before Cargo is told the command is
-            // done, so whatever Cargo starts next can find it.
+            // The supervisor decides when the compiler can return.
+            // Metadata must be captured before Cargo can replace it.
             if wire::send(&mut stream, &w.0).is_ok() {
                 let _ = wire::receive(&mut stream);
             }
@@ -465,6 +465,17 @@ impl Server {
         }
         state.0 += 1;
         RecorderSlot(self)
+    }
+
+    /// Do not queue a compiler reply for a background slot. Under
+    /// pressure, finish synchronously as before.
+    fn try_recorder(&self) -> Option<RecorderSlot<'_>> {
+        let mut state = self.recorders.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 >= state.1 {
+            return None;
+        }
+        state.0 += 1;
+        Some(RecorderSlot(self))
     }
 
     /// Expand background recording concurrency to all cores once Cargo exits.
@@ -978,11 +989,12 @@ impl Server {
             w.bytes(&outcome.stderr);
             wire::send(&mut stream, &w.0)
         };
-        let pending = (cargo
+        let async_cargo = cargo
+            && !job.tool
             && job.facts.compiles()
-            && std::env::var_os("JATO_ASYNC_RECORD").is_none_or(|v| v != "0"))
-        .then_some(&self.shared.hit_plans);
-        let mut found = match command::reuse_unit(&job, &mut store, &recipe, pending) {
+            && std::env::var_os("JATO_ASYNC_RECORD").is_none_or(|v| v != "0");
+        let mut pending = async_cargo.then(Default::default);
+        let mut found = match command::reuse_unit(&job, &mut store, &recipe, pending.as_mut()) {
             Ok(found) => found,
             Err(e) => {
                 log(job.name(), format_args!("lookup failed: {e:#}"));
@@ -991,7 +1003,7 @@ impl Server {
         };
         let mut lock = None;
         if found.is_none() {
-            (lock, found) = command::before_running(&job, &mut store, &recipe, pending);
+            (lock, found) = command::before_running(&job, &mut store, &recipe, pending.as_mut());
         }
         let run = UnitRun {
             cargo,
@@ -1001,9 +1013,45 @@ impl Server {
         };
         if let Some((outcome, manifest)) = found {
             self.used_unit(&job, &manifest, run, None);
+            let answer = || {
+                let result = reply(stream, &outcome);
+                drop(lock);
+                result
+            };
+            // The server joins all requests before the last plan flush,
+            // including a writer still queued when Cargo exited.
+            let result = match pending {
+                Some(plans) => self.shared.hit_plans.on_hit(&store, plans, answer),
+                None => answer(),
+            };
             self.return_store(store);
-            return reply(stream, &outcome).map_err(Into::into);
+            return result.map_err(Into::into);
         }
+        // Cargo may overwrite a metadata file as soon as its compiler
+        // exits. Keep the wrapper alive until observation and staging
+        // finish. Only a direct compilation can get this early reply.
+        let finish = |mut stream: &UnixStream,
+                      store: &mut Store,
+                      lock: &mut _,
+                      ran: &Ran,
+                      report: &Report| {
+            let mut sent = None;
+            let mut reply = || {
+                if let Some(slot) = self.try_recorder() {
+                    let _ = wire::send(&mut stream, &[0]);
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    sent = Some(slot);
+                    log(job.name(), "metadata captured before index publication");
+                }
+            };
+            let recording = if async_cargo && job.selected_by_caller && job.facts.metadata_only() {
+                command::Recording::Metadata(lock, &mut reply)
+            } else {
+                command::Recording::Unit(lock)
+            };
+            let recorded = command::finish(&job, store, &recipe, ran, report, recording);
+            (recorded, sent)
+        };
         match &self.mode {
             Mode::Watched {
                 scopes,
@@ -1092,14 +1140,11 @@ impl Server {
                 // critical-path wait while we hash, stage, and commit the unit
                 // in the background. The supervisor joins recorders before
                 // publishing the whole build.
-                let async_record = cargo
+                let async_record = async_cargo
                     && ran.success
-                    && !job.tool
-                    && job.facts.compiles()
                     && job.facts.emits_link
                     && report.incomplete.is_none()
-                    && !report.network
-                    && std::env::var_os("JATO_ASYNC_RECORD").is_none_or(|v| v != "0");
+                    && !report.network;
                 if async_record {
                     // Verify every absent path right at compiler exit before
                     // waking Cargo, so files created by subsequently scheduled
@@ -1157,14 +1202,8 @@ impl Server {
                         command::keep_state(&job, &mut store, &recipe, left, Some(ran.millis));
                     }
                 } else {
-                    let recorded = match command::finish(
-                        &job,
-                        &mut store,
-                        &recipe,
-                        &ran,
-                        &report,
-                        command::Recording::Unit(&mut lock),
-                    ) {
+                    let (recorded, sent) = finish(stream, &mut store, &mut lock, &ran, &report);
+                    let recorded = match recorded {
                         Ok(manifest) => {
                             self.used_unit(&job, &manifest, run, Some(&report));
                             Some((report, manifest))
@@ -1192,11 +1231,13 @@ impl Server {
                         }
                     };
                     drop(lock);
-                    let _ = wire::send(&mut stream, &[0]);
+                    if sent.is_none() {
+                        let _ = wire::send(&mut stream, &[0]);
+                    }
                     // Cargo has its answer and goes on. What the compiler
                     // saved for a next time is kept meanwhile.
                     if let Some((report, manifest)) = recorded {
-                        let _slot = self.acquire_recorder();
+                        let _slot = sent.unwrap_or_else(|| self.acquire_recorder());
                         let left = command::Left::Seen(&report.state, &manifest);
                         command::keep_state(&job, &mut store, &recipe, left, Some(ran.millis));
                     }
@@ -1269,11 +1310,7 @@ impl Server {
                     }
                     Run::Recorded => {
                         store.count(job.counter("miss"), 1);
-                        let async_ok = cargo
-                            && !job.tool
-                            && job.facts.compiles()
-                            && job.facts.emits_link
-                            && std::env::var_os("JATO_ASYNC_RECORD").is_none_or(|v| v != "0");
+                        let async_ok = async_cargo && job.facts.emits_link;
                         let obs = job.observer(&store);
                         let mut w = Writer(vec![RUN_OWN]);
                         w.number(argv.len() as u64);
@@ -1345,19 +1382,15 @@ impl Server {
                             }
                             drop(lock);
                         } else {
-                            let recorded = command::finish(
-                                &job,
-                                &mut store,
-                                &recipe,
-                                &ran,
-                                &report,
-                                command::Recording::Unit(&mut lock),
-                            );
+                            let (recorded, sent) =
+                                finish(stream, &mut store, &mut lock, &ran, &report);
                             drop(lock);
-                            let _ = wire::send(&mut stream, &[0]);
-                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                            if sent.is_none() {
+                                let _ = wire::send(&mut stream, &[0]);
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                            }
                             if let Ok(manifest) = recorded {
-                                let _slot = self.acquire_recorder();
+                                let _slot = sent.unwrap_or_else(|| self.acquire_recorder());
                                 command::keep_state(
                                     &job,
                                     &mut store,

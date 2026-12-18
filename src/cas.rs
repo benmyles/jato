@@ -1134,41 +1134,70 @@ impl PlanWrite {
     }
 }
 
+#[cfg(target_os = "linux")]
+type HitBatch = Batch<[PlanWrite; 2]>;
+
 /// Owned by a single Cargo invocation. Only encoded plans of restored
 /// Cargo units can wait. All file observations and restoration finish
 /// before the compiler gets its reply.
 #[derive(Default)]
 pub(crate) struct HitPlans {
     #[cfg(target_os = "linux")]
-    pending: Mutex<Option<Batch<[PlanWrite; 2]>>>,
+    pending: Mutex<Option<HitBatch>>,
+    /// Reserve the next write under `pending`, then release `pending`
+    /// before doing I/O. An existing writer must never wait on either
+    /// mutex. See take_for.
+    #[cfg(target_os = "linux")]
+    publishing: Mutex<()>,
 }
 
 #[cfg(target_os = "linux")]
 impl HitPlans {
-    pub fn add(&self, store: &Store, plans: [PlanWrite; 2]) {
+    #[cfg(test)]
+    fn add(&self, store: &Store, plans: [PlanWrite; 2]) {
+        self.on_hit(store, plans, || ());
+    }
+
+    /// If a new plan would exceed either limit, publish the previous
+    /// batch on this thread. When the writer is busy, let Cargo start
+    /// the next crate first. All target observations are already done.
+    pub fn on_hit<T>(&self, store: &Store, plans: [PlanWrite; 2], reply: impl FnOnce() -> T) -> T {
         if plans
             .iter()
             .all(|p| p.keys.is_empty() && p.deletes.is_empty())
         {
-            return;
+            return reply();
         }
         let size = PlanWrite::size(&plans);
-        if size > PlanBatch::MAX_BYTES {
-            return store.refresh_unit_plans(plans);
-        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending
             .as_ref()
             .is_some_and(|q| !q.env.same_index(&store.env))
         {
             drop(pending);
-            return store.refresh_unit_plans(plans);
+            store.refresh_unit_plans(plans);
+            return reply();
+        }
+        // A newer plan can replace an older plan under the same key.
+        // Do not let a second writer overtake the first, even for a
+        // plan too large to batch. Only that plan needs its own write.
+        if size > PlanBatch::MAX_BYTES {
+            let order = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+            let earlier = pending.take();
+            drop(pending);
+            if let Some(batch) = earlier {
+                Self::publish(store, batch, None);
+            }
+            store.put_unit_plans(&plans);
+            drop(order);
+            return reply();
         }
         // The vector includes the first unit as well as all followers.
         let full = if pending.as_ref().is_some_and(|q| {
             q.joined.len() > PlanBatch::MAX_JOINED || size > PlanBatch::MAX_BYTES - q.bytes
         }) {
-            pending.take()
+            let order = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+            Some((pending.take().unwrap(), order))
         } else {
             None
         };
@@ -1180,11 +1209,19 @@ impl HitPlans {
         batch.joined.push(plans);
         batch.bytes += size;
         drop(pending);
-        if let Some(batch) = full {
-            Self::publish(store, batch);
+        if let Some((batch, _order)) = full {
+            if let Ok(Some(writer)) = WriteGuard::try_begin(&store.env, &store.dir, "check_plans") {
+                Self::publish(store, batch, Some(writer));
+            } else {
+                let result = reply();
+                Self::publish(store, batch, None);
+                return result;
+            }
         }
+        reply()
     }
 
+    /// Called after the last request thread has joined.
     pub fn flush(&self, store: &Store) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending
@@ -1193,27 +1230,36 @@ impl HitPlans {
         {
             let batch = pending.take().unwrap();
             drop(pending);
-            Self::publish(store, batch);
+            Self::publish(store, batch, None);
         }
     }
 
-    /// If an eligible writer already has the lease, use its spare room
-    /// for the complete pending batch. Never split or reorder its requests.
-    /// No writer acquisition, commit or retry runs under the queue lock.
-    fn take_for(&self, writer: &Batch<JointWrite>) -> Option<Batch<[PlanWrite; 2]>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take_if(|hits| {
-                hits.env.same_index(&writer.env)
-                    && hits.joined.len() + writer.joined.len() <= PlanBatch::MAX_JOINED
-                    && hits.bytes <= PlanBatch::MAX_BYTES - writer.bytes
-            })
+    /// This caller already has the index writer. A full batch can be
+    /// waiting for that writer while another request waits with the
+    /// queue locked. Skip the optional join if either mutex is busy.
+    /// Keep the reservation through any retry of the transaction.
+    fn take_for(
+        &self,
+        writer: &Batch<JointWrite>,
+    ) -> Option<(HitBatch, std::sync::MutexGuard<'_, ()>)> {
+        let mut pending = self.pending.try_lock().ok()?;
+        let order = self.publishing.try_lock().ok()?;
+        let batch = pending.take_if(|hits| {
+            hits.env.same_index(&writer.env)
+                && hits.joined.len() + writer.joined.len() <= PlanBatch::MAX_JOINED
+                && hits.bytes <= PlanBatch::MAX_BYTES - writer.bytes
+        })?;
+        Some((batch, order))
     }
 
-    fn publish(store: &Store, batch: Batch<[PlanWrite; 2]>) {
+    fn publish(store: &Store, batch: HitBatch, writer: Option<WriteGuard<'_>>) {
         let count = batch.joined.len();
-        match store.try_put_unit_plans(batch.joined.as_flattened()) {
+        let plans = batch.joined.as_flattened();
+        let result = match writer {
+            Some(writer) => store.commit_unit_plans(writer, plans),
+            None => store.try_put_unit_plans(plans),
+        };
+        match result {
             Ok(()) => crate::command::log(
                 "diag-rec",
                 format_args!(
@@ -2947,7 +2993,12 @@ impl Store {
         {
             return Ok(());
         }
-        let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
+        let wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
+        self.commit_unit_plans(wg, plans)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn commit_unit_plans(&self, mut wg: WriteGuard<'_>, plans: &[PlanWrite]) -> Result<()> {
         self.write_plans(&mut wg.tx, plans)?;
         wg.finish_unit(&self.env, &self.stamps, false, self.sync_worker(), || {})
     }
@@ -6745,7 +6796,9 @@ impl Store {
             }
         }
         #[cfg(target_os = "linux")]
-        let plans = hits.as_ref().map_or(&[][..], |b| b.joined.as_flattened());
+        let plans = hits
+            .as_ref()
+            .map_or(&[][..], |(b, _)| b.joined.as_flattened());
         #[cfg(not(target_os = "linux"))]
         let plans = &[];
         if !others.is_empty() || !plans.is_empty() {
@@ -6761,7 +6814,7 @@ impl Store {
                 .group(writer.take().unwrap(), Some(attempt), others, plans, queue)
                 .map(|first| first.expect("publisher led the batch"));
             #[cfg(target_os = "linux")]
-            if let Some(hits) = hits {
+            if let Some((hits, _order)) = hits {
                 // The transaction and its rollback guard have both finished.
                 // A refused or aborted publication cannot lose a valid hit.
                 let count = hits.joined.len() as u64;
@@ -6771,7 +6824,7 @@ impl Store {
                 {
                     crate::stamps::Counter::index_plan_joined
                 } else {
-                    HitPlans::publish(self, hits);
+                    HitPlans::publish(self, hits, None);
                     crate::stamps::Counter::index_plan_retry
                 };
                 self.stamps.add_counter(counter as usize, count);
@@ -11594,6 +11647,70 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn just_one_restored_plan_batch_can_publish_after_the_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("cache")).unwrap();
+        let hits = HitPlans::default();
+        let plans = |key, value| {
+            [
+                PlanWrite {
+                    keys: vec![vec![key]],
+                    encoded: vec![value; PlanBatch::MAX_BYTES - 1],
+                    ..Default::default()
+                },
+                PlanWrite::default(),
+            ]
+        };
+        // Each batch fills on bytes with a single unit. Two successive
+        // units replace the same key. A third is ready to drain them
+        // as soon as the second compiler has received its answer.
+        hits.add(&store, plans(1, 1));
+        let writer = PlanBatch {
+            env: store.env.clone(),
+            bytes: 0,
+            joined: Vec::new(),
+        };
+        let gate = crate::ofd_lock::OfdLock::lock(&store.dir, "index-writer", 1).unwrap();
+        let (answer, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                hits.on_hit(&store, plans(1, 2), || {
+                    answer.send(()).unwrap();
+                    Err::<(), _>("disconnected")
+                })
+            });
+            let early = receiver.recv_timeout(Duration::from_secs(30));
+            // An unrelated writer must keep going without taking the
+            // second batch. Release our gate even if the reply is late.
+            let queue_free = hits.pending.try_lock().is_ok();
+            let reserved = hits.publishing.try_lock().is_err();
+            let skipped = hits.take_for(&writer).is_none();
+            let empty = store.get_check_plan(&[1]).is_none();
+            scope.spawn(|| {
+                hits.on_hit(&store, plans(3, 3), || {
+                    // The writer is free now. The update commits before
+                    // the compiler gets its answer.
+                    assert_eq!(store.get_check_plan(&[1]).unwrap()[0], 2);
+                    assert!(store.get_check_plan(&[3]).is_none());
+                });
+            });
+            drop(gate);
+            assert_eq!(first.join().unwrap(), Err("disconnected"));
+            assert!(early.is_ok() && queue_free && reserved && skipped && empty);
+        });
+        assert_eq!(store.get_check_plan(&[1]).unwrap()[0], 2);
+        assert!(store.get_check_plan(&[3]).is_none());
+        // The same nonblocking rule applies when only the queue is busy.
+        let queue = hits.pending.lock().unwrap();
+        assert!(hits.take_for(&writer).is_none());
+        drop(queue);
+        hits.flush(&store);
+        assert_eq!(store.get_check_plan(&[3]).unwrap()[0], 3);
+        assert_eq!(store.stamps.index_writers()["check_plans"].writes, 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn restored_plans_drain_at_the_count_and_byte_limits_and_at_exit() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::at(root.path().join("cache")).unwrap();
@@ -11630,18 +11747,18 @@ mod tests {
         hits.add(&store, plans(17, PlanBatch::MAX_BYTES - 1));
         assert_eq!(writes(), 2);
         assert_eq!(store.get_check_plan(&[16]), Some(vec![16]));
-        hits.add(&store, plans(18, PlanBatch::MAX_BYTES));
-        assert_eq!(writes(), 3);
+        // An oversized replacement drains earlier writes first.
+        hits.add(&store, plans(17, PlanBatch::MAX_BYTES));
+        assert_eq!(writes(), 4);
         assert_eq!(
-            store.get_check_plan(&[18]).unwrap().len(),
+            store.get_check_plan(&[17]).unwrap().len(),
             PlanBatch::MAX_BYTES
         );
-        assert!(store.get_check_plan(&[17]).is_none());
         hits.flush(&peer);
         hits.flush(&store);
         assert_eq!(
             store.get_check_plan(&[17]).unwrap().len(),
-            PlanBatch::MAX_BYTES - 1
+            PlanBatch::MAX_BYTES
         );
         assert_eq!(writes(), 4);
         assert!(store.get_check_plan(&[90]).is_none());

@@ -103,6 +103,8 @@ Use the actual Cargo target in place of DIR. The first report includes quiet bui
 4. Compare snapshots of `jato stats --json` before and after a workload. On 0.22.120, `index_writers` groups cumulative microseconds by operation and `tool_declined_*` counts reasons native commands could not be stored. `churn` separates publications, evictions and republications within one hour by kind. Shared counters include other builds.
 5. Since 0.22.126 several publications can share a commit. Count additional publications with `index_publish_joined` and separate retries with `index_publish_retry`. A `null` permit count means that the queue could not be sampled. Check again before inferring that a queue is empty.
 
+From 0.22.262, `metadata captured before index publication` means Cargo could continue while Jato recorded a check. On a worktree restore, look for `refreshed hit plans`. Compare elapsed time and `join_recorders_ms` with the combined `publish` and `check_plans` waits. Those waits can overlap other compilations. You can run `jato diag` as soon as the command returns.
+
 ## Navigate without starting a build by hand
 
 Use `jato def FILE:LINE:COL` (optionally `--type` or `--impl`), `jato refs FILE:LINE:COL`, `jato hover FILE:LINE:COL`, `jato symbols FILE` or `jato symbols --query NAME`. These share rust-analyzer. The first query can load the workspace. Unsaved editor buffers take precedence over disk, and affected JSON results name them in `editor_buffers`.

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [x] Run release checks locally with the Rust suites, skill installation and benchmark tests. Remove the push workflow.
 - [x] Leave nothing out for a build script that has to run again beyond its program and what read its files. Cargo makes again every compilation it asks about that the script has a say in; another command’s that it did not ask about goes out of the record afterwards. Before, every compilation taken over from another command in the same target was left out with all that was made from it: a one-file edit after `check`, `clippy` and `test` in one target had 508 of 680 compilations made again and 103 build scripts run again (387 s).
 - [x] Take a build script out of a record with the other command’s compilation that made its program, where nobody made it again, and with it what the script examined. The record of the build after an edit to a file such a script reads named the file as it had been, and never held: the same command again built again every time.
 - [x] Say in `jato why` how many compilations of another command went out of a build because a build script had to run again.
@@ -501,6 +502,10 @@
 - [ ] Measure where the first direct workspace check spends its remaining time after grouping identity probes. Compare compiler CPU and elapsed time on warm edits too.
 - [ ] Investigate nested Cargo fingerprint replacements on cross builds without forgetting inputs that the nested tool examined.
 
+- [x] Let Cargo start a dependent crate after a check has captured its inputs, diagnostics and metadata. Exercise replacing the metadata in place while the writer is busy, restoring the original bytes and checking the next diagnostic. Compare package checks and Clippy with and without writer contention.
+- [ ] Measure metadata publication on workspaces with many independent crates and real concurrent writers. Count requests that run out of background workers and compare time through the last worker.
+- [x] Let Cargo continue while a full batch of plans from compiler hits waits for the index writer. Keep successive replacements in order through independent writes, oversized plans and retries. Exercise a check with a blocked writer and a diagnostic immediately after it returns.
+- [ ] Compare worktree restores with real competing publications, including workspaces where most compiler hits have no diagnostic plans. Separate time before the first crate, time at batch boundaries and the final wait.
 - [x] Let compiler plan refreshes and build-script input updates join a waiting publication. Drain only matching batches that fit. Exercise failed commits, separate indexes and standalone retries.
 - [x] Resume long capacity scans behind the oldest 4,096 entries. Keep each contended scan and batch bounded, including after a budget change or a stale position.
 - [ ] Measure resumed capacity scans on a shared cache. Compare rows scored and writers per GiB, one-hour returns by kind, sync time and total writer waits over complete trims.

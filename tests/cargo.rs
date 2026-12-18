@@ -85,6 +85,24 @@ impl Project {
         }
     }
 
+    /// Simulate a second process publishing in the project's private
+    /// cache. Dropping the file lets the waiting writer proceed.
+    fn hold_index_writer(&self) -> fs::File {
+        use std::os::fd::AsRawFd;
+        let gate = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.temp.path().join("cache/locks/index-writer.lock"))
+            .unwrap();
+        // SAFETY: gate is open for writing at offset zero.
+        assert_eq!(
+            unsafe { libc::lockf(gate.as_raw_fd(), libc::F_TLOCK, 1) },
+            0
+        );
+        gate
+    }
+
     fn command(&self) -> Command {
         self.command_in(&self.root)
     }
@@ -439,6 +457,190 @@ fn restored_compiler_plans_are_ready_for_the_next_diagnostic() {
         "{trace}"
     );
     success(cmd().args(["diag", "--json", "--no-fallback", "-p", "leaf"]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cargo_can_replace_metadata_after_staging_while_the_writer_waits() {
+    use std::time::{Duration, Instant};
+
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let check = || {
+        let mut cmd = p.command();
+        cmd.env("CARGO_INCREMENTAL", "0").args(["check", "-j1"]);
+        cmd
+    };
+    success(&mut check());
+    let target = p.root.join("target");
+    let name = files_of(&target)
+        .into_iter()
+        .find(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.starts_with("libleaf-") && name.ends_with(".rmeta")
+        })
+        .unwrap();
+    let metadata = target.join(&name);
+    let old = fs::read(&metadata).unwrap();
+    write(p.root.join("leaf/src/lib.rs"), "pub fn value()->u32 { 53 }");
+    let gate = p.hold_index_writer();
+    let log = p.temp.path().join("publication.log");
+    let mut child = check()
+        .env("JATO_LOG", &log)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // With one Cargo job, app can only finish once leaf has answered.
+    // Simulate a subsequent compiler overwriting leaf's output. Even an
+    // in-place overwrite of that inode cannot change the pending result.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let ready = loop {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("[app] metadata captured before index publication")
+            || child.try_wait().unwrap().is_some()
+            || Instant::now() >= deadline
+        {
+            break text;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let running = child.try_wait().unwrap().is_none();
+    let compiled = fs::read(&metadata).unwrap();
+    if ready.contains("[app] metadata captured before index publication") {
+        fs::write(&metadata, b"replaced after the next compilation").unwrap();
+    }
+    drop(gate);
+    assert!(child.wait().unwrap().success(), "{ready}");
+    for name in ["leaf", "app"] {
+        assert!(
+            running
+                && ready.contains(&format!(
+                    "[{name}] metadata captured before index publication"
+                )),
+            "{ready}"
+        );
+    }
+    assert_ne!(old, compiled);
+    let restore = p.temp.path().join("restore.log");
+    let fresh = p.temp.path().join("fresh");
+    success(
+        check()
+            .env("JATO_LOG", &restore)
+            .env("CARGO_TARGET_DIR", &fresh),
+    );
+    let trace = fs::read_to_string(&restore).unwrap();
+    assert!(
+        trace.contains("[leaf] hit") && trace.contains("[app] hit"),
+        "{trace}"
+    );
+    assert_eq!(fs::read(fresh.join(&name)).unwrap(), compiled);
+    // The next diagnostic must also have a usable plan for both crates.
+    success(
+        p.command()
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_TARGET_DIR", &fresh)
+            .args(["diag", "--no-fallback", "--json", "-p", "app"]),
+    );
+    let sync = p.temp.path().join("sync.log");
+    write(p.root.join("leaf/src/lib.rs"), "pub fn value()->u32 { 54 }");
+    success(check().env("JATO_ASYNC_RECORD", "0").env("JATO_LOG", &sync));
+    let sync = fs::read_to_string(sync).unwrap();
+    assert!(
+        sync.contains("[leaf] stored:")
+            && !sync.contains("metadata captured before index publication"),
+        "{sync}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_batch_of_restored_plans_can_wait_while_cargo_checks_the_next_crates() {
+    use std::time::{Duration, Instant};
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let init = |root: &Path| {
+        write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['unit*']\nresolver='2'\n",
+        );
+        for i in 0..19 {
+            let dir = root.join(format!("unit{i}"));
+            let mut manifest =
+                format!("[package]\nname='unit{i}'\nversion='0.1.0'\nedition='2021'\n");
+            let expr = if i == 0 {
+                "1".to_owned()
+            } else {
+                let dep = format!("unit{}", i - 1);
+                manifest.push_str(&format!("[dependencies]\n{dep}={{path='../{dep}'}}\n"));
+                format!("{dep}::value() + 1")
+            };
+            write(dir.join("Cargo.toml"), &manifest);
+            write(
+                dir.join("src/lib.rs"),
+                &format!("pub fn value() -> u32 {{ {expr} }}"),
+            );
+        }
+    };
+    let source = p.temp.path().join("source");
+    let copy = p.temp.path().join("copy");
+    init(&source);
+    init(&copy);
+    let args = ["check", "--workspace", "-j1"];
+    success(p.command_in(&source).args(args));
+    let gate = p.hold_index_writer();
+    let log = p.temp.path().join("restore.log");
+    let mut cmd = p.command_in(&copy);
+    let mut child = cmd
+        .env("JATO_LOG", &log)
+        .stderr(std::process::Stdio::null())
+        .args(args)
+        .spawn()
+        .unwrap();
+    // Unit 18 can only start after Cargo receives the answer for 17.
+    // Previously even 16 could not answer until the first write completed.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let reached = loop {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("[unit18] hit")
+            || child.try_wait().unwrap().is_some()
+            || Instant::now() >= deadline
+        {
+            break text;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let early = child.try_wait().unwrap();
+    drop(gate);
+    assert!(child.wait().unwrap().success());
+    assert!(
+        early.is_none() && reached.contains("[unit18] hit"),
+        "{reached}"
+    );
+    let text = fs::read_to_string(log).unwrap();
+    for count in [16, 3] {
+        assert!(
+            text.contains(&format!(
+                "refreshed hit plans for {count} units in one write"
+            )),
+            "{text}"
+        );
+    }
+    let diag = ["diag", "--json", "--no-fallback", "-p", "unit18"];
+    success(p.command_in(&copy).args(diag));
+    write(
+        copy.join("unit0/src/lib.rs"),
+        "pub fn value() -> u32 { false }",
+    );
+    let edited = p.command_in(&copy).args(diag).output().unwrap();
+    assert_eq!(edited.status.code(), Some(1), "{edited:?}");
+    assert!(
+        String::from_utf8_lossy(&edited.stdout).contains("E0308"),
+        "{edited:?}"
+    );
 }
 
 #[test]
@@ -19862,21 +20064,10 @@ fn compiler_queries_are_answered_as_the_compiler_answers_them() {
     };
     let direct = success(Command::new(&rustc).arg("-vV"));
     if observes() {
-        use std::os::fd::AsRawFd;
         // Hold the index as another build would. Wait for the actual
         // answer, with a deadline just to release the lock on regression.
         let _ = p.stats();
-        let gate = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(p.temp.path().join("cache/locks/index-writer.lock"))
-            .unwrap();
-        // SAFETY: gate is open for writing at offset zero.
-        assert_eq!(
-            unsafe { libc::lockf(gate.as_raw_fd(), libc::F_TLOCK, 1) },
-            0
-        );
+        let gate = p.hold_index_writer();
         let log = p.temp.path().join("version.log");
         let mut probe = p
             .command()
