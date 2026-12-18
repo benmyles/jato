@@ -396,6 +396,8 @@
 - [ ] Measure how much of the remaining plan time goes to decoding arguments and transitive dependencies on large workspaces.
 
 - [x] Let Cargo continue after a unit commits while keeping the index writer through scheduled sync. Check visibility, contention, retries and shutdown.
+- [x] Let build script and saved state publications hand scheduled syncs to the supervisor. Cover replacement with shared files, removal of the last reference, and the script and state lookups after commit.
+- [ ] Measure how much time a sync still holds up Cargo during capacity trimming. Verify ownership of every pending removal before handing any cleanup to a worker.
 - [ ] Compare the time from compiler exit to the next compiler start under sustained index writes. Include the wait shifted to other writers and the last recorder.
 - [ ] Reserve more counter space before adding another shared metric. Keep every existing slot and the stamp buckets at their current offsets.
 

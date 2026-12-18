@@ -447,11 +447,14 @@ impl WriterTiming {
         }
     }
 
-    fn clean_commit(&self) -> bool {
+    // Dropping the last index reference requires unlinking the object.
+    // Replacing an entry with the same objects or postponing a capacity
+    // scan changes only rows. The worker already owns their accounting.
+    fn can_sync_on_worker(&self) -> bool {
         self.removals.as_ref().is_none_or(|(variants, capacity)| {
             [variants, capacity]
                 .into_iter()
-                .all(|r| r.entries == 0 && r.files.is_none() && !r.pending && !r.force_sync)
+                .all(|r| r.files.is_none() && !r.force_sync)
         })
     }
 
@@ -753,7 +756,7 @@ impl<'env> WriteGuard<'env> {
             if let Some(reason) = stamps.sync_due(force) {
                 if let Some(worker) = worker
                     && matches!(reason, "commits" | "elapsed")
-                    && timing.clean_commit()
+                    && timing.can_sync_on_worker()
                 {
                     worker.submit(Box::new(PendingSync {
                         ofd,
@@ -2914,6 +2917,63 @@ mod tests {
         stamps.sync_at(true, || Duration::ZERO, |_| true);
         next.finish_unit(&env, &stamps, false, Some(&worker), || {})?;
         assert!(stamps.read_counters().contains(&("index_elapsed_syncs", 2)));
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_an_entry_with_the_same_objects_can_sync_on_the_worker() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        let worker = SyncWorker::default();
+        let recipe = [42; 32];
+        let object = [7; 32];
+        let path = object_path(dir, &object, false);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, [7; 512])?;
+        for i in 1..=2 {
+            let mut writer = WriteGuard::begin(&env, dir, "publish")?;
+            let rw = &mut writer.tx;
+            let key = [i; 32];
+            let id = insert_entry(rw, &tables, &key, &recipe, i64::from(i), 1, &[], &[])?;
+            let mut new = NewObjects::default();
+            if i == 1 {
+                new.insert(rw, &tables, &object, 512, 512, false)?;
+            }
+            let links = new.link_entry_outputs(rw, &tables, id, &object)?.unwrap();
+            let trimmed = links.trim_recipe_variants(rw, &tables, dir, &recipe, 1, None)?;
+            assert_eq!(trimmed.entries, u64::from(i - 1));
+            assert_eq!(trimmed.unlinks, 0);
+            assert_eq!(
+                ObjectRow::lookup(rw, &tables, &object)?.unwrap().refcount,
+                1
+            );
+            writer.record_removals(trimmed, Removals::default());
+            if i == 1 {
+                writer.commit_synced(&env, &stamps)?;
+            } else {
+                stamps.sync_at(true, || Duration::ZERO, |_| true);
+                writer.finish_unit(&env, &stamps, false, Some(&worker), || {})?;
+            }
+        }
+        {
+            let ro = env.begin_ro()?;
+            assert!(ro.get(tables.entries, &[1; 32])?.is_none());
+            assert!(ro.get(tables.entries, &[2; 32])?.is_some());
+            assert_eq!(fs::read(&path)?, [7; 512]);
+        }
+        // Dropping the last reference has to remove the file, even
+        // when a worker is available and another sync is due.
+        let mut writer = WriteGuard::begin(&env, dir, "publish")?;
+        let last = Removals::retire(&mut writer.tx, &tables, dir, &[2; 32])?;
+        assert_eq!(last.unlinks, 1);
+        writer.record_removals(last, Removals::default());
+        stamps.sync_at(true, || Duration::ZERO, |_| true);
+        writer.finish_unit(&env, &stamps, false, Some(&worker), || {})?;
+        assert!(!path.try_exists()?);
+        worker.close();
+        assert!(stamps.read_counters().contains(&("index_worker_syncs", 1)));
         Ok(())
     }
 

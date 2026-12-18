@@ -6873,10 +6873,13 @@ impl Store {
             WriteGuard::begin(&self.env, &self.dir, "publish")?
         };
         let mut guard = CommitGuard::new(&self.objects);
-        let sync = if matches!(item.secondary, RecordIndex::Plans(_)) {
-            self.sync_worker()
-        } else {
+        // Only unit publishers can leave a periodic sync to the Cargo
+        // supervisor. A script binding or state origin is part of the
+        // same transaction as the result that depends on it.
+        let sync = if matches!(item.secondary, RecordIndex::Build { .. }) {
             None
+        } else {
+            self.sync_worker()
         };
         let result = self.insert_submission(&mut wg, &mut guard, item)?;
         if !matches!(result, Publication::Declined(_)) {
@@ -6900,14 +6903,8 @@ impl Store {
     ) -> Result<Option<Publication>> {
         let mut guard = CommitGuard::new(&self.objects);
         let mut limit = leader.as_ref().map(|item| item.entry.limit);
-        let sync = if leader
-            .as_ref()
-            .is_none_or(|item| matches!(item.secondary, RecordIndex::Plans(_)))
-        {
-            self.sync_worker()
-        } else {
-            None
-        };
+        // Only plans, scripts and saved state can join a group.
+        let sync = self.sync_worker();
         let mut first = leader
             .map(|item| self.insert_submission(&mut wg, &mut guard, item))
             .transpose()?;
@@ -11936,6 +11933,67 @@ mod tests {
             assert!(queue.is_none());
             assert!(index::BEFORE_SYNC.take().is_none());
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scripts_and_saved_state_can_leave_periodic_sync_to_the_supervisor() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut store = Store::at(tmp.path().join("cache"))?;
+        let shared = Arc::new(SharedStamps {
+            sync_worker: Some(index::SyncWorker::default()),
+            ..SharedStamps::new()
+        });
+        store.set_shared_stamps(shared.clone());
+        let detail = crate::command::encode_detail(0, b"output", b"");
+        let out = [1; 32];
+        let stdout = [2; 32];
+        for state in [false, true] {
+            let entry = Manifest {
+                detail: *blake3::hash(&detail).as_bytes(),
+                saved_at: if state { 42 } else { 0 },
+                ..Manifest::default()
+            };
+            let recipe = [u8::from(state); 32];
+            let key = entry.encode_with_key(&recipe)?.0;
+            let secondary = if state {
+                RecordIndex::State {
+                    origin: Some(tmp.path()),
+                    replace: &[],
+                }
+            } else {
+                RecordIndex::Script { out, stdout }
+            };
+            let mut writer = store.for_worker();
+            // Do not move the next deadline while a sync is in progress.
+            let guard = WriteGuard::begin(&store.env, &store.dir, "seed")?;
+            writer.stamps.sync_at(true, || Duration::ZERO, |_| true);
+            drop(guard);
+            let result = writer.commit_queued(
+                "worker",
+                &recipe,
+                &entry,
+                &detail,
+                3,
+                &mut [],
+                secondary,
+                &mut None,
+            )?;
+            assert!(matches!(result, CommitOutcome::Stored(k) if k == key));
+            assert_eq!(store.candidates(&recipe)?[0].key, key);
+            let ro = store.env.begin_ro()?;
+            let (kind, binding) = if state {
+                (index::AUX_KIND_STATE_ORIGIN, key)
+            } else {
+                (index::AUX_KIND_SCRIPT_INPUTS, out)
+            };
+            assert!(index::aux_get(&ro, &store.tables, kind, &binding).is_some());
+        }
+        shared.join_sync();
+        let counters = store.stamps.read_counters();
+        assert!(counters.contains(&("index_worker_syncs", 2)));
+        assert!(counters.contains(&("index_elapsed_syncs", 2)));
         Ok(())
     }
 

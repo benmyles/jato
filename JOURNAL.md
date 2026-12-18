@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.276
+
+After a build script or saved state commits, a worker can finish a scheduled index sync while Cargo continues. The script binding and state origin are visible with the result. The worker holds the writer lock until the sync ends. Replacing an entry that keeps all its objects can use this path too. Checked the last reference separately, with a real file to remove. Forced syncs and retries stay with the writer.
+
+Compared release builds on Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 (32 cores, 64 threads), 251 GiB RAM. Ran two five-package Git clones together with private caches and targets, dev profile, one job each, no incremental compilation or debug info. For 11 pairs at load 94–137, made sync due at each script-led publication and added 160 ms to it in both private binaries. Median paired build time fell by 972 ms from cold, 903 ms after changing the scripts and 943 ms after backdating their inputs. The last edit put a median 237 ms more waiting on later publications. The compiler started a lookup during 44 of the candidate’s 55 syncs on that edit and none of the earlier 55. Repeats and emptying the original target each gave 11 whole hits per version. Verified the program after each step, including a separate target.
+
+With unmodified binaries and whole builds disabled, five pairs on eight packages with scripts and five with incremental state at load 99–126 showed no consistent change in wall time. Renewing saved state often dropped the last reference to an object and still waited for sync.
+
 ## 2026-12-18 · Jato 0.22.275
 
 When a script ran again, a package test deleted libraries that an earlier workspace command had left in place. Keep verified units and their freshness files where Cargo found them if they need no rebuilding. Exclude them from the new record. A library that the test used can still have a workspace-level copy and a Make rule the test never needed. Leave those out of the restore too. On Cargo 1.89, remove the second name for a build script that must run again.
