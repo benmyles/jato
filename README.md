@@ -162,7 +162,7 @@ If you set both `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0`, a 
 
 A procedural macro can turn the compiler's working directory or a Cargo path into a value without opening a file or embedding the path. When the compiler reads a shared library from the build, Jato keeps that result at its original checkout and target. This also covers macros re-exported through another library. Repeats at the original locations still reuse results.
 
-`CARGO_PRIMARY_PACKAGE` can change when a crate becomes a dependency or gets selected explicitly. On a change of command or a new package plan, Jato asks Cargo to revisit compilations that read the marker or load a local shared library. Those compilations may hit once Cargo supplies the new environment.
+`CARGO_PRIMARY_PACKAGE` can change when a crate becomes a dependency or gets selected explicitly. On a change of command or a new package plan, Jato asks Cargo to revisit compilations that read the marker or load a local shared library. Those compilations may hit once Cargo supplies the new environment. If you prebuild tests with `--message-format=short` and later run them with the default format, Jato can keep dependencies from that prebuild even when one package reads the marker. It checks the files in the target before choosing between them and an older build from another checkout.
 
 For an integration test that starts a program through `CARGO_BIN_EXE_*`, Jato checks which executable Cargo supplied for that selection. Switching dependency features can change the program at the same path. If the matching binary plan is missing, Cargo runs again.
 

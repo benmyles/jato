@@ -9590,6 +9590,7 @@ fn rest_on_over_stale(
         there: usize,
         manifest: Manifest,
         placed: Vec<bool>,
+        reselect: bool,
     }
 
     let mut best: Option<Choice> = None;
@@ -9603,10 +9604,9 @@ fn rest_on_over_stale(
         if manifest.parts.is_empty() {
             continue;
         }
-        // This shortcut retains the other selection as a whole. Only
-        // a partial continuation can recheck a primary-package change.
-        if manifest.parts.iter().any(|p| p.selection)
-            || (job.verify_target_units() && inherited_fingerprints(&manifest))
+        let reselect = manifest.parts.iter().any(|p| p.selection);
+        if ((reselect || job.verify_target_units()) && inherited_fingerprints(&manifest))
+            || (reselect && env::var_os("JATO_RECORD_EDITS").is_some_and(|v| v == "0"))
         {
             continue;
         }
@@ -9623,13 +9623,29 @@ fn rest_on_over_stale(
             })
             .collect();
         let there = placed.iter().filter(|p| **p).count();
-        if there * 2 < placed.len() || (job.verify_target_units() && there != placed.len()) {
+        if there * 2 < placed.len()
+            || ((reselect || job.verify_target_units()) && there != placed.len())
+        {
             continue;
         }
+        // Cargo may select different primary packages this time. Score
+        // only the files a continuation would leave in place after
+        // dropping the readers of that marker and their consumers.
+        let excluded = if reselect {
+            let Ok(stale) = manifest.stale_for_selection(&[], false, true) else {
+                continue;
+            };
+            if stale.scripts.contains(&true) || !stale.replanned.is_empty() {
+                continue;
+            }
+            Some(omissions(&manifest, &stale.again, &stale.scripts, false, &[]).leave)
+        } else {
+            None
+        };
         let b_keys: HashSet<CompiledOutputKey> = placed
             .iter()
             .enumerate()
-            .filter(|(_, ok)| **ok)
+            .filter(|(i, ok)| **ok && excluded.as_ref().is_none_or(|leave| !leave[*i]))
             .filter_map(|(index, _)| retained_output_key(&manifest, index))
             .collect();
         let mut clobbered_stale = 0usize;
@@ -9653,7 +9669,10 @@ fn rest_on_over_stale(
                 c_needs_from_cache += 1;
             }
         }
-        if clobbered_stale == 0 || clobbered_stale * 8 < c_needs_from_cache {
+        if clobbered_stale == 0
+            || clobbered_stale * 8 < c_needs_from_cache
+            || (reselect && clobbered_stale <= c_needs_from_cache)
+        {
             continue;
         }
         let rank = (clobbered_stale, covered_total, there);
@@ -9667,10 +9686,14 @@ fn rest_on_over_stale(
                 there,
                 manifest,
                 placed,
+                reselect,
             });
         }
     }
     let best = best?;
+    if best.reselect {
+        return continue_in_target(job, store, best.manifest, None, Reuse::Other).ok();
+    }
     log(
         job.name(),
         format_args!(

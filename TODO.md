@@ -3,7 +3,8 @@
 ## Unreleased
 
 - [x] Keep a local test build when only runtime logging changes. Recheck variables the compiler or a script used, including caller overrides of Cargo defaults.
-- [ ] Measure reuse when a build option changes between a prebuild and a test run. Compare a populated target with the nearest record from a different checkout and check the package roles Cargo selected.
+- [x] Measure reuse across a change of test flags with an older build from another checkout. Keep verified dependencies and have Cargo reconsider the readers of the primary package marker.
+- [ ] Compare the cost of checking multiple local prebuilds when several test commands differ only in diagnostic options.
 - [x] Let Cargo check the next crate while a full batch of captured metadata waits for the writer. Verify every result in a fresh target and run diagnostics immediately.
 - [x] Free a worker after staging a small linked unit. Share the limit with checks, keep large units within the worker count, and take a worker again before restaging anything evicted.
 - [x] Measure writer waits on a workspace with both metadata and linked units in flight. Count small and large results separately and compare time spent after Cargo returns.

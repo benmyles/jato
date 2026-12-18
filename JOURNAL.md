@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-18 · Jato 0.22.279
+
+A test prebuilt with different flags could lose all its dependencies to an older build from another checkout when even one compilation read `CARGO_PRIMARY_PACKAGE`. Count only products that survive rechecking the marker and its consumers. Prefer a complete local build when it saves more compilations than the older record could supply. Cargo still selects the packages. Verified the value in an executable after a workspace member became a dependency, in an empty target and on switching back.
+
+Compared release builds against 0.22.278 in simultaneous Git clones on Linux 7.3.4, Btrfs, Rust 1.100.1, EPYC 9354 (32 cores, 64 threads), 251 GiB RAM. Used private targets and caches, the test profile with four jobs, no debug info or incremental compilation. Recorded both flag variants in one checkout, edited a manifest and a library in another, prebuilt with `-q --message-format=short --no-run`, then ran a filtered test twice in the default format.
+
+On seven packages at load 119–150, two libraries read the marker. First runs made 28 compiler lookups across seven pairs, down from 84. Median paired time rose 127 ms for the prebuild and fell 960 ms for the first run. The three commands together were faster in five pairs by a median across all seven of 543 ms. On 33 packages at load 117–147, one library read the marker. Lookups fell from 250 to 10 in five pairs. The three commands were faster in all five by a median 2,698 ms. Both versions reused the build on every immediate repeat.
+
 ## 2026-12-18 · Jato 0.22.278
 
 A macro listed a dependency's output directory. With a new file in an otherwise empty target, Cargo and compiler-only reuse printed its name on Rust 1.100.1. A whole-build hit printed an empty line. Check every listed name and kind against the completed outputs the reader could see. Keep dependencies on their writers, and check for additional entries on lookup. Retire older whole builds. Tested separate output directories and Rust 1.89's shared directory. Verified files made by a live script, a restored script and tools including a C compiler reading from a pipe. A compiler that just crossed the directory to write an object had been counted as a second reader of its contents. Verified that case with an assembler on a private search path. The November 14 nightly clears the added file itself, which the restore now lets it do.

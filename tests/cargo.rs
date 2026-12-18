@@ -45738,6 +45738,110 @@ fn logging_read_during_compilation_is_still_a_build_input() {
 }
 
 #[test]
+fn a_prebuild_keeps_dependencies_but_rechecks_a_changed_package_role() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['leaf','branch','role']\n[dependencies]\nbranch={path='branch'}\nrole={path='role'}\n",
+    );
+    write(
+        p.root.join("branch/Cargo.toml"),
+        "[package]\nname='branch'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}\n",
+    );
+    write(p.root.join("branch/src/lib.rs"), "pub use leaf::value;");
+    write(
+        p.root.join("role/Cargo.toml"),
+        "[package]\nname='role'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("role/src/lib.rs"),
+        r#"pub const PRIMARY: bool = option_env!("CARGO_PRIMARY_PACKAGE").is_some();"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("{} {}", branch::value(), role::PRIMARY); }"#,
+    );
+    let build = |all| {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_PRIMARY_PACKAGE").arg("build");
+        if all {
+            cmd.arg("--workspace");
+        } else {
+            cmd.args(["-p", "app"]);
+        }
+        success(&mut cmd);
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout
+    };
+    edit_leaf(&p.root, "one");
+    assert_eq!(build(false), b"one false\n");
+    p.clean();
+    edit_leaf(&p.root, "two");
+    assert_eq!(build(true), b"two true\n");
+    let near = p.count("build_near");
+    assert_eq!(build(false), b"two false\n");
+    assert_eq!(p.count("build_near"), near, "{}", p.stats());
+    p.clean();
+    assert_eq!(build(false), b"two false\n");
+    assert_eq!(build(true), b"two true\n");
+}
+
+#[test]
+fn a_test_that_checks_its_package_role_keeps_its_prebuilt_dependency() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_PRIMARY_PACKAGE")
+            .env("JATO_DIRECT_TEST", "0")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "--test", "role"]);
+        cmd
+    };
+    write(
+        p.root.join("tests/role.rs"),
+        r#"#[test] fn selected() {
+            assert!(option_env!("CARGO_PRIMARY_PACKAGE").is_some());
+            assert_eq!(leaf::value(), "two");
+        }"#,
+    );
+    // Fill both recipes, then make a real edit. Rebuild the newer
+    // source in an empty target with a different diagnostic format.
+    let flags = ["--message-format=short", "--no-run"];
+    success(command().arg("--no-run"));
+    success(command().args(flags));
+    edit_leaf(&p.root, "two");
+    p.clean();
+    success(command().args(flags));
+    let target = p.root.join("target");
+    let library = files_of(&target)
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|f| f.as_encoded_bytes().starts_with(b"libleaf-"))
+                && p.extension() == Some(OsStr::new("rlib"))
+        })
+        .unwrap();
+    let stamp = || {
+        let file = fs::metadata(target.join(&library)).unwrap();
+        (file.ino(), file.modified().unwrap())
+    };
+    let before = stamp();
+    let near = p.count("build_near");
+    let out = success(&mut command());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    assert_eq!(stamp(), before, "{library:?}");
+    assert_eq!(p.count("build_near"), near, "{}", p.stats());
+    p.clean();
+    success(&mut command());
+}
+
+#[test]
 fn start_from_cached_keeps_fresher_target_build_over_stale_near_across_flag_variants() {
     if !observes() {
         return;

@@ -33,6 +33,7 @@ If a target has already served another checkout, leave it intact. Cargo can conf
 - `jato dev run` and `jato dev test` use a separate `jato-dev` profile with workspace line tables. This changes the profile, so keep the project's required checks in their usual profile.
 - For tools that launch Cargo themselves, `RUSTC_WRAPPER="$(command -v jato)" COMMAND` enables compilation reuse. Keep an existing custom wrapper intact. Prefer the top-level Jato command for whole-build reuse.
 - You can set `RUST_LOG` after `jato test --no-run`. Runtime logging alone can reuse the build. A compiler or build script that depends on the value still needs a matching environment.
+- If prebuild and test flags differ, look for `using verified files from another Cargo command` in `jato why`. The `package_selection` count covers compilations Cargo needs to reconsider because they may depend on which packages you selected.
 - For a procedural macro reading caller environment variables, name them in `JATO_KEY_ENV=NAME,OTHER`. Jato observes files and directories that macros and scripts examine.
 
 ## Read a diagnostic result
