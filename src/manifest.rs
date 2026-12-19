@@ -3189,6 +3189,27 @@ impl Manifest {
     /// mode, text compared with marks for the roots), putting the record
     /// back leaves what a build from nothing leaves. Any other file there
     /// still misses.
+    /// Whether `input` says of a file this result wrote that its name was
+    /// free, and the file is one rustc keeps the debugging information of
+    /// a codegen unit in. rustc takes such a name away before it puts the
+    /// unit's file there and goes by nothing of what it found: in an empty
+    /// target directory the name was free, and where the crate was
+    /// compiled before it holds what that compilation left, for a unit
+    /// that was made again since with other bytes. A compiler makes the
+    /// same of the same sources over either, and the result puts its own
+    /// file there as the compiler would. Any other name that had to be
+    /// free still has to be, and so has this one for whoever is no
+    /// compiler: a build script can go by what it finds.
+    fn takes_the_place_of_a_unit_file(&self, input: &Input) -> bool {
+        input.root == crate::roots::TARGET
+            && input.link.is_none()
+            && crate::split_debug::unit_name(&input.path).is_some()
+            && self
+                .outputs
+                .iter()
+                .any(|out| out.root == crate::roots::TARGET && out.path == input.path)
+    }
+
     fn own_output_found_absent(&self, input: &Input) -> Option<&Output> {
         if input.root != crate::roots::TARGET
             || input.state != State::Absent
@@ -3275,6 +3296,12 @@ impl Manifest {
                 Ok(())
             }
             (state, Kind::Absent) if state.is_output_listing() => {
+                push_seen(seen);
+                Ok(())
+            }
+            (State::Absent | State::RequiresAbsence, Kind::File)
+                if compiler && self.takes_the_place_of_a_unit_file(input) =>
+            {
                 push_seen(seen);
                 Ok(())
             }
@@ -4319,12 +4346,66 @@ impl Manifest {
             .settled_anywhere(here)
             .map_err(|e| e.why)
             .and_then(|()| {
-                self.inputs.iter().try_for_each(|input| {
-                    self.as_recorded(input, here, store).map_err(|(why, _)| why)
-                })
+                let restated = self.restated_where_made();
+                self.inputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !restated.contains(index))
+                    .try_for_each(|(_, input)| {
+                        self.as_recorded(input, here, store).map_err(|(why, _)| why)
+                    })
             });
         here.elsewhere = false;
         Some(held)
+    }
+
+    /// The inputs of this result that say a second time, by the name it
+    /// had where the result was made, what another input says of the same
+    /// file by its place in the workspace or the target directory: the
+    /// source a compiler asked the full name of, a library it was given
+    /// by one. That name is a file of the checkout the result is tied to.
+    /// Whether the sources here are the ones that compiler saw goes by
+    /// the files here, each at its place. What has become of the other
+    /// checkout since, a library made again there, a source edited, the
+    /// whole of it deleted, is nothing to a compiler here, which is
+    /// measured by what that one made.
+    fn restated_where_made(&self) -> HashSet<usize> {
+        let made_in = |root: u8| {
+            self.pins
+                .iter()
+                .find(|(pin, _)| *pin == root)
+                .map(|(_, dir)| dir.as_path())
+        };
+        let roots = [
+            (crate::roots::TARGET, made_in(crate::roots::TARGET)),
+            (WORK, made_in(WORK)),
+        ];
+        let mut placed: Option<HashSet<(u8, &Path)>> = None;
+        let mut restated = HashSet::new();
+        for (index, input) in self.inputs.iter().enumerate() {
+            if input.root != crate::roots::ORIGINAL {
+                continue;
+            }
+            // The longer name owns the path, as where it was recorded.
+            let Some((root, rest)) = roots
+                .iter()
+                .filter_map(|(root, dir)| Some((*root, input.path.strip_prefix((*dir)?).ok()?)))
+                .min_by_key(|(_, rest)| rest.as_os_str().len())
+            else {
+                continue;
+            };
+            let placed = placed.get_or_insert_with(|| {
+                self.inputs
+                    .iter()
+                    .filter(|other| matches!(other.root, WORK | crate::roots::TARGET))
+                    .map(|other| (other.root, other.path.as_path()))
+                    .collect()
+            });
+            if placed.contains(&(root, rest)) {
+                restated.insert(index);
+            }
+        }
+        restated
     }
 
     /// The files of this result that a compiler makes the same of the
@@ -4730,6 +4811,11 @@ impl Manifest {
                 Kind::Absent,
             ) => Ok(()),
             (state, Kind::Absent) if state.is_output_listing() => Ok(()),
+            (State::Absent | State::RequiresAbsence, Kind::File)
+                if here.compiler && self.takes_the_place_of_a_unit_file(input) =>
+            {
+                Ok(())
+            }
             (State::Absent, Kind::File) => {
                 let mut why = "the record wrote no file there";
                 if let Some(out) = self.own_output_found_absent(input) {
@@ -5398,6 +5484,100 @@ mod tests {
     }
 
     #[test]
+    fn a_compiler_puts_a_unit_file_over_whatever_holds_its_name() {
+        use crate::roots::{Root, TARGET};
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("work");
+        let target = temp.path().join("out");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&work).unwrap();
+        // The debugging information of one codegen unit, a file a build
+        // script could have made, and a unit's file this result did not
+        // write.
+        let unit = "lib-0123456789abcdef.7iih1z29r6cw4kd07rg36oghl.05mqp3y.rcgu.dwo";
+        let other = "lib-0123456789abcdef.0abc.05mqp3y.rcgu.dwo";
+        assert!(crate::split_debug::unit_name(Path::new(unit)).is_some());
+        let free = |name: &str, state: State| Input {
+            root: TARGET,
+            path: PathBuf::from(name),
+            link: None,
+            state,
+        };
+        let wrote = |name: &str| Output {
+            root: TARGET,
+            path: PathBuf::from(name),
+            digest: [9; 32],
+            size: 4,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        let roots = Roots {
+            work: Some(Root::at(work)),
+            target: Some(Root::at(target.clone())),
+        };
+        let env = Env::new();
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        let mut holds = |manifest: &Manifest, compiler: bool| {
+            let mut both = Vec::new();
+            for parallel in [false, true] {
+                let mut here = Here::new(&roots, &env, &[], None, false);
+                here.compiler = compiler;
+                let held = if parallel {
+                    manifest.holds_parallel(&mut here, &mut store)
+                } else {
+                    manifest.holds_detailed(&mut here, &mut store)
+                };
+                both.push(held.map_err(|(why, _)| why));
+            }
+            assert_eq!(both[0].is_ok(), both[1].is_ok(), "{both:?}");
+            both.remove(0)
+        };
+        for state in [State::RequiresAbsence, State::Absent] {
+            let manifest = Manifest {
+                inputs: vec![free(unit, state.clone())],
+                outputs: vec![wrote(unit)],
+                ..Manifest::default()
+            };
+            // The name is free: as it was recorded, for anybody.
+            let _ = fs::remove_file(target.join(unit));
+            assert!(holds(&manifest, true).is_ok());
+            assert!(holds(&manifest, false).is_ok());
+            // What an earlier compilation left there is nothing a
+            // compiler goes by. Anybody else may have.
+            fs::write(target.join(unit), b"what an edit left").unwrap();
+            assert!(holds(&manifest, true).is_ok(), "{state:?}");
+            let why = holds(&manifest, false).unwrap_err();
+            assert!(why.contains("now exists"), "{why}");
+            // A file this result did not write was not there for it.
+            let read = Manifest {
+                inputs: vec![free(other, state.clone())],
+                outputs: vec![wrote(unit)],
+                ..Manifest::default()
+            };
+            fs::write(target.join(other), b"somebody else's").unwrap();
+            let why = holds(&read, true).unwrap_err();
+            assert!(why.contains("now exists"), "{why}");
+            fs::remove_file(target.join(other)).unwrap();
+            // Nor is any other name that had to be free a compiler's to
+            // take: a macro can write a file only where there is none.
+            let made = Manifest {
+                inputs: vec![free("made.rs", state.clone())],
+                outputs: vec![wrote("made.rs")],
+                ..Manifest::default()
+            };
+            fs::write(target.join("made.rs"), b"kept from before").unwrap();
+            let why = holds(&made, true).unwrap_err();
+            assert!(why.contains("now exists"), "{why}");
+            fs::remove_file(target.join("made.rs")).unwrap();
+            // A directory or a link of that name is no file to replace.
+            fs::remove_file(target.join(unit)).unwrap();
+            fs::create_dir(target.join(unit)).unwrap();
+            assert!(holds(&manifest, true).is_err(), "{state:?}");
+            fs::remove_dir(target.join(unit)).unwrap();
+        }
+    }
+
+    #[test]
     fn temporary_metadata_link_requires_a_fresh_source_check() {
         use crate::roots::{Root, TARGET};
         let temp = tempfile::tempdir().unwrap();
@@ -5819,6 +5999,52 @@ mod tests {
                 .link,
             absolute.link
         );
+    }
+
+    #[test]
+    fn a_name_where_a_result_was_made_restates_an_input_by_its_place() {
+        let file = |root: u8, path: &str| Input {
+            root,
+            path: PathBuf::from(path),
+            link: None,
+            state: State::File([1; 32], 0o644, 1),
+        };
+        let original = crate::roots::ORIGINAL;
+        let target = crate::roots::TARGET;
+        let m = Manifest {
+            pins: vec![
+                (WORK, PathBuf::from("/a/checkout")),
+                (target, PathBuf::from("/a/checkout/target")),
+            ],
+            inputs: vec![
+                file(WORK, "high/src/lib.rs"),
+                file(target, "debug/deps/liblow.rmeta"),
+                // The source by the name it had there, and the library.
+                file(original, "/a/checkout/high/src/lib.rs"),
+                file(original, "/a/checkout/target/debug/deps/liblow.rmeta"),
+                // A file of the workspace nothing says by its place, one
+                // that is in the target directory and not in the
+                // workspace under that name, and one of neither.
+                file(original, "/a/checkout/high/src/other.rs"),
+                file(original, "/a/checkout/target/high/src/lib.rs"),
+                file(original, "/usr/include/stdio.h"),
+                file(crate::roots::ABSOLUTE, "/a/checkout/high/src/lib.rs"),
+            ],
+            ..Manifest::default()
+        };
+        assert_eq!(m.restated_where_made(), HashSet::from([2, 3]));
+        // A result that does not say where it was made restates nothing.
+        let unplaced = Manifest {
+            pins: Vec::new(),
+            ..m.clone()
+        };
+        assert!(unplaced.restated_where_made().is_empty());
+        // Tied to its workspace alone, it says nothing of its target.
+        let work_only = Manifest {
+            pins: vec![(WORK, PathBuf::from("/a/checkout"))],
+            ..m
+        };
+        assert_eq!(work_only.restated_where_made(), HashSet::from([2]));
     }
 
     #[test]

@@ -1444,6 +1444,9 @@ impl Server {
                                 Some(why) => {
                                     cleared(&first);
                                     job.went_real(&store, &recipe, true, &why);
+                                    if command::restate_own_state(&job, &store) {
+                                        store.count("state_restated", 1);
+                                    }
                                     1
                                 }
                             }
@@ -1453,6 +1456,9 @@ impl Server {
                             let why = String::from_utf8_lossy(&why);
                             cleared(&first);
                             job.went_real(&store, &recipe, named != 0, &why);
+                            if command::restate_own_state(&job, &store) {
+                                store.count("state_restated", 1);
+                            }
                             0
                         }
                     };

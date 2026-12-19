@@ -2769,6 +2769,338 @@ fn build_said(
     )
 }
 
+/// A workspace whose library runs a macro and has two modules, which
+/// rustc compiles to object files of their own: `said` is the text one of
+/// them holds. A second library keeps where its package is, and the
+/// program `tool` uses nothing of that one.
+fn checkout_of_two_modules(root: &Path, kept: &Path, said: &str) {
+    write(
+        root.join("Cargo.toml"),
+        &format!(
+            "[workspace]\nresolver='2'\nmembers=['lib','asks','app','tool']\n[workspace.dependencies]\nmac={{path='{}/mac'}}\n",
+            kept.display()
+        ),
+    );
+    let package = |name: &str, uses: &str| {
+        write(
+            root.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{uses}"
+            ),
+        );
+    };
+    package("lib", "mac={workspace=true}\n");
+    write(
+        root.join("lib/src/lib.rs"),
+        "mod named;\nmod said;\npub use named::name;\npub use said::said;\n",
+    );
+    write(
+        root.join("lib/src/named.rs"),
+        "#[derive(mac::Named)]\npub struct Thing;\npub fn name() -> &'static str { Thing::name() }\n",
+    );
+    write(
+        root.join("lib/src/said.rs"),
+        &format!("pub fn said() -> &'static str {{ {said:?} }}\n"),
+    );
+    package("asks", "mac={workspace=true}\n");
+    write(
+        root.join("asks/src/lib.rs"),
+        "mod named;\nmod place;\npub use named::name;\npub use place::place;\n",
+    );
+    write(
+        root.join("asks/src/named.rs"),
+        "#[derive(mac::Named)]\npub struct Asker;\npub fn name() -> &'static str { Asker::name() }\n",
+    );
+    write(
+        root.join("asks/src/place.rs"),
+        "pub fn place() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n",
+    );
+    package("tool", "lib={path='../lib'}\n");
+    write(
+        root.join("tool/src/main.rs"),
+        "mod shout;\nfn main() { println!(\"{}\", shout::shout()); }\n",
+    );
+    write(
+        root.join("tool/src/shout.rs"),
+        "pub fn shout() -> String { format!(\"{} {}!\", lib::name(), lib::said()) }\n",
+    );
+    package("app", "lib={path='../lib'}\nasks={path='../asks'}\n");
+    write(
+        root.join("app/src/main.rs"),
+        "fn main() { println!(\"{} {} {} {}\", lib::name(), lib::said(), asks::name(), asks::place()); }\n",
+    );
+}
+
+#[test]
+fn saved_state_is_taken_up_whichever_way_the_last_compilation_here_was_shown_its_workspace() {
+    if !observes() {
+        return;
+    }
+    // Under the pinned nightly the compiler says when it turns saved
+    // state down and checks every result it takes from it, and behind a
+    // pause an object file that was there before it started is much older
+    // than one it writes.
+    let nightly = std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from);
+    const FROM_SHOWN: &str = "takes up the state its last compilation here saved, which was shown its workspace elsewhere";
+    const FROM_TOLD: &str =
+        "takes up the state its last compilation here saved, which was told where its workspace is";
+    for mode in ["units", "whole", "wrapper"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let kept = kept_crates(&p);
+        let slow = p.temp.path().join("slow/rustc");
+        if let Some(rustc) = &nightly {
+            write(
+                &slow,
+                &format!("#!/bin/sh\nsleep 0.2\nexec '{}' \"$@\"\n", rustc.display()),
+            );
+            fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        let log = p.temp.path().join("decisions.log");
+        // What the program printed, whether a compiler turned saved state
+        // down, and what Jato decided.
+        let build_any = |root: &Path, said: &str, more: &[(&str, &str)]| {
+            let _ = fs::remove_file(&log);
+            let cargo = nightly
+                .as_deref()
+                .map(|rustc| rustc.with_file_name("cargo"))
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO")));
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(&cargo, root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                let mut cmd = p.command_in(root);
+                cmd.env("CARGO", &cargo);
+                cmd
+            };
+            if nightly.is_some() {
+                cmd.env("RUSTC", &slow)
+                    .env("RUSTFLAGS", "-Zincremental-info -Zincremental-verify-ich")
+                    .env_remove("RUSTUP_TOOLCHAIN");
+            }
+            for (name, value) in more {
+                cmd.env(name, value);
+            }
+            let built = success(
+                cmd.arg("build")
+                    .env_remove("CARGO_TARGET_DIR")
+                    .env("JATO_LOG", &log)
+                    // Git looks no further up than the test's own files.
+                    .env("GIT_CEILING_DIRECTORIES", p.temp.path()),
+            );
+            let decided = fs::read_to_string(&log).unwrap_or_default();
+            let printed = success(&mut Command::new(root.join("target/debug/app"))).stdout;
+            assert_eq!(
+                String::from_utf8(printed).unwrap(),
+                format!("Thing {said} Asker {}\n", root.join("asks").display()),
+                "{mode}: {decided}"
+            );
+            let printed = success(&mut Command::new(root.join("target/debug/tool"))).stdout;
+            assert_eq!(
+                String::from_utf8(printed).unwrap(),
+                format!("Thing {said}!\n"),
+                "{mode}: {decided}"
+            );
+            let turned_down = String::from_utf8_lossy(&built.stderr)
+                .matches("ignoring cache")
+                .count();
+            (decided, turned_down)
+        };
+        // The same, where no compiler may turn saved state down.
+        let build = |root: &Path, said: &str, more: &[(&str, &str)]| {
+            let (decided, turned_down) = build_any(root, said, more);
+            assert_eq!(turned_down, 0, "{mode}: {decided}");
+            decided
+        };
+        let edit = |root: &Path, said: &str| {
+            write(
+                root.join("lib/src/said.rs"),
+                &format!("pub fn said() -> &'static str {{ {said:?} }}\n"),
+            );
+        };
+        // One module's object file is the one the state came with, and
+        // the edited module's was written by this compilation.
+        let reused = |root: &Path, what: &str| {
+            if nightly.is_some() {
+                let (kept, compiled) = object_files(&root.join("target/debug/incremental"), "lib-");
+                assert!(
+                    kept > 0 && compiled > 0,
+                    "{mode}, {what}: {kept} kept, {compiled} compiled"
+                );
+            }
+        };
+        let took_up =
+            |decided: &str, name: &str, how: &str| logged(decided, name).iter().any(|d| d == how);
+        // Shown its workspace elsewhere, and what it made was what
+        // another checkout's compiler made.
+        let compared = |decided: &str| {
+            let decisions = logged(decided, "lib");
+            decisions
+                .iter()
+                .any(|d| d.contains("is compared with that"))
+                && !decisions.iter().any(|d| d.starts_with("runs again"))
+        };
+
+        // The first checkout's compilers are told where its workspace is.
+        let first = p.temp.path().join("a/checkout");
+        checkout_of_two_modules(&first, &kept, "one");
+        build(&first, "one", &[]);
+
+        // The second checkout's are shown its workspace elsewhere and
+        // measured by the first one's, and save their state for that
+        // command line. A checkout is a measure only where its name is
+        // as deep as the place a compiler is shown a workspace at is not.
+        let second = p.temp.path().join("bb/and/further/checkout");
+        checkout_of_two_modules(&second, &kept, "one");
+        let (measured, turned_down) = build_any(&second, "one", &[]);
+        // Once, where the library that keeps where its package is could
+        // not take up the state of its first run: see below. Cargo shows
+        // what that compiler said again with every build that finds the
+        // library as it is.
+        let once = usize::from(mode == "units" && nightly.is_some());
+        assert_eq!(turned_down, once, "{mode}: {measured}");
+        let hid = hid_the_workspace(&measured);
+        assert!(
+            hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+            "{mode}: {measured}"
+        );
+        if !hid {
+            continue;
+        }
+        assert!(compared(&measured), "{mode}: {measured}");
+        let proved = p.count("place_proved");
+        assert!(proved > 0, "{mode}: {}\n{measured}", p.stats());
+        assert!(!took_up(&measured, "lib", FROM_SHOWN), "{mode}: {measured}");
+        // That a compiler here was shown its workspace elsewhere is kept
+        // beside the state it saved, and goes when the state is taken up.
+        let note = |root: &Path| root.join("target/debug/incremental/.jato-shown.lib");
+        assert!(note(&second).exists(), "{mode}: {measured}");
+        assert!(!note(&first).exists(), "{mode}");
+        // The library whose source keeps where its package is ran again
+        // where its workspace is, from the state its first run had saved
+        // a moment before. The compiler makes of the variable what it
+        // holds now.
+        let asked = logged(&measured, "asks");
+        assert!(
+            asked
+                .iter()
+                .any(|d| d.starts_with("runs again where its workspace is")),
+            "{mode}: {measured}"
+        );
+        // Not where the process that ran the compiler watched it for a
+        // supervisor that holds the cache: that one starts it again
+        // without asking, and the crate is compiled from nothing once.
+        assert_eq!(
+            took_up(&measured, "asks", FROM_SHOWN),
+            mode != "units",
+            "{mode}: {measured}"
+        );
+
+        // An edit there: nobody compiled these sources, so the compiler
+        // is told where its workspace is, under another command line than
+        // the state on disk was saved for. It is that command's own state
+        // all the same, for the library and for the program that uses
+        // nothing else. The other program was told from the start here:
+        // one of its libraries says where this checkout is.
+        edit(&second, "two");
+        let (told, turned_down) = build_any(&second, "two", &[]);
+        assert_eq!(turned_down, once, "{mode}: {told}");
+        for name in ["lib", "tool"] {
+            assert!(took_up(&told, name, FROM_SHOWN), "{mode}: {told}");
+        }
+        assert!(!note(&second).exists(), "{mode}: {told}");
+        for name in ["app", "asks"] {
+            assert!(!took_up(&told, name, FROM_SHOWN), "{mode}: {told}");
+        }
+        reused(&second, "told after being shown elsewhere");
+        // The next edit finds the state that compilation saved.
+        edit(&second, "two and a half");
+        let (again, turned_down) = build_any(&second, "two and a half", &[]);
+        assert_eq!(turned_down, once, "{mode}: {again}");
+        for name in ["lib", "tool", "app"] {
+            assert!(
+                !took_up(&again, name, FROM_SHOWN) && !took_up(&again, name, FROM_TOLD),
+                "{mode}: {again}"
+            );
+        }
+        reused(&second, "told after being told");
+
+        // The reverse. A third checkout compiles sources of its own,
+        // told, and then has the second one's: its compiler is shown the
+        // workspace elsewhere and finds the state it saved when it was
+        // told. What it makes from that state is what the second
+        // checkout's compiler made from its own.
+        let third = p.temp.path().join("ccc/checkout");
+        checkout_of_two_modules(&third, &kept, "three");
+        build(&third, "three", &[]);
+        edit(&third, "two and a half");
+        let shown = build(&third, "two and a half", &[]);
+        for name in ["lib", "tool"] {
+            assert!(took_up(&shown, name, FROM_TOLD), "{mode}: {shown}");
+        }
+        assert!(compared(&shown), "{mode}: {shown}");
+        assert!(
+            p.count("place_proved") > proved,
+            "{mode}: {}\n{shown}",
+            p.stats()
+        );
+        reused(&third, "shown elsewhere after being told");
+
+        // And the result is every checkout's: a fourth compiles nothing
+        // of the library.
+        let fourth = p.temp.path().join("dddd/checkout");
+        checkout_of_two_modules(&fourth, &kept, "two and a half");
+        let answered = build(&fourth, "two and a half", &[]);
+        if mode != "whole" {
+            assert!(
+                logged(&answered, "lib").iter().any(|d| d == "hit"),
+                "{mode}: {answered}"
+            );
+        }
+
+        // State that is put back from the cache is this command's own as
+        // well, whichever way the checkout saved it. The second checkout
+        // compiles new sources, told; the third is measured by that and
+        // keeps the state its compiler saved, shown its workspace
+        // elsewhere; its state on disk goes, and the next edit there is
+        // compiled told, from the state that is put back.
+        let at_once = [("JATO_KEEP_FOR", "0")];
+        edit(&second, "six");
+        let (_, turned_down) = build_any(&second, "six", &at_once);
+        assert_eq!(turned_down, once, "{mode}");
+        edit(&third, "six");
+        let kept_shown = build(&third, "six", &at_once);
+        assert!(compared(&kept_shown), "{mode}: {kept_shown}");
+        fs::remove_dir_all(third.join("target/debug/incremental")).unwrap();
+        edit(&third, "seven");
+        let put_back = build(&third, "seven", &at_once);
+        assert!(
+            logged(&put_back, "lib")
+                .iter()
+                .any(|d| d == "given the compiler's saved state from an earlier compilation"),
+            "{mode}: {put_back}"
+        );
+        reused(&third, "told from state that was put back");
+
+        // Nothing is taken up where Jato hands on no saved state.
+        edit(&third, "three again");
+        build(&third, "three again", &[]);
+        edit(&third, "two and a half");
+        let (left, _) = build_any(&third, "two and a half", &[("JATO_SAVED_STATE", "0")]);
+        for name in ["lib", "tool", "app"] {
+            assert!(
+                !took_up(&left, name, FROM_SHOWN) && !took_up(&left, name, FROM_TOLD),
+                "{mode}: {left}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_target_directory_said_three_ways_is_one_to_a_compiler_kept_from_it() {
     if !observes() {
@@ -3098,6 +3430,396 @@ fn a_checkouts_crates_are_tied_to_it_without_the_mount() {
     fs::remove_dir_all(roots[0].join("target")).unwrap();
     let (_, log) = run_logged(&p, &roots[0], &["check"], &[]);
     assert_eq!(missing(&log), Vec::<&str>::new(), "{log}");
+}
+
+/// A checkout of one library that loads a macro, and whose source has
+/// the macro say which directory the compiler runs in where `says`.
+fn checkout_that_may_say_where(root: &Path, kept: &Path, says: bool) {
+    write(
+        root.join("Cargo.toml"),
+        &format!(
+            "[workspace]\nresolver='2'\nmembers=['says']\n[workspace.dependencies]\nmac={{path='{}/mac'}}\n",
+            kept.display()
+        ),
+    );
+    write(
+        root.join("says/Cargo.toml"),
+        "[package]\nname='says'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={workspace=true}\n",
+    );
+    write(
+        root.join("says/src/lib.rs"),
+        &format!(
+            "#[derive(mac::Named)]\npub struct Sayer;\npub fn here() -> &'static str {{ {} }}\n",
+            if says { "mac::here!()" } else { "\"nowhere\"" }
+        ),
+    );
+}
+
+/// A checkout of a plain library and one above it that loads a macro:
+/// what the upper one's compiler is given by its full name, its source
+/// and the library below, is kept under that name too.
+fn checkout_of_a_library_above_another(root: &Path, kept: &Path, low: &str, high: &str) {
+    write(
+        root.join("Cargo.toml"),
+        &format!(
+            "[workspace]\nresolver='2'\nmembers=['low','high']\n[workspace.dependencies]\nmac={{path='{}/mac'}}\n",
+            kept.display()
+        ),
+    );
+    write(
+        root.join("low/Cargo.toml"),
+        "[package]\nname='low'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        root.join("low/src/lib.rs"),
+        &format!("pub fn low() -> &'static str {{ \"{low}\" }}\n"),
+    );
+    write(
+        root.join("high/Cargo.toml"),
+        "[package]\nname='high'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={workspace=true}\nlow={path='../low'}\n",
+    );
+    write(
+        root.join("high/src/lib.rs"),
+        &format!(
+            "#[derive(mac::Named)]\npub struct High;\npub fn high() -> String {{ format!(\"{high} {{}} {{}}\", High::name(), low::low()) }}\n"
+        ),
+    );
+}
+
+#[test]
+fn an_edit_taken_back_is_answered_where_each_object_keeps_its_debugging_information() {
+    if !observes() {
+        return;
+    }
+    for mode in ["units", "whole", "wrapper"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let root = p.temp.path().join("one/checkout");
+        write(
+            root.join("Cargo.toml"),
+            "[package]\nname='lib'\nversion='0.1.0'\nedition='2021'\n[profile.dev]\ndebug=1\nsplit-debuginfo='unpacked'\n",
+        );
+        write(
+            root.join("src/lib.rs"),
+            "mod one;\nmod two;\npub use one::one;\npub use two::two;\n",
+        );
+        write(root.join("src/one.rs"), "pub fn one() -> u32 { 1 }\n");
+        write(
+            root.join("src/main.rs"),
+            "fn main() { print!(\"{}\", lib::one() + lib::two()) }\n",
+        );
+        let two = |n: u32| {
+            write(
+                root.join("src/two.rs"),
+                &format!("pub fn two() -> u32 {{ {n} }}\n"),
+            )
+        };
+        let log = p.temp.path().join("decisions.log");
+        // What the build decided for the library, and what its program
+        // says.
+        let build = |sum: &str| {
+            let _ = fs::remove_file(&log);
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(Path::new(env!("CARGO")), &root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                p.command_in(&root)
+            };
+            success(cmd.arg("build").env("JATO_LOG", &log));
+            let decided = fs::read_to_string(&log).unwrap_or_default();
+            let printed = success(&mut Command::new(root.join("target/debug/lib"))).stdout;
+            assert_eq!(
+                String::from_utf8(printed).unwrap(),
+                sum,
+                "{mode}: {decided}"
+            );
+            assert_eq!(p.count("build_uncacheable"), 0, "{mode}: {decided}");
+            logged(&decided, "lib")
+        };
+        let of =
+            |said: &[String], start: &str| said.iter().filter(|d| d.starts_with(start)).count();
+        // What the library's compiler left: its archive, its metadata and
+        // a file of debugging information to each object.
+        let left = || -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            let mut found = std::collections::BTreeMap::new();
+            let mut dirs = vec![root.join("target/debug")];
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(&dir).unwrap().flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if path.is_dir() {
+                        if name != "incremental" {
+                            dirs.push(path);
+                        }
+                    } else if ["dwo", "rlib", "rmeta"]
+                        .iter()
+                        .any(|kind| name.ends_with(&format!(".{kind}")))
+                    {
+                        found.insert(path.clone(), fs::read(&path).unwrap());
+                    }
+                }
+            }
+            found
+        };
+        two(2);
+        let said = build("3");
+        // The library and the program: two compilers of one name.
+        assert_eq!(of(&said, "stored"), 2, "{mode}: {said:?}");
+        let first = left();
+        assert!(
+            first
+                .keys()
+                .any(|path| path.to_string_lossy().ends_with(".rcgu.dwo")),
+            "{mode}: {first:?}"
+        );
+        two(5);
+        let said = build("6");
+        assert!(of(&said, "stored") >= 1, "{mode}: {said:?}");
+        let second = left();
+        assert_ne!(first, second, "{mode}");
+        // The first sources again: what the compilers made of them is put
+        // back over what they made of the edit, though a name one of them
+        // found free then is taken now.
+        two(2);
+        let said = build("3");
+        assert_eq!(of(&said, "miss"), 0, "{mode}: {said:?}");
+        assert_eq!(of(&said, "stored"), 0, "{mode}: {said:?}");
+        let again = left();
+        for (path, bytes) in &first {
+            assert_eq!(again.get(path), Some(bytes), "{mode}: {}", path.display());
+        }
+        // And the edit again.
+        two(5);
+        let said = build("6");
+        assert_eq!(of(&said, "miss"), 0, "{mode}: {said:?}");
+        assert_eq!(of(&said, "stored"), 0, "{mode}: {said:?}");
+        let again = left();
+        for (path, bytes) in &second {
+            assert_eq!(again.get(path), Some(bytes), "{mode}: {}", path.display());
+        }
+        if mode != "units" {
+            continue;
+        }
+        // A build that is recorded whole out of such answers: nothing was
+        // recorded whole so far, and both compilers are answered over
+        // what the edit left.
+        two(2);
+        let whole = |hit: Option<u64>| {
+            let before = (p.count("build_stored"), p.count("build_hit"));
+            let _ = fs::remove_file(&log);
+            success(
+                p.command_in(&root)
+                    .arg("build")
+                    .env("JATO_WHOLE_BUILDS", "1")
+                    .env("JATO_LOG", &log),
+            );
+            let decided = fs::read_to_string(&log).unwrap_or_default();
+            assert_eq!(p.count("build_uncacheable"), 0, "{decided}");
+            let now = (p.count("build_stored"), p.count("build_hit"));
+            match hit {
+                Some(hit) => assert_eq!(now, (before.0 + 1 - hit, before.1 + hit), "{decided}"),
+                None => assert_eq!(now.0 + now.1, before.0 + before.1 + 1, "{decided}"),
+            }
+            let said = logged(&decided, "lib");
+            assert_eq!(of(&said, "miss"), 0, "{said:?}");
+            assert_eq!(of(&said, "stored"), 0, "{said:?}");
+            let printed = success(&mut Command::new(root.join("target/debug/lib"))).stdout;
+            assert_eq!(printed, b"3", "{decided}");
+            let again = left();
+            for (path, bytes) in &first {
+                assert_eq!(again.get(path), Some(bytes), "{}", path.display());
+            }
+        };
+        whole(Some(0));
+        whole(Some(1));
+        // An empty target directory gets the same files. Cargo reads the
+        // list of sources it keeps beside a library, and with the same
+        // sources leaves it alone on some runs and writes it again on
+        // others. Where it left it, the build above went by that file
+        // and is put back only where it was made, and this one is made
+        // of the same answers and recorded for anywhere.
+        fs::remove_dir_all(root.join("target")).unwrap();
+        whole(None);
+        whole(Some(1));
+    }
+}
+
+#[test]
+fn a_result_measures_another_checkout_whatever_became_of_its_own() {
+    if !observes() {
+        return;
+    }
+    for became in ["edited", "built again", "deleted"] {
+        let p = Project::new();
+        let kept = kept_crates(&p);
+        let roots: Vec<PathBuf> = ["a", "one", "ccc"]
+            .iter()
+            .map(|name| p.temp.path().join(name).join("checkout"))
+            .collect();
+        let of = |log: &str, start: &str| -> Vec<String> {
+            logged(log, "high")
+                .into_iter()
+                .filter(|d| d.starts_with(start))
+                .collect()
+        };
+        const TOLD: &str = "its compiler is told where its workspace is";
+        const SHOWN: &str = "its compiler is shown its workspace elsewhere: another checkout";
+        let check = |root: &Path, low: &str, high: &str| {
+            checkout_of_a_library_above_another(root, &kept, low, high);
+            run_as_asked(&p, root, &["check"], &[]).1
+        };
+        // The first checkout's compiler is told: nothing to measure by.
+        let log = check(&roots[0], "low", "high");
+        if of(&log, TOLD).is_empty() {
+            assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{log}");
+            return;
+        }
+        // Its result names, by the names they had there, the source it
+        // was given and the library below. Then the checkout goes on:
+        // its source is edited, the library below is made again with
+        // other contents, or all of it is deleted.
+        match became {
+            "edited" => {
+                let log = check(&roots[0], "low", "another high");
+                assert_eq!(of(&log, "stored").len(), 1, "{became}: {log}");
+            }
+            "built again" => {
+                let log = check(&roots[0], "another low", "high");
+                assert_eq!(of(&log, "stored").len(), 1, "{became}: {log}");
+            }
+            _ => fs::remove_dir_all(roots[0].parent().unwrap()).unwrap(),
+        }
+        // A second checkout has the sources the first one had. What the
+        // first one's compiler made of them is what its own is measured
+        // by, and comes out the same.
+        let proved = p.count("place_proved");
+        let log = check(&roots[1], "low", "high");
+        assert_eq!(of(&log, SHOWN).len(), 1, "{became}: {log}");
+        assert_eq!(of(&log, TOLD), Vec::<String>::new(), "{became}: {log}");
+        assert_eq!(
+            of(&log, "runs again"),
+            Vec::<String>::new(),
+            "{became}: {log}"
+        );
+        assert_eq!(of(&log, "stored").len(), 1, "{became}: {log}");
+        assert_eq!(
+            p.count("place_proved"),
+            proved + 1,
+            "{became}: {}",
+            p.stats()
+        );
+        // And the third is answered.
+        let log = check(&roots[2], "low", "high");
+        assert_eq!(of(&log, "stored"), Vec::<String>::new(), "{became}: {log}");
+        assert_eq!(of(&log, "miss"), Vec::<String>::new(), "{became}: {log}");
+        assert_eq!(
+            p.count("place_proved"),
+            proved + 1,
+            "{became}: {}",
+            p.stats()
+        );
+    }
+}
+
+#[test]
+fn a_command_compiled_where_it_is_is_kept_from_that_once_more_after_a_while() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let kept = kept_crates(&p);
+    let roots: Vec<PathBuf> = ["a", "one", "two", "ccc", "dddd", "sixth"]
+        .iter()
+        .map(|name| p.temp.path().join(name).join("checkout"))
+        .collect();
+    let of = |log: &str, start: &str| -> Vec<String> {
+        logged(log, "says")
+            .into_iter()
+            .filter(|d| d.starts_with(start))
+            .collect()
+    };
+    const AGAIN: &str = "runs again where its workspace is";
+    const AT_ONCE: &str = "compiled where its workspace is, as it had to be before";
+    const ONCE_MORE: &str = "is kept from learning where its workspace is once more";
+    let check = |root: &Path, says: bool, env: &[(&str, &str)]| {
+        checkout_that_may_say_where(root, &kept, says);
+        run_as_asked(&p, root, &["check"], env).1
+    };
+    // Nothing to measure the first by: its compiler is told.
+    let log = check(&roots[0], true, &[]);
+    if of(&log, "its compiler is told where its workspace is").is_empty() {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{log}");
+        return;
+    }
+    assert_eq!(of(&log, AGAIN), Vec::<String>::new(), "{log}");
+    // The second is measured by it. Its macro says where the compiler
+    // runs, so that compilation is made again where the checkout is.
+    let log = check(&roots[1], true, &[]);
+    let first = of(&log, AGAIN);
+    assert_eq!(first.len(), 1, "{log}");
+    let first = first[0].split_once(": ").unwrap().1.to_owned();
+    let found = p.count("hidden_again");
+    assert!(found >= 1, "{}", p.stats());
+
+    // The source is edited and says it no longer, and the crate goes on
+    // loading the macro. For a day the command is compiled where it is
+    // at once, with the reason for it, and no checkout shares the crate.
+    let proved = p.count("place_proved");
+    for root in &roots[..3] {
+        let log = check(root, false, &[]);
+        let at_once = of(&log, AT_ONCE);
+        assert_eq!(at_once.len(), 1, "{log}");
+        assert!(
+            ["tried again in 24 hours", "tried again in 23 hours"]
+                .iter()
+                .any(|when| at_once[0].contains(when)),
+            "{log}"
+        );
+        assert!(at_once[0].contains(&first), "{log}");
+        assert_eq!(of(&log, AGAIN), Vec::<String>::new(), "{log}");
+        assert_eq!(of(&log, "stored").len(), 1, "{log}");
+    }
+    assert_eq!(p.count("hidden_again"), found, "{}", p.stats());
+    assert_eq!(p.count("place_proved"), proved, "{}", p.stats());
+
+    // After that one compilation is kept from it once more. It makes
+    // what the others made, and from then on the crate is every
+    // checkout's.
+    let later = [("JATO_TOLD_FOR", "0")];
+    let log = check(&roots[3], false, &later);
+    assert_eq!(of(&log, ONCE_MORE).len(), 1, "{log}");
+    assert_eq!(of(&log, AGAIN), Vec::<String>::new(), "{log}");
+    assert_eq!(of(&log, AT_ONCE), Vec::<String>::new(), "{log}");
+    assert_eq!(p.count("place_proved"), proved + 1, "{}", p.stats());
+    assert_eq!(p.count("hidden_again"), found, "{}", p.stats());
+    let log = check(&roots[4], false, &later);
+    assert_eq!(of(&log, "stored"), Vec::<String>::new(), "{log}");
+    assert_eq!(of(&log, "miss"), Vec::<String>::new(), "{log}");
+
+    // A source that still says it is found out again, once, and the
+    // command is then left alone for twice as long.
+    let log = check(&roots[4], true, &later);
+    assert_eq!(of(&log, ONCE_MORE).len(), 1, "{log}");
+    let again = of(&log, AGAIN);
+    assert_eq!(again.len(), 1, "{log}");
+    assert_eq!(p.count("hidden_again"), found + 1, "{}", p.stats());
+    let log = check(&roots[5], true, &[]);
+    let at_once = of(&log, AT_ONCE);
+    assert_eq!(at_once.len(), 1, "{log}");
+    assert!(
+        ["tried again in 2 days", "tried again in 47 hours"]
+            .iter()
+            .any(|when| at_once[0].contains(when)),
+        "{log}"
+    );
+    // Why, as the compilation that was made again said it.
+    let why = again[0].split_once(": ").unwrap().1;
+    assert!(at_once[0].contains(why), "{why}: {log}");
+    assert_eq!(p.count("hidden_again"), found + 1, "{}", p.stats());
 }
 
 #[test]
@@ -3638,8 +4360,11 @@ fn a_number_a_macro_makes_of_where_a_library_is_is_right_in_every_checkout() {
     let said = number_of_checkout(&p, &roots[2]);
     assert!(!shown(&said) && !again(&said), "{said:?}");
     assert!(
-        said.iter()
-            .any(|d| d == "compiled where its workspace is, as it had to be before"),
+        said.iter().any(|d| {
+            d.starts_with("compiled where its workspace is, as it had to be before (")
+                && d.contains("is not what a compiler made of the same sources in another checkout")
+                && d.contains("tried again in")
+        }),
         "{said:?}"
     );
 }
@@ -57128,8 +57853,17 @@ fn follow(p: &Project, root: &Path, plain: &Path, args: &[&str], more: &[&str]) 
             .args(args),
     );
     let put_back = p.count("build_hit");
-    let out = success(p.command_in(root).env("JATO_LOG", "debug").args(args));
-    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    // What Jato decided goes to a file. On stderr one of its lines can
+    // land in the middle of one of Cargo's, and the crate that line
+    // names is then not read.
+    let decisions = p.temp.path().join("followed.log");
+    let _ = fs::remove_file(&decisions);
+    let out = success(p.command_in(root).env("JATO_LOG", &decisions).args(args));
+    let log = format!(
+        "{}{}",
+        fs::read_to_string(&decisions).unwrap_or_default(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(p.count("build_uncacheable"), 0, "{args:?}: {log}");
     if p.count("build_hit") == put_back {
         let mut expected = crates_cargo_made(&alone);

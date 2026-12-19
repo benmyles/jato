@@ -702,14 +702,56 @@ pub struct Outcome {
 }
 
 const HIDDEN_ORDER: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
-/// For how long a command is compiled where it is after its output named
-/// the mountpoint, and after how long that is written down again while it
-/// goes on being so.
+/// For how long a command is compiled where it is after a compiler that
+/// was kept from learning where had to run again: a day the first time,
+/// twice as long each time it is found out again, and a week at most.
+/// Then one compilation is kept from it again. What made the first run
+/// useless may be gone: a source that was edited, a macro of another
+/// version, a rule of an earlier Jato.
 const REAL_FOR: i64 = 7 * 86_400;
 const REAL_AGAIN: i64 = 86_400;
 
+/// How long the memory holds after a command was found out for the
+/// `times`th time. `JATO_TOLD_FOR` names the seconds, for tests.
+fn real_for(times: u32) -> i64 {
+    if let Some(given) = std::env::var_os("JATO_TOLD_FOR")
+        .and_then(|v| v.to_str()?.parse::<i64>().ok())
+        .filter(|secs| *secs >= 0)
+    {
+        return given;
+    }
+    (REAL_AGAIN << times.saturating_sub(1).min(3)).min(REAL_FOR)
+}
+
+/// Where that is remembered. An earlier Jato kept a bare word under
+/// another name (`real-`), which never lapsed for a crate that loads code
+/// and said nothing of why: it is neither read nor written, so that what
+/// an earlier rule found is found out once more under this one.
 fn real_key(recipe: &Digest) -> Vec<u8> {
-    format!("real-{}", blake3::Hash::from(*recipe).to_hex()).into_bytes()
+    format!("told-{}", blake3::Hash::from(*recipe).to_hex()).into_bytes()
+}
+
+/// What is remembered: how many times running the command was found out,
+/// and why the last time.
+fn remembered_real(said: &[u8]) -> Option<(u32, String)> {
+    let rest = said.strip_prefix(b"yes\n")?;
+    let end = memchr::memchr(b'\n', rest)?;
+    let times = std::str::from_utf8(&rest[..end]).ok()?.parse().ok()?;
+    Some((
+        times,
+        String::from_utf8_lossy(&rest[end + 1..]).into_owned(),
+    ))
+}
+
+/// A length of time in the largest unit that says it.
+fn about(secs: i64) -> String {
+    let (count, unit) = match secs {
+        ..120 => (secs.max(0), "second"),
+        120..7_200 => (secs / 60, "minute"),
+        7_200..172_800 => (secs / 3_600, "hour"),
+        _ => (secs / 86_400, "day"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 fn unix_secs() -> i64 {
@@ -1011,8 +1053,10 @@ pub struct Job {
     /// about a command that had to be compiled where it is.
     signs: std::sync::atomic::AtomicBool,
     /// What is remembered of this command having to be compiled where it
-    /// is, and whether that is old enough to be written again.
+    /// is: 1 that it is, 3 that it is to be if this run goes well.
     remembered: std::sync::atomic::AtomicU8,
+    /// Why its compiler ran again where it is, for what is remembered.
+    again_why: std::sync::OnceLock<String>,
     /// What a compiler in another checkout made of the same sources where
     /// it was told where its workspace is. A compiler that is shown its
     /// workspace elsewhere has to make the same, byte for byte, for its
@@ -1118,6 +1162,7 @@ impl Job {
             shown: None,
             signs: Default::default(),
             remembered: Default::default(),
+            again_why: Default::default(),
             proof: Default::default(),
             told: Default::default(),
             tool: false,
@@ -1229,6 +1274,7 @@ impl Job {
             shown: None,
             signs: Default::default(),
             remembered: Default::default(),
+            again_why: Default::default(),
             proof: Default::default(),
             told: Default::default(),
             tool: true,
@@ -1261,6 +1307,7 @@ impl Job {
             shown: None,
             signs: Default::default(),
             remembered: Default::default(),
+            again_why: Default::default(),
             proof: Default::default(),
             told: Default::default(),
             tool: false,
@@ -2069,21 +2116,39 @@ impl Job {
         if !self.hidden() {
             return;
         }
-        let remembered = store
+        let place = if self.shown.is_some() {
+            "workspace"
+        } else {
+            "target directory"
+        };
+        let found = store
             .get_aux(crate::index::AUX_KIND_PROBE, &real_key(recipe))
-            .map(|(at, said)| (unix_secs().saturating_sub(at), said))
-            .filter(|(age, said)| said.as_slice() == b"yes" && (0..REAL_FOR).contains(age));
-        let Some((age, _)) = remembered else {
+            .and_then(|(at, said)| {
+                let (times, why) = remembered_real(&said)?;
+                Some((unix_secs().saturating_sub(at), times, why))
+            });
+        let remembered = match found {
+            Some((age, times, why)) if (0..real_for(times)).contains(&age) => {
+                Some((real_for(times) - age, why))
+            }
+            Some((age, _, why)) => {
+                log(
+                    self.name(),
+                    format_args!(
+                        "is kept from learning where its {place} is once more: its compiler last ran again where that is {} ago ({why})",
+                        about(age)
+                    ),
+                );
+                None
+            }
+            None => None,
+        };
+        let Some((left, why)) = remembered else {
             // A crate whose source asked for a variable that names its
             // workspace the last time it was compiled here would be
             // compiled twice: once to be found out.
             if let Some(why) = self.asked_before() {
                 self.stay_real();
-                let place = if self.shown.is_some() {
-                    "workspace"
-                } else {
-                    "target directory"
-                };
                 log(
                     self.name(),
                     format_args!("compiled where its {place} is: {why}"),
@@ -2094,25 +2159,16 @@ impl Job {
         };
         self.stay_real();
         let _ = self.told.set(format!(
-            "a compilation of it that was kept from learning where its {} is had to be made again where that is, which is remembered for the command",
-            if self.shown.is_some() {
-                "workspace"
-            } else {
-                "target directory"
-            }
+            "a compilation of it that was kept from learning where its {place} is had to be made again where that is ({why}), which is remembered for the command and tried again in {}",
+            about(left)
         ));
-        // As long as the command is asked for, it is remembered.
-        if age >= REAL_AGAIN {
-            self.remember_real(store, recipe);
-        }
         self.remembered.store(1, HIDDEN_ORDER);
         log(
             self.name(),
-            if self.shown.is_some() {
-                "compiled where its workspace is, as it had to be before"
-            } else {
-                "compiled where its target directory is, as it had to be before"
-            },
+            format_args!(
+                "compiled where its {place} is, as it had to be before ({why}); tried again in {}",
+                about(left)
+            ),
         );
     }
 
@@ -2151,10 +2207,28 @@ impl Job {
         }
     }
 
-    /// After a compilation that had to be made again where it is because
-    /// its output named the mountpoint.
-    pub fn remember_real(&self, store: &Store, recipe: &Digest) {
-        store.put_aux(crate::index::AUX_KIND_PROBE, &real_key(recipe), b"yes");
+    /// After a compilation that had to be made again where it is: the
+    /// command is compiled there from the start for a while, and `why`
+    /// is kept for whoever asks. Each time it is found out again the
+    /// while is longer. Of the compilers that find out together one
+    /// writes.
+    pub fn remember_real(&self, store: &Store, recipe: &Digest, why: &str) {
+        let key = real_key(recipe);
+        let times = match store
+            .get_aux(crate::index::AUX_KIND_PROBE, &key)
+            .and_then(|(at, said)| Some((unix_secs().saturating_sub(at), remembered_real(&said)?)))
+        {
+            Some((age, (times, _))) if (0..real_for(times)).contains(&age) => return,
+            Some((_, (times, _))) => times.saturating_add(1),
+            None => 1,
+        };
+        // One line: the record is read by its lines.
+        let why = why.replace('\n', " ");
+        store.put_aux(
+            crate::index::AUX_KIND_PROBE,
+            &key,
+            format!("yes\n{times}\n{why}").as_bytes(),
+        );
     }
 
     /// The variables as the compiler is given them. Where the target
@@ -2224,9 +2298,10 @@ impl Job {
         store.count_now("hidden_again", 1);
         self.stay_real();
         if named {
-            self.remember_real(store, recipe);
+            self.remember_real(store, recipe, why);
         } else {
             // If it goes well this time, it failed for the name it was given.
+            let _ = self.again_why.set(why.to_owned());
             self.remembered.store(3, HIDDEN_ORDER);
         }
     }
@@ -2239,7 +2314,11 @@ impl Job {
             return;
         }
         if remembered == 3 {
-            self.remember_real(store, recipe);
+            self.remember_real(
+                store,
+                recipe,
+                self.again_why.get().map_or("it failed", String::as_str),
+            );
         } else if !self.signs.load(HIDDEN_ORDER) {
             store.put_aux(crate::index::AUX_KIND_PROBE, &real_key(recipe), b"no");
             log(
@@ -2418,11 +2497,38 @@ impl Job {
         argv
     }
 
+    /// What hides the workspace from this compiler where it is shown
+    /// elsewhere, whether it is shown there now or told where it is.
+    fn hide_shown(&self) -> Option<Hide<'_>> {
+        let (real, mp) = self.mounted()?;
+        let work = (self.roots.path(roots::WORK)?, self.shown.as_deref()?);
+        Some(Hide {
+            real,
+            mp,
+            packed: self.packed(),
+            local: false,
+            bare: self.facts.incremental.is_none(),
+            work: Some(work),
+            proof: None,
+            said: false,
+        })
+    }
+
     /// This compilation's command line pointed at a crate of one line and
     /// at directories of its own, to learn what the compiler writes into
     /// its saved state for these options. `other` adds an option that
     /// changes nothing but that.
-    fn probe(&self, source: &Path, scratch: &Path, other: bool) -> Option<Vec<OsString>> {
+    ///
+    /// The command line is the one the compiler has where it is shown its
+    /// workspace elsewhere, or the one it has where it is told: one
+    /// compilation of a crate is run one way and the next the other.
+    fn probe_as(
+        &self,
+        source: &Path,
+        scratch: &Path,
+        other: bool,
+        shown: bool,
+    ) -> Option<Vec<OsString>> {
         let args = &self.request.args;
         let with = |at: usize, name: &str, path: PathBuf| {
             let mut arg = OsString::new();
@@ -2452,8 +2558,8 @@ impl Job {
         let mut argv = self.command_line(&replaced, extra);
         // A compiler that is shown its workspace elsewhere is given
         // another command line, and saves its state for that one.
-        if let Some(hide) = self.hide().filter(|hide| hide.work.is_some()) {
-            argv = hide.argv(&argv);
+        if shown {
+            argv = self.hide_shown()?.argv(&argv);
         }
         // Nothing is wanted from the probe but the state it saves. Which
         // linker runs is not among the options rustc compares.
@@ -4081,7 +4187,10 @@ fn run_recorded(
         )?;
         match hidden {
             Piped::Done(done) => return Ok(*done),
-            Piped::Again { named, why, .. } => job.went_real(store, recipe, named, &why),
+            Piped::Again { named, why, .. } => {
+                job.went_real(store, recipe, named, &why);
+                restate_own_state(job, store);
+            }
         }
     }
     run_piped(argv, Some((job, store)), job.held(), job.mounted(), place)
@@ -19335,8 +19444,17 @@ pub(crate) fn state_header(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 /// Key for caching `options_mark` results on disk so repeated cross-checkout
 /// builds reuse the probed option mark without re-spawning two rustc probes.
 fn options_mark_key(job: &Job) -> Option<String> {
+    options_mark_key_as(job, job.wants_proof())
+}
+
+fn options_mark_key_as(job: &Job, shown: bool) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let probe_argv = job.probe(Path::new("/jato/probe.rs"), Path::new("/jato/probe"), false)?;
+    let probe_argv = job.probe_as(
+        Path::new("/jato/probe.rs"),
+        Path::new("/jato/probe"),
+        false,
+        shown,
+    )?;
     let mut hash = blake3::Hasher::new_derive_key("jato options mark v1");
     let options = job
         .request
@@ -19457,6 +19575,10 @@ pub(crate) fn prepare_mark_probes(
 /// that changes nothing else confirms that those bytes are what this
 /// takes them for; if they are not, the state is not used.
 fn options_mark(job: &Job, cache_dir: &Path) -> Option<(Vec<u8>, [u8; 8])> {
+    options_mark_as(job, cache_dir, job.wants_proof())
+}
+
+fn options_mark_as(job: &Job, cache_dir: &Path, shown: bool) -> Option<(Vec<u8>, [u8; 8])> {
     let scratch_dir = tempfile::Builder::new()
         .prefix("jato-mark-probe-")
         .tempdir()
@@ -19474,14 +19596,14 @@ fn options_mark(job: &Job, cache_dir: &Path) -> Option<(Vec<u8>, [u8; 8])> {
     )
     .ok()?;
     let [same, other] = run_mark_probes(scratch, |dir, other| {
-        let argv = job.probe(&source, dir, other)?;
+        let argv = job.probe_as(&source, dir, other, shown)?;
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .current_dir(&job.request.cwd)
             .env_clear()
             .envs(&job.request.env);
         if let Some((real, mp)) = job.mounted() {
-            let hide = job.hide();
+            let hide = if shown { job.hide_shown() } else { None };
             let shown = hide
                 .and_then(|hide| hide.work)
                 .map(|(real, mp)| crate::mount::Shown {
@@ -19507,6 +19629,193 @@ fn options_mark(job: &Job, cache_dir: &Path) -> Option<(Vec<u8>, [u8; 8])> {
     let (other_header, other_mark) = state_header(&other)?;
     (header == other_header && mark != other_mark)
         .then(|| (header.to_vec(), <[u8; 8]>::try_from(mark).unwrap()))
+}
+
+/// The bytes rustc writes for this command line as it is where the
+/// compiler is shown its workspace elsewhere, or as it is where it is
+/// told: remembered, or learned from the compiler.
+fn mark_as(job: &Job, store: &Store, shown: bool) -> Option<(Vec<u8>, [u8; 8])> {
+    let key = options_mark_key_as(job, shown);
+    if let Some(known) = key
+        .as_deref()
+        .and_then(|key| read_options_mark_cache(store, key))
+    {
+        return Some(known);
+    }
+    let (header, mark) = options_mark_as(job, store.dir.as_path(), shown)?;
+    if let Some(key) = key.as_deref() {
+        write_options_mark_cache(store, key, &header, &mark);
+    }
+    Some((header, mark))
+}
+
+/// Says that the last compilation of a crate in a directory of saved
+/// state may have been shown its workspace elsewhere: an empty file
+/// beside the crate's state, which goes when the state does. The compiler
+/// and Cargo look at no file there, and what is swept there is a
+/// directory.
+fn shown_here(directory: &Path, name: &str) -> PathBuf {
+    directory.join(format!(".jato-shown.{name}"))
+}
+
+/// Before a compiler of a checkout's own crate runs: the state its last
+/// compilation here saved is this command's own, whichever way that one
+/// was shown its workspace.
+///
+/// One compilation of a crate that may run code not the compiler's is
+/// shown its workspace elsewhere, to be measured by what another checkout
+/// made, and the next, after an edit, is told where the workspace is.
+/// The two command lines differ in the name of the workspace and in
+/// nothing else, rustc turns down state saved under other options, and
+/// the crate would be compiled from nothing twice. Everything in the
+/// state names files by their aliases, as in state from another
+/// checkout. So where the state on disk carries exactly the bytes rustc
+/// writes for this command line shown the other way, it is given the
+/// bytes for this one. The compiler still checks every result in it
+/// before using it.
+///
+/// A compilation that is told looks only where one that was shown its
+/// workspace elsewhere is remembered: learning a command line's bytes
+/// takes two compilations of a crate of one line.
+pub fn restate_own_state(job: &Job, store: &Store) -> bool {
+    restate_or_note(job, store, true)
+}
+
+/// As [`restate_own_state`] where there is state on disk to `look` at.
+/// A compiler that is shown its workspace elsewhere is remembered either
+/// way: it saves state whether or not it found any.
+fn restate_or_note(job: &Job, store: &Store, look: bool) -> bool {
+    let Some(directory) = job.facts.incremental.as_deref() else {
+        return false;
+    };
+    if !saved_state_wanted() || !job.state_travels() || job.hide_shown().is_none() {
+        return false;
+    }
+    let shown = job.wants_proof();
+    let note = shown_here(directory, job.name());
+    let noted = fs::symlink_metadata(&note).is_ok();
+    if shown {
+        if !noted {
+            // The compiler makes the directory if nobody has.
+            let _ = fs::create_dir_all(directory);
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&note);
+        }
+    } else if !noted {
+        return false;
+    }
+    if !look {
+        return false;
+    }
+    let restated = restate_sessions(job, store, directory, shown);
+    if !shown {
+        let _ = fs::remove_file(&note);
+    }
+    restated
+}
+
+fn restate_sessions(job: &Job, store: &Store, directory: &Path, shown: bool) -> bool {
+    let prefix = format!("{}-", job.name());
+    let Ok(crates) = fs::read_dir(directory) else {
+        return false;
+    };
+    let mut mine = None;
+    let mut other = None;
+    let mut restated = false;
+    for entry in crates.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let crate_dir = entry.path();
+        if compiler_writing(&crate_dir) {
+            continue;
+        }
+        let Some(session) = finished_session(&crate_dir) else {
+            continue;
+        };
+        let mut start = vec![0u8; 7 + 255 + 8];
+        let Some(n) = fs::File::open(session.join("dep-graph.bin"))
+            .ok()
+            .and_then(|mut graph| graph.read(&mut start).ok())
+        else {
+            continue;
+        };
+        let Some((header, mark)) = state_header(&start[..n]) else {
+            continue;
+        };
+        let Some((my_header, my_mark)) = mine
+            .get_or_insert_with(|| mark_as(job, store, shown))
+            .as_ref()
+        else {
+            return restated;
+        };
+        if my_header.as_slice() != header || my_mark.as_slice() == mark {
+            continue;
+        }
+        let Some((other_header, other_mark)) = other
+            .get_or_insert_with(|| mark_as(job, store, !shown))
+            .as_ref()
+        else {
+            return restated;
+        };
+        if other_header.as_slice() != header || other_mark.as_slice() != mark {
+            // Saved under options that are not this command's either way.
+            continue;
+        }
+        if give_mark(directory, &session, header, my_mark) {
+            restated = true;
+            log(
+                job.name(),
+                if shown {
+                    "takes up the state its last compilation here saved, which was told where its workspace is"
+                } else {
+                    "takes up the state its last compilation here saved, which was shown its workspace elsewhere"
+                },
+            );
+        }
+    }
+    restated
+}
+
+/// Put `mark` after `header` in a finished session's dependency graph,
+/// under the session's own lock and in a file of its own, so that no
+/// other name of the file is written through.
+fn give_mark(incremental: &Path, session: &Path, header: &[u8], mark: &[u8; 8]) -> bool {
+    use std::os::unix::fs::FileExt;
+    let name = session.file_name().unwrap_or_default().to_string_lossy();
+    let Some(lock) = name
+        .rsplit_once('-')
+        .map(|(stem, _)| session.with_file_name(format!("{stem}.lock")))
+    else {
+        return false;
+    };
+    let Some(_held) = session_publication_lock(&lock) else {
+        return false;
+    };
+    let Some(staging) = crate::incremental::staging_directory(incremental) else {
+        return false;
+    };
+    let graph = session.join("dep-graph.bin");
+    let copy = staging.path().join("dep-graph.bin");
+    (|| {
+        fs::copy(&graph, &copy).ok()?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&copy)
+            .ok()?;
+        let mut start = vec![0u8; header.len()];
+        file.read_exact_at(&mut start, 0).ok()?;
+        if start != header {
+            return None;
+        }
+        file.write_all_at(mark, header.len() as u64).ok()?;
+        drop(file);
+        fs::rename(&copy, &graph).ok()
+    })()
+    .is_some()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19613,7 +19922,13 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
         {
             return SavedState::Own;
         }
-        let need_mark = manifest.saved_in != here_where;
+        // State from another checkout was saved under another name for
+        // the workspace. So was state this checkout saved itself, where
+        // the crate is compiled under two command lines: one that tells
+        // the compiler where its workspace is and one that shows it
+        // elsewhere.
+        let elsewhere = manifest.saved_in != here_where;
+        let need_mark = elsewhere || job.hide_shown().is_some();
         let Some(companions) = crate::split_debug::pairs(job, &manifest.saved, &manifest.outputs)
         else {
             continue;
@@ -19689,7 +20004,11 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
                 return Some(());
             }
             use std::os::unix::fs::FileExt;
-            let (header, mark) = mark?;
+            let Some((header, mark)) = mark else {
+                // What this checkout saved goes back as it was saved
+                // where the compiler does not say what it writes.
+                return (!elsewhere).then_some(());
+            };
             let graph = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -20129,10 +20448,13 @@ pub fn choose(
         return Run::Recorded;
     }
     let has_state = if saved_state_wanted() {
-        match give_saved_state(job, store, recipe) {
-            SavedState::Own | SavedState::Given => true,
-            SavedState::None => has_saved_work(directory, job.name()),
+        let given = give_saved_state(job, store, recipe);
+        let has = given != SavedState::None || has_saved_work(directory, job.name());
+        // State that was just placed is this command line's already.
+        if restate_or_note(job, store, has && given != SavedState::Given) {
+            store.count("state_restated", 1);
         }
+        has
     } else {
         has_saved_work(directory, job.name())
     };
@@ -22855,6 +23177,40 @@ mod tests {
             started: Vec::new(),
         });
         assert_eq!(script_readers(&m)[0], 2);
+    }
+
+    #[test]
+    fn what_is_remembered_of_a_second_run_says_why_and_lapses() {
+        // A day, then twice as long each time, and a week at most.
+        if std::env::var_os("JATO_TOLD_FOR").is_none() {
+            assert_eq!(real_for(1), 86_400);
+            assert_eq!(real_for(2), 2 * 86_400);
+            assert_eq!(real_for(3), 4 * 86_400);
+            assert_eq!(real_for(4), 7 * 86_400);
+            assert_eq!(real_for(u32::MAX), 7 * 86_400);
+            assert_eq!(real_for(0), 86_400);
+        }
+        assert_eq!(
+            remembered_real(b"yes\n3\nit said where: /a b\nc"),
+            Some((3, "it said where: /a b\nc".to_owned()))
+        );
+        assert_eq!(remembered_real(b"yes\n1\n"), Some((1, String::new())));
+        // The bare word an earlier Jato kept, under another name, said
+        // neither when nor why and is not read as this.
+        for other in [&b"yes"[..], b"no", b"", b"yes\n", b"yes\nx\nwhy", b"yes\n1"] {
+            assert_eq!(remembered_real(other), None, "{other:?}");
+        }
+        let recipe = [7; 32];
+        assert!(real_key(&recipe).starts_with(b"told-"));
+        assert_eq!(about(0), "0 seconds");
+        assert_eq!(about(1), "1 second");
+        assert_eq!(about(119), "119 seconds");
+        assert_eq!(about(120), "2 minutes");
+        assert_eq!(about(7_199), "119 minutes");
+        assert_eq!(about(86_399), "23 hours");
+        assert_eq!(about(86_400), "24 hours");
+        assert_eq!(about(172_800), "2 days");
+        assert_eq!(about(-5), "0 seconds");
     }
 
     #[test]
