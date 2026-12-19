@@ -2149,6 +2149,52 @@ fn input_threads(inputs: usize, available: usize) -> usize {
 }
 
 impl Manifest {
+    /// This record with the modes that are here, where it answers for a
+    /// compiler although they are others than it says (`same_mode`): a
+    /// directory of a target that was made under another mask, a library
+    /// another checkout's compiler wrote. `None` where it says what is
+    /// here. Whoever takes a compiler's record in as part of its own, a
+    /// build or a build script, compares what the parts say with one
+    /// another and is itself compared bit for bit: there the part has to
+    /// say what was found, and not what whoever made it found elsewhere.
+    /// Nothing is restated that a lookup would not let pass.
+    pub fn with_the_modes_here(&self, roots: &Roots) -> Option<Self> {
+        let mut restated: Option<Self> = None;
+        let mut path = PathBuf::new();
+        for (index, input) in self.inputs.iter().enumerate() {
+            let (recorded, kind) = match &input.state {
+                State::Dir(_, dir) => (dir.mode, Kind::Dir),
+                State::File(_, mode, _)
+                | State::Program(_, mode, _)
+                | State::Update(_, mode, _) => (*mode, Kind::File),
+                _ => continue,
+            };
+            if !matches!(input.root, WORK | crate::roots::TARGET)
+                || !roots.join_into(input.root, &input.path, &mut path)
+            {
+                continue;
+            }
+            let Ok(seen) = inspect(&path, roots) else {
+                continue;
+            };
+            if seen.kind != kind
+                || seen.mode == recorded
+                || !same_mode(recorded, &seen, input.root, true)
+            {
+                continue;
+            }
+            let state = &mut restated.get_or_insert_with(|| self.clone()).inputs[index].state;
+            match state {
+                State::Dir(_, dir) => dir.mode = seen.mode,
+                State::File(_, mode, _)
+                | State::Program(_, mode, _)
+                | State::Update(_, mode, _) => *mode = seen.mode,
+                _ => {}
+            }
+        }
+        restated
+    }
+
     /// A build script may write outside its OUT_DIR. Do not force a
     /// rerun or restore files after a link redirected any saved output.
     pub(crate) fn target_outputs_avoid_symlinks(&self, target: &Path) -> bool {
@@ -5501,6 +5547,103 @@ mod tests {
         assert!(m.settled(&mut here).is_ok());
         assert!(Manifest::read_env(&mut Reader(&[2, 0]), b"WATCHED").is_err());
         assert!(Manifest::read_env(&mut Reader(&[2, 2]), LIBRARY_PATH).is_err());
+    }
+
+    #[test]
+    fn a_record_that_answered_says_the_modes_that_are_here() {
+        use crate::roots::{Root, TARGET};
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (work, target, outside) = (
+            tmp.path().join("work"),
+            tmp.path().join("target"),
+            tmp.path().join("outside"),
+        );
+        for dir in [&work, &target, &outside] {
+            fs::create_dir_all(dir.join("dir")).unwrap();
+            fs::write(dir.join("file"), "x").unwrap();
+        }
+        let chmod = |path: PathBuf, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        chmod(work.join("dir"), 0o700);
+        chmod(work.join("file"), 0o600);
+        chmod(target.join("dir"), 0o775);
+        chmod(target.join("file"), 0o664);
+        chmod(outside.join("dir"), 0o700);
+        chmod(outside.join("file"), 0o600);
+        let roots = Roots {
+            work: Some(Root::at(work.clone())),
+            target: Some(Root::at(target.clone())),
+        };
+        let digest = [7; 32];
+        let input = |root: u8, path: PathBuf, state: State| Input {
+            root,
+            path,
+            link: None,
+            state,
+        };
+        let recorded = Manifest {
+            inputs: vec![
+                // Made where others might enter and read.
+                input(WORK, "dir".into(), State::directory(None, 0o755)),
+                input(WORK, "file".into(), State::File(digest, 0o644, 1)),
+                input(TARGET, "dir".into(), State::directory(Some(digest), 0o755)),
+                input(TARGET, "file".into(), State::Program(digest, 0o644, 1)),
+                // Outside the build nothing is anybody's mask alone.
+                input(
+                    crate::roots::ABSOLUTE,
+                    outside.join("dir"),
+                    State::directory(None, 0o755),
+                ),
+                input(
+                    crate::roots::ABSOLUTE,
+                    outside.join("file"),
+                    State::File(digest, 0o644, 1),
+                ),
+                // Neither a mode nor anything that is there.
+                input(WORK, "none".into(), State::Absent),
+                input(TARGET, "gone".into(), State::directory(None, 0o755)),
+            ],
+            ..Manifest::default()
+        };
+        let here = recorded.with_the_modes_here(&roots).unwrap();
+        let modes = |m: &Manifest| -> Vec<Option<u16>> {
+            m.inputs
+                .iter()
+                .map(|input| match &input.state {
+                    State::Dir(_, dir) => Some(dir.mode),
+                    State::File(_, mode, _)
+                    | State::Program(_, mode, _)
+                    | State::Update(_, mode, _) => Some(*mode),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            modes(&here),
+            [
+                Some(0o700),
+                Some(0o600),
+                Some(0o775),
+                Some(0o664),
+                Some(0o755),
+                Some(0o644),
+                None,
+                Some(0o755)
+            ]
+        );
+        // Nothing else of the record is another.
+        assert!(matches!(here.inputs[2].state, State::Dir(Some(d), _) if d == digest));
+        assert!(matches!(here.inputs[3].state, State::Program(d, _, 1) if d == digest));
+        // What it says now is what is here.
+        assert!(here.with_the_modes_here(&roots).is_none());
+        // What the owner may do is no mask's doing: a lookup turns that
+        // down, and nothing is restated to let it pass.
+        chmod(work.join("file"), 0o700);
+        chmod(target.join("dir"), 0o555);
+        assert!(here.with_the_modes_here(&roots).is_none());
+        chmod(target.join("dir"), 0o775);
     }
 
     #[test]

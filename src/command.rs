@@ -9626,7 +9626,9 @@ fn script_paths_stamp(
     h.update(&wrapper.ino.to_le_bytes());
     h.update(&wrapper.size.to_le_bytes());
     h.update(&wrapper.mtime.to_le_bytes());
-    h.update(&wrapper.ctime.to_le_bytes());
+    // Not when its entry last changed: Cargo goes by the file's length
+    // and the times it was made and written, and another name for the
+    // file changes none of those. Jato gives its executable one itself.
     let mut paths: Vec<_> = existing
         .iter()
         .map(|(i, _)| manifest.inputs[*i].path.as_path())

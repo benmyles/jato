@@ -1929,6 +1929,175 @@ fn a_checkout_and_a_target_made_under_another_mask_take_the_same_results() {
 }
 
 #[test]
+fn a_build_says_the_modes_that_are_there_whoever_made_its_parts() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    // A compiler's result answers in a target directory that was made
+    // under another mask. The build it is part of there is recorded
+    // beside what its other compilers found, and is looked up bit for
+    // bit: it says the modes of where it was made, not those of wherever
+    // its parts came from.
+    let p = Project::whole();
+    let one = "pub fn leaf() -> u32 { 1 }\n";
+    let more = "fn main() { println!(\"{}\", mid::mid() + 10); }\n";
+    let build = |root: &Path, prints: &str| {
+        let output = success(
+            p.command_in(root)
+                .env("JATO_LOG", "debug")
+                .args(["build", "-q"]),
+        );
+        assert_eq!(
+            success(&mut Command::new(root.join("target/debug/app"))).stdout,
+            prints.as_bytes(),
+            "in {root:?}"
+        );
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!said.contains("changed while the build ran"), "{said}");
+        said
+    };
+    let missed = |said: &str| -> Vec<String> {
+        said.lines()
+            .filter(|line| {
+                ["[leaf] miss", "[mid] miss", "[app] miss"]
+                    .iter()
+                    .any(|m| line.contains(m))
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    // Twice in one place: recorded, and then put back as it stands.
+    let twice = |root: &Path, prints: &str, compiled: usize| {
+        let stored = p.count("build_stored");
+        let said = build(root, prints);
+        assert_eq!(missed(&said).len(), compiled, "{said}");
+        assert_eq!(p.count("build_stored"), stored + 1, "{said}\n{}", p.stats());
+        let hits = p.count("build_hit");
+        let said = build(root, prints);
+        assert_eq!(p.count("build_hit"), hits + 1, "{said}\n{}", p.stats());
+    };
+    let first = p.temp.path().join("one/checkout");
+    checkout_under_mask(&first, 0o022, one, true);
+    twice(&first, "2\n", 3);
+    // Two libraries from the first checkout, whose directories others
+    // may enter, beside a program that is compiled here, where they may
+    // not: one directory with two modes, to the parts of this build.
+    let second = p.temp.path().join("two/further/checkout");
+    checkout_under_mask(&second, 0o077, one, true);
+    write(second.join("app/src/main.rs"), more);
+    fs::set_permissions(
+        second.join("app/src/main.rs"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    twice(&second, "12\n", 1);
+    // Nothing is compiled here, and the parts come from two masks.
+    let third = p.temp.path().join("three/checkout");
+    checkout_under_mask(&third, 0o002, one, true);
+    write(third.join("app/src/main.rs"), more);
+    fs::set_permissions(
+        third.join("app/src/main.rs"),
+        fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    twice(&third, "12\n", 0);
+    // Nor here, and they all come from one mask that is not this one:
+    // no two parts disagree, and none says what is here.
+    let fourth = p.temp.path().join("four/checkout");
+    checkout_under_mask(&fourth, 0o027, one, true);
+    twice(&fourth, "2\n", 0);
+}
+
+#[test]
+fn a_build_script_says_the_modes_that_are_there_whoever_compiled_its_c() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    // A build script's record takes in what its C compiler examined. The
+    // compilation is answered by a result from a checkout under another
+    // mask, and the script's record is compared bit for bit when the
+    // script is asked for again: it has to say what is here.
+    let p = Project::whole();
+    let made = ["deps", "build", ".fingerprint", "incremental", "examples"];
+    let target = |root: &Path, mask: u32| {
+        for dir in made {
+            fs::create_dir_all(root.join("target/debug").join(dir)).unwrap();
+        }
+        let debug = root.join("target/debug");
+        for dir in [root.join("target"), debug.clone()]
+            .into_iter()
+            .chain(made.iter().map(|dir| debug.join(dir)))
+        {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o777 & !mask)).unwrap();
+        }
+    };
+    let checkout = |root: &Path, mask: u32| {
+        checkout_under_mask(root, mask, "pub fn leaf() -> u32 { 1 }\n", false);
+        write(
+            root.join("leaf/build.rs"),
+            r#"use std::{env, path::PathBuf, process::Command};
+            fn main() {
+                println!("cargo:rerun-if-changed=native.c");
+                let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+                let compiled = Command::new("cc")
+                    .args(["-c", "native.c", "-o"])
+                    .arg(out.join("native.o"))
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(compiled);
+            }"#,
+        );
+        write(
+            root.join("leaf/native.c"),
+            "int native(void) { return 7; }\n",
+        );
+        for name in ["leaf/build.rs", "leaf/native.c"] {
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o666 & !mask))
+                .unwrap();
+        }
+        target(root, mask);
+    };
+    let build = |root: &Path, options: &[&str]| {
+        let output = success(
+            p.command_in(root)
+                .env("JATO_LOG", "debug")
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_SEED", "0")
+                .args(["build", "-q"])
+                .args(options),
+        );
+        assert_eq!(
+            success(&mut Command::new(root.join("target/debug/app"))).stdout,
+            b"2\n",
+            "in {root:?}"
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let first = p.temp.path().join("one/checkout");
+    checkout(&first, 0o022);
+    let said = build(&first, &[]);
+    assert_eq!(p.count("script_stored"), 1, "{said}\n{}", p.stats());
+    // The script runs here, and its C is what the first checkout made.
+    let second = p.temp.path().join("two/further/checkout");
+    checkout(&second, 0o077);
+    let said = build(&second, &[]);
+    assert!(said.contains("[cc native.c] hit"), "{said}");
+    assert_eq!(p.count("script_stored"), 2, "{said}\n{}", p.stats());
+    // Asked for again in a new target under the same mask, by a command
+    // no build was recorded for, the script is answered by what it
+    // recorded here.
+    fs::remove_dir_all(second.join("target")).unwrap();
+    target(&second, 0o077);
+    let hits = p.count("script_hit");
+    let said = build(&second, &["--message-format=json"]);
+    assert_eq!(p.count("script_hit"), hits + 1, "{said}\n{}", p.stats());
+    assert_eq!(p.count("script_stored"), 2, "{said}\n{}", p.stats());
+}
+
+#[test]
 fn a_build_is_tied_to_the_modes_its_scripts_could_read() {
     use std::os::unix::fs::PermissionsExt;
     if !observes() {
@@ -7509,6 +7678,71 @@ fn a_source_edit_after_clippy_keeps_verified_library_fingerprints() {
         "{trace}"
     );
     assert_eq!(app(), b"edited two:none\n");
+}
+
+/// Jato keeps a second name for its own executable, and so may anyone. A
+/// new name changes when the file's entry last changed and nothing that
+/// Cargo or a compiler goes by: what Cargo confirmed of a script's
+/// outputs in this target stays confirmed.
+#[test]
+fn another_name_for_jato_keeps_confirmed_script_outputs() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"fn main(){
+        let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let path=out.join("generated.rs");
+        let existed=path.exists();
+        std::fs::write(path, format!("pub const SEEN: bool = {existed};")).unwrap();
+        println!("cargo:warning=generated existed={existed}");
+        println!("cargo:rerun-if-changed=build.rs");
+    }"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/generated.rs"));"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "fn main(){assert!(!leaf::SEEN);}",
+    );
+    // A copy of its own, so that no other test's Jato gets the name.
+    let jato = p.temp.path().join("bin/jato");
+    fs::create_dir_all(jato.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_jato"), &jato).unwrap();
+    let run = || {
+        let out = success(
+            p.command_with(&jato, &p.root)
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(["check", "-p", "app"]),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("generated existed=false"), "{err}");
+    };
+    // Made, then confirmed by Cargo where the file is, then put back.
+    run();
+    run();
+    let before = p.count("build_hit");
+    run();
+    assert_eq!(p.count("build_hit"), before + 1);
+    let changed = |file: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(file).unwrap();
+        (meta.ctime(), meta.ctime_nsec())
+    };
+    let was = changed(&jato);
+    fs::hard_link(&jato, p.temp.path().join("bin/second")).unwrap();
+    assert_ne!(changed(&jato), was);
+    run();
+    assert_eq!(
+        p.count("build_hit"),
+        before + 2,
+        "{}",
+        String::from_utf8_lossy(&p.run(&["why", "--target-dir", "target"]).stdout)
+    );
 }
 
 #[test]
@@ -47562,6 +47796,85 @@ fn diag_clippy_rechecks_workspace_dependencies_with_current_flags() {
 }
 
 #[test]
+fn diag_clippy_hands_no_state_from_a_linted_run_to_one_that_is_not() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    // With --no-deps Clippy lints a crate only where Cargo says its
+    // package is primary. Anywhere else it is the plain compiler, with
+    // other options and without the lints a linter knows: an attribute
+    // that names one of them means something to the one and nothing to
+    // the other. The state the linter saved is not the plain compiler's.
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        "#[allow(clippy::too_many_arguments)]\npub fn many(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 {\n    a + b + c + d + e + f + g + h\n}\npub fn value() -> u8 {\n    many(1, 2, 3, 4, 5, 6, 7, 8)\n}\n",
+    );
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_PRIMARY_PACKAGE")
+            .env("CARGO_INCREMENTAL", "1");
+        cmd
+    };
+    // Both packages are primary here, and both are linted.
+    success(command().args(["clippy", "--workspace", "--no-deps"]));
+    // Now only one is, and the other is compiled again as a dependency.
+    let log = p.temp.path().join("diag.log");
+    let out = success(command().env("JATO_LOG", &log).args([
+        "diag",
+        "--clippy",
+        "--no-deps",
+        "-p",
+        "app",
+        "--json",
+        "--no-fallback",
+    ]));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["mode"], "clippy-direct", "{report}");
+    let lines = fs::read_to_string(&log).unwrap();
+    assert!(lines.contains("crate=leaf kind=lib"), "{lines}");
+    assert!(
+        !lines.contains("hit an incremental compiler error"),
+        "{lines}"
+    );
+    assert!(
+        report.get("incremental_retries").is_none_or(|n| n == 0),
+        "{report}"
+    );
+    let stats: Value =
+        serde_json::from_slice(&success(command().args(["stats", "--json"])).stdout).unwrap();
+    assert_eq!(stats["counters"]["diag_fb_rustc_inc"], 0, "{stats}");
+    // Asked for again, nothing is compiled and nothing went wrong before.
+    let again = success(command().args([
+        "diag",
+        "--clippy",
+        "--no-deps",
+        "-p",
+        "app",
+        "--json",
+        "--no-fallback",
+    ]));
+    let report: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(report["mode"], "clippy-direct", "{report}");
+    assert!(
+        report.get("incremental_retries").is_none_or(|n| n == 0),
+        "{report}"
+    );
+    for dir in [&p.root, &p.root.join("leaf")] {
+        let dumps = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("rustc-ice-"))
+            .count();
+        assert_eq!(dumps, 0, "{}", dir.display());
+    }
+}
+
+#[test]
 fn diag_clippy_uses_current_lint_levels_even_after_cached_allow() {
     if !observes() || !has_matching_clippy() {
         return;
@@ -54649,8 +54962,23 @@ fn a_scripts_cargo_can_rebuild_with_a_transitive_library_in_place() {
         );
         trace
     };
+    // The crate that Cargo compiles is one file here. An older Cargo lists
+    // the files a unit was made from in an order no two of its runs
+    // share, and a list of two that it read and then wrote anew may then
+    // have other bytes: the record says so, the script runs again, and
+    // whether the next build is put back whole is that Cargo's toss.
+    let edit = |word: &str| {
+        write(
+            p.root.join("dep/src/lib.rs"),
+            &format!(
+                r#"pub fn word() -> &'static str {{ "WORD={word};" }}
+pub fn note() -> &'static str {{ "NOTE=n1;" }}"#
+            ),
+        );
+    };
+    edit("one");
     run("prior", "one:n1:side");
-    carried_edit(&p.root, "two");
+    edit("two");
     let first = run("cache", "two:n1:side");
     assert!(first.contains("[cargo] stored"), "{first}");
     let next = run("cache", "two:n1:side");

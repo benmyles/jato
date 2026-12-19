@@ -753,6 +753,15 @@ impl Server {
             script,
             before,
         } = run;
+        // A record that answered was made somewhere, and says of a file
+        // or a directory what others might do with it there. A build and
+        // a build script take it in beside what their other parts found
+        // here, and are compared bit for bit afterwards.
+        let here = (observed.is_none()
+            && (script.is_some() || matches!(self.mode, Mode::Watched { .. })))
+        .then(|| manifest.with_the_modes_here(&job.roots))
+        .flatten();
+        let manifest = here.as_ref().unwrap_or(manifest);
         let window = match &self.mode {
             Mode::Watched { scopes, .. } if before != 0 => observe::ToolWindow {
                 before,

@@ -432,6 +432,14 @@ impl CheckPlan {
         !self.is_clippy || self.env.iter().any(|(k, _)| k == b"CARGO_PRIMARY_PACKAGE")
     }
 
+    /// The options a saved state was made under describe the invocation
+    /// that was recorded. Once this plan stands for another one, keep
+    /// rustc's own check and take that state from nowhere.
+    fn forget_saved_state(&mut self) {
+        self.captured_inc_mark = None;
+        self.state_recipe = None;
+    }
+
     /// cargo-clippy passes lint arguments in the environment. Leaving
     /// a previous -A there can even override a new -D on the command line.
     /// Only replace a known lint-only invocation. Other driver settings
@@ -471,8 +479,7 @@ impl CheckPlan {
             *flags = current;
             // The saved options describe the earlier invocation. Keep
             // rustc's own check and never translate that mark here.
-            self.captured_inc_mark = None;
-            self.state_recipe = None;
+            self.forget_saved_state();
         }
         Some(changed)
     }
@@ -4418,6 +4425,31 @@ fn prepare_inc_probe(
         commands: commands.map(|cmd| (cmd, false)),
     });
     None
+}
+
+/// Where a compiler that `jato diag` starts itself leaves the report of a
+/// crash: a directory of the overlay, unless the person or the recorded
+/// command says where such reports go. Reports older than a week are
+/// taken away, so that what is kept stays small.
+fn crash_report_dir(overlay: &Path, said: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    const KEPT_FOR: Duration = Duration::from_secs(7 * 86_400);
+    if said("RUSTC_ICE") {
+        return None;
+    }
+    let dir = overlay.join("ice");
+    fs::create_dir_all(&dir).ok()?;
+    for entry in fs::read_dir(&dir).ok()?.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > KEPT_FOR);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Some(dir)
 }
 
 /// Content-addressed fingerprint of all compiler options affecting `rustc`'s
@@ -9339,7 +9371,16 @@ fn try_direct_diag(
         // marker exists. This can change even when the crate never
         // read the variable, for example when the caller exports it.
         let linted = plan.supports_primary();
-        if plan.marker.select(&mut plan.env, primary) || linted != plan.supports_primary() {
+        let selected_anew = plan.marker.select(&mut plan.env, primary);
+        if linted != plan.supports_primary() {
+            // Under --no-deps a clippy-driver that is not told its
+            // package is primary compiles as the plain compiler: with
+            // other options, and without the lints the linter knows.
+            // What Cargo's run saved was made as the other of the two,
+            // and its mark is never rewritten for this one.
+            plan.forget_saved_state();
+            dirty.insert(idx);
+        } else if selected_anew {
             dirty.insert(idx);
         }
         if want_clippy && plan.is_clippy {
@@ -9472,6 +9513,12 @@ fn try_direct_diag(
     let overlay = OVERLAYS.acquire(&store.dir, &overlay_dir_name(workspace_root, want_clippy))?;
     let overlay_deps = overlay.dir.join("deps");
     let overlay_inc = overlay.dir.join("inc");
+    let crash_reports = crash_report_dir(&overlay.dir, |name| {
+        std::env::var_os(name).is_some()
+            || plans
+                .iter()
+                .any(|p| p.env.iter().any(|(k, _)| k == name.as_bytes()))
+    });
     let overlay_target = overlay.dir.join("target");
     let overlay_cache = overlay.dir.join("cache");
     let shared_rmeta_root = store.dir.join("diag/shared");
@@ -10082,6 +10129,12 @@ fn try_direct_diag(
             cmd.env_clear();
             let has_out_dir_materialized = redirected.contains_key(&idx);
             crate::overlay::compiler_env(&mut cmd, &plan.env, &plan.env_defaults, &reloc_roots);
+            // A compiler started here that crashes is dealt with here. Its
+            // report goes beside the overlay and not into the directory it
+            // runs in, which is the person's checkout.
+            if let Some(dir) = &crash_reports {
+                cmd.env("RUSTC_ICE", dir);
+            }
 
             // For `clippy-driver` (`RUSTC_WORKSPACE_WRAPPER`), `plan.args[0]` is
             // the wrapped `rustc` binary path and MUST stay at argv[1] ahead of
@@ -15380,6 +15433,52 @@ name = "unrelated"
         assert_eq!(list(), vec![file]);
         fs::write(&tag, "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
         assert!(list().is_empty());
+    }
+
+    #[test]
+    fn a_crash_report_of_a_compiler_started_here_goes_beside_the_overlay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let overlay = tmp.path().join("overlay");
+        // Whoever says where reports go is left to it.
+        assert_eq!(crash_report_dir(&overlay, |name| name == "RUSTC_ICE"), None);
+        assert!(!overlay.exists());
+        let dir = crash_report_dir(&overlay, |_| false).unwrap();
+        assert_eq!(dir, overlay.join("ice"));
+        assert!(dir.is_dir());
+        // A report from last week stays, one from last month goes.
+        let (recent, old) = (
+            dir.join("rustc-ice-recent.txt"),
+            dir.join("rustc-ice-old.txt"),
+        );
+        fs::write(&recent, "recent").unwrap();
+        fs::write(&old, "old").unwrap();
+        let ago = |days: u64| std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
+        File::options()
+            .write(true)
+            .open(&recent)
+            .unwrap()
+            .set_modified(ago(6))
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(ago(30))
+            .unwrap();
+        assert_eq!(crash_report_dir(&overlay, |_| false), Some(dir));
+        assert!(recent.exists() && !old.exists());
+    }
+
+    #[test]
+    fn a_plan_that_is_linted_otherwise_takes_no_saved_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut plan = example_plan(tmp.path());
+        plan.is_clippy = true;
+        plan.captured_inc_mark = Some(*b"12345678");
+        plan.state_recipe = Some([7; 32]);
+        plan.forget_saved_state();
+        assert_eq!(plan.captured_inc_mark, None);
+        assert_eq!(plan.state_recipe, None);
     }
 
     #[test]
