@@ -306,6 +306,9 @@ Environment
                       Tell libraries with code where their workspace is
   JATO_SAY_TARGET=0   Keep results apart by how CARGO_TARGET_DIR named the target
                       directory, as before 0.22.296
+  JATO_LOOK_TWICE=0   Do not measure a compiler by its own second run where it
+                      made something else than another checkout's, as before
+                      0.22.299
   JATO_STORAGE=packed Keep compressed copies even where files can be cloned
   JATO_VERIFY=1       Check restored bytes on filesystems that checksum them
   JATO_REMOTE         Shared/remote cache URL (file:///path or http://host[:port][/prefix])

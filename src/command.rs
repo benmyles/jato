@@ -743,6 +743,28 @@ fn remembered_real(said: &[u8]) -> Option<(u32, String)> {
     ))
 }
 
+/// What is said of a compiler that was shown its workspace elsewhere and
+/// made something else than another checkout's compiler, after the name
+/// of the file.
+const NOT_THE_OTHERS: &str = "is not what a compiler made of the same sources in another checkout";
+
+/// What follows, in what is remembered of such a command, where no run of
+/// the compiler where its workspace is was compared with that one.
+const NOT_COMPARED: &str = "; no second run was compared with it";
+
+/// What follows where one was: see [`Job::settle_first`].
+const COMPARED: &str = "; made where its workspace is, it came out as";
+
+/// Whether what is remembered of a command says only that its compiler
+/// made something else than another checkout's, and nothing of a second
+/// run: it was written before a compiler was measured by its own second
+/// run. What kept such a crate where it is may have been what each
+/// compiler had kept of earlier compilations, which says nothing of the
+/// crate. It is not in force: the command is measured once more.
+fn before_second_runs(why: &str) -> bool {
+    why.contains(NOT_THE_OTHERS) && !why.contains(NOT_COMPARED) && !why.contains(COMPARED)
+}
+
 /// A length of time in the largest unit that says it.
 fn about(secs: i64) -> String {
     let (count, unit) = match secs {
@@ -763,6 +785,19 @@ fn unix_secs() -> i64 {
 /// What follows the place a workspace was shown at in the record of a
 /// result that was compared with no other.
 const UNPROVEN: &str = "#unproven";
+
+/// What follows the place in the record of a compiler's first run that
+/// made something else than another checkout's compiler: it answers
+/// nobody, and is there until the run that follows where the workspace is
+/// has shown whether the compiler makes the same there.
+const FIRST: &str = "#first";
+
+/// Whether a compiler that made something else than another checkout's is
+/// measured by its own second run, where it is told where its workspace
+/// is. `JATO_LOOK_TWICE=0` leaves it at the one comparison.
+fn looks_twice() -> bool {
+    env::var_os("JATO_LOOK_TWICE").is_none_or(|v| v != "0")
+}
 
 /// Whether compilers are shown their workspace elsewhere with no result
 /// of another checkout to compare theirs with, for measuring: what such a
@@ -810,7 +845,16 @@ pub struct Hide<'a> {
     /// so: whether it is set is something code can go by without a
     /// letter of the name. See [`says_no_more`].
     pub said: bool,
+    /// What the compiler makes is kept where it is something else than
+    /// the other checkout's compiler made, for whoever knows of the record
+    /// to compare the compiler's next run with: see [`first_look`].
+    pub twice: bool,
 }
+
+/// In the byte that says how a compiler is hidden from: where it makes
+/// something else than what follows, what it made and said is handed on
+/// before it runs again.
+pub const LOOKS_TWICE: u8 = 128;
 
 /// In the byte that says how a compiler is hidden from: it is given
 /// `CARGO_TARGET_DIR` naming the mountpoint whatever its caller's says.
@@ -877,6 +921,7 @@ impl<'a> Hide<'a> {
             | u8::from(self.bare) << 3
             | u8::from(self.work.is_some()) << 4
             | if self.said { SAYS_TARGET } else { 0 }
+            | if self.twice { LOOKS_TWICE } else { 0 }
     }
 
     /// `work` is the directory the compiler would be started in and the
@@ -897,6 +942,7 @@ impl<'a> Hide<'a> {
             work: work.filter(|_| byte & 16 != 0),
             proof: None,
             said: byte & SAYS_TARGET != 0,
+            twice: byte & LOOKS_TWICE != 0,
         })
     }
 
@@ -1057,11 +1103,20 @@ pub struct Job {
     remembered: std::sync::atomic::AtomicU8,
     /// Why its compiler ran again where it is, for what is remembered.
     again_why: std::sync::OnceLock<String>,
+    /// Its compiler was measured by what another checkout made and ran
+    /// again where it is.
+    measured_again: std::sync::atomic::AtomicBool,
     /// What a compiler in another checkout made of the same sources where
     /// it was told where its workspace is. A compiler that is shown its
     /// workspace elsewhere has to make the same, byte for byte, for its
     /// result to be one of any checkout.
     proof: std::sync::OnceLock<Vec<Made>>,
+    /// The record that is being made is of a first run that made
+    /// something else than the other checkout's compiler.
+    first_look: std::sync::atomic::AtomicBool,
+    /// The record of that run, until the next one is done: see
+    /// [`first_look`].
+    first: std::sync::Mutex<Option<Box<First>>>,
     /// Why this compiler is told where its workspace is although it may
     /// run code that is not its own: what keeps its result from being
     /// one of every checkout. Said when the cache holds what another
@@ -1163,7 +1218,10 @@ impl Job {
             signs: Default::default(),
             remembered: Default::default(),
             again_why: Default::default(),
+            measured_again: Default::default(),
             proof: Default::default(),
+            first_look: Default::default(),
+            first: Default::default(),
             told: Default::default(),
             tool: false,
             salt: Vec::new(),
@@ -1275,7 +1333,10 @@ impl Job {
             signs: Default::default(),
             remembered: Default::default(),
             again_why: Default::default(),
+            measured_again: Default::default(),
             proof: Default::default(),
+            first_look: Default::default(),
+            first: Default::default(),
             told: Default::default(),
             tool: true,
             salt,
@@ -1308,7 +1369,10 @@ impl Job {
             signs: Default::default(),
             remembered: Default::default(),
             again_why: Default::default(),
+            measured_again: Default::default(),
             proof: Default::default(),
+            first_look: Default::default(),
+            first: Default::default(),
             told: Default::default(),
             tool: false,
             salt,
@@ -1759,6 +1823,7 @@ impl Job {
             work: None,
             proof: None,
             said: false,
+            twice: false,
         };
         // Every variable that names the directory can be given the other
         // name: none is left that says where it is. Nor does an argument
@@ -1895,6 +1960,36 @@ impl Job {
         } else {
             Err("it does not say where its workspace was".to_owned())
         }
+    }
+
+    /// Whether what this compiler makes where it is shown its workspace
+    /// elsewhere is kept when it is something else than the other
+    /// checkout's compiler made, to compare with what the compiler makes
+    /// next, where it is told where its workspace is. A compiler that
+    /// keeps saved state makes other metadata of the same sources after
+    /// one edit than after another, and neither checkout's is wrong. The
+    /// same bytes from here and from the place say what the same bytes
+    /// from another checkout and the place say, of code that makes
+    /// something of a name: so this checkout has to be named unlike the
+    /// place as well, as the other one had to be.
+    pub fn looks_twice(&self) -> bool {
+        if !looks_twice() || self.tool || !self.facts.compiles() || self.proof.get().is_none() {
+            return false;
+        }
+        let (Some(work), Some((target, _))) = (self.roots.path(roots::WORK), self.mounted()) else {
+            return false;
+        };
+        self.unlike_its_place(&[
+            (roots::WORK, work.to_owned()),
+            (roots::TARGET, target.to_owned()),
+        ])
+        .is_ok()
+    }
+
+    /// Whether the record of this compiler's first run is kept, for the
+    /// run that follows to be compared with.
+    fn keeps_first(&self) -> bool {
+        self.first.lock().is_ok_and(|first| first.is_some())
     }
 
     /// Whether a lookup for this compilation is to say what a compiler
@@ -2048,6 +2143,7 @@ impl Job {
             work,
             proof: self.proof.get().map(Vec::as_slice),
             said: self.says_target(real),
+            twice: work.is_some() && self.looks_twice(),
         })
     }
 
@@ -2101,6 +2197,7 @@ impl Job {
     fn either_way(&self) -> bool {
         let here = self.request.env.contains_key(OsStr::new(TARGET_DIR));
         self.proof.get().is_some()
+            && !self.first_look.load(HIDDEN_ORDER)
             && self.target_dir_said().is_some()
             && match self.measure_said.load(HIDDEN_ORDER) {
                 1 => here,
@@ -2128,7 +2225,10 @@ impl Job {
                 Some((unix_secs().saturating_sub(at), times, why))
             });
         let remembered = match found {
-            Some((age, times, why)) if (0..real_for(times)).contains(&age) => {
+            Some((age, times, why))
+                if (0..real_for(times)).contains(&age)
+                    && !(looks_twice() && before_second_runs(&why)) =>
+            {
                 Some((real_for(times) - age, why))
             }
             Some((age, _, why)) => {
@@ -2212,18 +2312,31 @@ impl Job {
     /// is kept for whoever asks. Each time it is found out again the
     /// while is longer. Of the compilers that find out together one
     /// writes.
+    ///
+    /// A difference from another checkout's result that no second run was
+    /// held against is remembered as that, where second runs are
+    /// compared: without the word it would read as written before they
+    /// were, which is not in force and is written over here.
     pub fn remember_real(&self, store: &Store, recipe: &Digest, why: &str) {
         let key = real_key(recipe);
+        let twice = looks_twice();
         let times = match store
             .get_aux(crate::index::AUX_KIND_PROBE, &key)
             .and_then(|(at, said)| Some((unix_secs().saturating_sub(at), remembered_real(&said)?)))
         {
-            Some((age, (times, _))) if (0..real_for(times)).contains(&age) => return,
+            Some((age, (times, was)))
+                if (0..real_for(times)).contains(&age) && !(twice && before_second_runs(&was)) =>
+            {
+                return;
+            }
             Some((_, (times, _))) => times.saturating_add(1),
             None => 1,
         };
         // One line: the record is read by its lines.
-        let why = why.replace('\n', " ");
+        let mut why = why.replace('\n', " ");
+        if twice && before_second_runs(&why) {
+            why.push_str(NOT_COMPARED);
+        }
         store.put_aux(
             crate::index::AUX_KIND_PROBE,
             &key,
@@ -2265,6 +2378,10 @@ impl Job {
             let mut at = at.as_os_str().to_owned();
             if hides_unproven() {
                 at.push(UNPROVEN);
+            } else if self.first_look.load(HIDDEN_ORDER) {
+                // Nor one that made something else than the compiler it
+                // was measured by: that answers nobody as it is.
+                at.push(FIRST);
             }
             env.insert(OsStr::from_bytes(crate::manifest::WORK_AT).to_owned(), at);
         }
@@ -2296,22 +2413,75 @@ impl Job {
             "its compiler ran again where its {place} is: {why}"
         ));
         store.count_now("hidden_again", 1);
+        self.measured_again
+            .store(self.proof.get().is_some(), HIDDEN_ORDER);
         self.stay_real();
-        if named {
+        if named && !self.keeps_first() {
             self.remember_real(store, recipe, why);
         } else {
-            // If it goes well this time, it failed for the name it was given.
+            // If it goes well this time, it failed for the name it was
+            // given. And where its first run is kept, what is remembered
+            // waits for what this one makes: see [`Job::settle_first`].
             let _ = self.again_why.set(why.to_owned());
             self.remembered.store(3, HIDDEN_ORDER);
         }
     }
 
+    /// Whether what the compiler made where its workspace is, on a second
+    /// run, is byte for byte what the other checkout's compiler made where
+    /// that one was told: the files a compiler makes the same every time.
+    /// Nothing where the first run was measured by no other checkout.
+    fn told_like_there(&self) -> Option<bool> {
+        let target = self.roots.path(roots::TARGET)?;
+        let mut alike = None;
+        for made in self.proof.get()?.iter().filter(|made| !made.take) {
+            let found = crate::scan::digest_file(&target.join(&made.path), &[])
+                .ok()
+                .map(|(digest, stamp, _)| (stamp.size, digest));
+            if found != Some((made.size, made.digest)) {
+                return Some(false);
+            }
+            alike = Some(true);
+        }
+        alike
+    }
+
     /// After a compilation made where it is was recorded: whether it still
-    /// went by where its target directory is.
-    pub fn review_real(&self, store: &Store, recipe: &Digest) {
+    /// went by where its target directory is. Gives what there is to count.
+    pub fn review_real(&self, store: &Store, recipe: &Digest) -> Option<&'static str> {
+        let mut counted = None;
+        // Where the first run is kept, all of this waits until the
+        // record of this one is there to compare it with.
+        if self.keeps_first() {
+            return None;
+        }
+        // A compilation that was measured and had to be made again was
+        // made twice here, once shown its workspace elsewhere and once
+        // told. Whether the second came out as the other checkout's did
+        // says what kind of crate this is: one whose compiler makes the
+        // same wherever it is told and another thing where it is shown
+        // elsewhere, or one that makes something else again.
+        if self.measured_again.load(HIDDEN_ORDER)
+            && let Some(alike) = self.told_like_there()
+        {
+            let (said, count) = if alike {
+                (
+                    "made where its workspace is, it came out as what another checkout's compiler made where that one was told",
+                    "told_alike",
+                )
+            } else {
+                (
+                    "made where its workspace is, it came out as something else than another checkout's compiler made where that one was told",
+                    "told_unlike",
+                )
+            };
+            log(self.name(), said);
+            self.explain(said);
+            counted = Some(count);
+        }
         let remembered = self.remembered.load(HIDDEN_ORDER);
         if remembered == 0 {
-            return;
+            return counted;
         }
         if remembered == 3 {
             self.remember_real(
@@ -2330,6 +2500,85 @@ impl Job {
                 },
             );
         }
+        counted
+    }
+
+    /// After the run that followed a first run whose record was kept:
+    /// `told` is the record of this one, made where the workspace is, or
+    /// nothing where it failed or could not be recorded. Where the
+    /// compiler made here, told, what it had made shown its workspace
+    /// elsewhere, in everything a compiler makes the same every time, it
+    /// went by neither name: the first run's record is then one of every
+    /// checkout, as it would have been had another checkout's compiler
+    /// made the same. Its difference from that one was in what the two
+    /// compilers had kept of earlier compilations. Anything else leaves
+    /// the first record to be taken away and the command to be compiled
+    /// where it is for a while, as it was before a first run was kept.
+    fn settle_first(&self, store: &mut Store, recipe: &Digest, told: Option<&Manifest>) {
+        let Some(first) = self.first.lock().ok().and_then(|mut first| first.take()) else {
+            return;
+        };
+        let same = told.is_some_and(|told| {
+            !first.made.is_empty()
+                && first.made.iter().all(|(path, size, digest)| {
+                    told.outputs.iter().any(|out| {
+                        out.root == roots::TARGET
+                            && out.encoding == Encoding::Raw
+                            && out.path == *path
+                            && out.size == *size
+                            && out.digest == *digest
+                    })
+                })
+        });
+        let proved = same
+            && believed(&first.manifest).is_some_and(|record| {
+                matches!(
+                    store.commit_beside(self.producer(), recipe, &first.key, &record),
+                    Ok(Some(_))
+                )
+            });
+        store.drop_record(&first.key);
+        if proved {
+            let said = "made where its workspace is, it came out as it had where it was shown its workspace elsewhere: what it made there is every checkout's";
+            log(self.name(), said);
+            self.explain(said);
+            store.count("place_proved_here", 1);
+            // Nothing is remembered of the command: its next compilation
+            // is measured like this one. What an earlier compilation left
+            // remembered has lapsed, or this one would not have been
+            // measured, and goes.
+            let key = real_key(recipe);
+            if store
+                .get_aux(crate::index::AUX_KIND_PROBE, &key)
+                .is_some_and(|(_, said)| remembered_real(&said).is_some())
+            {
+                store.put_aux(crate::index::AUX_KIND_PROBE, &key, b"no");
+            }
+            self.remembered.store(0, HIDDEN_ORDER);
+            return;
+        }
+        let said = match (told.is_some(), self.told_like_there()) {
+            (false, _) => None,
+            (true, Some(true)) => Some((
+                "made where its workspace is, it came out as what another checkout's compiler made where that one was told, and not as it had where it was shown its workspace elsewhere",
+                "told_alike",
+            )),
+            (true, _) => Some((
+                "made where its workspace is, it came out as neither what it had made where it was shown its workspace elsewhere nor what another checkout's compiler made",
+                "told_unlike",
+            )),
+        };
+        let why = self.again_why.get().map_or("it failed", String::as_str);
+        match said {
+            Some((said, count)) => {
+                log(self.name(), said);
+                self.explain(said);
+                store.count(count, 1);
+                self.remember_real(store, recipe, &format!("{why}; {said}"));
+            }
+            None => self.remember_real(store, recipe, why),
+        }
+        self.remembered.store(0, HIDDEN_ORDER);
     }
 
     /// `(real_target, canonical_mountpoint)` when this compilation runs inside
@@ -2511,6 +2760,7 @@ impl Job {
             work: Some(work),
             proof: None,
             said: false,
+            twice: false,
         })
     }
 
@@ -2892,6 +3142,87 @@ pub struct Made {
 /// that starts it and looks at what it made itself: what a compiler made
 /// in another checkout follows.
 pub const PROOF_FOLLOWS: u8 = 32;
+
+/// What is kept of a compiler's first run, shown its workspace elsewhere,
+/// that made something else than another checkout's compiler, until the
+/// run that follows where the workspace is has been recorded.
+struct First {
+    /// Its record as it is stored: under a name for the place its
+    /// workspace was shown at that no command asks by.
+    manifest: Manifest,
+    key: Digest,
+    /// What it made that a compiler makes the same every time.
+    made: Vec<(PathBuf, u64, Digest)>,
+}
+
+/// The record of a first run as one that says the place its compiler was
+/// shown its workspace at and nothing after it: a result that was
+/// compared, and answers every command that is shown its workspace there.
+fn believed(first: &Manifest) -> Option<Manifest> {
+    let mut record = first.clone();
+    let (_, value) = record
+        .env
+        .iter_mut()
+        .find(|(name, _)| name == crate::manifest::WORK_AT)?;
+    let value = value.as_mut()?;
+    let place = value.strip_suffix(FIRST.as_bytes())?.len();
+    value.truncate(place);
+    Some(record)
+}
+
+/// Keeps what a compiler made where it was shown its workspace elsewhere
+/// and that is something else than another checkout's compiler made of
+/// the same sources, before it is taken away for the compiler to run
+/// again where its workspace is: recorded like any result of a compiler
+/// that was not told, but for the place's name, which is followed by a
+/// word that no command asks by. `report` is what was seen of that run,
+/// and `ran` what the compiler said, of which nobody has heard.
+pub fn first_look(job: &Job, store: &mut Store, recipe: &Digest, ran: &Ran, report: &mut Report) {
+    if !ran.success || job.keeps_first() || !job.hide().is_some_and(|hide| hide.twice) {
+        return;
+    }
+    job.first_look.store(true, HIDDEN_ORDER);
+    job.name_dep_outputs(ran, report);
+    let mut timing = RecordMetrics::new("inputs", Instant::now(), false);
+    let recorded = record(
+        job,
+        store,
+        recipe,
+        ran,
+        report,
+        Recording::Unit(&mut None),
+        &mut timing,
+    )
+    .and_then(|manifest| {
+        let (key, _) = manifest
+            .encode_with_key(recipe)
+            .map_err(|e| format!("{e:#}"))?;
+        Ok((manifest, key))
+    });
+    job.first_look.store(false, HIDDEN_ORDER);
+    match recorded {
+        Ok((manifest, key)) => {
+            let made = manifest.made_alike();
+            if let Ok(mut first) = job.first.lock() {
+                *first = Some(Box::new(First {
+                    manifest,
+                    key,
+                    made,
+                }));
+            }
+            log(
+                job.name(),
+                "what it made where it was shown its workspace elsewhere is kept, to compare with what it makes where its workspace is",
+            );
+        }
+        Err(why) => log(
+            job.name(),
+            format_args!(
+                "what it made where it was shown its workspace elsewhere is not kept to compare its next run with: {why}"
+            ),
+        ),
+    }
+}
 
 impl Made {
     /// As said to the process that starts the compiler.
@@ -3665,6 +3996,18 @@ fn search(
                         }
                     },
                     Err(why) => {
+                        // Said for a compiler that could have been
+                        // measured: a result that is tied elsewhere and
+                        // is of other inputs is the one case the miss
+                        // itself gives no reason for.
+                        if job.wants_proof() {
+                            log(
+                                job.name(),
+                                format_args!(
+                                    "what another checkout made is of other inputs than are here: {why}"
+                                ),
+                            );
+                        }
                         elsewhere.differs.get_or_insert(why);
                     }
                 }
@@ -4169,7 +4512,7 @@ pub fn run_piped(
 fn run_recorded(
     argv: &[OsString],
     job: &Job,
-    store: &Store,
+    store: &mut Store,
     recipe: &Digest,
     place: Option<&crate::jobs::Place>,
 ) -> Result<(Ran, Report)> {
@@ -4187,7 +4530,16 @@ fn run_recorded(
         )?;
         match hidden {
             Piped::Done(done) => return Ok(*done),
-            Piped::Again { named, why, .. } => {
+            Piped::Again {
+                named, why, first, ..
+            } => {
+                if let Some(first) = first {
+                    let (ran, mut report) = *first;
+                    first_look(job, store, recipe, &ran, &mut report);
+                    if let Some((real, _)) = job.mounted() {
+                        clear_made(&report, real);
+                    }
+                }
                 job.went_real(store, recipe, named, &why);
                 restate_own_state(job, store);
             }
@@ -4291,7 +4643,59 @@ pub enum Piped {
         named: bool,
         why: String,
         told: bool,
+        /// What it said and what was seen of it, where what it made is
+        /// still there and is to be kept before it is taken away: the
+        /// compiler made something else than another checkout's, and
+        /// nothing else speaks against it. See [`first_look`]. Whoever
+        /// is handed this takes away what the run made.
+        first: Option<Box<(Ran, Report)>>,
     },
+}
+
+/// Why what a compiler made where it was not told is not to be used.
+pub enum Turned {
+    /// It holds a name that only this run was given, or cannot be read.
+    Named(String),
+    /// It is something else than a compiler made of the same sources in
+    /// another checkout, and nothing else speaks against it.
+    Differs(String),
+}
+
+impl Turned {
+    pub fn why(self) -> String {
+        match self {
+            Turned::Named(why) | Turned::Differs(why) => why,
+        }
+    }
+
+    pub fn differs(&self) -> bool {
+        matches!(self, Turned::Differs(_))
+    }
+}
+
+impl Ran {
+    /// As said between the process that starts a compiler and the one
+    /// that keeps what it made.
+    pub fn said(&self) -> Vec<u8> {
+        let mut w = crate::wire::Writer(Vec::new());
+        w.number(self.code as u32 as u64);
+        w.0.push(self.success.into());
+        w.optional(self.stdout.as_deref());
+        w.optional(self.stderr.as_deref());
+        w.number(self.millis);
+        w.0
+    }
+
+    /// What [`Ran::said`] wrote, from the head of `r`.
+    pub fn heard(r: &mut crate::wire::Reader<'_>) -> Result<Ran> {
+        Ok(Ran {
+            code: r.number()? as i32,
+            success: r.byte()? != 0,
+            stdout: r.optional()?.map(<[u8]>::to_vec),
+            stderr: r.optional()?.map(<[u8]>::to_vec),
+            millis: r.number()?,
+        })
+    }
 }
 
 /// More than this a compiler is not kept waiting to say.
@@ -4379,9 +4783,15 @@ pub struct Elsewhere<'a> {
     /// written its dep-info.
     pub knows: &'a mut dyn FnMut(u32, &[u8]) -> Result<Knows>,
     /// The compiler is done and said it wrote these. Whether it has to
-    /// run again, which whoever is asked then knows already.
-    pub again: &'a mut dyn FnMut(&[u8]) -> Result<bool>,
+    /// run again, which whoever is asked then knows already. What the
+    /// compiler said is given where it is asked for, to be kept with what
+    /// it made: see [`first_look`].
+    pub again: &'a mut Again<'a>,
 }
+
+/// Asks whoever watched a compiler whether it has to run again, of the
+/// files it said it wrote and with a way to say what it said.
+pub type Again<'a> = dyn FnMut(&[u8], &dyn Fn() -> Vec<u8>) -> Result<bool> + 'a;
 
 /// The bytes before `at`, less the white space and then `word` at their end.
 fn before<'a>(text: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
@@ -4565,7 +4975,7 @@ fn said_mount<'a>(stderr: &'a [u8], stdout: &[u8], hide: Hide<'_>) -> Result<Vec
 
 /// Which of the files a compiler said it wrote, in the lines `artifacts`,
 /// names the mountpoint.
-pub fn wrote_mount(artifacts: &[u8], cwd: &Path, hide: Hide<'_>) -> Option<String> {
+pub fn wrote_mount(artifacts: &[u8], cwd: &Path, hide: Hide<'_>) -> Option<Turned> {
     for path in reported_artifacts(artifacts, cwd, Some(hide.real), Some((hide.real, hide.mp))) {
         // Dep-info names what the compiler read by the names it was given.
         // Those are put right before anybody reads the file.
@@ -4575,8 +4985,13 @@ pub fn wrote_mount(artifacts: &[u8], cwd: &Path, hide: Hide<'_>) -> Option<Strin
         let named = "names the directory as only this run was given it";
         match crate::mount::file_names_mount(&path, hide.mp) {
             Ok(false) => (),
-            Ok(true) => return Some(format!("{} {named}", path.display())),
-            Err(e) => return Some(format!("{} could not be read: {e}", path.display())),
+            Ok(true) => return Some(Turned::Named(format!("{} {named}", path.display()))),
+            Err(e) => {
+                return Some(Turned::Named(format!(
+                    "{} could not be read: {e}",
+                    path.display()
+                )));
+            }
         }
     }
     // And what it made is what a compiler made of the same sources in
@@ -4586,13 +5001,23 @@ pub fn wrote_mount(artifacts: &[u8], cwd: &Path, hide: Hide<'_>) -> Option<Strin
             continue;
         }
         let path = hide.real.join(&made.path);
-        let same = crate::scan::digest_file(&path, &[])
-            .is_ok_and(|(digest, stamp, _)| stamp.size == made.size && digest == made.digest);
-        if !same {
-            return Some(format!(
-                "{} is not what a compiler made of the same sources in another checkout",
+        let found = crate::scan::digest_file(&path, &[])
+            .ok()
+            .map(|(digest, stamp, _)| (stamp.size, digest));
+        if found != Some((made.size, made.digest)) {
+            // As long and other bytes is a number or an order that came
+            // out another way; another length is a name or a text.
+            let sizes = match found {
+                Some((size, _)) if size == made.size => {
+                    format!(" ({size} bytes in both, other bytes)")
+                }
+                Some((size, _)) => format!(" ({size} bytes here, {} there)", made.size),
+                None => String::new(),
+            };
+            return Some(Turned::Differs(format!(
+                "{} {NOT_THE_OTHERS}{sizes}",
                 path.display()
-            ));
+            )));
         }
     }
     None
@@ -4962,6 +5387,7 @@ pub fn run_piped_hidden(
             told: false,
             named: unseen.is_some(),
             why: unseen.unwrap_or_else(|| "it said more than is kept waiting".to_owned()),
+            first: None,
         });
     }
     let status = child.wait()?;
@@ -4973,7 +5399,12 @@ pub fn run_piped_hidden(
             if watched {
                 clear_made(&report, hide.real);
             }
-            Ok(Piped::Again { told, named, why })
+            Ok(Piped::Again {
+                told,
+                named,
+                why,
+                first: None,
+            })
         };
         if !status.success() && hide.work.is_none() {
             // It may have failed for the name it was given. What it says
@@ -4995,7 +5426,17 @@ pub fn run_piped_hidden(
             // Whoever watched it knows whether it went looking above the
             // directory it was given, and looks at what it wrote.
             Some(far) => {
-                if (far.again)(&artifacts)? {
+                let said = || {
+                    Ran {
+                        code: exit_code(status),
+                        success: status.success(),
+                        stdout: stdout.clone(),
+                        stderr: stderr.clone(),
+                        millis: begun.elapsed().as_millis() as u64,
+                    }
+                    .said()
+                };
+                if (far.again)(&artifacts, &said)? {
                     return again(true, true, String::new());
                 }
             }
@@ -5003,8 +5444,26 @@ pub fn run_piped_hidden(
                 if let Some(why) = report.incomplete.as_deref().and_then(observe::left_how) {
                     return again(false, true, why.to_owned());
                 }
-                if let Some(why) = wrote_mount(&artifacts, cwd, hide) {
-                    return again(false, true, why);
+                match wrote_mount(&artifacts, cwd, hide) {
+                    // What it made stays until it is kept: whoever is
+                    // handed it takes it away.
+                    Some(Turned::Differs(why)) if watched && hide.twice && status.success() => {
+                        let ran = Ran {
+                            code: exit_code(status),
+                            success: true,
+                            stdout,
+                            stderr,
+                            millis: begun.elapsed().as_millis() as u64,
+                        };
+                        return Ok(Piped::Again {
+                            told: false,
+                            named: true,
+                            why,
+                            first: Some(Box::new((ran, report))),
+                        });
+                    }
+                    Some(turned) => return again(false, true, turned.why()),
+                    None => (),
                 }
             }
         }
@@ -16633,7 +17092,9 @@ fn record(
         manifest.env.push((at.to_vec(), value));
     }
     drop(seen);
-    job.review_real(store, recipe);
+    if let Some(counted) = job.review_real(store, recipe) {
+        store.count(counted, 1);
+    }
     // rustc may have copied a reused split codegen unit under a fresh
     // session name. Preserve the companion its actual DWARF identifies on
     // both the running filesystem and an eventual empty-target cache hit.
@@ -20568,6 +21029,7 @@ pub fn finish(
 ) -> Result<Manifest, String> {
     if !ran.success {
         job.explain(&format!("failed with exit status {}", ran.code));
+        job.settle_first(store, recipe, None);
         return Err("it failed".into());
     }
     let begun = Instant::now();
@@ -20577,6 +21039,7 @@ pub fn finish(
         job.scope == Scope::Build || env::var_os("JATO_LOG").is_some(),
     );
     let recorded = record(job, store, recipe, ran, report, recording, &mut timing);
+    job.settle_first(store, recipe, recorded.as_ref().ok());
     if timing.enabled {
         let kind = if job.scope == Scope::Build {
             "whole-build"
@@ -20887,7 +21350,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         Run::Recorded => (),
     }
     store.count(job.counter("miss"), 1);
-    let (ran, mut report) = match run_recorded(&argv, &job, &store, &recipe, place.as_ref()) {
+    let (ran, mut report) = match run_recorded(&argv, &job, &mut store, &recipe, place.as_ref()) {
         Ok(ran) => ran,
         Err(e) => {
             // The command may not have started at all. Run it plainly so
@@ -24344,6 +24807,7 @@ mod tests {
             work: None,
             proof: None,
             said: true,
+            twice: false,
         };
         let heard = Hide::of(hide.byte(), real, mp, None).unwrap();
         assert!(heard.said && heard.bare && !heard.packed);
@@ -24355,6 +24819,103 @@ mod tests {
         assert_eq!(hide.byte() & !SAYS_TARGET, plain.byte());
         assert_eq!(SAYS_TARGET & PROOF_FOLLOWS, 0);
         assert_ne!(KEPT_AND_SAID, 1);
+        // And whether a first run is handed on to compare the next with.
+        assert_eq!(hide.byte() & LOOKS_TWICE, 0);
+        let twice = Hide {
+            twice: true,
+            ..hide
+        };
+        assert_eq!(twice.byte(), hide.byte() | LOOKS_TWICE);
+        assert!(Hide::of(twice.byte(), real, mp, None).unwrap().twice);
+        assert_eq!(LOOKS_TWICE & (SAYS_TARGET | PROOF_FOLLOWS | 31), 0);
+    }
+
+    #[test]
+    fn what_was_remembered_before_second_runs_is_told_from_what_is_now() {
+        // As 0.22.298 wrote it, and as this one does with sizes.
+        let bare = "/w/target/debug/deps/liba-1.rmeta is not what a compiler made of the same sources in another checkout";
+        assert!(before_second_runs(bare));
+        assert!(before_second_runs(&format!(
+            "{bare} (3517 bytes here, 3507 there)"
+        )));
+        // With a word of the second run, compared or not, it is in force.
+        assert!(!before_second_runs(&format!("{bare}{NOT_COMPARED}")));
+        for said in [
+            "made where its workspace is, it came out as neither what it had made where it was shown its workspace elsewhere nor what another checkout's compiler made",
+            "made where its workspace is, it came out as what another checkout's compiler made where that one was told, and not as it had where it was shown its workspace elsewhere",
+        ] {
+            assert!(!before_second_runs(&format!("{bare}; {said}")), "{said}");
+        }
+        // Any other reason was never one a second run could answer.
+        for other in [
+            "/w/target/debug/deps/liba-1.rmeta names the directory as only this run was given it",
+            "it failed",
+            "a program left the directory its workspace is mounted on",
+        ] {
+            assert!(!before_second_runs(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_first_run_is_believed_under_the_place_alone() {
+        let at = crate::manifest::WORK_AT.to_vec();
+        let other = crate::manifest::MOUNT_AT.to_vec();
+        let kept = |value: Option<&str>| Manifest {
+            env: vec![
+                (other.clone(), Some(b"/c/mnt/target".to_vec())),
+                (at.clone(), value.map(|v| v.as_bytes().to_vec())),
+            ],
+            ..Default::default()
+        };
+        // The word after the place goes, and nothing else changes.
+        let first = kept(Some("/c/mnt/work#first"));
+        let record = believed(&first).expect("a first run");
+        assert_eq!(record.env, kept(Some("/c/mnt/work")).env);
+        let recipe = [3; 32];
+        assert_ne!(
+            record.encode_with_key(&recipe).unwrap().0,
+            first.encode_with_key(&recipe).unwrap().0
+        );
+        // A record that is not of a first run is left as it is: one that
+        // was compared, one that asked to be compared with nothing, one
+        // that does not say, and one whose compiler was told.
+        for value in [Some("/c/mnt/work"), Some("/c/mnt/work#unproven"), None] {
+            assert!(believed(&kept(value)).is_none(), "{value:?}");
+        }
+        assert!(believed(&Manifest::default()).is_none());
+        // What a compiler said goes between two processes as it was.
+        for ran in [
+            Ran {
+                code: 0,
+                success: true,
+                stdout: Some(b"out".to_vec()),
+                stderr: Some(Vec::new()),
+                millis: 1234,
+            },
+            Ran {
+                code: 101,
+                success: false,
+                stdout: None,
+                stderr: Some(b"error".to_vec()),
+                millis: 0,
+            },
+        ] {
+            let mut said = ran.said();
+            said.extend_from_slice(b"more");
+            let mut r = crate::wire::Reader(&said);
+            let heard = Ran::heard(&mut r).unwrap();
+            assert_eq!(
+                (
+                    heard.code,
+                    heard.success,
+                    heard.stdout,
+                    heard.stderr,
+                    heard.millis
+                ),
+                (ran.code, ran.success, ran.stdout, ran.stderr, ran.millis)
+            );
+            assert_eq!(r.0, b"more");
+        }
     }
 
     #[test]
@@ -24371,6 +24932,7 @@ mod tests {
             work: None,
             proof: None,
             said: false,
+            twice: false,
         };
         let given = |name: &str, value: &str| {
             given(OsStr::new(name), OsStr::new(value), &hide, cwd)
@@ -24425,6 +24987,7 @@ mod tests {
             work: Some((work, at)),
             proof: None,
             said: false,
+            twice: false,
         };
         let given = |name: &str, value: &str| {
             given(OsStr::new(name), OsStr::new(value), &hide, work)

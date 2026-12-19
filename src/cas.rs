@@ -6681,6 +6681,51 @@ impl Store {
         self.retire_inner(key, None).unwrap();
     }
 
+    /// Takes away a record that was kept only until something else was
+    /// known, and answered nobody meanwhile. Whether it was there.
+    pub fn drop_record(&mut self, key: &Digest) -> bool {
+        self.retire_inner(key, None).unwrap_or(false)
+    }
+
+    /// Stores `record` beside the record `kept` of the same command, with
+    /// what that one's command said and cost: for a record that differs
+    /// from the kept one in a condition and in no file, so that every
+    /// object it names is there already. Returns its key, or `None` where
+    /// the kept record is gone or one of its objects is.
+    pub fn commit_beside(
+        &mut self,
+        producer: &str,
+        recipe: &Digest,
+        kept: &Digest,
+        record: &Manifest,
+    ) -> Result<Option<Digest>> {
+        let (detail, cost) = {
+            let ro = self.env.begin_ro()?;
+            let Some(detail) = ro.get(self.tables.entry_detail, kept)?.map(<[u8]>::to_vec) else {
+                return Ok(None);
+            };
+            let Some(row) = ro
+                .get(self.tables.entries, kept)?
+                .and_then(index::EntryRow::decode)
+            else {
+                return Ok(None);
+            };
+            (detail, row.cost_ms.max(0) as u64)
+        };
+        match self.commit_with_missing(
+            producer,
+            recipe,
+            record,
+            &detail,
+            cost,
+            &mut [],
+            RecordIndex::Plans(&[]),
+        )? {
+            CommitOutcome::Stored(key) => Ok(Some(key)),
+            CommitOutcome::TooLarge | CommitOutcome::Missing(_) => Ok(None),
+        }
+    }
+
     fn retire_inner(&self, key: &Digest, rejected: Option<&Rejected>) -> Result<bool> {
         let current = if let Some(earlier) = rejected {
             let (recipe, raw) = {
@@ -10827,6 +10872,66 @@ mod tests {
             (stats.entries, stats.objects, stats.stored_bytes),
             (0, 0, 0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_is_stored_beside_one_that_is_then_taken_away() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let source = dir.path().join("src");
+        let bytes = vec![7; 2 * CLONE_FLOOR as usize];
+        fs::write(&source, &bytes)?;
+        let roots = Roots::default();
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let detail = crate::command::encode_detail(0, b"said", b"");
+        let place = b"JATO_WORK_AT".to_vec();
+        let kept = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: "out".into(),
+                digest,
+                size: bytes.len() as u64,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            }],
+            env: vec![(place.clone(), Some(b"/mnt/work#first".to_vec()))],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let recipe = [31; 32];
+        let mut staged = [store.stage(&source, &roots)?];
+        let first = store
+            .commit("unit", &recipe, &kept, &detail, 17, &mut staged)?
+            .unwrap();
+        // The same files under another condition: nothing is staged, and
+        // what the command said and cost comes from the kept record.
+        let mut record = kept.clone();
+        record.env = vec![(place, Some(b"/mnt/work".to_vec()))];
+        let beside = store
+            .commit_beside("unit", &recipe, &first, &record)?
+            .expect("stored beside");
+        assert_ne!(beside, first);
+        assert_eq!(store.object_row(&digest)?.unwrap().refcount, 2);
+        let found = |store: &Store, key: &Digest| {
+            store
+                .candidates(&recipe)
+                .unwrap()
+                .into_iter()
+                .find(|candidate| candidate.key == *key)
+        };
+        let candidate = found(&store, &beside).expect("the record beside");
+        assert_eq!(store.detail(&candidate), Some((detail.clone(), 17)));
+        // The kept one goes, and its object stays for the other.
+        assert!(store.drop_record(&first));
+        assert!(!store.drop_record(&first));
+        assert!(found(&store, &first).is_none());
+        assert!(found(&store, &beside).is_some());
+        assert_eq!(store.object_row(&digest)?.unwrap().refcount, 1);
+        // Beside a record that is gone, nothing is stored.
+        let mut third = kept.clone();
+        third.env = vec![(b"JATO_WORK_AT".to_vec(), Some(b"/elsewhere".to_vec()))];
+        assert_eq!(store.commit_beside("unit", &recipe, &first, &third)?, None);
         Ok(())
     }
 

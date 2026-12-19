@@ -4064,12 +4064,14 @@ fn crates_that_run_a_macro_are_shared_between_worktrees_of_a_repository() {
         logged(&log, "gits").iter().any(|d| d.starts_with("miss")),
         "{log}"
     );
+    let mut all = format!("CHECK1 {told}\nCHECK2 {made}\nCHECK3 {log}\n");
     for (root, branch) in [(&first, "main"), (&second, "topic"), (&third, "side")] {
         let (_, log) = run_as_asked(&p, root, &["build"], &[]);
+        all.push_str(&format!("BUILD {branch} {log}\n"));
         // Libraries with code are answered like the rest.
         if hid && root == &third {
             for name in ["derives", "reads", "includes", "tool"] {
-                assert!(hit(&log, name), "{name}: {log}");
+                assert!(hit(&log, name), "{name}: {all}");
             }
         }
         assert_eq!(said_in(root), said_by_checkout(root, "first note", branch));
@@ -4261,6 +4263,13 @@ fn a_library_with_code_is_told_where_its_workspace_is_where_asked() {
 /// name, and nothing it wrote holds one; the metadata still differs,
 /// because it holds a hash the compiler makes of every body.
 fn checkout_folding_its_place(root: &Path) {
+    checkout_folding_its_place_by(root, "function");
+}
+
+/// The same with the number made by a macro of the `kind` named: one
+/// called like a function, a derive, or an attribute. The compiler runs
+/// each of them every time it runs, whatever it kept of the last time.
+fn checkout_folding_its_place_by(root: &Path, kind: &str) {
     write(
         root.join("Cargo.toml"),
         "[workspace]\nresolver='2'\nmembers=['macros','lib','app']\n",
@@ -4272,20 +4281,44 @@ fn checkout_folding_its_place(root: &Path) {
     write(
         root.join("macros/src/lib.rs"),
         r#"use proc_macro::TokenStream;
+fn number() -> usize {
+    std::env::var_os("CARGO_MANIFEST_DIR").unwrap().len()
+}
 #[proc_macro]
 pub fn size(_: TokenStream) -> TokenStream {
-    let dir = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
-    format!("{}usize", dir.len()).parse().unwrap()
+    format!("{}usize", number()).parse().unwrap()
+}
+#[proc_macro_derive(Placed)]
+pub fn placed(_: TokenStream) -> TokenStream {
+    format!("impl Place {{ fn size() -> usize {{ {} }} }}", number())
+        .parse()
+        .unwrap()
+}
+#[proc_macro_attribute]
+pub fn sized(_: TokenStream, _: TokenStream) -> TokenStream {
+    format!("fn made() -> usize {{ {} }}", number())
+        .parse()
+        .unwrap()
 }
 "#,
     );
+    let made = match kind {
+        "function" => "#[inline(never)]\nfn made() -> usize {\n    macros::size!()\n}\n",
+        "derive" => {
+            "#[derive(macros::Placed)]\nstruct Place;\n#[inline(never)]\nfn made() -> usize {\n    Place::size()\n}\n"
+        }
+        "attribute" => "#[macros::sized]\nfn made() -> usize {\n    0\n}\n",
+        _ => unreachable!(),
+    };
     write(
         root.join("lib/Cargo.toml"),
         "[package]\nname='lib'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
     );
     write(
         root.join("lib/src/lib.rs"),
-        "#[inline(never)]\nfn made() -> usize {\n    macros::size!()\n}\n#[inline(never)]\npub fn n() -> usize {\n    made()\n}\n#[test]\nfn says() {\n    println!(\"number {}\", n());\n}\n",
+        &format!(
+            "{made}#[inline(never)]\npub fn n() -> usize {{\n    made()\n}}\n#[test]\nfn says() {{\n    println!(\"number {{}}\", n());\n}}\n"
+        ),
     );
     write(
         root.join("app/Cargo.toml"),
@@ -4328,13 +4361,24 @@ fn a_number_a_macro_makes_of_where_a_library_is_is_right_in_every_checkout() {
     if !observes() {
         return;
     }
+    // A compiler's second run, where it is told where its workspace is,
+    // starts from what its first run kept, and is what the first run is
+    // measured by. Whatever kind of macro made the number has to run
+    // again then: otherwise the two runs would agree on the number of a
+    // place that is no checkout's.
+    for kind in ["function", "derive", "attribute"] {
+        a_number_made_by(kind);
+    }
+}
+
+fn a_number_made_by(kind: &str) {
     let p = Project::new();
     // Three places whose names differ in length from each other and from
     // the place a compiler is shown its workspace at.
     let roots =
         ["a/co", "bb/and/further/co", "cccc/and/yet/further/co"].map(|at| p.temp.path().join(at));
     for root in &roots {
-        checkout_folding_its_place(root);
+        checkout_folding_its_place_by(root, kind);
     }
     let shown = |said: &[String]| said.iter().any(|d| d.contains("is compared with that"));
     let again = |said: &[String]| {
@@ -4355,6 +4399,24 @@ fn a_number_a_macro_makes_of_where_a_library_is_is_right_in_every_checkout() {
     }
     assert!(again(&said), "{said:?}");
     assert!(p.count("hidden_again") >= 1, "{}", p.stats());
+    // Made where it is, it holds this checkout's number: neither what
+    // its first run made nor what the first checkout's compiler did.
+    assert!(
+        said.iter()
+            .any(|d| d.starts_with("made where its workspace is, it came out as neither")),
+        "{said:?}"
+    );
+    assert!(p.count("told_unlike") >= 1, "{}", p.stats());
+    assert_eq!(p.count("told_alike"), 0, "{}", p.stats());
+    // Its first run was kept to compare the second with, and is nobody's
+    // now.
+    assert!(
+        said.iter()
+            .any(|d| d
+                .starts_with("what it made where it was shown its workspace elsewhere is kept")),
+        "{kind}: {said:?}"
+    );
+    assert_eq!(p.count("place_proved_here"), 0, "{kind}: {}", p.stats());
     // Which is remembered of the command: the third compiles where it is
     // at once.
     let said = number_of_checkout(&p, &roots[2]);
@@ -4367,6 +4429,521 @@ fn a_number_a_macro_makes_of_where_a_library_is_is_right_in_every_checkout() {
         }),
         "{said:?}"
     );
+}
+
+#[test]
+fn what_was_remembered_before_second_runs_is_measured_once_and_not_every_time() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let roots = [
+        "a/co",
+        "bb/and/further/co",
+        "cccc/and/yet/further/co",
+        "ddddd/and/a/lot/further/down/co",
+    ]
+    .map(|at| p.temp.path().join(at));
+    for root in &roots {
+        checkout_folding_its_place(root);
+    }
+    let build = |root: &Path, env: &[(&str, &str)]| {
+        let (_, log) = run_as_asked(&p, root, &["build"], env);
+        assert_eq!(
+            String::from_utf8(success(&mut Command::new(root.join("target/debug/app"))).stdout)
+                .unwrap(),
+            format!("{}\n", root.join("lib").as_os_str().len()),
+            "in {root:?}: {log}"
+        );
+        logged(&log, "lib")
+    };
+    let shown = |said: &[String]| said.iter().any(|d| d.contains("is compared with that"));
+    let again = |said: &[String]| {
+        said.iter()
+            .any(|d| d.starts_with("runs again where its workspace is"))
+    };
+    const ONCE_MORE: &str = "is kept from learning where its workspace is once more";
+    const AT_ONCE: &str = "compiled where its workspace is, as it had to be before";
+    let said = build(&roots[0], &[]);
+    assert!(!shown(&said) && !again(&said), "{said:?}");
+    // The second remembers as a Jato did that compared no second run:
+    // that the library was not what the first checkout's compiler made.
+    let said = build(&roots[1], &[("JATO_LOOK_TWICE", "0")]);
+    if !shown(&said) {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{said:?}");
+        return;
+    }
+    assert!(again(&said), "{said:?}");
+    // That says nothing of the library. Here it does make something of
+    // where it is: the third is measured once more for all that is
+    // remembered, its two runs differ, and that is written over what
+    // was remembered.
+    let said = build(&roots[2], &[]);
+    assert!(said.iter().any(|d| d.starts_with(ONCE_MORE)), "{said:?}");
+    assert!(shown(&said) && again(&said), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|d| d.starts_with("made where its workspace is, it came out as neither")),
+        "{said:?}"
+    );
+    assert_eq!(p.count("place_proved_here"), 0, "{}", p.stats());
+    // So the fourth is compiled where it is at once, and for longer than
+    // the first time: the command was found out twice.
+    let said = build(&roots[3], &[]);
+    assert!(!shown(&said) && !again(&said), "{said:?}");
+    assert!(!said.iter().any(|d| d.starts_with(ONCE_MORE)), "{said:?}");
+    assert!(
+        said.iter().any(|d| {
+            d.starts_with(AT_ONCE)
+                && d.contains("made where its workspace is, it came out as neither")
+                // Two days, less the second that may have passed.
+                && (d.contains("tried again in 2 days") || d.contains("tried again in 47 hours"))
+        }),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_library_that_is_another_only_where_it_is_shown_elsewhere_says_so() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    // Two places with names of as many parts, and fewer than the place
+    // a compiler is shown its workspace at.
+    let roots = ["one/co", "two/co"].map(|at| p.temp.path().join(at));
+    for root in &roots {
+        write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver='2'\nmembers=['macros','lib','app']\n",
+        );
+        write(
+            root.join("macros/Cargo.toml"),
+            "[package]\nname='macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+        );
+        // How many names lead to the package: the same number in both
+        // checkouts, and another where the workspace is shown elsewhere.
+        write(
+            root.join("macros/src/lib.rs"),
+            r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn parts(_: TokenStream) -> TokenStream {
+    let dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    format!("{}usize", dir.components().count()).parse().unwrap()
+}
+"#,
+        );
+        write(
+            root.join("lib/Cargo.toml"),
+            "[package]\nname='lib'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+        );
+        write(
+            root.join("lib/src/lib.rs"),
+            "#[inline(never)]\nfn made() -> usize {\n    macros::parts!()\n}\n#[inline(never)]\npub fn n() -> usize {\n    made()\n}\n",
+        );
+        write(
+            root.join("app/Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlib={path='../lib'}\n",
+        );
+        write(
+            root.join("app/src/main.rs"),
+            "fn main() {\n    println!(\"{}\", lib::n());\n}\n",
+        );
+    }
+    let build = |root: &Path| {
+        let (_, log) = run_as_asked(&p, root, &["build"], &[]);
+        assert_eq!(
+            String::from_utf8(success(&mut Command::new(root.join("target/debug/app"))).stdout)
+                .unwrap(),
+            format!("{}\n", root.join("lib").components().count()),
+            "in {root:?}: {log}"
+        );
+        assert_eq!(
+            naming_the_mount(&p, &root.join("target")),
+            Vec::<PathBuf>::new(),
+            "in {root:?}"
+        );
+        logged(&log, "lib")
+    };
+    let said = build(&roots[0]);
+    assert!(
+        !said.iter().any(|d| d.contains("is compared with that")),
+        "{said:?}"
+    );
+    // The second is measured by the first, makes another number where it
+    // is shown its workspace, and is compiled again where it is. There
+    // it makes what the first checkout's compiler made, and says so:
+    // nothing of where the two are is in it, and the measure was wrong
+    // for this crate, not the crate for sharing.
+    let said = build(&roots[1]);
+    if !said.iter().any(|d| d.contains("is compared with that")) {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{said:?}");
+        return;
+    }
+    assert!(
+        said.iter()
+            .any(|d| d.starts_with("runs again where its workspace is")
+                && d.contains(
+                    "is not what a compiler made of the same sources in another checkout"
+                )),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().any(|d| d.starts_with(
+            "made where its workspace is, it came out as what another checkout's compiler made"
+        )),
+        "{said:?}"
+    );
+    assert_eq!(p.count("told_alike"), 1, "{}", p.stats());
+    assert_eq!(p.count("told_unlike"), 0, "{}", p.stats());
+}
+
+/// A workspace whose library makes other metadata of the same source
+/// after an edit than from nothing, where its compiler keeps saved state:
+/// it uses a macro of another crate that makes a static inside a macro,
+/// `calls` times, which is all it takes. The library runs a derive as
+/// well, so that its result is one of every checkout only once it was
+/// measured. A library above it and a program do the same.
+fn checkout_going_by_saved_state(root: &Path, calls: usize) {
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['mac','macros','lib','top','app']\n",
+    );
+    write(
+        root.join("mac/Cargo.toml"),
+        "[package]\nname='mac'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        root.join("mac/src/lib.rs"),
+        r#"pub struct Site {
+    pub name: &'static str,
+    pub line: u32,
+}
+pub fn emit(site: &'static Site, value: u64) -> u64 {
+    value + u64::from(site.line) + site.name.len() as u64
+}
+#[macro_export]
+macro_rules! site {
+    ($name:expr) => {{
+        static SITE: $crate::Site = $crate::Site {
+            name: $name,
+            line: line!(),
+        };
+        &SITE
+    }};
+}
+#[macro_export]
+macro_rules! note {
+    ($name:expr, $value:expr) => {{
+        let site = $crate::site!($name);
+        $crate::emit(site, $value)
+    }};
+}
+"#,
+    );
+    write(
+        root.join("macros/Cargo.toml"),
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        root.join("macros/src/lib.rs"),
+        r#"use proc_macro::{TokenStream, TokenTree};
+#[proc_macro_derive(Named)]
+pub fn named(input: TokenStream) -> TokenStream {
+    let mut name = String::new();
+    let mut after = false;
+    let mut count = 0usize;
+    for tree in input {
+        count += 1;
+        if let TokenTree::Ident(ident) = &tree {
+            let text = ident.to_string();
+            if after && name.is_empty() {
+                name = text.clone();
+            }
+            after = text == "struct";
+        }
+    }
+    format!("impl {name} {{ pub fn named(&self) -> usize {{ {count} }} }}")
+        .parse()
+        .unwrap()
+}
+"#,
+    );
+    write(
+        root.join("lib/Cargo.toml"),
+        "[package]\nname='lib'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={path='../mac'}\nmacros={path='../macros'}\n",
+    );
+    let noted: String = (1..=calls)
+        .map(|n| format!("    let _ = mac::note!(\"c\", {n});\n"))
+        .collect();
+    write(
+        root.join("lib/src/lib.rs"),
+        &format!(
+            "#[derive(macros::Named)]\npub struct Who {{\n    pub id: u64,\n}}\n\npub fn check(who: &Who) -> u64 {{\n{noted}    who.id + who.named() as u64\n}}\n"
+        ),
+    );
+    write(
+        root.join("top/Cargo.toml"),
+        "[package]\nname='top'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={path='../mac'}\nmacros={path='../macros'}\nlib={path='../lib'}\n",
+    );
+    write(
+        root.join("top/src/lib.rs"),
+        "#[derive(macros::Named)]\npub struct Above {\n    pub who: lib::Who,\n}\n\npub fn above(above: &Above) -> u64 {\n    let _ = mac::note!(\"above\", 3);\n    lib::check(&above.who) + above.named() as u64\n}\n",
+    );
+    write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ntop={path='../top'}\nlib={path='../lib'}\n",
+    );
+    write(
+        root.join("app/src/main.rs"),
+        "fn main() {\n    let above = top::Above { who: lib::Who { id: 4 } };\n    println!(\"{}\", top::above(&above));\n}\n",
+    );
+}
+
+/// The metadata of the crate `name` below `target`, by the name of each
+/// file.
+fn metadata_of(target: &Path, name: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let prefix = format!("lib{name}-");
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![target.join("debug")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if file != "incremental" {
+                    dirs.push(path);
+                }
+            } else if file.starts_with(&prefix) && file.ends_with(".rmeta") {
+                found.insert(file, fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// Whether the compiler Cargo starts here makes other metadata of a
+/// library after an edit than from nothing: 1.100 does, 1.89 does not.
+fn metadata_goes_by_saved_state() -> bool {
+    let said = success(Command::new("rustc").arg("--version")).stdout;
+    String::from_utf8_lossy(&said)
+        .split(['.', ' '])
+        .nth(2)
+        .and_then(|minor| minor.parse::<u32>().ok())
+        .is_some_and(|minor| minor >= 100)
+}
+
+#[test]
+fn a_library_made_otherwise_after_an_edit_is_every_checkouts_once_its_second_run_agrees() {
+    if !observes() {
+        return;
+    }
+    for (mode, command) in [
+        ("units", "build"),
+        ("whole", "build"),
+        ("wrapper", "build"),
+        ("whole", "check"),
+    ] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        // Named unlike one another and unlike the place a compiler is
+        // shown its workspace at, in length, depth and last part.
+        let roots = [
+            "one/co",
+            "two/further/deeper/co",
+            "three/x/co",
+            "four/y/z/checkout",
+        ]
+        .map(|at| p.temp.path().join(at));
+        let log = p.temp.path().join("decisions.log");
+        let run = |root: &Path, env: &[(&str, &str)]| -> String {
+            let _ = fs::remove_file(&log);
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(Path::new(env!("CARGO")), root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                p.command_in(root)
+            };
+            for (name, value) in env {
+                cmd.env(name, value);
+            }
+            success(cmd.arg(command).env("JATO_LOG", &log));
+            let decided = fs::read_to_string(&log).unwrap_or_default();
+            if command == "build" {
+                assert_eq!(
+                    String::from_utf8(
+                        success(&mut Command::new(root.join("target/debug/app"))).stdout
+                    )
+                    .unwrap(),
+                    "12\n",
+                    "{mode} {command} in {root:?}: {decided}"
+                );
+            }
+            assert_eq!(
+                naming_the_mount(&p, &root.join("target")),
+                Vec::<PathBuf>::new(),
+                "{mode} {command} in {root:?}"
+            );
+            assert_eq!(
+                p.count("build_uncacheable"),
+                0,
+                "{mode} {command}: {decided}"
+            );
+            decided
+        };
+        let compiled = |decided: &str, name: &str| {
+            logged(decided, name)
+                .iter()
+                .any(|d| d.starts_with("stored") || d.starts_with("runs again"))
+        };
+        // The first checkout compiles the library from nothing.
+        checkout_going_by_saved_state(&roots[0], 2);
+        run(&roots[0], &[]);
+        // The second compiled another source first, and comes to the
+        // same one by an edit: its compiler makes other metadata than
+        // the first checkout's did, with what it kept of the source
+        // before. Shown its workspace elsewhere it is no measure by the
+        // first checkout's, and it runs again where it is, as it would
+        // have before. But what it made the first time is kept, and
+        // where the second run makes the same, byte for byte, the
+        // compiler went by neither name.
+        checkout_going_by_saved_state(&roots[1], 1);
+        run(&roots[1], &[]);
+        checkout_going_by_saved_state(&roots[1], 2);
+        let decided = run(&roots[1], &[]);
+        let said = logged(&decided, "lib");
+        if !said.iter().any(|d| d.contains("is compared with that")) {
+            // This system does not let Jato show a compiler its
+            // workspace elsewhere.
+            assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{said:?}");
+            return;
+        }
+        let twice = said.iter().any(|d| {
+            d.contains("is not what a compiler made of the same sources in another checkout")
+        });
+        assert_eq!(
+            twice,
+            metadata_goes_by_saved_state(),
+            "{mode} {command}: {said:?}"
+        );
+        if twice {
+            assert!(
+                said.iter().any(|d| d.starts_with(
+                    "what it made where it was shown its workspace elsewhere is kept"
+                )),
+                "{mode} {command}: {said:?}"
+            );
+            assert!(
+                said.iter()
+                    .any(|d| d.ends_with("what it made there is every checkout's")),
+                "{mode} {command}: {said:?}"
+            );
+            assert_eq!(p.count("place_proved_here"), 1, "{}", p.stats());
+            assert_eq!(p.count("told_unlike"), 0, "{}", p.stats());
+        } else {
+            assert!(p.count("place_proved") >= 1, "{}", p.stats());
+        }
+        let second = metadata_of(&roots[1].join("target"), "lib");
+        assert!(!second.is_empty(), "{mode} {command}");
+        // The third is answered for the library with what the second
+        // made, though it compiled nothing before, and measures what is
+        // above by what the second made of the same.
+        checkout_going_by_saved_state(&roots[2], 2);
+        let decided = run(&roots[2], &[]);
+        assert!(!compiled(&decided, "lib"), "{mode} {command}: {decided}");
+        assert_eq!(
+            metadata_of(&roots[2].join("target"), "lib"),
+            second,
+            "{mode} {command}"
+        );
+        // And the fourth compiles nothing at all.
+        checkout_going_by_saved_state(&roots[3], 2);
+        let decided = run(&roots[3], &[]);
+        for name in ["lib", "top", "app"] {
+            assert!(
+                !compiled(&decided, name),
+                "{mode} {command} {name}: {decided}"
+            );
+        }
+        for name in ["lib", "top"] {
+            assert_eq!(
+                metadata_of(&roots[3].join("target"), name),
+                metadata_of(&roots[2].join("target"), name),
+                "{mode} {command} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_first_run_is_not_kept_where_that_is_turned_off() {
+    if !observes() || !metadata_goes_by_saved_state() {
+        return;
+    }
+    let p = Project::new();
+    let roots = ["one/co", "two/further/deeper/co", "three/x/co"].map(|at| p.temp.path().join(at));
+    let build = |root: &Path| {
+        let (_, log) = run_as_asked(&p, root, &["build"], &[("JATO_LOOK_TWICE", "0")]);
+        logged(&log, "lib")
+    };
+    checkout_going_by_saved_state(&roots[0], 2);
+    build(&roots[0]);
+    checkout_going_by_saved_state(&roots[1], 1);
+    build(&roots[1]);
+    checkout_going_by_saved_state(&roots[1], 2);
+    let said = build(&roots[1]);
+    if !said.iter().any(|d| d.contains("is compared with that")) {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{said:?}");
+        return;
+    }
+    // As it was before a first run was kept: made again where it is,
+    // and remembered for the command.
+    assert!(
+        said.iter()
+            .any(|d| d.starts_with("runs again where its workspace is")),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|d| d.contains("is kept")), "{said:?}");
+    assert_eq!(p.count("place_proved_here"), 0, "{}", p.stats());
+    checkout_going_by_saved_state(&roots[2], 2);
+    let said = build(&roots[2]);
+    assert!(
+        said.iter()
+            .any(|d| d.starts_with("compiled where its workspace is, as it had to be before")),
+        "{said:?}"
+    );
+    // What is remembered there says nothing of a second run, as what
+    // an earlier Jato remembered does not. Where second runs are
+    // compared it is not in force: the command is measured once more,
+    // and comes out as one of every checkout.
+    let fourth = p.temp.path().join("four/y/z/checkout");
+    checkout_going_by_saved_state(&fourth, 2);
+    let (_, log) = run_as_asked(&p, &fourth, &["build"], &[]);
+    let said = logged(&log, "lib");
+    assert!(
+        said.iter()
+            .any(|d| d.starts_with("is kept from learning where its workspace is once more")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().any(|d| d.contains("is compared with that")),
+        "{said:?}"
+    );
+    assert!(
+        p.count("place_proved") + p.count("place_proved_here") >= 1,
+        "{said:?} {}",
+        p.stats()
+    );
+    // And a fifth is answered.
+    let fifth = p.temp.path().join("five/and/a/half/co");
+    checkout_going_by_saved_state(&fifth, 2);
+    let (_, log) = run_as_asked(&p, &fifth, &["build"], &[]);
+    let said = logged(&log, "lib");
+    assert!(said.iter().any(|d| d == "hit"), "{said:?}");
 }
 
 /// A workspace of two libraries with code, one above the other, and a

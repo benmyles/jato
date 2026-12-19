@@ -123,10 +123,17 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                         wire::send(&mut asking, &[&pid.to_le_bytes(), line].concat())?;
                         Ok(command::Knows::heard(&wire::receive(&mut asking)?))
                     },
-                    again: &mut |artifacts| {
+                    again: &mut |artifacts, said| {
                         wire::send(&mut telling, &[2])?;
                         wire::send(&mut telling, artifacts)?;
-                        Ok(wire::receive(&mut telling)? == [1])
+                        let mut answer = wire::receive(&mut telling)?;
+                        if answer == [ASKS_WHAT_IT_SAID] {
+                            // What it made is kept with what it said
+                            // before it is taken away.
+                            wire::send(&mut telling, &said())?;
+                            answer = wire::receive(&mut telling)?;
+                        }
+                        Ok(answer == [1])
                     },
                 };
                 match command::run_piped_hidden(
@@ -369,8 +376,25 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 ) {
                     Ok(command::Piped::Done(done)) => hidden = Some(Ok(*done)),
                     Ok(command::Piped::Again {
-                        named, why: said, ..
+                        named,
+                        why: said,
+                        first,
+                        ..
                     }) => {
+                        if let Some(first) = first {
+                            // Whoever keeps the record keeps what it made
+                            // before it is taken away for the next run.
+                            let (ran, report) = *first;
+                            let mut w = Writer(ran.said());
+                            w.bytes(said.as_bytes());
+                            report.encode(&mut w);
+                            let _ = wire::send(&mut stream, &[FIRST_RUN])
+                                .and_then(|()| wire::send(&mut stream, &w.0))
+                                .and_then(|()| wire::receive(&mut stream));
+                            if let Some((real, _)) = mounted {
+                                command::clear_made(&report, real);
+                            }
+                        }
                         went = 1 + u8::from(named);
                         why = said;
                     }
@@ -442,6 +466,17 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
         _ => Ok(None),
     }
 }
+
+/// The answer to a process that ran a compiler kept from its workspace,
+/// in the place of whether the compiler has to run again: what it said is
+/// to be handed over first. Asked only of a process that runs this Jato.
+const ASKS_WHAT_IT_SAID: u8 = 2;
+
+/// At the head of what a process that ran a compiler with an observer of
+/// its own sends before its answer: the compiler made something else than
+/// another checkout's, and what it said and what was seen of it follow,
+/// to be kept before it runs again.
+const FIRST_RUN: u8 = 0xf1;
 
 /// A place among the machine's running compilers, for a command that is
 /// one. `0` = none, `1` = normal, `2` = fast metadata lane, `3` = heavy link.
@@ -1418,16 +1453,30 @@ impl Server {
                         2 => {
                             let artifacts = wire::receive(&mut stream).unwrap_or_default();
                             let left = first.incomplete.as_deref().and_then(observe::left_how);
-                            let why = if let Some(left) = left {
-                                Some(left.to_owned())
+                            let turned = if let Some(left) = left {
+                                Some(command::Turned::Named(left.to_owned()))
                             } else {
                                 job.hide().and_then(|hide| {
                                     command::wrote_mount(&artifacts, &job.request.cwd, hide)
                                 })
                             };
+                            // A compiler that made something else than
+                            // another checkout's, and nothing else against
+                            // it: what it made is kept before it goes, to
+                            // compare its next run with. The process that
+                            // ran it says what it said.
+                            let mut first = first;
+                            if turned.as_ref().is_some_and(command::Turned::differs)
+                                && job.hide().is_some_and(|hide| hide.twice)
+                                && let Ok(said) = wire::send(&mut stream, &[ASKS_WHAT_IT_SAID])
+                                    .and_then(|()| wire::receive(&mut stream))
+                                && let Ok(ran) = command::Ran::heard(&mut Reader(&said))
+                            {
+                                command::first_look(&job, &mut store, &recipe, &ran, &mut first);
+                            }
+                            let why = turned.map(command::Turned::why);
                             match why {
                                 None => {
-                                    let mut first = first;
                                     if let Some(hide) = job.hide()
                                         && let Err(why) = command::adopt(&store, hide, &mut first)
                                     {
@@ -1732,19 +1781,51 @@ impl Server {
                                 None => Ok(()),
                             })
                             .and_then(|()| wire::receive(&mut stream));
-                        let Ok(done) = done else {
+                        let Ok(mut done) = done else {
                             drop(lock);
                             self.return_store(store);
                             return Ok(());
                         };
+                        // The compiler made something else than another
+                        // checkout's: what it made is still there, and is
+                        // kept before the process takes it away and runs
+                        // the compiler where its workspace is. The state
+                        // it saved is that compiler's to start from.
+                        let mut kept_first = false;
+                        while done == [FIRST_RUN] {
+                            let next = wire::receive(&mut stream).and_then(|said| {
+                                let mut r = Reader(&said);
+                                if let Ok(ran) = Ran::heard(&mut r)
+                                    && let Ok(why) = r.bytes().map(<[u8]>::to_vec)
+                                    && let Ok(mut first) = Report::decode(&mut r)
+                                    && !kept_first
+                                {
+                                    kept_first = true;
+                                    command::first_look(
+                                        &job, &mut store, &recipe, &ran, &mut first,
+                                    );
+                                    job.went_real(
+                                        &store,
+                                        &recipe,
+                                        true,
+                                        &String::from_utf8_lossy(&why),
+                                    );
+                                    if command::restate_own_state(&job, &store) {
+                                        store.count("state_restated", 1);
+                                    }
+                                }
+                                wire::send(&mut stream, &[1])?;
+                                wire::receive(&mut stream)
+                            });
+                            let Ok(next) = next else {
+                                drop(lock);
+                                self.return_store(store);
+                                return Ok(());
+                            };
+                            done = next;
+                        }
                         let mut r = Reader(&done);
-                        let ran = Ran {
-                            code: r.number()? as i32,
-                            success: r.byte()? != 0,
-                            stdout: r.optional()?.map(<[u8]>::to_vec),
-                            stderr: r.optional()?.map(<[u8]>::to_vec),
-                            millis: r.number()?,
-                        };
+                        let ran = Ran::heard(&mut r)?;
                         let waited_ms = r.number()?;
                         let mut report = Report::decode(&mut r)?;
                         if r.0.is_empty() {
@@ -1753,7 +1834,9 @@ impl Server {
                             job.stay_real();
                         } else if let went @ 1.. = r.byte()? {
                             let why = String::from_utf8_lossy(r.bytes()?).into_owned();
-                            job.went_real(&store, &recipe, went == 2, &why);
+                            if !kept_first {
+                                job.went_real(&store, &recipe, went == 2, &why);
+                            }
                         } else if r.bytes().is_err() || r.0 != [command::KEPT_AND_SAID] {
                             // Nor that it was given the variable.
                             job.left_unsaid();

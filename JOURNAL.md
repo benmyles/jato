@@ -1,5 +1,48 @@
 # Work journal
 
+## 2026-12-19 · Jato 0.22.299
+
+0.22.298 tried each crate again that had been compiled where it is for good, and one of the three that were asked about came back with a reason: the metadata of `shiftup-core` was “not what a compiler made of the same sources in another checkout”. Its lead had said that the crate has no build script, no `env!`, no `file!()` and no included file, and named its macros: four derives and one call of `tracing::warn!`. Every crate above it reads that metadata, so none of them could be shared either; in the ninety minutes before, the compilations that followed from it were 324 s of 3,475 s compiled after a miss on this host.
+
+The cause is in the compiler and has nothing to do with where a checkout is. With Cargo alone, Rust 1.100.1, one target directory and one workspace, a library’s metadata after an edit is not what the same source makes from nothing:
+
+| library | edits whose metadata differed from a compilation from nothing |
+|---|---|
+| twelve modules deriving with `serde`, `utoipa`, `sqlx` and `thiserror` and calling `tracing::warn!`, `cargo check` | 7 of 8 |
+| the same, `cargo build` | 7 of 8, and 9 of 10 in another run |
+| plain structs; built-in derives; `serde` alone; `thiserror` alone; generic functions; `#[inline]` functions | 0 of 6 each |
+| `tracing::warn!` alone | 5 of 6 |
+| a `macro_rules!` macro of another crate in the workspace that calls a second one, which declares a static | 3 to 5 of 6, with one module, two, four and twelve |
+| a derive of a procedural macro in the workspace alone | 0 of 8 |
+
+The smallest edit that does it adds a statement with one more call of such a macro. Taking one away, or changing a value, does not. The metadata then differs in length, by ten bytes in the smallest case and by 32 to 150 in the larger ones. Compiled again from the state it left, with nothing changed, the library’s metadata is the same every time (0 of 16), and two compilations from nothing agree. The pinned nightly (1.102) does the same; Rust 1.89 does not, for the smallest edit. I did not look for the place in rustc. So two checkouts that come to the same sources by different edits make different metadata, neither is wrong, and a comparison between them fails for nearly every crate that logs.
+
+Jato measured a crate of a checkout by exactly that comparison. Now a compiler that was shown its workspace elsewhere and made something else than the other checkout’s, with nothing else against it, has what it made recorded before it is taken away, under a name for the place that no command asks by. It runs again where its workspace is, as it did before, from the state the first run saved. If the record of that run holds the first run’s metadata and programs byte for byte, the compiler went by neither the place nor the checkout: the first run’s record is stored again under the place’s name alone and is every checkout’s. That is the evidence the comparison with another checkout gave, two compilers at two unlike names making the same, with one difference: the second compiler starts from what the first kept. It rests on rustc running every macro again in every session, which I checked for a macro called like a function, a derive and an attribute on 1.89, 1.100.1 and the nightly (each ran once per compilation, four times in four), and which the suite now holds to: the three kinds each make a number of where their package is, the first run is kept, the second differs, and every checkout’s program prints its own number.
+
+Four checkouts of a library that uses such a macro and a derive, with a library above it and a program, built with the installed 0.22.298 and with this change, each on a cache of its own. The first compiles from nothing, the second compiles another source first and comes to the same one by an edit, the third and fourth compile from nothing.
+
+| | 0.22.298 | 0.22.299 |
+|---|---|---|
+| second checkout | library compiled twice, tied, remembered for a day; the two above compiled | library compiled twice, its first run every checkout’s; the two above compiled |
+| third | library compiled, told at once; the two above measured by the first checkout’s, the same | library answered; the two above measured by the second’s, the same |
+| fourth | library compiled again; the two above answered | nothing compiled |
+
+Under 0.22.298 the two crates above were shared in the end only because the third and fourth checkout compiled the library from nothing, as the first had, and so read the same metadata. A checkout that comes to it by an edit reads its own and compiles them, as the second did, and that is what worktrees in use do. The table is a workspace of five small crates; the test runs it as units, in a whole build and under a Cargo that only starts the wrapper, for a build and a check. What the change does to the compile time on this host is not measured yet: it needs the release in use.
+
+0.22.298 remembers for a day each command whose compiler made something else than another checkout’s. Left alone, the change would have reached those a day late. What is remembered now says what the second run was like, or that none was compared, and a memory of that difference which says neither is not in force: the command is measured once more, and what is found is written over it. It costs each such command one more compilation where the crate does make something of its place.
+
+In the first hour of 0.22.298 on this host (15:02 to 16:04 UTC, 24 of Jato’s logs) 17 compilations were measured by another checkout’s result and 10 came out the same; 77 compilations ran a second time for any reason, the target directory’s included. The compilers that ran after a miss took 1,809 s. 819 s of that followed a source that differed from every recorded one, which no cache answers, and 195 s (11%) followed metadata or an archive of a library below that differed from another checkout’s: that is the most this change can take away there, and less where the library below was itself edited.
+
+A second run under a supervisor that only holds the cache now takes up the state the first run saved, where the first run is kept: the process that ran the compiler hands over what the compiler said and what was seen of it before it takes the files away, which is also the word the supervisor needed to restate the state.
+
+Three lines were added before the cause was known, and found it. A measured compilation that differs says how the sizes compare (“3517 bytes here, 3507 there”). A second run says whether it came out as the other checkout’s compiler had, as its own first run had, or as neither. And where a compiler could have been measured by a result of the same command that was of other inputs, the log says which input.
+
+`a_library_made_otherwise_after_an_edit_is_every_checkouts_once_its_second_run_agrees` covers the four checkouts in the three modes; it expects the second run on Rust 1.100 and later and the plain comparison on 1.89. `a_first_run_is_not_kept_where_that_is_turned_off` covers `JATO_LOOK_TWICE=0`, and then a checkout without it that is measured once more over what was remembered and a fifth that is answered. `what_was_remembered_before_second_runs_is_measured_once_and_not_every_time` covers the other outcome: a library that does make a number of where it is, remembered as an earlier Jato would, measured once more, found out by its two runs, and compiled where it is at once in the next checkout for two days. `a_number_a_macro_makes_of_where_a_library_is_is_right_in_every_checkout` now runs for the three kinds of macro, and `a_library_that_is_another_only_where_it_is_shown_elsewhere_says_so` covers a crate that is the same in every checkout and another thing only where it is shown elsewhere. Unit tests cover the record stored beside the kept one and the kept one taken away, and the word after the place’s name.
+
+One test of the suite failed once on Rust 1.89 while 0.22.298 was qualified, and passed when the suite was run again on the same tree: the third worktree of `crates_that_run_a_macro_are_shared_between_worktrees_of_a_repository` compiled one crate that should have been answered. What it built was right. 468 further runs of the test and six of the 91 tests around it did not show it again, and I do not know the cause.
+
+Not reached: a crate above a library that was believed here is compiled once, told, and the next checkout measures it, so a whole workspace is shared from the fourth checkout on where it could be from the third. The record of the second run is kept beside the first run’s and holds an archive of the same objects under other names.
+
 ## 2026-12-19 · Jato 0.22.298
 
 This release carries what was written up as 0.22.297 below, which was never published on its own. Its suites passed on the kernel observer and on packed storage and failed one test each in the other two, for the tests’ sake: one expected, on Rust 1.89, a line only the nightly compiler prints, and one read Cargo's `Checking` lines from the stream Jato's log lines were written to, where a line of the one landed in the middle of a line of the other (`follow` now keeps the log in a file).
