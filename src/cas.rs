@@ -1716,12 +1716,28 @@ pub fn damaged_index(error: &anyhow::Error) -> bool {
 }
 
 /// Move a damaged index out of the way. Its objects stay, to be collected
-/// inline or adopted again as the same outputs are stored.
-pub fn set_aside(dir: &Path) {
+/// inline or adopted again as the same outputs are stored. Every record is
+/// lost with it, so say why beside it: the index that takes its place
+/// knows nothing of this one.
+pub fn set_aside(dir: &Path, why: &anyhow::Error) {
     let stamp = now();
+    let mut moved = false;
     for suffix in ["", "-lck"] {
         let from = dir.join(format!("index-v3.mdbx{suffix}"));
-        let _ = fs::rename(&from, dir.join(format!("damaged-{stamp}{suffix}")));
+        moved |= fs::rename(&from, dir.join(format!("damaged-{stamp}{suffix}"))).is_ok();
+    }
+    if moved {
+        let _ = fs::write(
+            dir.join(format!("damaged-{stamp}.why")),
+            format!(
+                "Jato {} put this index aside and started another: {why:#}\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+        crate::command::log(
+            "index",
+            format_args!("put aside as damaged-{stamp}: {why:#}"),
+        );
     }
 }
 
@@ -2708,8 +2724,16 @@ impl Store {
             .transpose()?;
         let mut store = match Self::at(dir.clone()) {
             Err(e) if damaged_index(&e) => {
-                set_aside(&dir);
-                Self::at(dir)?
+                // One process at a time, and only what is damaged still:
+                // the index another process started in its place is whole.
+                let _turn = crate::ofd_lock::OfdLock::lock(&dir, "aside", 0);
+                match Self::at(dir.clone()) {
+                    Err(e) if damaged_index(&e) => {
+                        set_aside(&dir, &e);
+                        Self::at(dir)?
+                    }
+                    other => other?,
+                }
             }
             other => other?,
         };
@@ -16046,5 +16070,185 @@ mod tests {
         }
         assert_eq!(store.get_check_plan(b"test-plan").unwrap(), b"verified");
         assert!(store.has_object(&digest));
+    }
+
+    #[test]
+    fn an_index_that_is_put_aside_says_why_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        {
+            let store = Store::open_at(dir.clone()).unwrap();
+            store.put_aux(crate::index::AUX_KIND_PROBE, b"before", b"yes");
+        }
+        set_aside(&dir, &anyhow::anyhow!("a page of it was not there"));
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n == "index-v3.mdbx"), "{names:?}");
+        let why = names.iter().find(|n| n.ends_with(".why")).unwrap();
+        assert!(names.contains(&why.trim_end_matches(".why").to_owned()));
+        let said = fs::read_to_string(dir.join(why)).unwrap();
+        assert!(
+            said.contains("a page of it was not there") && said.contains(env!("CARGO_PKG_VERSION")),
+            "{said}"
+        );
+        // Nothing to put aside, nothing said.
+        set_aside(&dir, &anyhow::anyhow!("again"));
+        assert_eq!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".why"))
+                .count(),
+            1
+        );
+        let store = Store::open_at(dir).unwrap();
+        assert!(
+            store
+                .get_aux(crate::index::AUX_KIND_PROBE, b"before")
+                .is_none()
+        );
+    }
+
+    /// The last process that has an index open leaves its lock file in
+    /// place where commits are not steady yet, and the next one alone
+    /// takes it up. Two that arrive while it closes both find the file
+    /// taken and go on beside each other. An earlier Jato left that file
+    /// without its mutexes, and every transaction of the two was refused
+    /// until both had gone: the index was taken for damaged, put aside,
+    /// and every record of the cache was lost with it. Neither may find
+    /// the index unusable, after a close of this Jato or of an earlier
+    /// one, and none may be put aside for what is wrong with a handle.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_index_opened_by_two_processes_as_its_last_user_closes_is_kept() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "JATO_TEST_OPENS_AS_ANOTHER_CLOSES";
+        const KIND: u8 = crate::index::AUX_KIND_PROBE;
+        const NAME: &str =
+            "cas::tests::an_index_opened_by_two_processes_as_its_last_user_closes_is_kept";
+        if let Some(spec) = std::env::var_os(CHILD) {
+            let spec = spec.into_string().unwrap();
+            let mut parts = spec.split('\n');
+            let dir = PathBuf::from(parts.next().unwrap());
+            let key = parts.next().unwrap();
+            let said = |what: &dyn std::fmt::Display| -> ! {
+                let _ = writeln!(std::io::stderr(), "child {key}: {what:#}");
+                std::process::exit(3);
+            };
+            if key.starts_with("first") {
+                // The one that has the index first and closes it last.
+                crate::mdbx::close_as_an_earlier_jato(key == "first-earlier");
+                let store = Store::open_at(dir).unwrap_or_else(|e| said(&e));
+                store.put_aux(KIND, b"first", b"yes");
+                return;
+            }
+            let store = Store::open_at(dir.clone()).unwrap_or_else(|e| said(&e));
+            if store.get_aux(KIND, b"first").is_none() {
+                said(&"what the first process stored is not there");
+            }
+            store.put_aux(KIND, key.as_bytes(), b"yes");
+            if store.get_aux(KIND, key.as_bytes()).is_none() {
+                said(&"what this process stored is not there");
+            }
+            let again = crate::mdbx::opened_again();
+            if again > 0 {
+                let _ = fs::write(dir.join(format!("again-{key}")), again.to_string());
+            }
+            return;
+        }
+        let child = |dir: &Path, key: &str| {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env(CHILD, format!("{}\n{key}", dir.display()))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let hold = |file: &File, kind: libc::c_short| {
+            let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+            lock.l_type = kind;
+            lock.l_whence = libc::SEEK_SET as libc::c_short;
+            lock.l_start = 0;
+            lock.l_len = 1;
+            let done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) };
+            assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        };
+        let rounds: usize = std::env::var("JATO_TEST_OPEN_ROUNDS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(12);
+        let mut came_back = 0;
+        for round in 0..rounds {
+            let earlier = round % 2 == 1;
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("cache");
+            let first = if earlier { "first-earlier" } else { "first" };
+            assert!(
+                child(&dir, first).wait().unwrap().success(),
+                "round {round}"
+            );
+            // Stand where a process that is closing the index stands: it
+            // holds the first byte of the lock file for itself.
+            let lck = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join("index-v3.mdbx-lck"))
+                .unwrap();
+            let inode = {
+                use std::os::unix::fs::MetadataExt;
+                lck.metadata().unwrap().ino()
+            };
+            hold(&lck, libc::F_WRLCK as libc::c_short);
+            let keys: Vec<String> = (0..2 + round % 3).map(|i| format!("child-{i}")).collect();
+            let children: Vec<_> = keys.iter().map(|key| child(&dir, key)).collect();
+            // All of them wait for that byte before it is let go.
+            let waiting = || {
+                fs::read_to_string("/proc/locks").map_or(0, |locks| {
+                    locks
+                        .lines()
+                        .filter(|l| l.contains("->") && l.contains(&format!(":{inode} ")))
+                        .count()
+                })
+            };
+            let started = std::time::Instant::now();
+            while waiting() < children.len() && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            hold(&lck, libc::F_UNLCK as libc::c_short);
+            drop(lck);
+            for mut child in children {
+                let status = child.wait().unwrap();
+                assert!(status.success(), "round {round}: {status:?}");
+            }
+            let names: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            let aside: Vec<_> = names.iter().filter(|n| n.starts_with("damaged-")).collect();
+            assert!(aside.is_empty(), "round {round}: put aside: {aside:?}");
+            let again = names.iter().filter(|n| n.starts_with("again-")).count();
+            assert!(
+                earlier || again == 0,
+                "round {round}: {again} opened the index again after a close of this Jato"
+            );
+            came_back += again;
+            let store = Store::open_at(dir.clone()).unwrap();
+            for key in std::iter::once("first").chain(keys.iter().map(String::as_str)) {
+                assert!(
+                    store.get_aux(KIND, key.as_bytes()).is_some(),
+                    "round {round}: {key} is gone"
+                );
+            }
+        }
+        // What an earlier Jato left has to have been met at all.
+        eprintln!("opened again after an earlier Jato's close: {came_back}");
+        assert!(rounds < 12 || came_back > 0);
     }
 }

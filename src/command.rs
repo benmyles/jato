@@ -3367,7 +3367,7 @@ fn lookup(
     if let Err(e) = &found
         && crate::cas::damaged_index(e)
     {
-        crate::cas::set_aside(&store.dir);
+        crate::cas::set_aside(&store.dir, e);
     }
     found
 }

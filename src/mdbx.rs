@@ -109,6 +109,9 @@ unsafe extern "C" {
     fn jato_mdbx_is_notfound(rc: c_int) -> c_int;
     fn jato_mdbx_is_keyexist(rc: c_int) -> c_int;
     fn jato_mdbx_is_corrupted(rc: c_int) -> c_int;
+    fn jato_mdbx_is_unusable_handle(rc: c_int) -> c_int;
+    #[cfg(test)]
+    fn jato_mdbx_test_close_as_before(on: c_int);
     fn jato_mdbx_is_readers_full(rc: c_int) -> c_int;
 }
 
@@ -120,6 +123,13 @@ pub struct MdbxError {
 impl MdbxError {
     pub fn is_corrupted(self) -> bool {
         unsafe { jato_mdbx_is_corrupted(self.code) != 0 }
+    }
+
+    /// The handle could not be used: the mutexes in the lock file were not
+    /// there, or the handle gave up after finding that. It says nothing of
+    /// the index.
+    pub fn is_unusable_handle(self) -> bool {
+        unsafe { jato_mdbx_is_unusable_handle(self.code) != 0 }
     }
 }
 
@@ -257,6 +267,36 @@ impl Drop for EnvInner {
     }
 }
 
+/// How often an index is opened again whose lock file had no mutexes.
+const LOCKLESS_TRIES: u32 = 400;
+
+/// How often this process opened an index again for that.
+static OPENED_AGAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+pub(crate) fn opened_again() -> u32 {
+    OPENED_AGAIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How long to stay away before opening such an index again: no two
+/// processes the same, so that one of them finds nobody there, and longer
+/// the more often it was tried.
+fn apart(tries: u32) -> std::time::Duration {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mixed = (now ^ std::process::id().wrapping_mul(0x9e37_79b9)).wrapping_mul(0x85eb_ca6b);
+    let step = 100 * u64::from(tries.min(40));
+    std::time::Duration::from_micros(50 + step + u64::from(mixed >> 16) % (2 * step + 400))
+}
+
+/// Close as an earlier Jato did, which destroyed the mutexes of a lock
+/// file it left in place.
+#[cfg(test)]
+pub(crate) fn close_as_an_earlier_jato(on: bool) {
+    unsafe { jato_mdbx_test_close_as_before(i32::from(on)) }
+}
+
 /// Shared handle to an open `libmdbx` environment. Cloning is cheap (`Arc`).
 #[derive(Clone)]
 pub struct Env {
@@ -313,23 +353,63 @@ impl Env {
         // Lock-file initialization can synchronously flush storage. Only
         // callers opening this same key need to wait for it.
         let mut raw: *mut RawEnv = ptr::null_mut();
-        let rc = unsafe {
-            jato_mdbx_open(
-                c_path.as_ptr(),
-                geo.size_lower,
-                geo.size_now,
-                geo.size_upper,
-                geo.growth_step,
-                geo.shrink_threshold,
-                geo.max_dbs,
-                geo.max_readers,
-                i32::from(exclusive),
-                &mut raw,
-            )
-        };
-        if let Err(error) = check(rc, "opening libmdbx environment") {
-            registry.release(&reg_key);
-            return Err(error);
+        let mut tries = 0;
+        loop {
+            let rc = unsafe {
+                jato_mdbx_open(
+                    c_path.as_ptr(),
+                    geo.size_lower,
+                    geo.size_now,
+                    geo.size_upper,
+                    geo.growth_step,
+                    geo.shrink_threshold,
+                    geo.max_dbs,
+                    geo.max_readers,
+                    i32::from(exclusive),
+                    &mut raw,
+                )
+            };
+            if let Err(error) = check(rc, "opening libmdbx environment") {
+                registry.release(&reg_key);
+                return Err(error);
+            }
+            // Whoever has the index for itself made the mutexes in its
+            // lock file. Anybody else finds them as they were left, and
+            // an earlier Jato left none as the last to close: two that
+            // open together then are each turned away at every
+            // transaction until both have closed at one moment. Find
+            // that out here, where closing costs nothing, and come
+            // back: the first to find nobody there makes them anew.
+            if exclusive {
+                break;
+            }
+            let mut txn: *mut RawTxn = ptr::null_mut();
+            let rc = unsafe { jato_mdbx_txn_begin(raw, 1, &mut txn) };
+            if rc == 0 {
+                unsafe {
+                    let _ = jato_mdbx_txn_abort(txn);
+                }
+                break;
+            }
+            let error = MdbxError { code: rc };
+            if !error.is_unusable_handle() {
+                // Anything else is for the first transaction to say.
+                break;
+            }
+            unsafe {
+                let _ = jato_mdbx_close(raw);
+            }
+            raw = ptr::null_mut();
+            if tries == LOCKLESS_TRIES {
+                registry.release(&reg_key);
+                return Err(anyhow::Error::new(error).context(format!(
+                    "the lock file of {} has no mutexes, and other processes hold it",
+                    path.display()
+                )));
+            }
+            tries += 1;
+            OPENED_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(apart(tries));
         }
         let inner = Arc::new(EnvInner {
             raw,
@@ -893,6 +973,201 @@ mod tests {
         assert!(second.wait_with_output()?.status.success());
         assert_eq!(env.reader_check(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn a_handle_that_gave_up_is_no_damage_to_the_index() {
+        const MDBX_CORRUPTED: i32 = -30796;
+        const MDBX_PANIC: i32 = -30795;
+        let gave_up = MdbxError { code: MDBX_PANIC };
+        assert!(gave_up.is_unusable_handle() && !gave_up.is_corrupted());
+        let no_mutex = MdbxError { code: libc::EINVAL };
+        assert!(no_mutex.is_unusable_handle() && !no_mutex.is_corrupted());
+        let damaged = MdbxError {
+            code: MDBX_CORRUPTED,
+        };
+        assert!(damaged.is_corrupted() && !damaged.is_unusable_handle());
+    }
+
+    /// Processes that open one index at the same moment, where nobody
+    /// had it open, look, close it, open it again, write a record and go:
+    /// as the compilers Cargo starts together do under a Cargo that only
+    /// starts Jato's wrapper, each of which asks what is known of its
+    /// compiler before it looks its command up. A second wave starts as
+    /// the first ends. Every record has to be there for whoever looks
+    /// next, and none of an earlier round may be gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn records_of_processes_that_open_together_are_all_kept() {
+        use std::io::Write;
+        use std::process::Command;
+
+        const CHILD: &str = "JATO_TEST_OPEN_TOGETHER";
+        const WAVE: usize = 4;
+        // What a child found wrong: a record of an earlier round that is
+        // not there (3), or an index that could not be used at all (5).
+        const GONE: i32 = 3;
+        const UNUSABLE: i32 = 5;
+        if let Some(spec) = std::env::var_os(CHILD) {
+            let spec = spec.into_string().unwrap();
+            let mut parts = spec.split('\n');
+            let path = Path::new(parts.next().unwrap());
+            let go = Path::new(parts.next().unwrap());
+            let key = parts.next().unwrap();
+            let pause: u64 = parts.next().unwrap().parse().unwrap();
+            let round: usize = parts.next().unwrap().parse().unwrap();
+            // A child whose parent is gone must not wait for ever.
+            let waiting = std::time::Instant::now();
+            while !go.exists() {
+                if waiting.elapsed() > std::time::Duration::from_secs(20) {
+                    std::process::exit(4);
+                }
+                std::hint::spin_loop();
+            }
+            // Said where the parent's own output goes: the test's output
+            // is not shown for a child.
+            let said = |code: i32, step: &str, what: &dyn std::fmt::Display| -> ! {
+                let _ = writeln!(std::io::stderr(), "child {key}: {step}: {what:#}");
+                std::process::exit(code);
+            };
+            let earlier = |ro: &RoTxn<'_>, step: &str| {
+                let Ok(dbi) = ro.open_db("t") else {
+                    if round > 0 {
+                        said(GONE, step, &"the table is not there");
+                    }
+                    return;
+                };
+                for back in 1..=round.min(3) {
+                    for i in 0..2 * WAVE {
+                        let was = format!("{}-{i}", round - back);
+                        match ro.exists(dbi, was.as_bytes()) {
+                            Ok(true) => {}
+                            Ok(false) => said(GONE, step, &format!("{was} is gone")),
+                            Err(e) => said(UNUSABLE, step, &e),
+                        }
+                    }
+                }
+            };
+            {
+                let env = Env::open(path, Geometry::default())
+                    .unwrap_or_else(|e| said(UNUSABLE, "open", &e));
+                let ro = env
+                    .begin_ro()
+                    .unwrap_or_else(|e| said(UNUSABLE, "read", &e));
+                earlier(&ro, "first look");
+            }
+            std::thread::sleep(std::time::Duration::from_micros(pause / 3));
+            let env = Env::open(path, Geometry::default())
+                .unwrap_or_else(|e| said(UNUSABLE, "open again", &e));
+            {
+                let ro = env
+                    .begin_ro()
+                    .unwrap_or_else(|e| said(UNUSABLE, "read again", &e));
+                earlier(&ro, "second look");
+            }
+            std::thread::sleep(std::time::Duration::from_micros(pause));
+            for part in ["", "+"] {
+                let mut rw = env
+                    .begin_rw()
+                    .unwrap_or_else(|e| said(UNUSABLE, "write", &e));
+                let dbi = rw
+                    .open_or_create_db("t")
+                    .unwrap_or_else(|e| said(UNUSABLE, "table", &e));
+                rw.put(dbi, format!("{key}{part}").as_bytes(), b"made")
+                    .unwrap_or_else(|e| said(UNUSABLE, "put", &e));
+                rw.commit().unwrap_or_else(|e| said(UNUSABLE, "commit", &e));
+            }
+            return;
+        }
+        let rounds: usize = std::env::var("JATO_TEST_OPEN_ROUNDS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(20);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index-v3.mdbx");
+        let mut unusable = 0;
+        for round in 0..rounds {
+            let wave = |second: usize| -> (std::path::PathBuf, Vec<std::process::Child>) {
+                let go = dir.path().join(format!("go-{round}-{second}"));
+                let children = (0..WAVE)
+                    .map(|i| {
+                        let i = i + second * WAVE;
+                        let spec = format!(
+                            "{}\n{}\n{round}-{i}\n{}\n{round}",
+                            path.display(),
+                            go.display(),
+                            (round * 7 + i * 13) % 5 * 700
+                        );
+                        Command::new(std::env::current_exe().unwrap())
+                            .args([
+                                "--exact",
+                                "mdbx::tests::records_of_processes_that_open_together_are_all_kept",
+                            ])
+                            .env(CHILD, spec)
+                            .stdout(std::process::Stdio::null())
+                            .spawn()
+                            .unwrap()
+                    })
+                    .collect();
+                (go, children)
+            };
+            let (first_go, first) = wave(0);
+            let (second_go, second) = wave(1);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            fs::write(&first_go, "").unwrap();
+            // The second wave starts while the first one is ending.
+            std::thread::sleep(std::time::Duration::from_micros(
+                1500 + (round as u64 * 311) % 3000,
+            ));
+            fs::write(&second_go, "").unwrap();
+            let mut failed = false;
+            for mut child in first.into_iter().chain(second) {
+                match child.wait().unwrap().code() {
+                    Some(0) => {}
+                    Some(UNUSABLE) => failed = true,
+                    status => panic!("round {round}: a child ended with {status:?}"),
+                }
+            }
+            let _ = fs::remove_file(first_go);
+            let _ = fs::remove_file(second_go);
+            let env = Env::open(&path, Geometry::default()).unwrap();
+            if failed {
+                // What a child could not write, nobody misses.
+                unusable += 1;
+                let mut rw = env.begin_rw().unwrap();
+                let dbi = rw.open_or_create_db("t").unwrap();
+                for i in 0..2 * WAVE {
+                    for part in ["", "+"] {
+                        rw.put(dbi, format!("{round}-{i}{part}").as_bytes(), b"made")
+                            .unwrap();
+                    }
+                }
+                rw.commit().unwrap();
+            }
+            let ro = env.begin_ro().unwrap();
+            let dbi = ro.open_db("t").unwrap();
+            for back in 0..=round.min(40) {
+                for i in 0..2 * WAVE {
+                    for part in ["", "+"] {
+                        let was = format!("{}-{i}{part}", round - back);
+                        assert!(
+                            ro.exists(dbi, was.as_bytes()).unwrap(),
+                            "after round {round}, {was} is gone"
+                        );
+                    }
+                }
+            }
+            // Commits that are never made steady keep every page they
+            // retire: the file would grow by the round.
+            if round % 50 == 49 {
+                drop(ro);
+                env.sync().unwrap();
+            }
+        }
+        assert_eq!(
+            unusable, 0,
+            "rounds in which a process could not use the index"
+        );
     }
 
     #[cfg(target_os = "linux")]

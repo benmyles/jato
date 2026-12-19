@@ -30,6 +30,7 @@ fn main() {
         .define("JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES", "1")
         // Reopen an idle index without flushing the temporary IPC header on Btrfs.
         .define("JATO_MDBX_TRANSIENT_LCK", "1")
+        .define("JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE", "1")
         .opt_level(2)
         .warnings(false)
         .compile("jato_mdbx");

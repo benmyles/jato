@@ -24933,16 +24933,27 @@ int lck_upgrade(MDBX_env *env, bool dont_wait) {
   return rc;
 }
 
+#if defined(JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE)
+/* Jato: for tests of what an earlier Jato leaves behind as it closes. */
+int jato_mdbx_drowns_locks_as_before;
+#endif
+
 #if defined(JATO_MDBX_TRANSIENT_LCK) && defined(__linux__) && !MDBX_MMAP_NEEDS_JOLT
 /* Only used while holding both exclusive locks. The padding following
  * mlcnt is zeroed before mutex initialization, even by older versions.
  * It can hold an idle hint after both mutexes have been destroyed, without
  * changing the lock format. If there is no room, keep the original flush. */
-static inline void *jato_idle_hint(lck_t *lck) {
+static inline void *jato_idle_hint_room(lck_t *lck) {
   const size_t at = offsetof(lck_t, mlcnt) + sizeof(lck->mlcnt);
-  if (at + sizeof(globals.bootid) > offsetof(lck_t, pgops) || !(globals.bootid.x | globals.bootid.y))
+  if (at + sizeof(globals.bootid) > offsetof(lck_t, pgops))
     return nullptr;
   return (unsigned char *)lck + at;
+}
+
+static inline void *jato_idle_hint(lck_t *lck) {
+  if (!(globals.bootid.x | globals.bootid.y))
+    return nullptr;
+  return jato_idle_hint_room(lck);
 }
 
 static bool jato_btrfs_lck(MDBX_env *env) {
@@ -24965,18 +24976,32 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const uint32
 
     VERBOSE("%p got exclusive, drown ipc-locks", (void *)env);
     eASSERT(env, current_pid == env->pid);
+    const bool synced = lck->unsynced_pages.weak == 0;
 #if MDBX_LOCKING == MDBX_LOCKING_SYSV
     if (env->me_sysv_ipc.semid != -1)
       rc = semctl(env->me_sysv_ipc.semid, 2, IPC_RMID) ? errno : 0;
 #else
-    rc = lck_ipclock_destroy(&lck->rdt_lock);
-    if (rc == 0)
-      rc = lck_ipclock_destroy(&lck->wrt_lock);
+#if defined(JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE)
+    /* Jato: a lock file that is not truncated below keeps its mutexes.
+     * Processes that waited for this close to end are all let in at once,
+     * and none of two or more of them can take the file for itself: each
+     * finds the other there (lck_seize). They go on beside each other on
+     * the file as it is, which the size of the file tells them only after
+     * a steady close. Mutexes destroyed here would refuse every one of
+     * their transactions (EINVAL), until all of them had gone at the same
+     * moment. Nobody holds either mutex now, and whoever does take the
+     * file for itself makes both anew. */
+    if (synced || jato_mdbx_drowns_locks_as_before)
+#endif
+    {
+      rc = lck_ipclock_destroy(&lck->rdt_lock);
+      if (rc == 0)
+        rc = lck_ipclock_destroy(&lck->wrt_lock);
+    }
 #endif /* MDBX_LOCKING */
 
     eASSERT(env, rc == 0);
     if (rc == 0) {
-      const bool synced = lck->unsynced_pages.weak == 0;
 #if defined(JATO_MDBX_TRANSIENT_LCK) && defined(__linux__) && !MDBX_MMAP_NEEDS_JOLT
       /* The ordinary close invalidates the handle's signature. A failed
        * open or a dead owner must leave the unmarked recovery path. */
@@ -26132,6 +26157,18 @@ __cold static int lck_setup_locked(MDBX_env *env) {
             MDBX_LOCK_FORMAT);
       return MDBX_VERSION_MISMATCH;
     }
+#if defined(JATO_MDBX_TRANSIENT_LCK) && defined(__linux__) && !MDBX_MMAP_NEEDS_JOLT
+    /* Jato: the hint says that the last user went in good order. Whoever
+     * joins the file after that is a user again and may yet be interrupted:
+     * the hint goes, and the last of them to close writes it anew. Nobody
+     * reads it but a process that has the file for itself. */
+    void *const stale = jato_idle_hint_room(lck);
+    if (stale) {
+      static const bin128_t none;
+      if (memcmp(stale, &none, sizeof(none)) != 0)
+        memset(stale, 0, sizeof(none));
+    }
+#endif
   }
 
   err = lck_init(env, inprocess_neighbor, lck_seize_rc);

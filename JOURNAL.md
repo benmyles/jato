@@ -1,5 +1,33 @@
 # Work journal
 
+## 2026-12-19 · Jato 0.22.300
+
+One test of the default suite failed while 0.22.299 was qualified and passed when the suite ran again: the second checkout of `a_checkouts_crates_that_run_a_macro_are_shared_between_checkouts` found no result for six commands that the first checkout had stored under the same recipes between 0.7 and 3.3 seconds before, and found the results of seven others. The same had been seen twice before, once under Clippy on Rust 1.89 and once in another test while 0.22.298 was qualified, and each time the build was right and only not shared. This time the log was kept.
+
+What it showed: of the first build’s four compilers of one wave, each of which had waited 2.5 seconds before its lookup, three had stored results that were lost and one a result that was there, as was everything stored after that wave; everything stored before it was lost. No record had been evicted, trimmed or retired, and the stray sweep takes objects, not records. That fits four processes that each put the index aside and started another: the records of three went into indexes that were put aside in turn, and the fourth’s index stayed. The test’s cache was gone by then, so the files were not seen.
+
+The cause is three things in a row.
+
+1. libmdbx keeps two mutexes in the index’s lock file. The last process to close an index destroys them, and truncates the file only if every commit is steady. Jato closes without a sync, so the file nearly always stays, with the mutexes gone.
+2. A process that opens the index while another closes it waits for the first byte of the lock file. When the close ends, every process that waited is let in. One alone takes the file for itself and makes the mutexes anew. Two or more each find the other there and go on beside each other, and nobody makes them: a truncated file would have told them, a kept one does not. Every transaction of theirs is then refused (`EINVAL` from `pthread_mutex_lock`, `MDBX_PANIC` after it) until all of them have closed at one moment.
+3. Jato counted `MDBX_PANIC` as damage to the index, moved the index to `damaged-<time>` and started an empty one, without a word. Processes that had the old file open went on writing to it.
+
+So the whole index was lost for what was wrong with two handles. It takes a moment in which nobody has the cache open and two processes that arrive in it: compilers that Cargo starts together as the command before ends, under a Cargo that only starts the wrapper, where every compiler opens the cache twice (once to ask what is known of the compiler, once to look its command up). The cache this host builds with shows no `damaged-*` file: something there nearly always has the index open.
+
+| | 0.22.299 | 0.22.300 |
+|---|---|---|
+| two to four processes held at the lock file’s first byte until the last user has closed (the new test) | fails in its first round: what the first process stored is not there | passes; nobody comes back after a close of this Jato, all of them after one as an earlier Jato made it |
+| eight processes in two waves that open, look, close, open again and write, 400 rounds a run | 159 of 240 runs had a round in which a process could not use the index, about one round in 350 | 0 of 120 runs |
+| six processes that open once and write, 5,000 rounds a run | 2 of 12 runs | not run |
+
+What changed:
+
+- The lock file keeps its mutexes where the last close leaves it in place (`JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE` in `lck_destroy`). Nobody holds either at that moment, whoever takes the file for itself makes both anew as before, and whoever joins it finds them usable. A joiner clears the hint that says the last user went in good order, so that only a last close in good order leaves one.
+- A process that opens an index to share it starts one read transaction before anybody is given the handle. Where the mutexes are not there, as an earlier Jato leaves them, it closes the index and comes back after a wait no two processes share (`Env::open_mode`, `LOCKLESS_TRIES`, `apart`).
+- `MDBX_PANIC` is no damage to an index (`jato_mdbx_is_corrupted`). Where an index is put aside for damage to its file, one process at a time decides and only an index that is damaged still when opened again goes (`locks/aside.lock`), and `damaged-<time>.why` says what was found.
+
+Not reached: a process of an earlier Jato can still put the index aside, for as long as one runs on a cache. `damaged-*` files are not removed. A lock file of another format would still have the index put aside, which cannot happen while every Jato on a cache is built with the same libmdbx.
+
 ## 2026-12-19 · Jato 0.22.299
 
 0.22.298 tried each crate again that had been compiled where it is for good, and one of the three that were asked about came back with a reason: the metadata of `shiftup-core` was “not what a compiler made of the same sources in another checkout”. Its lead had said that the crate has no build script, no `env!`, no `file!()` and no included file, and named its macros: four derives and one call of `tracing::warn!`. Every crate above it reads that metadata, so none of them could be shared either; in the ninety minutes before, the compilations that followed from it were 324 s of 3,475 s compiled after a miss on this host.

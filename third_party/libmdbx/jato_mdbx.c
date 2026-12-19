@@ -46,7 +46,22 @@
  *   under the reader mutex and exclusive locks on both bytes, before
  *   reusing a crashed reader's ID. Reader checks still consult the kernel
  *   on the corresponding byte, including for older clients. No change
- *   to the on-disk formats or to the mutex protocol. */
+ *   to the on-disk formats or to the mutex protocol.
+ *
+ * - JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE, which build.rs defines,
+ *   leaves both mutexes in a lock file that the last process to close
+ *   does not truncate (lck_destroy), which is every close with commits
+ *   not yet made steady, and so nearly every close of Jato's. Two or
+ *   more processes that wait for such a close are let in together when
+ *   it ends, each finds the other on the first byte and none takes the
+ *   file for itself (lck_seize), so nobody makes the mutexes anew. With
+ *   the mutexes destroyed every transaction of theirs was refused
+ *   (EINVAL from pthread_mutex_lock, MDBX_PANIC after it) until all of
+ *   them had closed at one moment. A truncated file tells them (the
+ *   size is looked at in check_fstat), a kept one cannot. Whoever joins
+ *   a kept file clears the idle hint, so that only a last close in good
+ *   order leaves one. jato_mdbx_test_close_as_before() has a test close
+ *   as an earlier Jato did, which other processes can still do. */
 #include "mdbx.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -113,6 +128,27 @@ int jato_mdbx_open(
     (void)mdbx_reader_check(env, &dead);
     *out_env = env;
     return MDBX_SUCCESS;
+}
+
+#if defined(JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE)
+extern int jato_mdbx_drowns_locks_as_before;
+#endif
+
+/* For tests: close as an earlier Jato did, which destroyed the mutexes of
+ * a lock file it left in place. */
+void jato_mdbx_test_close_as_before(int on) {
+#if defined(JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE)
+    jato_mdbx_drowns_locks_as_before = on;
+#else
+    (void)on;
+#endif
+}
+
+/* A transaction that could not start because the mutexes in the lock file
+ * are not there, or because this handle gave up after finding that out.
+ * Nothing is said by either of the file itself. */
+int jato_mdbx_is_unusable_handle(int rc) {
+    return rc == MDBX_EINVAL || rc == MDBX_PANIC;
 }
 
 int jato_mdbx_close(MDBX_env *env) {
@@ -305,8 +341,11 @@ int jato_mdbx_is_keyexist(int rc) {
 }
 
 int jato_mdbx_is_corrupted(int rc) {
+    /* MDBX_PANIC is no part of this: it says that this process's handle
+     * gave up, as it does when a mutex in the lock file cannot be taken,
+     * and nothing of the file. An index put aside for it was whole. */
     return rc == MDBX_CORRUPTED || rc == MDBX_INVALID || rc == MDBX_PAGE_NOTFOUND ||
-           rc == MDBX_PANIC || rc == MDBX_VERSION_MISMATCH || rc == MDBX_INCOMPATIBLE;
+           rc == MDBX_VERSION_MISMATCH || rc == MDBX_INCOMPATIBLE;
 }
 
 int jato_mdbx_is_readers_full(int rc) {
