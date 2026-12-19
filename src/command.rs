@@ -943,6 +943,11 @@ pub struct Job {
     /// workspace elsewhere has to make the same, byte for byte, for its
     /// result to be one of any checkout.
     proof: std::sync::OnceLock<Vec<Made>>,
+    /// Why this compiler is told where its workspace is although it may
+    /// run code that is not its own: what keeps its result from being
+    /// one of every checkout. Said when the cache holds what another
+    /// checkout made of the same sources.
+    told: std::sync::OnceLock<String>,
     /// A compiler other than rustc, started by a build script.
     pub tool: bool,
     path: Vec<PathBuf>,
@@ -1037,6 +1042,7 @@ impl Job {
             signs: Default::default(),
             remembered: Default::default(),
             proof: Default::default(),
+            told: Default::default(),
             tool: false,
             salt: Vec::new(),
         };
@@ -1145,6 +1151,7 @@ impl Job {
             signs: Default::default(),
             remembered: Default::default(),
             proof: Default::default(),
+            told: Default::default(),
             tool: true,
             salt,
         }
@@ -1174,6 +1181,7 @@ impl Job {
             signs: Default::default(),
             remembered: Default::default(),
             proof: Default::default(),
+            told: Default::default(),
             tool: false,
             salt,
         }
@@ -1499,6 +1507,11 @@ impl Job {
             };
             self.shown = shown;
             self.hidden.store(hidden, HIDDEN_ORDER);
+        } else {
+            let _ = self.told.set(
+                "its target directory can be mounted nowhere else here (JATO_MOUNT=0, or the system does not allow it)"
+                    .to_owned(),
+            );
         }
     }
 
@@ -1602,6 +1615,10 @@ impl Job {
             })
             && !self.request.cwd.starts_with(real);
         if !possible {
+            let _ = self.told.set(
+                "nothing can be kept from this command (JATO_HIDE=0, a program between Jato and the compiler, a compiler that does not say what it writes, code kept as bitcode, a target directory with more than one name, or a crate inside it)"
+                    .to_owned(),
+            );
             return None;
         }
         let packed = self.packed();
@@ -1647,11 +1664,21 @@ impl Job {
             Ok(())
         };
         if !(macros && (packed || !elsewhere)) && (elsewhere || !(lints || found())) {
-            return quiet(&hide).is_ok().then_some(None);
+            return match quiet(&hide) {
+                Ok(()) => Some(None),
+                Err(why) => {
+                    let _ = self.told.set(why);
+                    None
+                }
+            };
         }
         // A crate of a checkout that may run code not its own. It is
         // worth hiding only together with its checkout.
         if elsewhere {
+            let _ = self.told.set(
+                "it runs code that is not the compiler's own and writes a library that programs load, which cannot be looked at for the name of a place"
+                    .to_owned(),
+            );
             return None;
         }
         let at = crate::mount::work_mountpoint(mp);
@@ -1668,6 +1695,7 @@ impl Job {
                     self.name(),
                     format_args!("its compiler is told where its workspace is: {why}"),
                 );
+                let _ = self.told.set(why);
                 None
             }
         }
@@ -1914,10 +1942,19 @@ impl Job {
                     self.name(),
                     format_args!("compiled where its workspace is: {why}"),
                 );
+                let _ = self.told.set(why);
             }
             return;
         };
         self.stay_real();
+        let _ = self.told.set(format!(
+            "a compilation of it that was kept from learning where its {} is had to be made again where that is, which is remembered for the command",
+            if self.shown.is_some() {
+                "workspace"
+            } else {
+                "target directory"
+            }
+        ));
         // As long as the command is asked for, it is remembered.
         if age >= REAL_AGAIN {
             self.remember_real(store, recipe);
@@ -2016,6 +2053,11 @@ impl Job {
             self.name(),
             format_args!("runs again where its {place} is: {why}"),
         );
+        // Twice the time, and for a crate of a checkout no result that
+        // another checkout could use: worth knowing which and why.
+        self.explain(&format!(
+            "its compiler ran again where its {place} is: {why}"
+        ));
         store.count_now("hidden_again", 1);
         self.stay_real();
         if named {
@@ -2605,6 +2647,61 @@ impl Made {
     }
 }
 
+/// What a lookup learned from a compiler's results that are tied to other
+/// checkouts.
+#[derive(Default)]
+struct OtherCheckouts {
+    /// The result the miss is explained by is one of them.
+    nearest: bool,
+    /// How many were compared with the sources here.
+    asked: usize,
+    /// One of them is of the same sources.
+    same: bool,
+    /// What of that checkout the result of the same sources is tied to.
+    by: &'static str,
+    /// What differs here for the first that is not.
+    differs: Option<String>,
+    /// Why one of the same sources is nothing to measure a compiler here
+    /// by.
+    no_measure: Option<String>,
+}
+
+impl OtherCheckouts {
+    /// Why the lookup missed, for someone who wants to know whether
+    /// another checkout's work could have been used: `why` is what the
+    /// nearest result was turned down for.
+    fn said(&self, job: &Job, store: &mut Store, why: &str, proof: bool) -> String {
+        if proof {
+            // The compiler runs once, as it would have anyway, and its
+            // result is every checkout's if it comes out the same.
+            store.count("place_proof", 1);
+            return "another checkout compiled the same sources where its compiler was told its workspace; this compiler is not told, and what it makes is every checkout's if it is the same".to_owned();
+        }
+        if self.same {
+            // The work was done before and is done again: the case that
+            // is worth a reason every time.
+            store.count("place_told", 1);
+            let reason = self
+                .no_measure
+                .as_deref()
+                .or(job.told.get().map(String::as_str))
+                .map(|reason| format!(": {reason}"))
+                .unwrap_or_default();
+            return format!(
+                "another checkout compiled the same sources, and its result is tied to where that checkout's {}; this compiler knows where its own is too{reason}",
+                self.by
+            );
+        }
+        match (&self.differs, self.nearest) {
+            // The place was the first thing looked at, not the reason.
+            (Some(differs), true) => {
+                format!("{differs} (the nearest result is another checkout's)")
+            }
+            _ => why.to_owned(),
+        }
+    }
+}
+
 enum Lookup<'a> {
     Build(&'a mut LookupCache),
     Unit(&'a mut UnitLookup),
@@ -3015,6 +3112,12 @@ fn search(
     let mut edits = crate::manifest::InputEdits::default();
     let mut retry: Option<(usize, PathBuf)> = None;
     let mut proof: Option<Vec<Made>> = None;
+    // What a compiler's results that are tied to other checkouts say of
+    // this one: whether one of them is of the same sources, and what
+    // differs for the first that is not. A result that is tied elsewhere
+    // is turned down for its place before anything else is looked at,
+    // which alone says nothing of whether it would have been of use.
+    let mut elsewhere = OtherCheckouts::default();
     let mut attempts = candidates.iter().enumerate();
     loop {
         let (idx, candidate, again) = if let Some((i, c)) = attempts.next() {
@@ -3190,28 +3293,59 @@ fn search(
             if nearest.is_none() || again {
                 nearest = Some(why);
                 input_mismatch = detail;
+                elsewhere.nearest = !tree && manifest.placed(&job.roots).is_err();
             }
             // For a compiler that is to be shown its workspace elsewhere:
             // what a compiler made of these sources in another checkout,
-            // where it was told where its workspace is.
+            // where it was told where its workspace is. For any other
+            // compiler of Rust the first two such results are looked at
+            // all the same, to say what kept them from being used.
             if !tree
                 && proof.is_none()
-                && job.wants_proof()
+                && (job.wants_proof()
+                    || (here.compiler && !job.tool && elsewhere.asked < 2 && !elsewhere.same))
                 && let Some(held) = manifest.holds_but_for_its_place(&mut here, store)
             {
-                match held.and_then(|()| job.unlike_its_place(&manifest.pins)) {
-                    Ok(()) => {
-                        let made: Vec<Made> = manifest
-                            .made_alike()
-                            .into_iter()
-                            .map(|(path, size, digest)| Made { path, size, digest })
-                            .collect();
-                        proof = Some(made).filter(|made| !made.is_empty());
+                elsewhere.asked += 1;
+                if held.is_ok() {
+                    elsewhere.same = true;
+                    let pinned = |root| manifest.pins.iter().any(|(pin, _)| *pin == root);
+                    elsewhere.by = match (pinned(roots::WORK), pinned(roots::TARGET)) {
+                        (true, true) => "workspace and target directory are",
+                        (false, true) => "target directory is",
+                        _ => "workspace is",
+                    };
+                }
+                match held {
+                    Ok(()) if !job.wants_proof() => (),
+                    Ok(()) => match job.unlike_its_place(&manifest.pins) {
+                        Ok(()) => {
+                            let made: Vec<Made> = manifest
+                                .made_alike()
+                                .into_iter()
+                                .map(|(path, size, digest)| Made { path, size, digest })
+                                .collect();
+                            proof = Some(made).filter(|made| !made.is_empty());
+                            if proof.is_none() {
+                                elsewhere.no_measure.get_or_insert_with(|| {
+                                        "what the other checkout made holds no file a compiler makes the same every time"
+                                            .to_owned()
+                                    });
+                            }
+                        }
+                        Err(why) => {
+                            log(
+                                job.name(),
+                                format_args!(
+                                    "what another checkout made is no measure here: {why}"
+                                ),
+                            );
+                            elsewhere.no_measure.get_or_insert(why);
+                        }
+                    },
+                    Err(why) => {
+                        elsewhere.differs.get_or_insert(why);
                     }
-                    Err(why) => log(
-                        job.name(),
-                        format_args!("what another checkout made is no measure here: {why}"),
-                    ),
                 }
             }
             if tree
@@ -3339,6 +3473,7 @@ fn search(
                 ),
             );
         }
+        let why = elsewhere.said(job, store, &why, proof.is_some());
         job.explain(&format!("miss: {why}"));
     }
     log(
@@ -19713,6 +19848,14 @@ pub fn finish(
     match &recorded {
         Ok(manifest) => {
             job.explain(&format!("stored after {} ms", ran.millis));
+            if job.wants_proof() && job.proof.get().is_some() {
+                // Still not told at its end: what it made is what the
+                // other checkout's compiler made.
+                job.explain(
+                    "what it made is what another checkout's compiler made: its result is every checkout's",
+                );
+                store.count("place_proved", 1);
+            }
             store.count(job.counter("stored"), 1);
             log(
                 job.name(),

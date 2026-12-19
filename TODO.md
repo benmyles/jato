@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Say in a miss whether another checkout’s result was of the same sources, why a compiler was told where its workspace is when it was, and why one ran a second time; count the three cases.
+- [ ] Measure a fetched crate that runs code not its own and writes a library programs load (a procedural macro that uses one) by what another checkout made of it, as a checkout’s own crates are: today it is compiled again for every target directory (sqlx-macros on the sample).
+- [ ] Put a build back whole in another checkout where every compilation of it that carried a place was shown its workspace elsewhere and came out the same: today each of them is asked for again (104 of 270 on the 25-member sample, 5 s against about one).
+- [ ] Watch the programs a build script starts without the one observer thread standing between them and every other compiler: on the sample one script’s C compilers made 91,000 of 150,000 reported calls and a first build took half again as long as Cargo’s. Candidates: the loader’s opens answered from a note, more than one thread looking, a script’s tools watched by the process that answers for them.
 - [x] Keep the compilers that saw the package selection when another command in the same target directory is known to tell them the same: a record says what each was told, for which package, and what each command line told each package. Rest on such a build instead of going on from it. A package named in a cluster of one-letter flags, and a member kept outside the workspace that names it in its own manifest, are told again.
 - [x] After an edit, weigh the builds of other commands in the target directory by what this command asked for when it last ran there, before going on from its own record and where that record cannot go on.
 - [ ] Keep what another command made again since an edit when a build goes on from its own record: it takes away the stale files of the other command’s compilations it holds, at the same paths, and that command then finds its own record incomplete (on the sample two check units after every build or test that follows an edit).

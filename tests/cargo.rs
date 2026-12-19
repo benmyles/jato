@@ -3417,6 +3417,127 @@ fn libraries_above_one_another_are_measured_and_then_answered() {
     }
 }
 
+/// What `jato why` says of the crate `name` after a command in `root`.
+fn explained(p: &Project, root: &Path, name: &str) -> Vec<String> {
+    let said = String::from_utf8(success(p.command_in(root).arg("why")).stdout).unwrap();
+    let prefix = format!("[{name}] ");
+    said.lines()
+        .filter_map(|line| line.strip_prefix(&prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_miss_says_what_another_checkouts_result_was_not_used_for() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let roots = [
+        "a/co",
+        "bb/and/further/co",
+        "cccc/and/yet/further/co",
+        "ddddd/somewhere/else/again/co",
+    ]
+    .map(|at| p.temp.path().join(at));
+    for root in &roots {
+        checkout_of_libraries_above_one_another(root);
+    }
+    let crates = ["low", "mid", "app"];
+    let build = |root: &Path, env: &[(&str, &str)]| run_as_asked(&p, root, &["build"], env).1;
+    let missed = |root: &Path, name: &str| -> String {
+        let said = explained(&p, root, name);
+        said.iter()
+            .find(|line| line.starts_with("miss: "))
+            .unwrap_or_else(|| panic!("{name} in {root:?}: {said:?}"))
+            .clone()
+    };
+
+    // Nobody has compiled these sources: nothing is said of a place.
+    build(&roots[0], &[]);
+    for name in crates {
+        let why = missed(&roots[0], name);
+        assert!(why.contains("no matching result"), "{name}: {why}");
+    }
+    assert_eq!(p.count("place_proof") + p.count("place_told"), 0);
+
+    // The same sources, and a compiler that is told where its workspace
+    // is for a reason that stands: the work is done twice, and the miss
+    // says why.
+    build(&roots[1], &[("JATO_HIDE", "target")]);
+    for name in crates {
+        let why = missed(&roots[1], name);
+        assert!(
+            why.contains("another checkout compiled the same sources")
+                && why.contains("is tied to where that checkout's workspace")
+                && why.contains("knows where its own is too: JATO_HIDE=target"),
+            "{name}: {why}"
+        );
+    }
+    assert_eq!(p.count("place_told"), 3, "{}", p.stats());
+
+    // Other sources: the result of another checkout was turned down for
+    // its place first, and that is not what the miss is put down to.
+    let source = roots[2].join("low/src/lib.rs");
+    let text = fs::read_to_string(&source).unwrap();
+    write(
+        &source,
+        &format!("{text}pub fn more() -> u32 {{\n    8\n}}\n"),
+    );
+    let log = build(&roots[2], &[]);
+    if !log.contains("no other checkout has compiled the same sources") {
+        // Nothing is hidden on this system: every compiler is told.
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{log}");
+        return;
+    }
+    let why = missed(&roots[2], "low");
+    assert!(
+        why.contains("lib.rs") && why.contains("(the nearest result is another checkout's)"),
+        "{why}"
+    );
+    for name in crates {
+        let why = missed(&roots[2], name);
+        assert!(
+            !why.contains("it is tied to") && !why.contains("the same sources"),
+            "{name}: {why}"
+        );
+    }
+    assert_eq!(p.count("place_told"), 3, "{}", p.stats());
+    assert_eq!(p.count("place_proof"), 0, "{}", p.stats());
+
+    // The same sources and nothing that keeps the compiler told: it runs
+    // once, and what it makes is compared with what the first checkout
+    // made.
+    let made = build(&roots[3], &[]);
+    assert!(hid_the_workspace(&made), "{made}");
+    for name in crates {
+        let said = explained(&p, &roots[3], name);
+        assert!(
+            said.iter().any(|line| line.starts_with(
+                "miss: another checkout compiled the same sources where its compiler was told its workspace"
+            )) && said.iter().any(|line| line.starts_with(
+                "what it made is what another checkout's compiler made"
+            )) && !said.iter().any(|line| line.contains("ran again")),
+            "{name}: {said:?}"
+        );
+    }
+    assert_eq!(p.count("place_proof"), 3, "{}", p.stats());
+    assert_eq!(p.count("place_proved"), 3, "{}", p.stats());
+    assert_eq!(p.count("hidden_again"), 0, "{}", p.stats());
+
+    // And from then on it is answered wherever a compiler is not told.
+    fs::remove_dir_all(roots[1].join("target")).unwrap();
+    let used = build(&roots[1], &[]);
+    for name in crates {
+        let said = logged(&used, name);
+        assert!(
+            said.iter().any(|d| d == "hit") && !said.iter().any(|d| d.starts_with("miss")),
+            "{name}: {used}"
+        );
+    }
+    assert_eq!(p.count("place_proof"), 3, "{}", p.stats());
+}
+
 #[test]
 fn a_checkout_named_like_the_place_compilers_are_shown_is_no_measure() {
     if !observes() {
