@@ -1,5 +1,40 @@
 # Work journal
 
+## 2026-12-19 · Jato 0.22.302
+
+Measured on the shared host across two non-overlapping windows of decision logs (`00:46` to `10:46 UTC` and `18:10` to `21:07 UTC`, roughly 13 hours total):
+
+1. Processes under `umask 0077` (Claude Code subshells and the nightly checkout) and processes under `umask 0022` (Antigravity and daemon jobs) shared no compiler results because the process mask is hashed into every recipe. In those 13 hours, one nightly checkout running under `0077` recorded 7,545 `no matching result` misses costing 5,512 s (1 h 32 min) of compilation time. Checking `rustc` (1.100 and 1.89, libraries, proc-macros, binaries, `clippy-driver`, `split-debuginfo=unpacked`, `ld.bfd` and `ld.mold`) and `cc`/`gcc`/`clang`/`as` across `0022`, `0077`, `0002`, and `0027` confirmed that output bytes are identical and every output mode follows `0666` or `0777` less the process mask.
+2. Cargo and `rustc` add and remove hard links on library `.rmeta` files in the target directory while dependent crates compile. Across the same 13 hours of host logs, all 644 hard-link count misses were target `.rmeta` files, costing 6,645 s (1 h 51 min) of compilation time. The existing 31 ms retry check had succeeded on only 19 of 453 checked cases (`4.2%`, 13.4 s spent sleeping) because pipelined builds hold upstream links for seconds.
+
+What changed:
+
+- Compiler units (`Scope::Unit`, excluding archivers via `Job::is_archiver` and masks that clear owner bits via `valid_shared_umask`) now look up candidates under other masks after checking the caller's own mask: the common masks `0022`, `0077`, `0002`, and `0027`, plus any uncommon valid mask stored in a 64-bit mask under `AUX_KIND_PROBE` (`b"umasks"`, written only for uncommon masks). Candidates from other masks are checked newest-first and coalesced across concurrent builds under mask `0`. Before evaluating or restoring a cross-umask candidate, every recorded output mode is verified to equal `0666` or `0777` less the recording mask (with no special bits) and translated to the caller's mask while preserving Jato's high flag bits (`Output::remap_mode_for_umask`, `Manifest::remap_outputs_for_umask`). Any output with custom permissions keeps that candidate separate. Build scripts, tests, whole builds, and archivers remain separate by mask. Recipes are unchanged so existing caches work immediately, and `JATO_SHARE_UMASK=0` turns cross-umask sharing off.
+- For a compiler (`Here::compiler`), a regular `.rmeta` file owned by the caller in the target directory (including `ORIGINAL` inputs whose path lies inside the target directory without `..`, via `effective_root`) is compared without its hard-link count (`same_links`, `is_target_metadata`), and the 31 ms retry path is removed. Any other file, and everything a build script, test, or whole build examined, still compares exact link counts. Before a whole build or build script absorbs a compiler hit, `Manifest::with_the_modes_here` restates both permissions and target `.rmeta` link counts to what is on disk so all parts of a build agree and whole builds keep exact link-count checks.
+
+Real-workspace A/B check on Jato's own 84-crate workspace (with proc-macros and 40 C compilations for `libmdbx`, `zstd`, and `blake3`):
+
+| check | 0.22.301 | 0.22.302 |
+|---|---|---|
+| `0022` cold -> `0077` warm | 0 Rust hits / 84 misses, 1 C hit / 39 misses (50.8 s) | 81 Rust hits / 3 misses (2 failing probes + target-pinned `jato`), 40 C hits / 0 misses (28.0 s); empty-target `0077` whole replay in 0.10 s |
+| `0077` cold -> `0022` warm | not shared | 81 Rust hits / 3 misses, 40 C hits / 0 misses; `0755` binary, 0 leaked bits |
+| `0077` built from `0022` cache vs fresh `0077` build (`bench/same.py`) | — | 797 / 797 files present, 0 permission diffs across all 797 files, 794 byte-identical (the 3 diffs are `jato`'s own build-script `.o`/`.a` and `dep-bin-jato`) |
+| extra hard link on `libleaf.rmeta` before checking `app` | misses (`the hard-link count of ...rmeta changed`) | hits (0 misses) |
+
+Tests added or updated:
+
+| test | without the change | with it |
+|---|---|---|
+| `manifest::tests::output_modes_remap_across_umasks_when_standard` | new | passes |
+| `command::tests::extra_umasks_are_remembered_and_archivers_stay_separate` | new | passes |
+| `manifest::tests::target_metadata_link_count_varies_for_compilers_and_holds_strict_for_builds` | compiler rejects link count change | passes |
+| `compilers_share_results_across_process_umasks` (`0022`/`0077`/`0002`/`0027`/`0007`, `RUSTC_WRAPPER`, `JATO_SHARE_UMASK=0`, `0177`, `ar` member modes) | misses across masks | passes (default, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+| `a_compiler_with_custom_output_mode_is_not_shared_across_umasks` | new | passes |
+| `compilers_share_across_umasks_with_place_proof_and_split_debuginfo` | misses across masks | passes |
+| `a_librarys_metadata_link_count_does_not_cost_a_compiler_hit` | misses on persistent extra `.rmeta` link | passes |
+
+Not changed here: whole builds, build scripts, and tests remain separate by process umask; the 24-variant per-recipe cap stays as is while `0.22.301`'s `_regrets_newer` counters accumulate a full day of data (`31` hits / `295 s` in the first hour).
+
 ## 2026-12-19 · Jato 0.22.301
 
 Measured on the shared host, reading only what Jato keeps of itself, after a day of 0.22.290 to 0.22.300: in thirteen hours 4,675 results were given up for room and made again from the same inputs, 3,666 of them with the same bytes. That is 4 h 9 min of compilation done twice and 111 GiB written twice, between 4 and 27 minutes of work in each hour. About one result in ten that was given up was made again.

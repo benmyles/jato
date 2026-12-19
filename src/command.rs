@@ -302,6 +302,60 @@ pub fn umask() -> u32 {
     })
 }
 
+const UMASKS_AUX_KEY: &[u8] = b"umasks";
+const COMMON_UMASKS: [u32; 4] = [0o022, 0o077, 0o002, 0o027];
+const COMMON_UMASKS_BITS: u64 =
+    (1u64 << 0o022) | (1u64 << 0o077) | (1u64 << 0o002) | (1u64 << 0o027);
+
+fn valid_shared_umask(mask: u32) -> bool {
+    (mask & !0o077) == 0
+}
+
+fn other_umasks(store: &Store, own_mask: u32) -> Vec<u32> {
+    if !valid_shared_umask(own_mask) {
+        return Vec::new();
+    }
+    let extra = store
+        .get_aux(crate::index::AUX_KIND_PROBE, UMASKS_AUX_KEY)
+        .and_then(|(_, bytes)| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+        .map(u64::from_le_bytes)
+        .unwrap_or(0);
+    let mut masks = Vec::with_capacity(4);
+    for mask in COMMON_UMASKS {
+        if mask != own_mask {
+            masks.push(mask);
+        }
+    }
+    let rest = extra & !COMMON_UMASKS_BITS & !(1u64 << own_mask);
+    if rest != 0 {
+        for bit in 0..64u32 {
+            if (rest & (1u64 << bit)) != 0 {
+                masks.push(bit);
+            }
+        }
+    }
+    masks
+}
+
+fn remember_umask(store: &Store, mask: u32) {
+    if !valid_shared_umask(mask) || (COMMON_UMASKS_BITS & (1u64 << mask)) != 0 {
+        return;
+    }
+    let bit = 1u64 << mask;
+    let current = store
+        .get_aux(crate::index::AUX_KIND_PROBE, UMASKS_AUX_KEY)
+        .and_then(|(_, bytes)| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+        .map(u64::from_le_bytes)
+        .unwrap_or(0);
+    if (current & bit) == 0 {
+        store.put_aux(
+            crate::index::AUX_KIND_PROBE,
+            UMASKS_AUX_KEY,
+            &(current | bit).to_le_bytes(),
+        );
+    }
+}
+
 pub(crate) fn declares_env(env: &Env) -> bool {
     env.get(OsStr::new("JATO_KEY_ENV"))
         .is_some_and(|list| list.as_bytes().iter().any(|&b| b != b','))
@@ -1552,7 +1606,33 @@ impl Job {
     }
 
     pub fn recipe(&self) -> Digest {
-        self.recipe_and(None)
+        self.recipe_and(umask(), None)
+    }
+
+    /// The recipe this command would have had under another process umask.
+    pub fn recipe_with_umask(&self, mask: u32) -> Digest {
+        self.recipe_and(mask, None)
+    }
+
+    fn is_archiver(&self) -> bool {
+        let Some(name) = Path::new(&self.request.program)
+            .file_name()
+            .and_then(|n| n.to_str())
+        else {
+            return false;
+        };
+        name == "ar" || name.ends_with("-ar")
+    }
+
+    /// Whether this command's results can be shared across process umasks.
+    /// Compiler outputs follow `0666` or `0777` less the mask unless the
+    /// compiler asked for custom permissions; archivers can preserve member
+    /// modes and are excluded, as are masks that clear owner bits.
+    pub(crate) fn shares_umask(&self) -> bool {
+        self.scope == Scope::Unit
+            && valid_shared_umask(umask())
+            && !self.is_archiver()
+            && env::var_os("JATO_SHARE_UMASK").is_none_or(|v| v != "0")
     }
 
     /// Everything the recipe is made of, a line for each thing, with the
@@ -1560,11 +1640,11 @@ impl Job {
     /// should have been one.
     pub fn recipe_said(&self) -> Vec<u8> {
         let mut said = Vec::new();
-        self.recipe_and(Some(&mut said));
+        self.recipe_and(umask(), Some(&mut said));
         said
     }
 
-    fn recipe_and(&self, mut said: Option<&mut Vec<u8>>) -> Digest {
+    fn recipe_and(&self, mask: u32, mut said: Option<&mut Vec<u8>>) -> Digest {
         let mut hash = blake3::Hasher::new_derive_key(if self.test_build() {
             TEST_BUILD_EPOCH
         } else if self.scope == Scope::Build {
@@ -1652,7 +1732,7 @@ impl Job {
             field(&mut hash, blake3::Hash::from(key).to_hex().as_bytes());
         }
         // Output files get their permissions from the mask.
-        field(&mut hash, &umask().to_le_bytes());
+        field(&mut hash, &mask.to_le_bytes());
         field(
             &mut hash,
             if self.remap {
@@ -3342,6 +3422,7 @@ fn lookup(
             job.facts.width,
             job.facts.ansi,
         );
+        here.compiler = job.scope == Scope::Unit;
         here.target_dir_said = job.target_dir_said();
         if store.pull_remote(recipe, &mut here, &job.roots, true) {
             if let Lookup::Build(c) = &mut lookup {
@@ -3625,6 +3706,31 @@ enum AppliedBuild {
     NeedsCargo,
 }
 
+fn unit_candidates(
+    job: &Job,
+    store: &Store,
+    recipe: &Digest,
+) -> Result<Vec<(u32, Digest, crate::cas::Candidate)>> {
+    let own_mask = umask();
+    let mut out: Vec<(u32, Digest, crate::cas::Candidate)> = store
+        .candidates(recipe)?
+        .into_iter()
+        .map(|c| (own_mask, *recipe, c))
+        .collect();
+    if !job.shares_umask() {
+        return Ok(out);
+    }
+    let own_len = out.len();
+    for mask in other_umasks(store, own_mask) {
+        let other_recipe = job.recipe_with_umask(mask);
+        for cand in store.candidates(&other_recipe)? {
+            out.push((mask, other_recipe, cand));
+        }
+    }
+    out[own_len..].sort_by_key(|a| std::cmp::Reverse(a.2.id));
+    Ok(out)
+}
+
 fn search(
     job: &Job,
     store: &mut Store,
@@ -3641,17 +3747,21 @@ fn search(
         }
     };
     let tree = cache.is_some();
-    let candidates = if let Some(cached) = cache.as_ref().and_then(|c| c.candidates.as_ref()) {
-        cached.clone()
-    } else {
-        let mut found = store.candidates(recipe)?;
-        if tree {
+    let own_mask = umask();
+    let candidates: Vec<(u32, Digest, crate::cas::Candidate)> = if tree {
+        let found = if let Some(cached) = cache.as_ref().and_then(|c| c.candidates.as_ref()) {
+            cached.clone()
+        } else {
+            let mut found = store.candidates(recipe)?;
             prefer_local_build(store, &job.roots, recipe, &mut found);
-        }
-        if let Some(c) = cache.as_deref_mut() {
-            c.candidates = Some(found.clone());
-        }
-        found
+            if let Some(c) = cache.as_deref_mut() {
+                c.candidates = Some(found.clone());
+            }
+            found
+        };
+        found.into_iter().map(|c| (own_mask, *recipe, c)).collect()
+    } else {
+        unit_candidates(job, store, recipe)?
     };
     // For someone finding out why two commands were not the same one:
     // each as it is known, in a file named for it.
@@ -3675,6 +3785,13 @@ fn search(
     if candidates.is_empty() {
         let why = store
             .miss_reason(recipe, job.producer())
+            .or_else(|| {
+                (!tree && job.shares_umask()).then(|| {
+                    other_umasks(store, own_mask).into_iter().find_map(|mask| {
+                        store.miss_reason(&job.recipe_with_umask(mask), job.producer())
+                    })
+                })?
+            })
             .unwrap_or_else(|| "no matching result in this cache".into());
         job.explain(&format!("miss: {why}"));
         log(job.name(), format_args!("miss: {why}"));
@@ -3726,7 +3843,6 @@ fn search(
     let mut skipped_pins = 0;
     let mut skipped_edits = 0;
     let mut edits = crate::manifest::InputEdits::default();
-    let mut retry: Option<(usize, PathBuf)> = None;
     let mut proof: Option<Vec<Made>> = None;
     // What a compiler's results that are tied to other checkouts say of
     // this one: whether one of them is of the same sources, and what
@@ -3734,31 +3850,8 @@ fn search(
     // is turned down for its place before anything else is looked at,
     // which alone says nothing of whether it would have been of use.
     let mut elsewhere = OtherCheckouts::default();
-    let mut attempts = candidates.iter().enumerate();
-    loop {
-        let (idx, candidate, again) = if let Some((i, c)) = attempts.next() {
-            (i, c, false)
-        } else if let Some((i, path)) = retry.take() {
-            // All alternatives have failed. Do this at most once, without
-            // an index transaction or a writer lease. Discard every earlier
-            // observation, including the source stamps.
-            let started = Instant::now();
-            let ready = here.recheck_metadata(&path);
-            let elapsed = started.elapsed().as_micros() as u64;
-            store.count("metadata_link_checks", 1);
-            store.count("metadata_link_wait_us", elapsed);
-            log(
-                job.name(),
-                format_args!("checking temporary metadata link ready={ready} elapsed_us={elapsed}"),
-            );
-            if !ready {
-                break;
-            }
-            store.count("metadata_link_rechecks", 1);
-            (i, &candidates[i], true)
-        } else {
-            break;
-        };
+    for (idx, (from_mask, cand_recipe, candidate)) in candidates.iter().enumerate() {
+        let from_mask = *from_mask;
         // Read the first candidate for a precise miss reason. A location
         // hint can rule out an exact hit after that. Keep the full candidate
         // list for partial restores, which still verify and decode any
@@ -3768,10 +3861,8 @@ fn search(
             continue;
         }
         // Skip decoding only on a contradiction with observed contents.
-        // Partial restores can still use every candidate. A retry
-        // after waiting on metadata needs a completely fresh check,
-        // including any sources that changed while we waited.
-        if !again && edits.rules_out(store, &candidate.key) {
+        // Partial restores can still use every candidate.
+        if edits.rules_out(store, &candidate.key) {
             skipped_edits += 1;
             continue;
         }
@@ -3794,7 +3885,7 @@ fn search(
         } else {
             let stored = store.record(candidate).unwrap_or_default();
             let pin_roots = tree.then_some(&job.roots);
-            match Manifest::decode_for_reuse(&stored, recipe, &candidate.key, pin_roots) {
+            match Manifest::decode_for_reuse(&stored, cand_recipe, &candidate.key, pin_roots) {
                 // The index said this result belongs to this command. Only a
                 // record that says so itself is believed.
                 Ok(crate::manifest::ReuseDecode::PinnedOut(why, raw)) => {
@@ -3819,6 +3910,15 @@ fn search(
                 }
             }
         };
+        if from_mask != own_mask && !manifest.remap_outputs_for_umask(from_mask, own_mask) {
+            nearest.get_or_insert_with(|| {
+                format!(
+                    "an output has permissions that do not follow from umask {:04o}",
+                    from_mask
+                )
+            });
+            continue;
+        }
         // When Cargo already kept a file its script made, the check
         // for an empty target will usually fail after reading the whole
         // workspace. Try the locked check first for this checkout's
@@ -3897,16 +3997,7 @@ fn search(
         if live.is_none()
             && let Err((why, detail)) = matched
         {
-            if !tree
-                && !job.tool
-                && here.compiler
-                && !again
-                && retry.is_none()
-                && let Some(path) = manifest.pending_metadata(&here, detail)
-            {
-                retry = Some((idx, path));
-            }
-            if nearest.is_none() || again {
+            if nearest.is_none() {
                 nearest = Some(why);
                 input_mismatch = detail;
                 elsewhere.nearest = !tree && manifest.placed(&job.roots).is_err();
@@ -4059,9 +4150,6 @@ fn search(
             continue;
         };
         store.count(job.counter("hit"), 1);
-        if again {
-            store.count("metadata_link_hits", 1);
-        }
         store.count("saved_ms", restored.cost_ms);
         store.count("restored_bytes", restored.bytes);
         if tree {
@@ -4093,6 +4181,11 @@ fn search(
                     manifest.outputs.len(),
                     restored.bytes >> 20,
                 ),
+            );
+        } else if from_mask != own_mask {
+            log(
+                job.name(),
+                format_args!("hit (from umask {:04o})", from_mask),
             );
         } else {
             log(job.name(), "hit");
@@ -4145,7 +4238,7 @@ fn search(
         format_args!("miss: {} (of {} recorded)", why, candidates.len()),
     );
     if let Lookup::Unit(checked) = lookup {
-        checked.candidates = candidates;
+        checked.candidates = candidates.into_iter().map(|(_, _, c)| c).collect();
         checked.proof = proof;
         if job.tool {
             checked.changed_input = input_mismatch.and_then(|m| m.workspace_contents());
@@ -19296,6 +19389,9 @@ fn record(
     timing.next("cleanup");
     match stored {
         Ok(Some(key)) => {
+            if job.shares_umask() {
+                remember_umask(store, umask());
+            }
             if !manifest.pins.is_empty() {
                 store.count("pinned", 1);
             }
@@ -20610,7 +20706,12 @@ fn coalesce_key(
         return None;
     }
     let mut h = blake3::Hasher::new_derive_key("jato recipe coalesce v2");
-    h.update(recipe);
+    let coalesce_recipe = if job.shares_umask() {
+        job.recipe_with_umask(0)
+    } else {
+        *recipe
+    };
+    h.update(&coalesce_recipe);
     if let Some(source_path) = job.facts.source.as_deref() {
         h.update(&[1]);
         if let Ok(meta) = fs::metadata(source_path)
@@ -20815,8 +20916,8 @@ pub fn before_running(
         store.count("coalesce_wait_ms", wait_start.elapsed().as_millis() as u64);
     }
     let retry = ticket.waited
-        || store.candidates(recipe).is_ok_and(|now| {
-            now.iter().any(|new| {
+        || unit_candidates(job, store, recipe).is_ok_and(|now| {
+            now.iter().any(|(_, _, new)| {
                 !checked
                     .candidates
                     .iter()
@@ -25533,5 +25634,49 @@ mod tests {
         // Nothing is known of a record that says nothing.
         record.told.clear();
         assert_eq!(alike(&record, &["check"]), [false; 6]);
+    }
+
+    #[test]
+    fn extra_umasks_are_remembered_and_archivers_stay_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        // Common masks are searched without writing anything to aux.
+        assert_eq!(other_umasks(&store, 0o022), vec![0o077, 0o002, 0o027]);
+        assert_eq!(other_umasks(&store, 0o077), vec![0o022, 0o002, 0o027]);
+        remember_umask(&store, 0o022);
+        remember_umask(&store, 0o077);
+        assert!(
+            store
+                .get_aux(crate::index::AUX_KIND_PROBE, UMASKS_AUX_KEY)
+                .is_none()
+        );
+        // Masks clearing owner bits are neither remembered nor searched.
+        remember_umask(&store, 0o177);
+        assert!(
+            store
+                .get_aux(crate::index::AUX_KIND_PROBE, UMASKS_AUX_KEY)
+                .is_none()
+        );
+        assert!(other_umasks(&store, 0o177).is_empty());
+        // An uncommon valid mask is remembered once and returned to other masks.
+        remember_umask(&store, 0o007);
+        assert_eq!(
+            other_umasks(&store, 0o022),
+            vec![0o077, 0o002, 0o027, 0o007]
+        );
+        assert_eq!(
+            other_umasks(&store, 0o007),
+            vec![0o022, 0o077, 0o002, 0o027]
+        );
+        // Archivers are excluded from cross-umask sharing.
+        let mk = |prog: &str| Job::tool(Request::current(OsStr::new(prog), &[]).unwrap(), None);
+        assert!(mk("/usr/bin/ar").is_archiver());
+        assert!(mk("/usr/bin/llvm-ar").is_archiver());
+        assert!(mk("/usr/bin/gcc-ar").is_archiver());
+        assert!(mk("/usr/bin/x86_64-linux-gnu-ar").is_archiver());
+        assert!(!mk("/usr/bin/cc").is_archiver());
+        assert!(!mk("/usr/bin/rustc").is_archiver());
+        assert!(!mk("/usr/bin/as").is_archiver());
+        assert!(!mk("/usr/bin/nasm").is_archiver());
     }
 }

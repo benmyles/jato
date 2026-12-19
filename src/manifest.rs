@@ -645,7 +645,6 @@ enum Changed {
     Contents(Digest),
     Entries,
     Links,
-    ExtraLink,
     Permissions,
     LinkTarget,
     Added,
@@ -824,7 +823,7 @@ impl std::fmt::Display for InputMismatch {
         let change = match self.change {
             Changed::Contents(_) => "contents",
             Changed::Entries => "entries",
-            Changed::Links | Changed::ExtraLink => "hard_links",
+            Changed::Links => "hard_links",
             Changed::Permissions => "permissions",
             Changed::LinkTarget => "symlink",
             Changed::Added => "added",
@@ -1191,6 +1190,30 @@ impl Output {
 
     pub(crate) fn needs_single_link(&self) -> bool {
         self.mode & Self::SINGLE_LINK != 0
+    }
+
+    /// Translate an output's recorded permission bits from `from_mask` to
+    /// `to_mask` when the compiler asked for ordinary creation modes (`0666`
+    /// or `0777` less the process mask) and no special bits. Preserves
+    /// Jato's high flag bits (`SINGLE_LINK`, `STATE_LINK`). Returns `None`
+    /// for custom permissions, special bits, or any mask that clears owner
+    /// bits.
+    pub(crate) fn remap_mode_for_umask(mode: u32, from_mask: u32, to_mask: u32) -> Option<u32> {
+        if from_mask == to_mask {
+            return Some(mode);
+        }
+        if (from_mask & !0o077) != 0 || (to_mask & !0o077) != 0 {
+            return None;
+        }
+        let perm = mode & 0o7777;
+        let flags = mode & !0o7777;
+        if perm == (0o666 & !from_mask) {
+            Some(flags | (0o666 & !to_mask))
+        } else if perm == (0o777 & !from_mask) {
+            Some(flags | (0o777 & !to_mask))
+        } else {
+            None
+        }
     }
 }
 
@@ -2077,6 +2100,45 @@ struct Seen {
 /// files below it does on top of that.
 const OWNER: u16 = 0o7700;
 
+/// Which root of this build an input lies under. An `ORIGINAL` input names
+/// a file by the full path the compiler opened it under: when that path lies
+/// inside this build's workspace or target directory (without `..`), it is
+/// the same file recorded by its place and belongs to that root here. Outside
+/// this build's roots, `ORIGINAL` stays `ORIGINAL`.
+fn effective_root(input: &Input, roots: &Roots) -> u8 {
+    if input.root == crate::roots::ORIGINAL {
+        let (root, rest) = roots.split(&input.path);
+        if matches!(root, WORK | crate::roots::TARGET)
+            && !rest
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return root;
+        }
+    }
+    input.root
+}
+
+/// Whether `input` is a regular `.rmeta` file inside this build's target
+/// directory (by its target-relative place or by an `ORIGINAL` full path
+/// pointing into this build's target directory).
+fn is_target_metadata(input: &Input, roots: &Roots) -> bool {
+    effective_root(input, roots) == crate::roots::TARGET
+        && input.link.is_none()
+        && matches!(input.state, State::File(_, _, _))
+        && input.path.extension() == Some(OsStr::new("rmeta"))
+}
+
+/// Whether a file's hard-link count is to whoever asks now what a record
+/// says it was. Cargo and rustc give a library's metadata additional names
+/// in the target directory (in incremental state and while assembling an
+/// archive), and a dependent compiler starts at either moment and reads
+/// only the file's bytes. Any other file, and everything a build script,
+/// test or recorded build examined, is still compared by exact link count.
+fn same_links(recorded: u64, seen: &Seen, input: &Input, roots: &Roots, compiler: bool) -> bool {
+    recorded == seen.links || (compiler && seen.owned && is_target_metadata(input, roots))
+}
+
 /// Whether a file is to whoever asks now what a record's mode says it
 /// was. What a mode lets others do is the mask of whoever made the file.
 /// A compiler acts on a file as its owner and passes no mode on, so a
@@ -2188,39 +2250,6 @@ impl<'a> Here<'a> {
         }
     }
 
-    /// Poll only the extra link that kept an otherwise plausible
-    /// compiler record from being reused. At most 31 ms of backoff.
-    /// Successful polling never establishes a hit. The caller must
-    /// check every input again, including all earlier source files.
-    pub(crate) fn recheck_metadata(&mut self, path: &Path) -> bool {
-        use std::time::{Duration, Instant};
-        let start = Instant::now();
-        for delay in [0, 1, 2, 4, 8, 16] {
-            if delay != 0 {
-                let remaining = Duration::from_millis(31).saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    break;
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(delay)));
-            }
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                return false;
-            };
-            if !meta.is_file() {
-                return false;
-            }
-            match meta.nlink() {
-                2 => {
-                    self.seen.clear();
-                    return true;
-                }
-                3 => (),
-                _ => return false,
-            }
-        }
-        false
-    }
-
     pub fn into_seen(self) -> SeenCache {
         SeenCache(self.seen)
     }
@@ -2323,27 +2352,52 @@ fn input_threads(inputs: usize, available: usize) -> usize {
 }
 
 impl Manifest {
-    /// This record with the modes that are here, where it answers for a
-    /// compiler although they are others than it says (`same_mode`): a
-    /// directory of a target that was made under another mask, a library
-    /// another checkout's compiler wrote. `None` where it says what is
-    /// here. Whoever takes a compiler's record in as part of its own, a
-    /// build or a build script, compares what the parts say with one
-    /// another and is itself compared bit for bit: there the part has to
-    /// say what was found, and not what whoever made it found elsewhere.
-    /// Nothing is restated that a lookup would not let pass.
+    /// Translate every output's recorded permission bits from `from_mask` to
+    /// `to_mask`. Returns `false` (leaving `self.outputs` unchanged) if any
+    /// output has custom permissions, special bits, or either mask clears
+    /// owner bits.
+    pub fn remap_outputs_for_umask(&mut self, from_mask: u32, to_mask: u32) -> bool {
+        if from_mask == to_mask {
+            return true;
+        }
+        if !self
+            .outputs
+            .iter()
+            .all(|out| Output::remap_mode_for_umask(out.mode, from_mask, to_mask).is_some())
+        {
+            return false;
+        }
+        for out in &mut self.outputs {
+            out.mode =
+                Output::remap_mode_for_umask(out.mode, from_mask, to_mask).expect("checked above");
+        }
+        true
+    }
+
+    /// This record with the modes and target `.rmeta` hard-link counts that
+    /// are here, where it answers for a compiler although they are others
+    /// than it says (`same_mode`, `same_links`): a directory of a target
+    /// that was made under another mask, a library another checkout's
+    /// compiler wrote, or metadata whose link count changed while Cargo
+    /// finished its producer. `None` where it already says what is here.
+    /// Whoever takes a compiler's record in as part of its own, a build or
+    /// a build script, compares what the parts say with one another and is
+    /// itself compared bit for bit and by exact link count afterwards:
+    /// there the part has to say what was found, and not what whoever made
+    /// it found elsewhere. Nothing is restated that a lookup would not let
+    /// pass.
     pub fn with_the_modes_here(&self, roots: &Roots) -> Option<Self> {
         let mut restated: Option<Self> = None;
         let mut path = PathBuf::new();
         for (index, input) in self.inputs.iter().enumerate() {
-            let (recorded, kind) = match &input.state {
-                State::Dir(_, dir) => (dir.mode, Kind::Dir),
-                State::File(_, mode, _)
-                | State::Program(_, mode, _)
-                | State::Update(_, mode, _) => (*mode, Kind::File),
+            let (recorded_mode, recorded_links, kind) = match &input.state {
+                State::Dir(_, dir) => (dir.mode, None, Kind::Dir),
+                State::File(_, mode, links) => (*mode, Some(*links), Kind::File),
+                State::Program(_, mode, _) | State::Update(_, mode, _) => (*mode, None, Kind::File),
                 _ => continue,
             };
-            if !matches!(input.root, WORK | crate::roots::TARGET)
+            let root = effective_root(input, roots);
+            if !matches!(root, WORK | crate::roots::TARGET)
                 || !roots.join_into(input.root, &input.path, &mut path)
             {
                 continue;
@@ -2351,18 +2405,31 @@ impl Manifest {
             let Ok(seen) = inspect(&path, roots) else {
                 continue;
             };
-            if seen.kind != kind
-                || seen.mode == recorded
-                || !same_mode(recorded, &seen, input.root, true)
-            {
+            if seen.kind != kind || seen.link != input.link {
+                continue;
+            }
+            let restate_mode =
+                seen.mode != recorded_mode && same_mode(recorded_mode, &seen, root, true);
+            let restate_links = recorded_links.is_some_and(|recorded| {
+                seen.links != recorded && same_links(recorded, &seen, input, roots, true)
+            });
+            if !restate_mode && !restate_links {
                 continue;
             }
             let state = &mut restated.get_or_insert_with(|| self.clone()).inputs[index].state;
             match state {
-                State::Dir(_, dir) => dir.mode = seen.mode,
-                State::File(_, mode, _)
-                | State::Program(_, mode, _)
-                | State::Update(_, mode, _) => *mode = seen.mode,
+                State::Dir(_, dir) if restate_mode => dir.mode = seen.mode,
+                State::File(_, mode, links) => {
+                    if restate_mode {
+                        *mode = seen.mode;
+                    }
+                    if restate_links {
+                        *links = seen.links;
+                    }
+                }
+                State::Program(_, mode, _) | State::Update(_, mode, _) if restate_mode => {
+                    *mode = seen.mode;
+                }
                 _ => {}
             }
         }
@@ -2459,31 +2526,6 @@ impl Manifest {
                 })?;
         }
         Ok(())
-    }
-
-    /// rustc can publish metadata to waiting compilers, temporarily give
-    /// it a third name while assembling an archive, and remove that name.
-    /// Select at most one candidate to check again. The link count is
-    /// still an input and the fresh check must verify the entire result.
-    pub(crate) fn pending_metadata(
-        &self,
-        here: &Here<'_>,
-        detail: Option<InputMismatch>,
-    ) -> Option<PathBuf> {
-        let InputMismatch {
-            root: crate::roots::TARGET,
-            kind: "rmeta",
-            change: Changed::ExtraLink,
-            position,
-        } = detail?
-        else {
-            return None;
-        };
-        let input = &self.inputs[position];
-        if input.link.is_some() || !matches!(input.state, State::File(_, _, 2)) {
-            return None;
-        }
-        here.roots.join(input.root, &input.path)
     }
 
     /// A plain Cargo may have acquired the target while a candidate was
@@ -3359,7 +3401,7 @@ impl Manifest {
                 Err((format!("{} is gone", path.display()), Changed::Removed))
             }
             (State::Dir(_, dir), Kind::Dir)
-                if !same_directory_mode(dir, &seen, input.root, compiler) =>
+                if !same_directory_mode(dir, &seen, effective_root(input, roots), compiler) =>
             {
                 push_seen(seen);
                 Err((
@@ -3396,17 +3438,13 @@ impl Manifest {
                 | State::Update(recorded, mode, links),
                 Kind::File,
             ) => {
-                if seen.links != *links {
+                if !same_links(*links, &seen, input, roots, compiler) {
                     return Err((
                         format!("the hard-link count of {} changed", path.display()),
-                        if *links == 2 && seen.links == 3 {
-                            Changed::ExtraLink
-                        } else {
-                            Changed::Links
-                        },
+                        Changed::Links,
                     ));
                 }
-                if !same_mode(*mode, &seen, input.root, compiler) {
+                if !same_mode(*mode, &seen, effective_root(input, roots), compiler) {
                     return Err((
                         format!("the permissions of {} changed", path.display()),
                         Changed::Permissions,
@@ -4867,7 +4905,12 @@ impl Manifest {
             )),
             (_, Kind::Absent) => Err((format!("{} is gone", path.display()), Changed::Removed)),
             (State::Dir(_, dir), Kind::Dir)
-                if !same_directory_mode(dir, &seen, input.root, here.compiler) =>
+                if !same_directory_mode(
+                    dir,
+                    &seen,
+                    effective_root(input, here.roots),
+                    here.compiler,
+                ) =>
             {
                 Err((
                     format!("{} changed permissions", path.display()),
@@ -4896,21 +4939,21 @@ impl Manifest {
                 | State::Update(recorded, mode, links),
                 Kind::File,
             ) => {
-                // How many names a file has is no part of what a compiler
-                // made of it: Cargo and the cache give a library's metadata
-                // other names while and after it is written, and a result
-                // that is only a measure was read at another moment.
-                if seen.links != *links && !here.elsewhere {
+                // How many names a library's metadata has in the target
+                // directory is no part of what a compiler made of it: Cargo
+                // and rustc give it other names while and after it is written.
+                if !here.elsewhere && !same_links(*links, &seen, input, here.roots, here.compiler) {
                     return Err((
                         format!("the hard-link count of {} changed", path.display()),
-                        if *links == 2 && seen.links == 3 {
-                            Changed::ExtraLink
-                        } else {
-                            Changed::Links
-                        },
+                        Changed::Links,
                     ));
                 }
-                if !same_mode(*mode, &seen, input.root, here.compiler) {
+                if !same_mode(
+                    *mode,
+                    &seen,
+                    effective_root(input, here.roots),
+                    here.compiler,
+                ) {
                     return Err((
                         format!("the permissions of {} changed", path.display()),
                         Changed::Permissions,
@@ -5596,24 +5639,31 @@ mod tests {
     }
 
     #[test]
-    fn temporary_metadata_link_requires_a_fresh_source_check() {
-        use crate::roots::{Root, TARGET};
+    fn target_metadata_link_count_varies_for_compilers_and_holds_strict_for_builds() {
+        use crate::roots::{ORIGINAL, Root, TARGET};
         let temp = tempfile::tempdir().unwrap();
         let work = temp.path().join("work");
         let target = temp.path().join("out");
+        let outside = temp.path().join("outside");
         fs::create_dir(&target).unwrap();
         fs::create_dir(&work).unwrap();
+        fs::create_dir(&outside).unwrap();
         let source = work.join("lib.rs");
         let file = target.join("libdependency.rmeta");
+        let other_target = target.join("generated.txt");
+        let outside_rmeta = outside.join("other.rmeta");
+        let private = target.join("private");
         let stage = target.join("archive");
         fs::write(&source, b"original").unwrap();
         fs::write(&file, b"metadata").unwrap();
-        fs::hard_link(&file, target.join("private")).unwrap();
-        let input = |root, path: &Path| {
+        fs::write(&other_target, b"plain").unwrap();
+        fs::write(&outside_rmeta, b"outside").unwrap();
+        fs::hard_link(&file, &private).unwrap();
+        let input = |root: u8, path: &Path, stored_path: PathBuf| {
             let meta = fs::metadata(path).unwrap();
             Input {
                 root,
-                path: path.file_name().unwrap().into(),
+                path: stored_path,
                 link: None,
                 state: State::File(
                     crate::scan::digest_file(path, &[]).unwrap().0,
@@ -5623,51 +5673,157 @@ mod tests {
             }
         };
         let mut manifest = Manifest::default();
-        manifest.inputs.push(input(TARGET, &file));
-        manifest.inputs.push(input(WORK, &source));
+        manifest
+            .inputs
+            .push(input(TARGET, &file, file.file_name().unwrap().into()));
+        manifest.inputs.push(input(ORIGINAL, &file, file.clone()));
+        manifest
+            .inputs
+            .push(input(WORK, &source, source.file_name().unwrap().into()));
         let roots = Roots {
-            work: Some(Root::at(work)),
-            target: Some(Root::at(target)),
+            work: Some(Root::at(work.clone())),
+            target: Some(Root::at(target.clone())),
         };
         let env = Env::new();
         let mut store = Store::at(temp.path().join("cache")).unwrap();
+        // Compiler tolerates 2 -> 3 and 2 -> 1 on TARGET .rmeta (including its
+        // ORIGINAL full path inside this target) in both serial and parallel checks.
         for parallel in [false, true] {
-            for edited in [false, true] {
-                fs::write(&source, b"original").unwrap();
-                fs::hard_link(&file, &stage).unwrap();
+            for links in [3u64, 1u64] {
+                if links == 3 {
+                    fs::hard_link(&file, &stage).unwrap();
+                } else {
+                    fs::remove_file(&private).unwrap();
+                }
+                assert_eq!(fs::metadata(&file).unwrap().nlink(), links);
                 let mut here = Here::new(&roots, &env, &[], None, false);
                 here.compiler = true;
-                let (_, detail) = if parallel {
+                let res = if parallel {
                     manifest.holds_parallel(&mut here, &mut store)
                 } else {
                     manifest.holds_detailed(&mut here, &mut store)
+                };
+                res.unwrap();
+                // Whole builds, build scripts and tests still check exact link count.
+                let mut build_here = Here::new(&roots, &env, &[], None, false);
+                let (_, detail) = if parallel {
+                    manifest.holds_parallel(&mut build_here, &mut store)
+                } else {
+                    manifest.holds_detailed(&mut build_here, &mut store)
                 }
                 .unwrap_err();
                 assert_eq!(
                     detail.unwrap().to_string(),
                     "input mismatch root=target kind=rmeta change=hard_links"
                 );
-                let path = manifest.pending_metadata(&here, detail).unwrap();
-                assert_eq!(path, file);
-                if edited {
-                    fs::write(&source, b"different").unwrap();
-                }
-                fs::remove_file(&stage).unwrap();
-                assert!(here.recheck_metadata(&path));
-                let held = manifest.holds_detailed(&mut here, &mut store);
-                if edited {
-                    assert!(matches!(
-                        held.unwrap_err().1.unwrap().change,
-                        Changed::Contents(_)
-                    ));
+                // Restating for an enclosing build updates both TARGET and ORIGINAL.
+                let restated = manifest.with_the_modes_here(&roots).unwrap();
+                assert!(matches!(restated.inputs[0].state, State::File(_, _, n) if n == links));
+                assert!(matches!(restated.inputs[1].state, State::File(_, _, n) if n == links));
+                assert!(restated.with_the_modes_here(&roots).is_none());
+                if links == 3 {
+                    fs::remove_file(&stage).unwrap();
                 } else {
-                    held.unwrap();
+                    fs::hard_link(&file, &private).unwrap();
                 }
             }
         }
-        fs::hard_link(&file, &stage).unwrap();
-        let mut here = Here::new(&roots, &env, &[], None, false);
-        assert!(!here.recheck_metadata(&file));
+        // Non-.rmeta files in TARGET and .rmeta files outside TARGET still require
+        // exact link counts even for compilers.
+        for (root, path, rel) in [
+            (
+                TARGET,
+                other_target.as_path(),
+                PathBuf::from("generated.txt"),
+            ),
+            (ORIGINAL, outside_rmeta.as_path(), outside_rmeta.clone()),
+        ] {
+            let mut m = Manifest::default();
+            m.inputs.push(input(root, path, rel));
+            let extra = temp.path().join("extra-link");
+            fs::hard_link(path, &extra).unwrap();
+            let mut here = Here::new(&roots, &env, &[], None, false);
+            here.compiler = true;
+            let err = m.holds_detailed(&mut here, &mut store).unwrap_err();
+            assert_eq!(err.1.unwrap().change, Changed::Links);
+            assert!(m.with_the_modes_here(&roots).is_none());
+            fs::remove_file(&extra).unwrap();
+        }
+    }
+
+    #[test]
+    fn output_modes_remap_across_umasks_when_standard() {
+        let state_rmeta = Output::STATE_LINK | 0o644;
+        let single_out = Output::SINGLE_LINK | 0o644;
+        // Standard 0666/0777 modes map cleanly in both directions and preserve flags.
+        assert_eq!(
+            Output::remap_mode_for_umask(0o644, 0o022, 0o077),
+            Some(0o600)
+        );
+        assert_eq!(
+            Output::remap_mode_for_umask(0o755, 0o022, 0o077),
+            Some(0o700)
+        );
+        assert_eq!(
+            Output::remap_mode_for_umask(0o600, 0o077, 0o022),
+            Some(0o644)
+        );
+        assert_eq!(
+            Output::remap_mode_for_umask(0o700, 0o077, 0o022),
+            Some(0o755)
+        );
+        assert_eq!(
+            Output::remap_mode_for_umask(0o660, 0o007, 0o002),
+            Some(0o664)
+        );
+        assert_eq!(
+            Output::remap_mode_for_umask(0o770, 0o007, 0o027),
+            Some(0o750)
+        );
+        assert_eq!(
+            Output::remap_mode_for_umask(state_rmeta, 0o022, 0o077),
+            Some(Output::STATE_LINK | 0o600)
+        );
+        assert_eq!(
+            Output::remap_mode_for_umask(single_out, 0o022, 0o077),
+            Some(Output::SINGLE_LINK | 0o600)
+        );
+        // Custom modes, special bits, and masks that clear owner bits are declined.
+        assert_eq!(Output::remap_mode_for_umask(0o600, 0o022, 0o077), None);
+        assert_eq!(Output::remap_mode_for_umask(0o640, 0o022, 0o077), None);
+        assert_eq!(Output::remap_mode_for_umask(0o644, 0o077, 0o022), None);
+        assert_eq!(Output::remap_mode_for_umask(0o444, 0o022, 0o077), None);
+        assert_eq!(Output::remap_mode_for_umask(0o4755, 0o022, 0o077), None);
+        assert_eq!(Output::remap_mode_for_umask(0o600, 0o177, 0o022), None);
+        assert_eq!(Output::remap_mode_for_umask(0o644, 0o022, 0o177), None);
+
+        // Manifest::remap_outputs_for_umask is all-or-nothing.
+        let out = |mode| Output {
+            root: crate::roots::TARGET,
+            path: "a".into(),
+            digest: [1; 32],
+            size: 1,
+            mode,
+            encoding: Encoding::Raw,
+        };
+        let mut good = Manifest {
+            outputs: vec![out(0o644), out(0o755), out(Output::STATE_LINK | 0o644)],
+            ..Manifest::default()
+        };
+        assert!(good.remap_outputs_for_umask(0o022, 0o077));
+        assert_eq!(
+            good.outputs.iter().map(|o| o.mode).collect::<Vec<_>>(),
+            vec![0o600, 0o700, Output::STATE_LINK | 0o600]
+        );
+        let mut custom = Manifest {
+            outputs: vec![out(0o644), out(0o600)],
+            ..Manifest::default()
+        };
+        assert!(!custom.remap_outputs_for_umask(0o022, 0o077));
+        assert_eq!(
+            custom.outputs.iter().map(|o| o.mode).collect::<Vec<_>>(),
+            vec![0o644, 0o600]
+        );
     }
 
     #[test]

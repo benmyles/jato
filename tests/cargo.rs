@@ -2197,6 +2197,595 @@ fn a_command_under_another_mask_is_recorded_in_a_target_the_first_made() {
     }
 }
 
+/// Compiler results (rustc and C compilers) are shared across process umasks:
+/// a result made under 022 answers 077, 002 and 027 with the caller's own
+/// creation modes, and the reverse, as well as uncommon masks like 007.
+#[test]
+fn compilers_share_results_across_process_umasks() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    if !observes() {
+        return;
+    }
+    let make_checkout = |root: &Path| {
+        checkout_under_mask(root, 0o022, "pub fn leaf() -> u32 { 1 }\n", false);
+        write(
+            root.join("leaf/build.rs"),
+            r#"use std::{env, path::PathBuf, process::Command};
+            fn main() {
+                println!("cargo:rerun-if-changed=native.c");
+                let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+                let ok = Command::new("cc")
+                    .args(["-c", "native.c", "-o"])
+                    .arg(out.join("native.o"))
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok);
+            }"#,
+        );
+        write(
+            root.join("leaf/native.c"),
+            "int native_val(void) { return 7; }\n",
+        );
+    };
+    let run_with_mask = |p: &Project,
+                         root: &Path,
+                         target: &Path,
+                         mask: libc::mode_t,
+                         args: &[&str],
+                         extra: &[(&str, &str)]| {
+        let mut cmd = p.command_in(root);
+        cmd.env("CARGO_TARGET_DIR", target)
+            .env("JATO_LOG", "debug")
+            .env("JATO_SEED", "0")
+            .args(args);
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        // SAFETY: child sets its own umask before execing jato.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        String::from_utf8_lossy(&success(&mut cmd).stderr).into_owned()
+    };
+    let assert_target_modes = |target: &Path, mask: u32, label: &str| {
+        let expect_file = 0o666 & !mask;
+        let expect_exec = 0o777 & !mask;
+        let bin = target.join("debug/app");
+        let bin_mode = fs::metadata(&bin).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(bin_mode, expect_exec, "{label}: app mode {bin_mode:o}");
+        assert_eq!(success(&mut Command::new(&bin)).stdout, b"2\n", "{label}");
+        let mut saw_rlib = false;
+        let mut saw_obj = false;
+        for rel in files_of(target) {
+            let path = target.join(&rel);
+            let ext = path.extension().and_then(|e| e.to_str());
+            if matches!(ext, Some("rlib" | "rmeta" | "o" | "d")) {
+                let m = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+                assert_eq!(
+                    m,
+                    expect_file,
+                    "{label}: {} has mode {m:o}, expected {expect_file:o}",
+                    rel.display()
+                );
+                if ext == Some("rlib") {
+                    saw_rlib = true;
+                }
+                if ext == Some("o") {
+                    saw_obj = true;
+                }
+            }
+        }
+        assert!(saw_rlib && saw_obj, "{label}: missing rlib or .o");
+    };
+
+    // Direction 1: 0022 -> 0077, 0002, 0027 (all units including cc hit, whole builds record).
+    let p = Project::whole();
+    let root = p.temp.path().join("dir1/checkout");
+    make_checkout(&root);
+    let t022 = p.temp.path().join("dir1/t-022");
+    let _ = run_with_mask(&p, &root, &t022, 0o022, &["build", "-q"], &[]);
+    assert_target_modes(&t022, 0o022, "0022 build");
+    for (mask, name) in [(0o077, "0077"), (0o002, "0002"), (0o027, "0027")] {
+        let target = p.temp.path().join(format!("dir1/t-{name}"));
+        let stored_before = p.count("build_stored");
+        let misses_before = p.count("miss");
+        let tool_misses_before = p.count("tool_miss");
+        let tool_hits_before = p.count("tool_hit");
+        let said = run_with_mask(&p, &root, &target, mask, &["build", "-q"], &[]);
+        assert_eq!(
+            p.count("miss"),
+            misses_before,
+            "{name} rustc missed:\n{said}\n{}",
+            p.stats()
+        );
+        assert_eq!(
+            p.count("tool_miss"),
+            tool_misses_before,
+            "{name} cc missed:\n{said}\n{}",
+            p.stats()
+        );
+        assert!(
+            p.count("tool_hit") > tool_hits_before,
+            "{name} cc did not hit:\n{said}\n{}",
+            p.stats()
+        );
+        assert!(
+            said.contains("hit (from umask 0022)"),
+            "{name} missing cross-umask log:\n{said}"
+        );
+        assert_target_modes(&target, mask, name);
+        assert_eq!(
+            p.count("build_stored"),
+            stored_before + 1,
+            "{name} whole build not stored:\n{said}\n{}",
+            p.stats()
+        );
+        // Repeating in an empty target (or after the in-place confirmation
+        // pass for a build script that compiles C) hits the recorded whole build.
+        fs::remove_dir_all(&target).unwrap();
+        let bh_before = p.count("build_hit");
+        let _ = run_with_mask(&p, &root, &target, mask, &["build", "-q"], &[]);
+        assert_eq!(
+            p.count("build_hit"),
+            bh_before + 1,
+            "{name} whole build did not replay:\n{}",
+            p.stats()
+        );
+        assert_target_modes(&target, mask, &format!("{name} replay"));
+    }
+
+    // Direction 2: 0077 -> 0022 (fresh cache).
+    let p2 = Project::whole();
+    let root2 = p2.temp.path().join("dir2/checkout");
+    make_checkout(&root2);
+    let t2_077 = p2.temp.path().join("dir2/t-077");
+    let _ = run_with_mask(&p2, &root2, &t2_077, 0o077, &["build", "-q"], &[]);
+    assert_target_modes(&t2_077, 0o077, "0077 first");
+    let t2_022 = p2.temp.path().join("dir2/t-022");
+    let misses_before = p2.count("miss");
+    let tool_misses_before = p2.count("tool_miss");
+    let stored_before = p2.count("build_stored");
+    let said = run_with_mask(&p2, &root2, &t2_022, 0o022, &["build", "-q"], &[]);
+    assert_eq!(p2.count("miss"), misses_before, "0077->0022:\n{said}");
+    assert_eq!(
+        p2.count("tool_miss"),
+        tool_misses_before,
+        "0077->0022 cc:\n{said}"
+    );
+    assert!(said.contains("hit (from umask 0077)"), "{said}");
+    assert_target_modes(&t2_022, 0o022, "0077->0022");
+    assert_eq!(p2.count("build_stored"), stored_before + 1, "{said}");
+    fs::remove_dir_all(&t2_022).unwrap();
+    let bh = p2.count("build_hit");
+    let _ = run_with_mask(&p2, &root2, &t2_022, 0o022, &["build", "-q"], &[]);
+    assert_eq!(p2.count("build_hit"), bh + 1, "{}", p2.stats());
+    assert_target_modes(&t2_022, 0o022, "0077->0022 replay");
+
+    // Direction 3: uncommon mask 0007 -> 0022 (exercises aux mask memory).
+    let p3 = Project::whole();
+    let root3 = p3.temp.path().join("dir3/checkout");
+    make_checkout(&root3);
+    let t3_007 = p3.temp.path().join("dir3/t-007");
+    let _ = run_with_mask(&p3, &root3, &t3_007, 0o007, &["build", "-q"], &[]);
+    assert_target_modes(&t3_007, 0o007, "0007 first");
+    let t3_022 = p3.temp.path().join("dir3/t-022");
+    let misses_before = p3.count("miss");
+    let tool_misses_before = p3.count("tool_miss");
+    let said = run_with_mask(&p3, &root3, &t3_022, 0o022, &["build", "-q"], &[]);
+    assert_eq!(p3.count("miss"), misses_before, "0007->0022:\n{said}");
+    assert_eq!(
+        p3.count("tool_miss"),
+        tool_misses_before,
+        "0007->0022 cc:\n{said}"
+    );
+    assert!(said.contains("hit (from umask 0007)"), "{said}");
+    assert_target_modes(&t3_022, 0o022, "0007->0022");
+
+    // Opt-out JATO_SHARE_UMASK=0, plain Cargo wrapper, archivers, and
+    // owner-clearing mask 0177.
+    let p4 = Project::new();
+    let root4 = p4.temp.path().join("dir4/checkout");
+    checkout_under_mask(&root4, 0o022, "pub fn leaf() -> u32 { 1 }\n", false);
+    let _ = run_with_mask(
+        &p4,
+        &root4,
+        &p4.temp.path().join("dir4/t1"),
+        0o022,
+        &["check", "-q"],
+        &[],
+    );
+    // Plain Cargo that only starts Jato's wrapper also shares across umasks.
+    let misses_before = p4.count("miss");
+    let hits_before = p4.count("hit");
+    let mut plain = Command::new(env!("CARGO"));
+    plain
+        .current_dir(&root4)
+        .env("CARGO_HOME", p4.temp.path().join("cargo"))
+        .env("CARGO_TARGET_DIR", p4.temp.path().join("dir4/t-wrapper"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"))
+        .env("JATO_CACHE_DIR", p4.temp.path().join("cache"))
+        .env("JATO_BUSY", "0")
+        .env("JATO_EDIT_WINDOW", "0")
+        .env("JATO_LOAD_AWARE", "0")
+        .env("JATO_STATE_MIN_MS", "0")
+        .env("JATO_LOG", "debug")
+        .args(["check", "-q"]);
+    unsafe {
+        plain.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
+    let said = String::from_utf8_lossy(&success(&mut plain).stderr).into_owned();
+    assert_eq!(
+        p4.count("miss"),
+        misses_before,
+        "RUSTC_WRAPPER across 0022->0077 missed:\n{said}"
+    );
+    assert!(
+        p4.count("hit") > hits_before,
+        "RUSTC_WRAPPER across 0022->0077 did not hit:\n{said}"
+    );
+    assert!(said.contains("hit (from umask 0022)"), "{said}");
+
+    let misses_before = p4.count("miss");
+    let _ = run_with_mask(
+        &p4,
+        &root4,
+        &p4.temp.path().join("dir4/t2"),
+        0o077,
+        &["check", "-q"],
+        &[("JATO_SHARE_UMASK", "0")],
+    );
+    assert!(
+        p4.count("miss") > misses_before,
+        "JATO_SHARE_UMASK=0 must miss"
+    );
+
+    // An owner-clearing mask (0177) neither shares nor reuses across umasks.
+    // Invoke Jato's standalone C compiler stand-in (no supervisor) so the
+    // compiler process itself runs under 0022, 0077, and 0177.
+    let p_owner = Project::new();
+    let root_owner = p_owner.temp.path().join("owner/checkout");
+    checkout_under_mask(&root_owner, 0o022, "pub fn leaf() -> u32 { 1 }\n", false);
+    let stand_ins = p_owner.temp.path().join("owner/stand-ins");
+    fs::create_dir_all(&stand_ins).unwrap();
+    let cc_link = stand_ins.join("cc");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_jato"), &cc_link).unwrap();
+    let c_src = root_owner.join("native.c");
+    write(&c_src, "int direct_val(void) { return 3; }\n");
+    let out_dir = root_owner.join("target");
+    fs::create_dir_all(&out_dir).unwrap();
+    let run_cc = |mask: libc::mode_t| {
+        let obj = out_dir.join("native.o");
+        let _ = fs::remove_file(&obj);
+        let mut cmd = Command::new(&cc_link);
+        let path_env = format!(
+            "{}:{}",
+            stand_ins.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        cmd.current_dir(&root_owner)
+            .stdin(std::process::Stdio::null())
+            .env("PATH", path_env)
+            .env("JATO_STAND_INS", &stand_ins)
+            .env("CARGO_TARGET_DIR", &out_dir)
+            .env("OUT_DIR", &out_dir)
+            .env("TARGET", "x86_64-unknown-linux-gnu")
+            .env("HOST", "x86_64-unknown-linux-gnu")
+            .env("OPT_LEVEL", "0")
+            .env("NUM_JOBS", "1")
+            .env("JATO_CACHE_DIR", p_owner.temp.path().join("cache"))
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_LOAD_AWARE", "0")
+            .env("JATO_LOG", "debug")
+            .env_remove("JATO_SESSION")
+            .args(["-c", "native.c", "-o"])
+            .arg(&obj);
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        String::from_utf8_lossy(&success(&mut cmd).stderr).into_owned()
+    };
+    let _ = run_cc(0o022);
+    // 0077 shares the 0022 cc result.
+    let hits_before = p_owner.count("tool_hit");
+    let misses_before = p_owner.count("tool_miss");
+    let said = run_cc(0o077);
+    assert_eq!(p_owner.count("tool_hit"), hits_before + 1, "{said}");
+    assert_eq!(p_owner.count("tool_miss"), misses_before, "{said}");
+    assert_eq!(
+        fs::metadata(out_dir.join("native.o"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    // 0177 clears owner +x and must NOT reuse 0022.
+    let hits_before = p_owner.count("tool_hit");
+    let misses_before = p_owner.count("tool_miss");
+    let said = run_cc(0o177);
+    assert_eq!(
+        p_owner.count("tool_hit"),
+        hits_before,
+        "owner-clearing mask 0177 must not hit:\n{said}"
+    );
+    assert_eq!(
+        p_owner.count("tool_miss"),
+        misses_before + 1,
+        "owner-clearing mask 0177 must miss:\n{said}"
+    );
+
+    // Build scripts and `ar` stay separate across umasks: `cc` hits from 0022
+    // with `native.o` remapped to 0600, so `ar` under 0077 records 100600 in
+    // `libnative.a`'s archive header (matching a fresh 0077 build) and the
+    // build script does not reuse the 0022 script record.
+    let p5 = Project::new();
+    let root5 = p5.temp.path().join("dir5/checkout");
+    checkout_under_mask(&root5, 0o022, "pub fn leaf() -> u32 { 1 }\n", false);
+    write(
+        root5.join("leaf/build.rs"),
+        r#"use std::{env, path::PathBuf, process::Command};
+        fn main() {
+            println!("cargo:rerun-if-changed=native.c");
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            let obj = out.join("native.o");
+            let lib = out.join("libnative.a");
+            assert!(Command::new("cc").args(["-c", "native.c", "-o"]).arg(&obj).status().unwrap().success());
+            assert!(Command::new("ar").args(["crs"]).arg(&lib).arg(&obj).status().unwrap().success());
+        }"#,
+    );
+    write(
+        root5.join("leaf/native.c"),
+        "int native_val(void) { return 7; }\n",
+    );
+    let t5_022 = p5.temp.path().join("dir5/t1");
+    let _ = run_with_mask(&p5, &root5, &t5_022, 0o022, &["build", "-q"], &[]);
+    let find_archive = |t: &Path| {
+        let rel = files_of(t)
+            .into_iter()
+            .find(|p| p.file_name() == Some(OsStr::new("libnative.a")))
+            .expect("libnative.a");
+        t.join(rel)
+    };
+    let a022 = find_archive(&t5_022);
+    assert_eq!(
+        fs::metadata(&a022).unwrap().permissions().mode() & 0o7777,
+        0o644
+    );
+    assert!(
+        fs::read(&a022).unwrap().windows(6).any(|w| w == b"100644"),
+        "0022 archive must embed 100644 member mode"
+    );
+    let tool_hits_before = p5.count("tool_hit");
+    let tool_misses_before = p5.count("tool_miss");
+    let script_hits_before = p5.count("script_hit");
+    let t5_077 = p5.temp.path().join("dir5/t2");
+    let said = run_with_mask(&p5, &root5, &t5_077, 0o077, &["build", "-q"], &[]);
+    assert_eq!(
+        p5.count("tool_hit") - tool_hits_before,
+        1,
+        "cc should hit across umasks:\n{said}"
+    );
+    assert_eq!(
+        p5.count("tool_miss") - tool_misses_before,
+        0,
+        "no tool misses expected:\n{said}"
+    );
+    assert_eq!(
+        p5.count("script_hit"),
+        script_hits_before,
+        "build scripts must stay separate across umasks:\n{said}"
+    );
+    let a077 = find_archive(&t5_077);
+    assert_eq!(
+        fs::metadata(&a077).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    assert!(
+        fs::read(&a077).unwrap().windows(6).any(|w| w == b"100600"),
+        "0077 archive must embed 100600 member mode from remapped native.o"
+    );
+}
+
+/// A compiler whose output has permissions that do not follow from its process
+/// mask (for example explicit chmod 0600 under 0022, or 0644 under 0077) is
+/// never reused under another mask.
+#[test]
+fn a_compiler_with_custom_output_mode_is_not_shared_across_umasks() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    if !observes() {
+        return;
+    }
+    let real_cc = ["/usr/bin/cc", "/bin/cc", "/usr/bin/gcc"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .expect("system cc");
+    for (first_mask, second_mask, forced_mode) in [(0o022, 0o077, "0600"), (0o077, 0o022, "0644")] {
+        let p = Project::new();
+        let root = p.temp.path().join("checkout");
+        checkout_under_mask(&root, 0o022, "pub fn leaf() -> u32 { 1 }\n", false);
+        write(
+            root.join("leaf/build.rs"),
+            r#"use std::{env, path::PathBuf, process::Command};
+            fn main() {
+                println!("cargo:rerun-if-changed=native.c");
+                let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+                let ok = Command::new("cc")
+                    .args(["-c", "native.c", "-o"])
+                    .arg(out.join("native.o"))
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok);
+            }"#,
+        );
+        write(
+            root.join("leaf/native.c"),
+            "int native_val(void) { return 7; }\n",
+        );
+        let bin_dir = p.temp.path().join("fake-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let wrapper = bin_dir.join("cc");
+        write(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\n\"{real_cc}\" \"$@\" || exit $?\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\ncase \"$out\" in *.o) chmod {forced_mode} \"$out\" ;; esac\n"
+            ),
+        );
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |mask: libc::mode_t, target: &Path| {
+            let mut cmd = p.command_in(&root);
+            cmd.env("PATH", &path_env)
+                .env("CARGO_TARGET_DIR", target)
+                .env("JATO_LOG", "debug")
+                .args(["build", "-q"]);
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::umask(mask);
+                    Ok(())
+                });
+            }
+            String::from_utf8_lossy(&success(&mut cmd).stderr).into_owned()
+        };
+        let t1 = p.temp.path().join("t1");
+        let _ = run(first_mask, &t1);
+        let t2 = p.temp.path().join("t2");
+        let tool_misses = p.count("tool_miss");
+        let said = run(second_mask, &t2);
+        assert!(
+            p.count("tool_miss") > tool_misses,
+            "forced {forced_mode} under {first_mask:o} must not hit under {second_mask:o}:\n{said}"
+        );
+        assert!(
+            said.contains(&format!(
+                "an output has permissions that do not follow from umask {:04o}",
+                first_mask
+            )),
+            "{said}"
+        );
+    }
+}
+
+/// Across checkouts with different umasks and unpacked split-debuginfo, a
+/// workspace crate that uses a procedural macro is measured against another
+/// mask's told result, adopts its archive and debug files with the caller's
+/// mask, and is then answered for later checkouts under either mask.
+#[test]
+fn compilers_share_across_umasks_with_place_proof_and_split_debuginfo() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let make_checkout = |root: &Path| {
+        write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver='2'\nmembers=['pm','leaf','app']\n[profile.dev]\ndebug=1\nsplit-debuginfo='unpacked'\n",
+        );
+        write(
+            root.join("pm/Cargo.toml"),
+            "[package]\nname='pm'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+        );
+        write(
+            root.join("pm/src/lib.rs"),
+            "use proc_macro::TokenStream;\n#[proc_macro]\npub fn answer(_: TokenStream) -> TokenStream { \"41\".parse().unwrap() }\n",
+        );
+        write(
+            root.join("leaf/Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[dependencies]\npm={path='../pm'}\n",
+        );
+        write(
+            root.join("leaf/src/lib.rs"),
+            "pub fn value() -> u32 { pm::answer!() + 1 }\n",
+        );
+        write(
+            root.join("app/Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}\n",
+        );
+        write(
+            root.join("app/src/main.rs"),
+            "fn main() { println!(\"{}\", leaf::value()); }\n",
+        );
+    };
+    let run = |root: &Path, mask: libc::mode_t| {
+        let mut cmd = p.command_in(root);
+        cmd.env("JATO_LOG", "debug").args(["build", "-q"]);
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        let said = String::from_utf8_lossy(&success(&mut cmd).stderr).into_owned();
+        assert_eq!(
+            success(&mut Command::new(root.join("target/debug/app"))).stdout,
+            b"42\n",
+            "{root:?}"
+        );
+        let expect_file = 0o666 & !mask;
+        let mut saw_dwo = false;
+        for rel in files_of(&root.join("target")) {
+            let path = root.join("target").join(&rel);
+            let ext = path.extension().and_then(|e| e.to_str());
+            if matches!(ext, Some("rlib" | "rmeta" | "dwo")) {
+                let m = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+                assert_eq!(m, expect_file, "{root:?} {} {m:o}", rel.display());
+                if ext == Some("dwo") {
+                    saw_dwo = true;
+                }
+            }
+        }
+        assert!(saw_dwo, "{root:?}: expected unpacked .dwo files");
+        said
+    };
+    let c1 = p.temp.path().join("a/w");
+    let c2 = p.temp.path().join("b/c/w");
+    let c3 = p.temp.path().join("d/e/f/w");
+    let c4 = p.temp.path().join("g/h/i/j/w");
+    for c in [&c1, &c2, &c3, &c4] {
+        make_checkout(c);
+    }
+    let _ = run(&c1, 0o022);
+    let second = run(&c2, 0o077);
+    let hid = hid_the_workspace(&second);
+    assert!(
+        hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+        "{second}"
+    );
+    if !hid {
+        return;
+    }
+    let third = run(&c3, 0o022);
+    assert!(
+        third.contains("[leaf] hit (from umask 0077)"),
+        "third checkout (0022) should hit second's (0077) shared leaf:\n{third}"
+    );
+    let fourth = run(&c4, 0o077);
+    assert!(
+        fourth.contains("[leaf] hit"),
+        "fourth checkout (0077) should hit shared leaf:\n{fourth}"
+    );
+}
+
 #[test]
 fn a_build_is_tied_to_the_modes_its_scripts_could_read() {
     use std::os::unix::fs::PermissionsExt;
@@ -13533,7 +14122,7 @@ fn a_cached_test_checks_the_link_count_even_when_the_bytes_match() {
 }
 
 #[test]
-fn a_persistent_third_metadata_link_remains_a_compiler_miss() {
+fn a_librarys_metadata_link_count_does_not_cost_a_compiler_hit() {
     use std::os::unix::fs::MetadataExt;
     if !observes() {
         return;
@@ -13562,30 +14151,119 @@ fn a_persistent_third_metadata_link_remains_a_compiler_miss() {
             })
             .unwrap(),
     );
-    // Only compilers that retain the incremental metadata link produce
-    // the two-link records eligible for this second look.
-    if fs::metadata(&metadata).unwrap().nlink() != 2 {
-        return;
-    }
     let app = target.join(
         files
             .iter()
             .find(|path| path.file_name() == Some(OsStr::new("dep-bin-app")))
             .unwrap(),
     );
+    let initial = fs::metadata(&metadata).unwrap().nlink();
+    // Adding an extra hard link to libleaf-*.rmeta no longer causes a
+    // compiler miss for app.
     let alias = p.temp.path().join("retained");
     fs::hard_link(&metadata, &alias).unwrap();
+    assert_eq!(fs::metadata(&metadata).unwrap().nlink(), initial + 1);
     fs::remove_file(&app).unwrap();
-    let before = p.count("metadata_link_checks");
-    let hits = p.count("metadata_link_hits");
-    let (_, misses) = p.during(check);
-    assert!(misses > 0, "{}", p.stats());
-    assert_eq!(p.count("metadata_link_checks"), before + 1, "{}", p.stats());
-    assert_eq!(p.count("metadata_link_hits"), hits);
-    assert_eq!(fs::metadata(&metadata).unwrap().nlink(), 3);
-    fs::remove_file(alias).unwrap();
-    fs::remove_file(app).unwrap();
     assert_eq!(p.during(check), (1, 0), "{}", p.stats());
+    fs::remove_file(&alias).unwrap();
+
+    // Whole builds still compare exact link counts, and restating a compiler
+    // hit's observed .rmeta link count lets a whole build whose hit reads an
+    // existing target .rmeta beside an in-place compiler record cleanly.
+    let w = Project::whole();
+    write(
+        w.root.join("src/bin/other.rs"),
+        "fn main() { println!(\"{}:10\", leaf::value()); }\n",
+    );
+    let wtarget = w.root.join("target");
+    let seed_target = w.temp.path().join("seed-target");
+    let wcmd = |target: &Path, whole: &str, args: &[&str]| {
+        success(
+            w.command()
+                .env("CARGO_TARGET_DIR", target)
+                .env("CARGO_INCREMENTAL", "1")
+                .env("JATO_STATE_MIN_MS", "9999999")
+                .env("JATO_WHOLE_BUILDS", whole)
+                .args(args),
+        );
+    };
+    // Warm `app`'s unit cache in a separate target (where libleaf-*.rmeta has
+    // its initial link count), and check + verify `leaf` as a whole build in
+    // `wtarget` so Cargo leaves `libleaf-*.rmeta` untouched when checking `app`
+    // and `other`.
+    wcmd(&seed_target, "0", &["check", "-q", "--bin", "app"]);
+    wcmd(&wtarget, "1", &["check", "-q", "-p", "leaf"]);
+    assert_eq!(w.count("build_stored"), 1, "{}", w.stats());
+    let wfiles = files_of(&wtarget);
+    let wmeta = wtarget.join(
+        wfiles
+            .iter()
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("libleaf-")
+                    && path.extension() == Some(OsStr::new("rmeta"))
+            })
+            .unwrap(),
+    );
+    let walias = w.temp.path().join("whole-retained");
+    fs::hard_link(&wmeta, &walias).unwrap();
+    // Checking `app` + `other` in `wtarget`: `leaf` is verified & fresh (0
+    // runs), `app` hits the unit cache despite libleaf-*.rmeta having an extra
+    // link, and `other` compiles in-place reading that same libleaf-*.rmeta at
+    // initial+1 links. Without restating .rmeta link counts in
+    // with_the_modes_here, `app` and `other` disagree and the whole build fails
+    // to store.
+    let (unit_hits, unit_misses) = w.during(|| wcmd(&wtarget, "1", &["check", "-q"]));
+    assert_eq!((unit_hits, unit_misses), (1, 1), "{}", w.stats());
+    assert_eq!(w.count("build_stored"), 2, "{}", w.stats());
+    let hits_before = w.count("build_hit");
+    wcmd(&wtarget, "1", &["check", "-q"]);
+    assert_eq!(w.count("build_hit"), hits_before + 1, "{}", w.stats());
+    fs::remove_file(&walias).unwrap();
+
+    // Whole builds still enforce exact link counts on .rmeta files read by a
+    // build script (non-compiler input).
+    let b = Project::whole();
+    let probe_rmeta = b.root.join("target/probe.rmeta");
+    write(
+        b.root.join("build.rs"),
+        r#"use std::{env, fs, os::unix::fs::MetadataExt, path::PathBuf};
+        fn main() {
+            let p = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("target/probe.rmeta");
+            println!("cargo:rerun-if-changed={}", p.display());
+            let n = fs::metadata(&p).unwrap().nlink();
+            println!("cargo:rustc-env=RMETA_LINKS={n}");
+        }"#,
+    );
+    write(
+        b.root.join("src/main.rs"),
+        "fn main() { println!(\"{}\", env!(\"RMETA_LINKS\")); }\n",
+    );
+    write(&probe_rmeta, "meta");
+    success(b.command().args(["build", "-q"]));
+    assert_eq!(
+        success(&mut Command::new(b.root.join("target/debug/app"))).stdout,
+        b"1\n"
+    );
+    assert_eq!(b.count("build_stored"), 1, "{}", b.stats());
+    let b_hits = b.count("build_hit");
+    success(b.command().args(["build", "-q"]));
+    assert_eq!(b.count("build_hit"), b_hits + 1, "{}", b.stats());
+    let balias = b.temp.path().join("probe-rmeta-link");
+    fs::hard_link(&probe_rmeta, &balias).unwrap();
+    let b_hits = b.count("build_hit");
+    success(b.command().args(["build", "-q"]));
+    assert_eq!(
+        b.count("build_hit"),
+        b_hits,
+        "whole build must miss when a non-compiler .rmeta input link count changes"
+    );
+    assert_eq!(
+        success(&mut Command::new(b.root.join("target/debug/app"))).stdout,
+        b"2\n"
+    );
 }
 
 #[test]
