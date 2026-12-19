@@ -2586,7 +2586,7 @@ fn a_checkouts_crates_that_run_a_macro_are_shared_between_checkouts() {
                 let said = logged(&before, name);
                 assert!(
                     mode == "whole" || said.iter().any(|d| d.contains("is compared with that")),
-                    "{}, {name}: {before}",
+                    "{}, {name}: {before}\nand in the checkout before it: {alone}",
                     context(&first, args),
                 );
                 assert!(
@@ -3417,6 +3417,297 @@ fn libraries_above_one_another_are_measured_and_then_answered() {
     }
 }
 
+/// The files below `target` that a compiler names or fills for one run
+/// of its own when it compiles the crate `name`: the archive, and the
+/// debugging information of each of its objects where that is kept in a
+/// file to each. By name, with their bytes.
+fn made_for_one_run(target: &Path, name: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![target.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().unwrap().is_dir() {
+                if file != "incremental" {
+                    dirs.push(entry.path());
+                }
+            } else if (file.starts_with(&format!("lib{name}-")) && file.ends_with(".rlib"))
+                || (file.starts_with(&format!("{name}-")) && file.ends_with(".rcgu.dwo"))
+            {
+                found.insert(file, fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// The files of debugging information that the objects in an archive
+/// name, each for the run of the compiler that made the object.
+fn debug_files_named(archive: &[u8]) -> std::collections::BTreeSet<String> {
+    let word = b".rcgu.dwo";
+    let mut named = std::collections::BTreeSet::new();
+    let mut from = 0;
+    while let Some(at) = archive[from..]
+        .windows(word.len())
+        .position(|window| window == word)
+    {
+        let end = from + at + word.len();
+        let start = archive[..from + at]
+            .iter()
+            .rposition(|b| !(b.is_ascii_alphanumeric() || b"._-".contains(b)))
+            .map_or(0, |before| before + 1);
+        named.insert(String::from_utf8(archive[start..end].to_vec()).unwrap());
+        from = end;
+    }
+    named
+}
+
+/// The one archive among `files`, with the files its objects name: every
+/// one of them is beside it.
+fn archive_and_what_it_names(
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
+    context: &str,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut archives = files.iter().filter(|(file, _)| file.ends_with(".rlib"));
+    let (archive, bytes) = archives.next().unwrap_or_else(|| panic!("{context}"));
+    assert!(archives.next().is_none(), "{context}: {:?}", files.keys());
+    let mut found = std::collections::BTreeMap::from([(archive.clone(), bytes.clone())]);
+    for named in debug_files_named(bytes) {
+        let Some(bytes) = files.get(&named) else {
+            panic!("{context}: {named} is not beside {archive}");
+        };
+        found.insert(named, bytes.clone());
+    }
+    found
+}
+
+#[test]
+fn libraries_whose_objects_are_named_for_one_run_are_measured_and_then_answered() {
+    if !observes() {
+        return;
+    }
+    // A compiler that keeps the debugging information of every object in
+    // a file of its own names those files, and the objects in the
+    // archive, for the one run that made them, and each object says which
+    // file is its own. No two runs make the same archive of the same
+    // sources. The checkout that is measured takes the files of the one
+    // it is measured by once the two have come out the same, so that the
+    // library above, which was compiled there with those very files
+    // before it, has something to be measured by here too.
+    //
+    // Without such files the archive alone is named for the run, and is
+    // taken over all the same: every checkout then holds the same bytes.
+    for (mode, split) in [
+        ("units", true),
+        ("whole", true),
+        ("wrapper", true),
+        ("units", false),
+        ("whole", false),
+    ] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let roots = ["a/co", "bb/and/further/co", "cccc/and/yet/further/co"]
+            .map(|at| p.temp.path().join(at));
+        for root in &roots {
+            checkout_of_libraries_above_one_another(root);
+            // A module of its own, whose object an edit to the other
+            // leaves as the compiler saved it.
+            let low = root.join("low/src/lib.rs");
+            let text = fs::read_to_string(&low).unwrap();
+            write(&low, &format!("pub mod other;\n{text}"));
+            write(
+                root.join("low/src/other.rs"),
+                "pub fn other(n: u32) -> u32 {\n    n.wrapping_mul(3) ^ 5\n}\n",
+            );
+            let manifest = root.join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            if split {
+                write(
+                    &manifest,
+                    &format!("{text}[profile.dev]\ndebug=1\nsplit-debuginfo='unpacked'\n"),
+                );
+            }
+        }
+        let log = p.temp.path().join("decisions.log");
+        let build = |root: &Path, says: &[u8]| {
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(env!("CARGO").as_ref(), root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                p.command_in(root)
+            };
+            let _ = fs::remove_file(&log);
+            success(
+                cmd.env("JATO_LOG", &log)
+                    .env("GIT_CEILING_DIRECTORIES", p.temp.path())
+                    .arg("build"),
+            );
+            assert_eq!(
+                success(&mut Command::new(root.join("target/debug/app"))).stdout,
+                says,
+                "{mode}, in {root:?}"
+            );
+            fs::read_to_string(&log).unwrap_or_default()
+        };
+        let libraries = ["low", "mid"];
+        let made_in =
+            |root: &Path| libraries.map(|name| made_for_one_run(&root.join("target"), name));
+
+        let told = build(&roots[0], b"21\n");
+        assert!(!hid_the_workspace(&told), "{mode}: {told}");
+        let first = made_in(&roots[0]);
+        for (name, files) in libraries.iter().zip(&first) {
+            assert!(
+                files.keys().any(|file| file.ends_with(".rlib")),
+                "{mode}, {name}: {:?}",
+                files.keys()
+            );
+            let named = archive_and_what_it_names(files, &format!("{mode}, {name}"));
+            // Nothing is beside the archive that it does not name, and it
+            // names a file wherever such files are kept.
+            assert_eq!(
+                named.len(),
+                files.len(),
+                "{mode}, {name}: {:?}",
+                files.keys()
+            );
+            assert_eq!(named.len() > 1, split, "{mode}, {name}: {:?}", files.keys());
+        }
+        // The program too is measured where nothing in it is named for a
+        // run.
+        let measured = if split { 2 } else { 3 };
+
+        // Both libraries are measured, the one above with the files of
+        // the one below as the first checkout had them, and both come out
+        // the same. The program is no measure: its own objects are named
+        // for the run that linked it.
+        let made = build(&roots[1], b"21\n");
+        if !hid_the_workspace(&made) {
+            assert!(
+                std::env::var_os("JATO_TEST_HIDE").is_none(),
+                "{mode}: {made}"
+            );
+            return;
+        }
+        assert_eq!(
+            (
+                p.count("place_proof"),
+                p.count("place_proved"),
+                p.count("hidden_again")
+            ),
+            (measured, measured, 0),
+            "{mode}, {split}: {made}\n{}",
+            p.stats()
+        );
+        let app = explained(&p, &roots[1], "app");
+        assert!(
+            !split
+                || mode == "wrapper"
+                || app
+                    .iter()
+                    .any(|line| line.contains("named for one run of the compiler")),
+            "{mode}: {app:?}"
+        );
+        let second = made_in(&roots[1]);
+        for ((name, here), there) in libraries.iter().zip(&second).zip(&first) {
+            assert_eq!(
+                here.keys().collect::<Vec<_>>(),
+                there.keys().collect::<Vec<_>>(),
+                "{mode}, {name}"
+            );
+            assert!(
+                here == there,
+                "{mode}, {name}: other bytes under the same names"
+            );
+        }
+
+        // The third checkout is answered, with the same files again.
+        let used = build(&roots[2], b"21\n");
+        assert_eq!(
+            (
+                p.count("place_proof"),
+                p.count("place_proved"),
+                p.count("hidden_again")
+            ),
+            (measured, measured, 0),
+            "{mode}, {split}: {used}\n{}",
+            p.stats()
+        );
+        if mode != "whole" {
+            for name in libraries {
+                let said = logged(&used, name);
+                assert!(
+                    said.iter().any(|d| d == "hit") && !said.iter().any(|d| d.starts_with("miss")),
+                    "{mode}, {name}: {used}"
+                );
+            }
+        }
+        assert!(made_in(&roots[2]) == first, "{mode}: the third checkout");
+        // Each of the three builds is recorded whole.
+        if mode == "whole" {
+            assert_eq!(p.count("build_stored"), 3, "{mode}, {split}: {used}");
+        }
+
+        // Cargo finds nothing to do in any of them.
+        for root in &roots {
+            assert_eq!(
+                p.stale_for_cargo(root, &root.join("target")),
+                0,
+                "{mode}, in {root:?}"
+            );
+        }
+
+        // An edit in the second checkout, where the files were taken
+        // over: nobody has compiled that, and the compiler is told. The
+        // same edit in the third, where they were put back: measured by
+        // what the second made, whose files it takes. Every object of
+        // each new archive finds its debugging information.
+        for root in &roots[1..] {
+            let source = root.join("low/src/lib.rs");
+            let text = fs::read_to_string(&source).unwrap();
+            write(
+                &source,
+                &text.replace("macros::seven!()", "macros::seven!() + 1"),
+            );
+            let edited = build(root, b"22\n");
+            assert_eq!(
+                hid_the_workspace(&edited),
+                root == &roots[2],
+                "{mode}, {split}, in {root:?}: {edited}"
+            );
+            assert_eq!(
+                p.stale_for_cargo(root, &root.join("target")),
+                0,
+                "{mode}, in {root:?} after an edit"
+            );
+        }
+        assert_eq!(
+            (
+                p.count("place_proof"),
+                p.count("place_proved"),
+                p.count("hidden_again")
+            ),
+            (2 * measured, 2 * measured, 0),
+            "{mode}, {split} after an edit: {}",
+            p.stats()
+        );
+        let [second, third] = [1, 2].map(|at| {
+            made_in(&roots[at]).map(|files| {
+                archive_and_what_it_names(&files, &format!("{mode}, {split}, checkout {at}"))
+            })
+        });
+        assert!(second == third, "{mode}, {split}: after an edit");
+        assert!(
+            second[0].keys().ne(first[0].keys()) || !split,
+            "{mode}: the edited library is still named for the first run"
+        );
+    }
+}
+
 /// What `jato why` says of the crate `name` after a command in `root`.
 fn explained(p: &Project, root: &Path, name: &str) -> Vec<String> {
     let said = String::from_utf8(success(p.command_in(root).arg("why")).stdout).unwrap();
@@ -3485,7 +3776,8 @@ fn a_miss_says_what_another_checkouts_result_was_not_used_for() {
         &format!("{text}pub fn more() -> u32 {{\n    8\n}}\n"),
     );
     let log = build(&roots[2], &[]);
-    if !log.contains("no other checkout has compiled the same sources") {
+    if !log.contains("nothing another checkout made of the same sources is there to measure it by")
+    {
         // Nothing is hidden on this system: every compiler is told.
         assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{log}");
         return;

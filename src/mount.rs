@@ -491,11 +491,28 @@ pub fn names_mount(bytes: &[u8], mountpoint: &Path) -> bool {
 /// Whether the file at `path` holds the name of the mountpoint anywhere in
 /// its bytes, read once from end to end.
 pub fn file_names_mount(path: &Path, mountpoint: &Path) -> io::Result<bool> {
+    file_holds_any(path, &[trace(mountpoint)])
+}
+
+/// Whether the file at `path` holds any of `names` anywhere in its bytes,
+/// read once from end to end. A name that is empty is held by no file.
+pub fn file_holds_any(path: &Path, names: &[Vec<u8>]) -> io::Result<bool> {
     use std::io::Read;
-    let needle = trace(mountpoint);
-    let finder = memchr::memmem::Finder::new(&needle);
+    let finders: Vec<_> = names
+        .iter()
+        .filter(|name| !name.is_empty())
+        .map(memchr::memmem::Finder::new)
+        .collect();
     let mut file = fs::File::open(path)?;
-    let keep = needle.len().saturating_sub(1);
+    if finders.is_empty() {
+        return Ok(false);
+    }
+    let keep = names
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
     let mut buffer = vec![0u8; (1 << 20) + keep];
     let mut have = 0;
     loop {
@@ -506,7 +523,10 @@ pub fn file_names_mount(path: &Path, mountpoint: &Path) -> io::Result<bool> {
             Err(e) => return Err(e),
         };
         have += n;
-        if finder.find(&buffer[..have]).is_some() {
+        if finders
+            .iter()
+            .any(|finder| finder.find(&buffer[..have]).is_some())
+        {
             return Ok(true);
         }
         // A name can lie across two reads.
@@ -1123,6 +1143,29 @@ mod tests {
             assert!(!file_names_mount(&file, mp).unwrap(), "{lead}");
         }
         assert!(file_names_mount(&dir.path().join("missing"), mp).is_err());
+        // Any of several names, the longest of them across two reads and
+        // a shorter one behind it; an empty name is in no file.
+        let names = [
+            b"/checkout/of/somebody".to_vec(),
+            Vec::new(),
+            b"/t".to_vec(),
+        ];
+        let file = dir.path().join("several");
+        for lead in [0, (1 << 20) - 3, 1 << 20, (3 << 20) + 1] {
+            let mut bytes = vec![b'x'; lead];
+            bytes.extend_from_slice(&names[0]);
+            fs::write(&file, &bytes).unwrap();
+            assert!(file_holds_any(&file, &names).unwrap(), "{lead}");
+            let at = bytes.len() - 1;
+            bytes[at] = b'X';
+            fs::write(&file, &bytes).unwrap();
+            assert!(!file_holds_any(&file, &names).unwrap(), "{lead}");
+            bytes.extend_from_slice(b"..../t");
+            fs::write(&file, &bytes).unwrap();
+            assert!(file_holds_any(&file, &names).unwrap(), "{lead}");
+            assert!(!file_holds_any(&file, &[Vec::new()]).unwrap());
+        }
+        assert!(file_holds_any(&dir.path().join("missing"), &names).is_err());
         assert!(names_mount(b"a /home/u/c/mnt/target/x", mp));
         // The way there from a directory beside the cache names it too,
         // and so does the directory above the mountpoint.

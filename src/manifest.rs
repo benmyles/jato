@@ -4300,6 +4300,48 @@ impl Manifest {
             .collect()
     }
 
+    /// Whether an output of this result is named for one run of the
+    /// compiler: the debugging information of an object, kept in a file of
+    /// its own.
+    pub(crate) fn names_a_run(&self) -> bool {
+        self.outputs.iter().any(|out| {
+            out.root == crate::roots::TARGET && crate::split_debug::unit_name(&out.path).is_some()
+        })
+    }
+
+    /// The files of this result that go by one run of the compiler: the
+    /// one archive, whose objects are named for the run, and the files
+    /// those objects keep their debugging information in, where they
+    /// have any. By their place in the target directory, length, digest
+    /// and mode. None where the result holds anything else that a
+    /// compiler does not make the same every time, or anything outside
+    /// the target directory: then nothing says what belongs together.
+    pub(crate) fn made_per_run(&self) -> Vec<(PathBuf, u64, Digest, u32)> {
+        let alike: Vec<PathBuf> = self
+            .made_alike()
+            .into_iter()
+            .map(|(path, ..)| path)
+            .collect();
+        let mut archives = 0;
+        let mut per_run = Vec::new();
+        for out in &self.outputs {
+            if out.root != crate::roots::TARGET {
+                return Vec::new();
+            }
+            if alike.contains(&out.path) || out.path.extension() == Some(OsStr::new("d")) {
+                continue;
+            }
+            let named = crate::split_debug::unit_name(&out.path).is_some();
+            let archive = out.path.extension() == Some(OsStr::new("rlib"));
+            if out.encoding != Encoding::Raw || !(named || archive) {
+                return Vec::new();
+            }
+            archives += usize::from(archive);
+            per_run.push((out.path.clone(), out.size, out.digest, out.mode));
+        }
+        if archives == 1 { per_run } else { Vec::new() }
+    }
+
     /// The same as `settled`, wherever the result was made.
     fn settled_anywhere(&self, here: &mut Here<'_>) -> Result<(), CheckFailure<String>> {
         if let Some(work) = here.roots.path(WORK)
@@ -4738,6 +4780,101 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_goes_by_one_run_is_the_one_archive_and_its_debug_files() {
+        let output = |path: &str, mode: u32, encoding| Output {
+            root: crate::roots::TARGET,
+            path: path.into(),
+            digest: [7; 32],
+            size: 3,
+            mode,
+            encoding,
+        };
+        let library = |more: &[Output]| {
+            let mut outputs = vec![
+                output(
+                    "debug/deps/liba-0123456789abcdef.rmeta",
+                    0o644,
+                    Encoding::Raw,
+                ),
+                output(
+                    "debug/deps/liba-0123456789abcdef.rlib",
+                    0o644,
+                    Encoding::Raw,
+                ),
+                output("debug/deps/a-0123456789abcdef.d", 0o644, Encoding::Text),
+            ];
+            outputs.extend(more.iter().cloned());
+            Manifest {
+                outputs,
+                ..Manifest::default()
+            }
+        };
+        let paths = |manifest: &Manifest| -> Vec<PathBuf> {
+            manifest
+                .made_per_run()
+                .into_iter()
+                .map(|(path, ..)| path)
+                .collect()
+        };
+        let archive = PathBuf::from("debug/deps/liba-0123456789abcdef.rlib");
+        let debug = "debug/deps/a-0123456789abcdef.13134vcxtfm7xl2g1li90xadv.0h41cp7.rcgu.dwo";
+
+        // The archive alone, and with the files its objects name.
+        let plain = library(&[]);
+        assert!(!plain.names_a_run());
+        assert_eq!(paths(&plain), std::slice::from_ref(&archive));
+        let split = library(&[output(debug, 0o644, Encoding::Raw)]);
+        assert!(split.names_a_run());
+        assert_eq!(paths(&split), [archive.clone(), PathBuf::from(debug)]);
+        // What is made the same every time is compared, never taken.
+        assert_eq!(split.made_alike().len(), 1);
+
+        // Anything else leaves nothing to take: a second archive, an
+        // object of its own, a debug file under a name that is no run's,
+        // a file outside the target directory.
+        for other in [
+            output(
+                "debug/deps/libb-0123456789abcdef.rlib",
+                0o644,
+                Encoding::Raw,
+            ),
+            output("debug/deps/a-0123456789abcdef.o", 0o644, Encoding::Raw),
+            output(
+                "debug/deps/a-0123456789abcdef.cgu.00.rcgu.dwo",
+                0o644,
+                Encoding::Raw,
+            ),
+            Output {
+                root: crate::roots::WORK,
+                ..output("generated.rs", 0o644, Encoding::Raw)
+            },
+        ] {
+            let manifest = library(&[output(debug, 0o644, Encoding::Raw), other.clone()]);
+            assert!(paths(&manifest).is_empty(), "{:?}", other.path);
+        }
+        // Metadata alone: nothing goes by a run.
+        let mut check = library(&[]);
+        check.outputs.remove(1);
+        assert!(paths(&check).is_empty());
+        // A program is compared by its bytes, and its debug files make it
+        // one that no two runs link the same.
+        let program = Manifest {
+            outputs: vec![
+                output("debug/deps/app-0123456789abcdef", 0o755, Encoding::Raw),
+                output(
+                    "debug/deps/app-0123456789abcdef.13134vcxtfm7xl2g1li90xadv.0h41cp7.rcgu.dwo",
+                    0o644,
+                    Encoding::Raw,
+                ),
+            ],
+            ..Manifest::default()
+        };
+        assert!(program.names_a_run());
+        assert_eq!(program.made_alike().len(), 1);
+        assert!(paths(&program).is_empty());
+    }
 
     #[test]
     fn displaced_readers_follow_cargo_copies_and_check_shared_paths_once() {

@@ -1806,7 +1806,7 @@ impl Job {
                 self.stay_real();
                 log(
                     self.name(),
-                    "its compiler is told where its workspace is: no other checkout has compiled the same sources",
+                    "its compiler is told where its workspace is: nothing another checkout made of the same sources is there to measure it by",
                 );
             }
         }
@@ -2613,6 +2613,10 @@ pub struct Made {
     path: PathBuf,
     size: u64,
     digest: Digest,
+    mode: u32,
+    /// Not to compare with: to put in the place of what the compiler here
+    /// made, once that came out the same. See [`adopt`].
+    take: bool,
 }
 
 /// In the byte that says how a compiler is hidden from, to the process
@@ -2629,6 +2633,8 @@ impl Made {
             w.bytes(file.path.as_os_str().as_bytes());
             w.number(file.size);
             w.bytes(&file.digest);
+            w.number(u64::from(file.mode));
+            w.0.push(file.take.into());
         }
         w.0
     }
@@ -2641,7 +2647,15 @@ impl Made {
             let path = PathBuf::from(OsStr::from_bytes(r.bytes()?));
             let size = r.number()?;
             let digest = r.bytes()?.try_into().context("a digest")?;
-            made.push(Made { path, size, digest });
+            let mode = r.number()? as u32;
+            let take = r.byte()? != 0;
+            made.push(Made {
+                path,
+                size,
+                digest,
+                mode,
+                take,
+            });
         }
         Ok(made)
     }
@@ -3320,17 +3334,46 @@ fn search(
                     Ok(()) if !job.wants_proof() => (),
                     Ok(()) => match job.unlike_its_place(&manifest.pins) {
                         Ok(()) => {
-                            let made: Vec<Made> = manifest
+                            let mut made: Vec<Made> = manifest
                                 .made_alike()
                                 .into_iter()
-                                .map(|(path, size, digest)| Made { path, size, digest })
+                                .map(|(path, size, digest)| Made {
+                                    path,
+                                    size,
+                                    digest,
+                                    mode: 0,
+                                    take: false,
+                                })
                                 .collect();
-                            proof = Some(made).filter(|made| !made.is_empty());
-                            if proof.is_none() {
+                            // A program whose objects keep their debugging
+                            // information in files of their own names
+                            // those for one run of the compiler: no two
+                            // runs link the same, and a second one here
+                            // would show nothing.
+                            let program = made.iter().any(|made| made.path.extension().is_none());
+                            if program && manifest.names_a_run() {
                                 elsewhere.no_measure.get_or_insert_with(|| {
+                                    "it is a program whose debugging information is kept in files named for one run of the compiler, which no two runs link the same"
+                                        .to_owned()
+                                });
+                            } else {
+                                made.extend(manifest.made_per_run().into_iter().map(
+                                    |(path, size, digest, mode)| Made {
+                                        path,
+                                        size,
+                                        digest,
+                                        mode,
+                                        take: true,
+                                    },
+                                ));
+                                proof =
+                                    Some(made).filter(|made| made.iter().any(|made| !made.take));
+                                if proof.is_none() {
+                                    elsewhere.no_measure.get_or_insert_with(|| {
                                         "what the other checkout made holds no file a compiler makes the same every time"
                                             .to_owned()
                                     });
+                                }
                             }
                         }
                         Err(why) => {
@@ -4250,6 +4293,9 @@ pub fn wrote_mount(artifacts: &[u8], cwd: &Path, hide: Hide<'_>) -> Option<Strin
     // And what it made is what a compiler made of the same sources in
     // another checkout, where that one was told where its workspace is.
     for made in hide.proof.unwrap_or_default() {
+        if made.take {
+            continue;
+        }
         let path = hide.real.join(&made.path);
         let same = crate::scan::digest_file(&path, &[])
             .is_ok_and(|(digest, stamp, _)| stamp.size == made.size && digest == made.digest);
@@ -4261,6 +4307,164 @@ pub fn wrote_mount(artifacts: &[u8], cwd: &Path, hide: Hide<'_>) -> Option<Strin
         }
     }
     None
+}
+
+/// Puts what a compiler in another checkout made in the place of what the
+/// compiler here made of the same sources, once the two came out the same
+/// in everything a compiler makes the same every time. An archive names
+/// its objects for one run of the compiler, and so do the files an object's
+/// debugging information is kept in, which each object names in turn and
+/// marks with a number of its own: no two runs make those alike, and
+/// whoever reads the archive here would find another file than whoever
+/// read it there, of the same sources. With the other checkout's files
+/// here, every result that was made from them there can be measured by
+/// here too, and answers where this one answers.
+///
+/// Nothing is taken unless all of it is: the files named for the run
+/// first, under names nothing has yet, and the archive last. What the
+/// compiler here wrote under its own run's names goes, and `report` says
+/// from then on that it wrote the others. Returns how many files were
+/// taken, or why none was: what this compiler made then stands as it is.
+pub fn adopt(store: &Store, hide: Hide<'_>, report: &mut Report) -> Result<usize, String> {
+    let proof = hide.proof.unwrap_or_default();
+    let named = |path: &Path| crate::split_debug::unit_name(path).is_some();
+    let takes: Vec<&Made> = proof.iter().filter(|made| made.take).collect();
+    if takes.is_empty() {
+        return Ok(0);
+    }
+    let real = hide.real;
+    // What the compiler here made has to be what the other made, file for
+    // file but for the names of a run.
+    let mut own = Vec::new();
+    for (path, access) in &report.paths {
+        if !access.written || access.removed {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(real) else {
+            continue;
+        };
+        if proof.iter().any(|made| made.path == rel) || rel.extension() == Some(OsStr::new("d")) {
+            continue;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => (),
+            _ => continue,
+        }
+        if !named(rel) {
+            return Err(format!(
+                "it also made {}, which the other did not",
+                path.display()
+            ));
+        }
+        own.push(path.clone());
+    }
+    let wrote = |path: &Path| {
+        report
+            .paths
+            .get(path)
+            .filter(|access| access.written && !access.removed)
+    };
+    for made in takes.iter().filter(|made| !named(&made.path)) {
+        if wrote(&real.join(&made.path)).is_none() {
+            return Err(format!("it did not make {}", made.path.display()));
+        }
+    }
+    // The compiler here was told neither where its workspace is nor where
+    // its target directory is, and nothing it wrote into the files that
+    // go may say either, by the name it was shown or by the real one.
+    // Had it found out all the same, the other compiler's files could say
+    // where that checkout is, which nothing here looks for.
+    let mut places = vec![
+        crate::mount::trace(hide.mp),
+        real.as_os_str().as_bytes().to_vec(),
+    ];
+    if let Some((work, _)) = hide.work {
+        places.push(work.as_os_str().as_bytes().to_vec());
+    }
+    let replaced = takes
+        .iter()
+        .filter(|made| !named(&made.path))
+        .map(|made| real.join(&made.path));
+    for path in own.iter().cloned().chain(replaced) {
+        match crate::mount::file_holds_any(&path, &places) {
+            Ok(false) => (),
+            Ok(true) => {
+                return Err(format!(
+                    "{} says where this checkout is, and the other's may say where that one is",
+                    path.display()
+                ));
+            }
+            Err(e) => return Err(format!("{} could not be read: {e}", path.display())),
+        }
+    }
+    let Some(mut template) = own
+        .first()
+        .and_then(|path| wrote(path))
+        .or_else(|| takes.iter().find_map(|made| wrote(&real.join(&made.path))))
+        .cloned()
+    else {
+        return Err("nothing says how it wrote such a file".to_owned());
+    };
+    template.linked_to_state = false;
+    let mut put: Vec<PathBuf> = Vec::new();
+    let give_up = |put: &[PathBuf], why: String| {
+        for path in put {
+            let _ = fs::remove_file(path);
+        }
+        Err(why)
+    };
+    let in_order = takes
+        .iter()
+        .filter(|made| named(&made.path))
+        .chain(takes.iter().filter(|made| !named(&made.path)));
+    // With the modes this compiler gave its own: what the other's were
+    // goes by the mask its target directory was made under.
+    let mode_of = |path: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| meta.permissions().mode() & 0o777)
+    };
+    let archive_mode = takes
+        .iter()
+        .filter(|made| !named(&made.path))
+        .find_map(|made| mode_of(&real.join(&made.path)));
+    let debug_mode = own.first().and_then(|path| mode_of(path)).or(archive_mode);
+    for made in in_order {
+        let at = real.join(&made.path);
+        let new = named(&made.path) && fs::symlink_metadata(&at).is_err();
+        let mode = if named(&made.path) {
+            debug_mode
+        } else {
+            archive_mode
+        }
+        .unwrap_or(made.mode);
+        match store.materialize_raw_object(&made.digest, made.size, mode, &at) {
+            Ok(true) => {
+                if new {
+                    put.push(at);
+                }
+            }
+            Ok(false) => {
+                return give_up(&put, format!("{} is no longer kept", made.path.display()));
+            }
+            Err(e) => return give_up(&put, format!("{}: {e:#}", made.path.display())),
+        }
+    }
+    for path in own {
+        if takes.iter().any(|made| real.join(&made.path) == path) {
+            continue;
+        }
+        let _ = fs::remove_file(&path);
+        report.paths.remove(&path);
+    }
+    for made in takes.iter().filter(|made| named(&made.path)) {
+        report
+            .paths
+            .entry(real.join(&made.path))
+            .or_insert_with(|| template.clone());
+    }
+    Ok(takes.len())
 }
 
 /// Start `argv` as [`run_piped_with_state`] does, for a compiler that is
@@ -4473,7 +4677,7 @@ pub fn run_piped_hidden(
     }
     let status = child.wait()?;
     let watched = session.is_some();
-    let report = session.map(observe::Session::finish).unwrap_or_default();
+    let mut report = session.map(observe::Session::finish).unwrap_or_default();
     let [(_, said_out, stdout), (_, said_err, stderr)] = pipes;
     if gate != Gate::Open {
         let again = |told: bool, named: bool, why: String| {
@@ -4514,6 +4718,19 @@ pub fn run_piped_hidden(
                     return again(false, true, why);
                 }
             }
+        }
+        // Before anybody hears of what it made. Where a supervisor
+        // watches, it has done so already: this process reads and writes
+        // nothing there.
+        if far.is_none()
+            && watched
+            && status.success()
+            && hide
+                .proof
+                .is_some_and(|proof| proof.iter().any(|made| made.take))
+            && let Ok(store) = Store::open()
+        {
+            let _ = adopt(&store, hide, &mut report);
         }
         forward(0, &said_out)?;
         forward(1, &said_err)?;

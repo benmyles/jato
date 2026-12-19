@@ -1417,6 +1417,17 @@ impl Server {
                             };
                             match why {
                                 None => {
+                                    let mut first = first;
+                                    if let Some(hide) = job.hide()
+                                        && let Err(why) = command::adopt(&store, hide, &mut first)
+                                    {
+                                        log(
+                                            job.name(),
+                                            format_args!(
+                                                "what another checkout's compiler made is not put in the place of what this one made: {why}"
+                                            ),
+                                        );
+                                    }
                                     seen = Some(first);
                                     0
                                 }
