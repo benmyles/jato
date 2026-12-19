@@ -17377,13 +17377,24 @@ fn record(
                 && let Some(&number) = parts.numbers.get(place)
                 && parts.directory_readers.contains_key(&number)
             {
-                if link.is_some()
-                    || parts.other_listings.contains(&number)
-                    || parts.differing.contains_key(place)
-                    || u32::from(dir.mode) != 0o777 & !umask()
-                {
+                // The directory is put back under the mask of whoever
+                // asks then. An earlier command of another mask may have
+                // made this one, and what its mode lets others do is
+                // nothing a compiler goes by.
+                let uncertain = if link.is_some() {
+                    Some("it is reached through a link")
+                } else if parts.other_listings.contains(&number) {
+                    Some("another program listed it too")
+                } else if parts.differing.contains_key(place) {
+                    Some("two parts of the build saw it differently")
+                } else if !crate::manifest::as_its_owner_made_it(dir.mode) {
+                    Some("its mode is not one its owner's mask gives")
+                } else {
+                    None
+                };
+                if let Some(why) = uncertain {
                     return Err(format!(
-                        "a compiler listed an uncertain output directory: {}",
+                        "a compiler listed an uncertain output directory: {} ({why})",
                         place.1.display()
                     ));
                 }
@@ -21059,6 +21070,9 @@ pub fn finish(
     match &recorded {
         Ok(manifest) => {
             job.explain(&format!("stored after {} ms", ran.millis));
+            if let Some(given_up) = store.take_given_up() {
+                job.explain(&given_up.says());
+            }
             if job.wants_proof() && job.proof.get().is_some() {
                 // Still not told at its end: what it made is what the
                 // other checkout's compiler made.

@@ -2093,6 +2093,24 @@ fn same_mode(recorded: u16, seen: &Seen, root: u8, compiler: bool) -> bool {
             && recorded & OWNER == seen.mode & OWNER)
 }
 
+/// Whether a directory is to whoever asks now what a record's says it
+/// was. One in the target directory that held nothing but the build's own
+/// files when a compiler listed it is made anew wherever the build is put
+/// back, under the mask of whoever puts it back, and nothing is recorded
+/// of it but that its files were there. What its mode lets others do is
+/// the mask it was made under, in the target the record was made in as
+/// in this one: an earlier command of another mask may have made it.
+fn same_directory_mode(dir: &Directory, seen: &Seen, root: u8, compiler: bool) -> bool {
+    same_mode(dir.mode, seen, root, compiler || dir.generated)
+}
+
+/// Whether a directory's mode is one that making it gives its owner
+/// under any mask that leaves the owner everything: nothing set that a
+/// mask does not decide.
+pub fn as_its_owner_made_it(mode: u16) -> bool {
+    mode & OWNER == 0o700
+}
+
 // A placed target input and its original name can resolve to the
 // same path. One check normalizes roots and incremental archive names,
 // the other checks the raw bytes. Neither proves executability.
@@ -3341,7 +3359,7 @@ impl Manifest {
                 Err((format!("{} is gone", path.display()), Changed::Removed))
             }
             (State::Dir(_, dir), Kind::Dir)
-                if !same_mode(dir.mode, &seen, input.root, compiler) =>
+                if !same_directory_mode(dir, &seen, input.root, compiler) =>
             {
                 push_seen(seen);
                 Err((
@@ -4849,7 +4867,7 @@ impl Manifest {
             )),
             (_, Kind::Absent) => Err((format!("{} is gone", path.display()), Changed::Removed)),
             (State::Dir(_, dir), Kind::Dir)
-                if !same_mode(dir.mode, &seen, input.root, here.compiler) =>
+                if !same_directory_mode(dir, &seen, input.root, here.compiler) =>
             {
                 Err((
                     format!("{} changed permissions", path.display()),
@@ -5872,8 +5890,16 @@ mod tests {
         };
         check(true);
         fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        check(false);
+        // What others may do there is the mask it was made under, here
+        // as where the record was made. What its owner may do is not.
+        for made_under in [0o755, 0o700, 0o775] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(made_under)).unwrap();
+            check(true);
+        }
+        for other in [0o550, 0o1750, 0o2750] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(other)).unwrap();
+            check(false);
+        }
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
         check(true);
         fs::write(dir.join("ours"), "").unwrap();

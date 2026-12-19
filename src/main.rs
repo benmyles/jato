@@ -1375,13 +1375,23 @@ fn learned(summary: &retain::Summary) -> String {
     let minutes = summary.regret_ms / 60_000;
     let _ = writeln!(
         out,
-        "Given up   {} results were given up for room and made again from the same inputs ({} with the same bytes): {} h {} min of work, {}",
+        "Given up   {} results were given up and made again from the same inputs ({} with the same bytes): {} h {} min of work, {}",
         summary.regrets,
         summary.regrets_exact,
         minutes / 60,
         minutes % 60,
         mib(summary.regret_bytes)
     );
+    if summary.regrets_newer > 0 {
+        let minutes = summary.regret_newer_ms / 60_000;
+        let _ = writeln!(
+            out,
+            "           {} of them had gone for a newer result of the same command line, not for room: {} h {} min of work",
+            summary.regrets_newer,
+            minutes / 60,
+            minutes % 60
+        );
+    }
     let named: Vec<String> = summary
         .regretted
         .iter()

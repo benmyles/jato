@@ -20,6 +20,17 @@
 //! as uses the record would have had, which is how a kind of record that
 //! was always given up too early earns its place.
 //!
+//! A command line under edit stores a record a minute and uses one in
+//! forty of them again, so by its uses for each record stored it is worth
+//! the least there is, and its records went first: minutes after they
+//! were made, while whoever made them was about to ask for them from
+//! another directory. Two in three of those were made again. So a class
+//! is also worth what giving its records up has cost: the share of them
+//! that were mistakes, against the same share of all records. The larger
+//! of the two counts. A record goes for room, or for a newer record of
+//! its command line where that holds more than it may: both leave a
+//! ghost, and both are counted.
+//!
 //! Everything here lives in tables of its own. A Jato from before them
 //! reads and writes the index as it always did.
 
@@ -66,6 +77,10 @@ pub const REGRETS: &[u8] = b"_regrets";
 pub const REGRET_MS: &[u8] = b"_regret_ms";
 pub const REGRET_EXACT: &[u8] = b"_regret_exact";
 pub const REGRET_BYTES: &[u8] = b"_regret_bytes";
+/// Of the mistakes, the records that went for a newer one of their
+/// command line, and the work to make them again.
+pub const REGRETS_NEWER: &[u8] = b"_regrets_newer";
+pub const REGRET_NEWER_MS: &[u8] = b"_regret_newer_ms";
 
 #[cfg(test)]
 thread_local! {
@@ -291,21 +306,61 @@ fn bump_all(
     Ok(())
 }
 
+/// What all records together have shown.
+#[derive(Clone, Copy, Debug)]
+struct Baseline {
+    /// How often a record was wanted again.
+    wanted: f64,
+    /// How often giving a record up was a mistake, once enough were.
+    mistaken: Option<f64>,
+}
+
+impl Baseline {
+    fn of(all: Option<Learned>) -> Option<Self> {
+        let row = all.filter(|row| row.stored >= 16.0)?;
+        let wanted = row.wanted() / f64::from(row.stored);
+        (wanted > 0.0).then(|| Self {
+            wanted,
+            mistaken: (row.evicted >= 16.0 && row.regrets > 0.0)
+                .then(|| f64::from(row.regrets) / f64::from(row.evicted)),
+        })
+    }
+
+    /// How much more than an ordinary record one of a class is expected
+    /// to be used: by how many of its records were wanted again, or by
+    /// how many of those given up were mistakes, whichever says more.
+    /// The first says little of a class that stores many records and has
+    /// had no time to use them, the second nothing of one that gave none
+    /// up.
+    fn keep(&self, own: Option<&Learned>, of_kind: Option<&Learned>) -> f64 {
+        let rate = |row: &Learned, prior: f64| {
+            (row.wanted() + PRIOR * prior) / (f64::from(row.stored) + PRIOR)
+        };
+        let kind_rate = of_kind.map_or(self.wanted, |row| rate(row, self.wanted));
+        let used = own.map_or(kind_rate, |row| rate(row, kind_rate)) / self.wanted;
+        let mistaken = self.mistaken.map_or(0.0, |all| {
+            let share = |row: &Learned, prior: f64| {
+                (f64::from(row.regrets) + PRIOR * prior) / (f64::from(row.evicted) + PRIOR)
+            };
+            let kind_share = of_kind.map_or(all, |row| share(row, all));
+            own.map_or(kind_share, |row| share(row, kind_share)) / all
+        });
+        used.max(mistaken).clamp(0.25, 16.0)
+    }
+}
+
 /// How much more than an ordinary record this one is expected to be used.
 struct Outlook<'a, R: Reads> {
     rw: &'a R,
     tables: &'a Tables,
     now: i64,
-    all: Option<f64>,
+    all: Option<Baseline>,
     kinds: HashMap<u8, Option<Learned>>,
 }
 
 impl<'a, R: Reads> Outlook<'a, R> {
     fn new(rw: &'a R, tables: &'a Tables, now: i64) -> Result<Self> {
-        let all = Learned::read(rw, tables, ALL, now)?
-            .filter(|row| row.stored >= 16.0)
-            .map(|row| row.wanted() / f64::from(row.stored))
-            .filter(|rate| *rate > 0.0);
+        let all = Baseline::of(Learned::read(rw, tables, ALL, now)?);
         Ok(Self {
             rw,
             tables,
@@ -324,34 +379,64 @@ impl<'a, R: Reads> Outlook<'a, R> {
         let Some(all) = self.all else {
             return Ok(1.0 + f64::from(hits.min(31)));
         };
-        let of_kind = match self.kinds.get(&kind) {
-            Some(row) => row.clone(),
-            None => {
-                let row = Learned::read(self.rw, self.tables, &kind_class(kind), self.now)?;
-                self.kinds.insert(kind, row.clone());
-                row
-            }
-        };
-        let kind_rate = of_kind.map_or(all, |row| {
-            (row.wanted() + PRIOR * all) / (f64::from(row.stored) + PRIOR)
-        });
-        let rate = own.map_or(kind_rate, |row| {
-            (row.wanted() + PRIOR * kind_rate) / (f64::from(row.stored) + PRIOR)
-        });
-        Ok((1.0 + f64::from(hits.min(31))) * (rate / all).clamp(0.25, 16.0))
+        if !self.kinds.contains_key(&kind) {
+            let row = Learned::read(self.rw, self.tables, &kind_class(kind), self.now)?;
+            self.kinds.insert(kind, row);
+        }
+        let of_kind = self.kinds.get(&kind).and_then(Option::as_ref);
+        Ok((1.0 + f64::from(hits.min(31))) * all.keep(own.as_ref(), of_kind))
     }
 }
 
 // ---- events ---------------------------------------------------------------
 
-/// A record given up for room and made again.
+/// A record given up and made again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Regret {
     /// The same bytes were made again. Otherwise the key was the same:
     /// the same inputs, and a compiler that wrote other bytes from them.
     pub exact: bool,
     pub after_us: i64,
+    /// It had gone for a newer record of its command line, not for room.
+    pub newer: bool,
 }
+
+impl Regret {
+    /// For a person who asks why a command ran.
+    pub fn says(&self) -> String {
+        let minutes = self.after_us.max(0) / 60_000_000;
+        let ago = if minutes >= 120 {
+            format!("{} h", minutes / 60)
+        } else {
+            format!("{minutes} min")
+        };
+        format!(
+            "the cache held this result until {ago} ago and gave it up {}: it was made again from the same inputs, {}",
+            if self.newer {
+                "for a newer result of the same command line"
+            } else {
+                "for room"
+            },
+            if self.exact {
+                "with the same bytes"
+            } else {
+                "with other bytes"
+            }
+        )
+    }
+}
+
+/// What a record was given up for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gone {
+    /// The cache was full.
+    Room,
+    /// Its command line held more records than it may.
+    Newer,
+}
+
+/// In the byte of a ghost that says what kind of record it was.
+const WENT_FOR_NEWER: u8 = 0x80;
 
 fn outputs_mark(outputs: &[u8]) -> [u8; 16] {
     let mut mark = [0; 16];
@@ -440,6 +525,7 @@ struct Ghost {
     mark: [u8; 16],
     bytes: u64,
     inputs: [u8; 16],
+    newer: bool,
 }
 
 impl Ghost {
@@ -453,6 +539,7 @@ impl Ghost {
                 mark: raw[40..56].try_into().unwrap(),
                 bytes: u64::from_le_bytes(raw[64..72].try_into().unwrap()),
                 inputs: raw[81..].try_into().unwrap(),
+                newer: raw[80] & WENT_FOR_NEWER != 0,
             }))
     }
 
@@ -545,9 +632,19 @@ pub fn published(
             let bytes = ghost.bytes.min(i64::MAX as u64) as i64;
             index::add_counter(rw, tables, REGRET_BYTES, bytes)?;
             index::add_counter(rw, tables, REGRET_EXACT, i64::from(exact))?;
+            if ghost.newer {
+                index::add_counter(rw, tables, REGRETS_NEWER, 1)?;
+                index::add_counter(
+                    rw,
+                    tables,
+                    REGRET_NEWER_MS,
+                    cost_ms.min(i64::MAX as u64) as i64,
+                )?;
+            }
             Some(Regret {
                 exact,
                 after_us: now.saturating_sub(ghost.at).max(0),
+                newer: ghost.newer,
             })
         }
         None => None,
@@ -588,14 +685,31 @@ pub fn used(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest, now: i64) -> Resu
 const GHOST_LEN: usize = 97;
 const NAMED_LEN: usize = 40;
 
-/// Remember a record that is about to be given up for room, with what
-/// its removal gives back where the batch that chose it weighed that.
+/// Remember a record that is about to go for a newer one of its command
+/// line. Saved state is no such record: the next compilation saves other
+/// state, and nothing of it is ever made again.
+pub fn superseded(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest, now: i64) -> Result<()> {
+    let Some(row) = rw.get(tables.entries, key)?.and_then(EntryRow::decode) else {
+        return Ok(());
+    };
+    let kind = rw
+        .get(tables.entry_outputs, &row.id.to_be_bytes())?
+        .map_or(0, kind_of);
+    if kind == crate::stamps::producer_code("saved state") {
+        return Ok(());
+    }
+    ghost(rw, tables, key, now, None, Gone::Newer)
+}
+
+/// Remember a record that is about to be given up, with what its removal
+/// gives back where the batch that chose it weighed that.
 pub fn ghost(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
     key: &Digest,
     now: i64,
     weighed: Option<u64>,
+    gone: Gone,
 ) -> Result<()> {
     let Some(row) = rw.get(tables.entries, key)?.and_then(EntryRow::decode) else {
         return Ok(());
@@ -622,7 +736,11 @@ pub fn ghost(
     val[64..72].copy_from_slice(&bytes.to_le_bytes());
     val[72..76].copy_from_slice(&idle.to_le_bytes());
     val[76..80].copy_from_slice(&note.hits.to_le_bytes());
-    val[80] = kind;
+    // An earlier Jato reads nothing of this byte.
+    val[80] = match gone {
+        Gone::Room => kind,
+        Gone::Newer => kind | WENT_FOR_NEWER,
+    };
     val[81..].copy_from_slice(&note.inputs);
     if !rw.exists(tables.ghosts, key)? {
         index::add_counter(rw, tables, GHOSTS, 1)?;
@@ -1081,6 +1199,10 @@ pub struct Summary {
     pub regrets_exact: u64,
     pub regret_ms: u64,
     pub regret_bytes: u64,
+    /// Of the mistakes, the records that had gone for a newer record of
+    /// their command line and not for room, and the work they took.
+    pub regrets_newer: u64,
+    pub regret_newer_ms: u64,
     /// Records given up that are still remembered.
     pub ghosts: u64,
     pub kinds: Vec<Class>,
@@ -1105,22 +1227,21 @@ pub fn summary(ro: &RoTxn<'_>, tables: &Tables, now: i64) -> Result<Summary> {
             .and_then(Learned::decode)
             .map(|row| row.faded(now)))
     };
-    let all = read(ALL)?
-        .filter(|row| row.stored >= 16.0)
-        .map(|row| row.wanted() / f64::from(row.stored))
-        .filter(|rate| *rate > 0.0);
-    let keep = |row: &Learned, kind_rate: Option<f64>| -> f64 {
+    let all = Baseline::of(read(ALL)?);
+    let mut kinds = HashMap::new();
+    for code in 0..names.len() {
+        if let Some(row) = read(&kind_class(code as u8))? {
+            kinds.insert(code as u8, row);
+        }
+    }
+    let keep = |row: &Learned, of_kind: Option<&Learned>| -> f64 {
         if row.kind == build_code() {
             let rate = row.wanted() / (f64::from(row.stored) + PRIOR);
             return (1.0 + 16.0 * rate).clamp(1.0, 4.0);
         }
-        let Some(all) = all else {
-            return 1.0;
-        };
-        let prior = kind_rate.unwrap_or(all);
-        ((row.wanted() + PRIOR * prior) / (f64::from(row.stored) + PRIOR) / all).clamp(0.25, 16.0)
+        all.map_or(1.0, |all| all.keep(Some(row), of_kind))
     };
-    let class = |name: String, row: &Learned, kind_rate: Option<f64>| Class {
+    let class = |name: String, row: &Learned, of_kind: Option<&Learned>| Class {
         name,
         kind: names
             .get(usize::from(row.kind))
@@ -1130,7 +1251,7 @@ pub fn summary(ro: &RoTxn<'_>, tables: &Tables, now: i64) -> Result<Summary> {
         reused: row.reused,
         evicted: row.evicted,
         regrets: row.regrets,
-        keep: keep(row, kind_rate),
+        keep: keep(row, of_kind),
     };
     let mut out = Summary {
         enabled: enabled(),
@@ -1138,19 +1259,14 @@ pub fn summary(ro: &RoTxn<'_>, tables: &Tables, now: i64) -> Result<Summary> {
         regrets_exact: counter(REGRET_EXACT)?,
         regret_ms: counter(REGRET_MS)?,
         regret_bytes: counter(REGRET_BYTES)?,
+        regrets_newer: counter(REGRETS_NEWER)?,
+        regret_newer_ms: counter(REGRET_NEWER_MS)?,
         ghosts: counter(GHOSTS)?,
         ..Summary::default()
     };
-    let mut kind_rates = HashMap::new();
     for (code, name) in names.iter().enumerate() {
-        if let Some(row) = read(&kind_class(code as u8))? {
-            if let Some(all) = all {
-                kind_rates.insert(
-                    code as u8,
-                    (row.wanted() + PRIOR * all) / (f64::from(row.stored) + PRIOR),
-                );
-            }
-            out.kinds.push(class((*name).to_owned(), &row, None));
+        if let Some(row) = kinds.get(&(code as u8)) {
+            out.kinds.push(class((*name).to_owned(), row, None));
         }
     }
     let mut recipes = Vec::new();
@@ -1169,7 +1285,7 @@ pub fn summary(ro: &RoTxn<'_>, tables: &Tables, now: i64) -> Result<Summary> {
     }
     let named = |row: &Learned| {
         let label = String::from_utf8_lossy(&row.label).into_owned();
-        class(label, row, kind_rates.get(&row.kind).copied())
+        class(label, row, kinds.get(&row.kind))
     };
     recipes.sort_by(|a, b| b.regrets.total_cmp(&a.regrets));
     out.regretted = recipes
@@ -1221,6 +1337,29 @@ mod tests {
         cost_ms: u64,
         objects: &[(u64, u64)],
     ) -> Result<Digest> {
+        let (key, trimmed) = store_keeping(
+            rw, tables, dir, n, recipe, kind, used, cost_ms, objects, 64, None,
+        )?;
+        assert_eq!(trimmed, 0);
+        Ok(key)
+    }
+
+    /// The same, for a command line that keeps so many records, and
+    /// how many went for this one.
+    #[allow(clippy::too_many_arguments)]
+    fn store_keeping(
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        dir: &Path,
+        n: u64,
+        recipe: u64,
+        kind: &str,
+        used: i64,
+        cost_ms: u64,
+        objects: &[(u64, u64)],
+        keep: usize,
+        learn_at: Option<i64>,
+    ) -> Result<(Digest, u64)> {
         let (key, recipe) = (digest(n), digest(recipe));
         let id = insert_entry(rw, tables, &key, &recipe, used, cost_ms, &[], &[])?;
         let mut new = NewObjects::default();
@@ -1237,8 +1376,11 @@ mod tests {
         outputs.push(crate::stamps::producer_code(kind));
         let links = new.link_entry_outputs(rw, tables, id, &outputs)?.unwrap();
         let named = links.stored;
-        let trimmed = links.trim_recipe_variants(rw, tables, dir, &recipe, 64, None)?;
-        assert_eq!(trimmed.entries, 0);
+        let links = match learn_at {
+            Some(now) => links.remembering(now),
+            None => links,
+        };
+        let trimmed = links.trim_recipe_variants(rw, tables, dir, &recipe, keep, None)?;
         set_entry_lru_bytes(rw, tables, id, &key, &recipe, used, cost_ms, named)?;
         add_counter(rw, tables, b"bytes", charge as i64)?;
         // What it read is one byte of the test's choosing above the key's.
@@ -1247,7 +1389,7 @@ mod tests {
         published(
             rw, tables, id, &key, &recipe, &outputs, &read, label, cost_ms, used,
         )?;
-        Ok(key)
+        Ok((key, trimmed.entries))
     }
 
     fn order(rw: &RwTxn<'_>, tables: &Tables, now: i64, want: usize) -> Result<Vec<Digest>> {
@@ -1456,7 +1598,7 @@ mod tests {
 
         // Give one up and make it again from the same inputs.
         let lost = cold[0];
-        ghost(&mut rw, &tables, &lost, HOUR, None)?;
+        ghost(&mut rw, &tables, &lost, HOUR, None, Gone::Room)?;
         assert!(remove_entry_with(&mut rw, &tables, &lost, |_, _| Ok(()))?);
         assert_eq!(counter(&rw, &tables, GHOSTS), 1);
         let again = store(
@@ -1485,7 +1627,7 @@ mod tests {
         assert!(after > 2.0 * keep_cold, "{after} {keep_cold}");
         drop(outlook);
         // Other bytes from the same inputs are still a mistake, not an exact one.
-        ghost(&mut rw, &tables, &lost, 2 * HOUR, None)?;
+        ghost(&mut rw, &tables, &lost, 2 * HOUR, None, Gone::Room)?;
         assert!(remove_entry_with(&mut rw, &tables, &lost, |_, _| Ok(()))?);
         store(
             &mut rw,
@@ -1506,7 +1648,7 @@ mod tests {
         // what the compiler examined looked different, as it does between
         // an empty target and a built one. The record given up held
         // exactly what was made again.
-        ghost(&mut rw, &tables, &cold[1], 3 * HOUR, None)?;
+        ghost(&mut rw, &tables, &cold[1], 3 * HOUR, None, Gone::Room)?;
         assert!(remove_entry_with(
             &mut rw,
             &tables,
@@ -1529,7 +1671,7 @@ mod tests {
         assert_eq!(counter(&rw, &tables, GHOSTS), 0);
         assert!(!rw.exists(tables.ghosts, &cold[1])?);
         // Other bytes under another key are another result: no mistake.
-        ghost(&mut rw, &tables, &cold[2], 4 * HOUR, None)?;
+        ghost(&mut rw, &tables, &cold[2], 4 * HOUR, None, Gone::Room)?;
         assert!(remove_entry_with(
             &mut rw,
             &tables,
@@ -1578,7 +1720,7 @@ mod tests {
             1000,
             &[(8001, MIB)],
         )?;
-        ghost(&mut rw, &tables, &stateful, 5 * HOUR, None)?;
+        ghost(&mut rw, &tables, &stateful, 5 * HOUR, None, Gone::Room)?;
         assert!(remove_entry_with(&mut rw, &tables, &stateful, |_, _| Ok(
             ()
         ))?);
@@ -1608,7 +1750,7 @@ mod tests {
             1000,
             &[(8003, MIB)],
         )?;
-        ghost(&mut rw, &tables, &other, 6 * HOUR, None)?;
+        ghost(&mut rw, &tables, &other, 6 * HOUR, None, Gone::Room)?;
         assert!(remove_entry_with(&mut rw, &tables, &other, |_, _| Ok(()))?);
         store(
             &mut rw,
@@ -1720,7 +1862,14 @@ mod tests {
         let batch = candidates(&rw, &tables, now, 64)?;
         let (weights, taken) = (batch.weights(), batch.victims[0].0);
         assert_eq!(weights.len(), batch.victims.len());
-        ghost(&mut rw, &tables, &taken, now, weights.get(&taken).copied())?;
+        ghost(
+            &mut rw,
+            &tables,
+            &taken,
+            now,
+            weights.get(&taken).copied(),
+            Gone::Room,
+        )?;
         let kept = rw.get(tables.ghosts, &taken)?.unwrap();
         let bytes = u64::from_le_bytes(kept[64..72].try_into().unwrap());
         assert!(bytes > 0 && bytes == weights[&taken]);
@@ -1826,14 +1975,28 @@ mod tests {
             )?);
         }
         for key in &keys[..6] {
-            ghost(&mut rw, &tables, key, HOUR, None)?;
+            ghost(&mut rw, &tables, key, HOUR, None, Gone::Room)?;
             assert!(remove_entry_with(&mut rw, &tables, key, |_, _| Ok(()))?);
         }
         assert_eq!(counter(&rw, &tables, GHOSTS), 6);
         // Each later ghost takes two that have outlived their time.
-        ghost(&mut rw, &tables, &keys[6], HOUR + GHOST_TTL_US, None)?;
+        ghost(
+            &mut rw,
+            &tables,
+            &keys[6],
+            HOUR + GHOST_TTL_US,
+            None,
+            Gone::Room,
+        )?;
         assert_eq!(counter(&rw, &tables, GHOSTS), 5);
-        ghost(&mut rw, &tables, &keys[7], HOUR + GHOST_TTL_US + 1, None)?;
+        ghost(
+            &mut rw,
+            &tables,
+            &keys[7],
+            HOUR + GHOST_TTL_US + 1,
+            None,
+            Gone::Room,
+        )?;
         assert_eq!(counter(&rw, &tables, GHOSTS), 4);
         assert!(!rw.exists(tables.ghosts, &keys[0])?);
         assert!(rw.exists(tables.ghosts, &keys[5])? && rw.exists(tables.ghosts, &keys[7])?);
@@ -1872,6 +2035,225 @@ mod tests {
         assert_eq!(Note::get(&rw, &tables, kept)?.hits, 1);
         assert!(!rw.exists(tables.learned, &digest(100))?);
         assert!(rw.exists(tables.learned, &digest(150))?);
+        Ok(())
+    }
+
+    /// A command line under edit stores many records and uses few of
+    /// them again. Where most of those it gave up were made again, it is
+    /// kept longer than a command line that gave up as many and missed
+    /// none, whatever the share of its records that were used.
+    #[test]
+    fn a_command_line_is_kept_for_what_giving_its_records_up_has_cost() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let dir = tmp.path();
+        let kind = "Rust compiler";
+        let code = crate::stamps::producer_code(kind);
+        let (edited, quiet, steady) = (700, 701, 702);
+        // Sixty records of a crate under edit and sixty of one whose
+        // records nobody asks for twice, beside a crate that is used.
+        let make = |rw: &mut RwTxn<'_>, n: u64, recipe: u64, at: i64| -> Result<Digest> {
+            store(
+                rw,
+                &tables,
+                dir,
+                n,
+                recipe,
+                kind,
+                at,
+                1000,
+                &[(5000 + n, MIB)],
+            )
+        };
+        let mut of_edited = Vec::new();
+        let mut of_quiet = Vec::new();
+        for n in 0..60u64 {
+            of_edited.push((n, make(&mut rw, n, edited, 1)?));
+            of_quiet.push(make(&mut rw, 100 + n, quiet, 1)?);
+        }
+        for n in 200..208u64 {
+            let key = make(&mut rw, n, steady, 1)?;
+            used(&mut rw, &tables, &key, 2)?;
+        }
+        // By its uses alone each of the two is worth the least there is.
+        let keep = |rw: &RwTxn<'_>, recipe: u64, now: i64| -> Result<f64> {
+            Outlook::new(rw, &tables, now)?.factor(&digest(recipe), code, 0)
+        };
+        assert_eq!(keep(&rw, edited, 2)?, keep(&rw, quiet, 2)?);
+        assert!(keep(&rw, edited, 2)? < 0.5 && keep(&rw, steady, 2)? > 3.0);
+
+        // Twenty of each are given up. Fourteen of the first are made
+        // again from the same inputs, none of the second.
+        let mut again = Vec::new();
+        for (at, (lost, spare)) in of_edited.drain(..20).zip(of_quiet.drain(..20)).enumerate() {
+            for key in [&lost.1, &spare] {
+                ghost(&mut rw, &tables, key, HOUR, None, Gone::Room)?;
+                assert!(remove_entry_with(&mut rw, &tables, key, |_, _| Ok(()))?);
+            }
+            if at < 14 {
+                again.push(lost);
+            }
+        }
+        for (at, (n, lost)) in again.iter().enumerate() {
+            let key = make(&mut rw, *n, edited, HOUR + 10 + at as i64)?;
+            assert_eq!(key, *lost);
+        }
+        assert_eq!(counter(&rw, &tables, REGRETS), 14);
+        assert_eq!(counter(&rw, &tables, REGRETS_NEWER), 0);
+        let now = 2 * HOUR;
+        let learned = Learned::read(&rw, &tables, &digest(edited), now)?.unwrap();
+        assert!(
+            learned.evicted > 19.0 && learned.regrets > 13.0,
+            "{learned:?}"
+        );
+        let (keep_edited, keep_quiet) = (keep(&rw, edited, now)?, keep(&rw, quiet, now)?);
+        assert!(
+            keep_edited > 1.5 && keep_quiet < 0.5 && keep_edited > 4.0 * keep_quiet,
+            "{keep_edited} {keep_quiet}"
+        );
+        // Of two records alike in everything else, the one of the crate
+        // nobody asked for twice goes first.
+        let last_edited = make(&mut rw, 300, edited, now)?;
+        let last_quiet = make(&mut rw, 301, quiet, now)?;
+        let victims = order(&rw, &tables, now + HOUR, 256)?;
+        let place = |key: &Digest| victims.iter().position(|v| v == key).unwrap();
+        assert!(
+            place(&last_quiet) < place(&last_edited),
+            "{} {}",
+            place(&last_quiet),
+            place(&last_edited)
+        );
+        Ok(())
+    }
+
+    /// A record that goes for a newer one of its command line is given
+    /// up as much as one that goes for room: made again, it is a mistake
+    /// of its own count, and its command line learns from it. Saved
+    /// state leaves no such trace.
+    #[test]
+    fn a_record_that_goes_for_a_newer_one_is_remembered() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let dir = tmp.path();
+        let kind = "Rust compiler";
+        let recipe = 800;
+        // A command line that keeps three records is given five.
+        let mut keys = Vec::new();
+        let mut gone = 0;
+        for n in 1..=5u64 {
+            let (key, trimmed) = store_keeping(
+                &mut rw,
+                &tables,
+                dir,
+                n,
+                recipe,
+                kind,
+                HOUR + n as i64,
+                4000,
+                &[(6000 + n, MIB)],
+                3,
+                Some(HOUR + n as i64),
+            )?;
+            keys.push(key);
+            gone += trimmed;
+        }
+        assert_eq!(gone, 2);
+        // The two used longest ago went, and each is remembered.
+        for (at, key) in keys.iter().enumerate() {
+            assert_eq!(rw.exists(tables.entries, key)?, at >= 2, "{at}");
+            assert_eq!(rw.exists(tables.ghosts, key)?, at < 2, "{at}");
+        }
+        assert_eq!(counter(&rw, &tables, GHOSTS), 2);
+        let learned = Learned::read(&rw, &tables, &digest(recipe), HOUR + 5)?.unwrap();
+        assert!(
+            learned.stored > 4.99 && learned.evicted > 1.99 && learned.regrets == 0.0,
+            "{learned:?}"
+        );
+
+        // The first is made again from the same inputs.
+        let (again, trimmed) = store_keeping(
+            &mut rw,
+            &tables,
+            dir,
+            1,
+            recipe,
+            kind,
+            2 * HOUR,
+            4000,
+            &[(6001, MIB)],
+            3,
+            Some(2 * HOUR),
+        )?;
+        assert_eq!((again, trimmed), (keys[0], 1));
+        assert_eq!(counter(&rw, &tables, REGRETS), 1);
+        assert_eq!(counter(&rw, &tables, REGRETS_NEWER), 1);
+        assert_eq!(counter(&rw, &tables, REGRET_NEWER_MS), 4000);
+        assert_eq!(counter(&rw, &tables, REGRET_MS), 4000);
+        let learned = Learned::read(&rw, &tables, &digest(recipe), 2 * HOUR)?.unwrap();
+        assert!(
+            learned.regrets > 0.99 && learned.evicted > 2.9,
+            "{learned:?}"
+        );
+        rw.commit()?;
+        let summary = summary(&env.begin_ro()?, &tables, 2 * HOUR)?;
+        assert_eq!((summary.regrets, summary.regrets_newer), (1, 1));
+        assert_eq!(summary.regret_newer_ms, 4000);
+
+        // One given up for room and made again counts as that alone.
+        let mut rw = env.begin_rw()?;
+        ghost(&mut rw, &tables, &keys[4], 3 * HOUR, None, Gone::Room)?;
+        assert!(remove_entry_with(
+            &mut rw,
+            &tables,
+            &keys[4],
+            |_, _| Ok(())
+        )?);
+        store_keeping(
+            &mut rw,
+            &tables,
+            dir,
+            5,
+            recipe,
+            kind,
+            3 * HOUR + 1,
+            4000,
+            &[(6005, MIB)],
+            64,
+            Some(3 * HOUR + 1),
+        )?;
+        assert_eq!(counter(&rw, &tables, REGRETS), 2);
+        assert_eq!(counter(&rw, &tables, REGRETS_NEWER), 1);
+
+        // Saved state is replaced, never made again.
+        let state = "saved state";
+        let mut states = Vec::new();
+        for n in 20..23u64 {
+            let (key, _) = store_keeping(
+                &mut rw,
+                &tables,
+                dir,
+                n,
+                801,
+                state,
+                4 * HOUR + n as i64,
+                10,
+                &[(6000 + n, MIB)],
+                1,
+                Some(4 * HOUR + n as i64),
+            )?;
+            states.push(key);
+        }
+        for key in &states[..2] {
+            assert!(!rw.exists(tables.entries, key)? && !rw.exists(tables.ghosts, key)?);
+        }
+        assert_eq!(
+            Learned::read(&rw, &tables, &digest(801), 5 * HOUR)?
+                .unwrap()
+                .evicted,
+            0.0
+        );
         Ok(())
     }
 }

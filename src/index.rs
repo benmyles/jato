@@ -1560,6 +1560,8 @@ pub struct PendingLinks {
     pub stored: u64,
     increments: Vec<(Digest, ObjectRow)>,
     retired: Removals,
+    /// When the records that go for this one are remembered as given up.
+    learn_at: Option<i64>,
 }
 
 /// New digests for one entry. Both publishers deduplicate their inputs
@@ -2225,6 +2227,13 @@ impl Removals {
 }
 
 impl PendingLinks {
+    /// What goes for a newer record may be asked for again as much as
+    /// what goes for room: remember each as given up at `now`.
+    pub fn remembering(mut self, now: i64) -> Self {
+        self.learn_at = Some(now);
+        self
+    }
+
     /// The same observations can produce new bytes. Link the incoming
     /// objects first so a shared file never loses its last reference.
     /// The old key still names the old entry until this operation returns.
@@ -2268,6 +2277,8 @@ impl PendingLinks {
     /// Drop the oldest entries beyond `keep` and complete the entry's
     /// references in the same transaction. Nothing else can change the
     /// buffered rows between the missing-object check and this point.
+    /// Each record that goes is remembered as given up where the caller
+    /// said when (`remembering`).
     pub fn trim_recipe_variants(
         self,
         rw: &mut RwTxn<'_>,
@@ -2309,7 +2320,13 @@ impl PendingLinks {
             return Ok(result);
         }
         let mut transfers: HashMap<_, _> = self.increments.into_iter().collect();
+        // What goes for a newer record may be asked for again as much as
+        // what goes for room.
+        let learn_at = self.learn_at.filter(|_| crate::retain::enabled());
         for key in surplus {
+            if let Some(now) = learn_at {
+                crate::retain::superseded(rw, tables, &key, now)?;
+            }
             result.remove(rw, tables, dir, &key, |digest| {
                 transfers.remove(digest).is_some()
             })?;
@@ -2743,7 +2760,14 @@ fn evict_entries_by(
             put_reason(rw, tables, &candidate.recipe, now_us, CAPACITY_REASON)?;
             if learning {
                 let weighed = weights.get(&candidate.key).copied();
-                crate::retain::ghost(rw, tables, &candidate.key, now_us, weighed)?;
+                crate::retain::ghost(
+                    rw,
+                    tables,
+                    &candidate.key,
+                    now_us,
+                    weighed,
+                    crate::retain::Gone::Room,
+                )?;
             }
             if result.remove(rw, tables, dir, &candidate.key, |_| false)? {
                 result.evict_extra_entries += u64::from(candidate.extra);

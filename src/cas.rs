@@ -441,6 +441,8 @@ enum Publication {
         reasked: bool,
         sweep: Option<InlineSweep>,
         force: bool,
+        /// The cache had held this record and given it up.
+        given_up: Option<crate::retain::Regret>,
     },
 }
 
@@ -1705,6 +1707,8 @@ pub struct Store {
     counts: BTreeMap<String, i64>,
     used: Vec<Digest>,
     noted: Vec<Digest>,
+    /// The record this store published last had been given up before.
+    given_up: Option<crate::retain::Regret>,
     remote: Option<crate::remote::Remote>,
     #[cfg(target_os = "linux")]
     scratch_lease: Option<Arc<crate::scratch::Lease>>,
@@ -2807,6 +2811,7 @@ impl Store {
             counts: BTreeMap::new(),
             used: Vec::new(),
             noted: Vec::new(),
+            given_up: None,
             remote: None,
             #[cfg(target_os = "linux")]
             scratch_lease: scratch_lease.map(Arc::new),
@@ -2834,6 +2839,7 @@ impl Store {
             counts: BTreeMap::new(),
             used: Vec::new(),
             noted: Vec::new(),
+            given_up: None,
             remote: self.remote.clone(),
             #[cfg(target_os = "linux")]
             scratch_lease: self.scratch_lease.clone(),
@@ -3936,7 +3942,7 @@ impl Store {
             record.into(),
             inserted.sizes,
         )?;
-        let trimmed = links.trim_recipe_variants(
+        let trimmed = links.remembering(time).trim_recipe_variants(
             &mut wg.tx,
             &self.tables,
             &dir,
@@ -5082,6 +5088,12 @@ impl Store {
 
     pub fn built_elsewhere(&self, key: &Digest, roots: &Roots) -> bool {
         self.pin_matches(key, roots) == Some(false)
+    }
+
+    /// Whether the record this store published last is one the cache had
+    /// held and given up, asked for once.
+    pub fn take_given_up(&mut self) -> Option<crate::retain::Regret> {
+        self.given_up.take()
     }
 
     /// Earlier results for a command line, most recently used first.
@@ -7161,11 +7173,13 @@ impl Store {
         let Publication::New {
             reasked: reasked_1h,
             sweep,
+            given_up,
             ..
         } = result
         else {
             return Ok(CommitOutcome::Stored(key));
         };
+        self.given_up = given_up;
         self.stamps.note_publication(producer, reasked_1h);
         self.remember_build_location(&key, record);
         self.run_inline_sweep(sweep);
@@ -7794,7 +7808,7 @@ impl Store {
             cost_ms,
             lru_bytes,
         )?;
-        if crate::retain::enabled() {
+        let given_up = if crate::retain::enabled() {
             crate::retain::published(
                 &mut wg.tx,
                 &self.tables,
@@ -7806,8 +7820,10 @@ impl Store {
                 &storage::label(record),
                 cost_ms,
                 time,
-            )?;
-        }
+            )?
+        } else {
+            None
+        };
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
         storage::note(
             &mut wg.tx,
@@ -7827,7 +7843,7 @@ impl Store {
         } else {
             variants
         };
-        let trimmed = links.trim_recipe_variants(
+        let trimmed = links.remembering(time).trim_recipe_variants(
             &mut wg.tx,
             &self.tables,
             dir,
@@ -7860,6 +7876,7 @@ impl Store {
             reasked: reasked_1h,
             sweep,
             force,
+            given_up,
         })
     }
 
@@ -15546,6 +15563,72 @@ mod tests {
             ("libother.rlib", "Rust compiler")
         );
         assert_eq!(store.next_victims(false).unwrap().len(), 1);
+    }
+
+    /// A command line keeps so many results. The one that goes for the
+    /// newest is remembered like one that goes for room, and whoever
+    /// makes it again is told that the cache had it.
+    #[test]
+    fn a_result_that_went_for_newer_ones_and_is_made_again_says_so() -> Result<()> {
+        if !crate::retain::enabled() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let recipe = [45; 32];
+        let publish = |store: &mut Store, input: u8| -> Result<Digest> {
+            let detail = crate::command::encode_detail(0, &[input; 8], b"");
+            let manifest = Manifest {
+                env: vec![(b"MODE".to_vec(), Some(vec![input]))],
+                detail: *blake3::hash(&detail).as_bytes(),
+                ..Default::default()
+            };
+            Ok(store
+                .commit("Rust compiler", &recipe, &manifest, &detail, 700, &mut [])?
+                .unwrap())
+        };
+        let first = publish(&mut store, 0)?;
+        assert_eq!(store.take_given_up(), None);
+        for input in 1..=VARIANTS as u8 {
+            publish(&mut store, input)?;
+            assert_eq!(store.take_given_up(), None);
+        }
+        assert!(!store.entry_still_present(&first));
+        assert_eq!(store.candidates(&recipe)?.len(), VARIANTS);
+        let summary = store.retention()?;
+        assert_eq!(
+            (summary.ghosts, summary.regrets, summary.regrets_newer),
+            (1, 0, 0)
+        );
+
+        // The same inputs again: the same key, and a result the cache held.
+        assert_eq!(publish(&mut store, 0)?, first);
+        let given_up = store.take_given_up().expect("the cache had held it");
+        assert!(given_up.newer && given_up.exact, "{given_up:?}");
+        let says = given_up.says();
+        assert!(
+            says.contains("gave it up for a newer result of the same command line")
+                && says.contains("with the same bytes"),
+            "{says}"
+        );
+        assert_eq!(store.take_given_up(), None);
+        let summary = store.retention()?;
+        assert_eq!(
+            (
+                summary.regrets,
+                summary.regrets_newer,
+                summary.regret_newer_ms
+            ),
+            (1, 1, 700)
+        );
+        // It took the place of the next oldest, which is remembered now.
+        assert_eq!(summary.ghosts, 1);
+        let learned = &summary.regretted[0];
+        assert!(
+            learned.evicted > 1.9 && learned.regrets > 0.9,
+            "{learned:?}"
+        );
+        Ok(())
     }
 
     #[test]

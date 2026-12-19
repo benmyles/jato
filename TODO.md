@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- [x] Keep a command line by what giving its results up has cost as well as by its uses, remember a result that goes for a newer one of its command line, and say in `jato why` when a result that was made again is one the cache had held (0.22.301).
+- [x] Record a command in a target directory where a command under another umask made the build script’s output directory a compiler searches (0.22.301).
+- [ ] Decide how many results a command line keeps from `_regrets_newer` and `_regret_newer_ms`: 15,375 compiler results went for a newer one in 19 hours on one host, 2,482 GB, and nothing said how many were made again. A lookup reads at most as many candidates as a command line keeps.
+- [ ] Share compiler results between processes of different umasks: the mask is part of every recipe, the bytes are the same, and an output’s mode follows from the mask (`0666` or `0777` less the mask) wherever the compiler asked for nothing else. Look under the recipes of the other masks in use and put the files back under this one. Not for `ar`, which can keep its members’ modes.
+- [ ] Answer the first repeat of a build from nothing whose build script compiles C: the record says the object’s name had to be free (`State::RequiresAbsence`), the target holds the object the build wrote, and the build is recorded a second time in place before the third run is answered.
+- [ ] Say in a miss, where the lookup finds no result, that a ghost of the command line is there: today only the store that follows says so.
+- [ ] `CARGO_PRIMARY_PACKAGE` keeps a crate’s results apart between commands that select packages differently (`jato diag`’s Cargo, a test, a check of one package): 13% of the compile time after misses in one sample.
+- [ ] `jato diag` goes to Cargo four times in five on one host (`diag_fb_upstream_plan` most of all), once after 107 seconds of compiling in waves: decide on the fallback before a compiler runs.
+- [ ] Recorded builds alone hold a third of one cache’s bytes, files whose compiler results are gone: let a compilation be answered from a recorded build that holds its files.
 - [x] Say in a miss whether another checkout’s result was of the same sources, why a compiler was told where its workspace is when it was, and why one ran a second time; count the three cases.
 - [ ] Measure a fetched crate that runs code not its own and writes a library programs load (a procedural macro that uses one) by what another checkout made of it, as a checkout’s own crates are: today it is compiled again for every target directory (sqlx-macros on the sample).
 - [ ] Measure a program whose objects keep their debugging information in files named for one run (`split-debuginfo`) by its bytes less those names and numbers, and take the other checkout’s program with its files: under such a profile every checkout links its own programs and tests.

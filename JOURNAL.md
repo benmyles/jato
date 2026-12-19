@@ -1,5 +1,55 @@
 # Work journal
 
+## 2026-12-19 · Jato 0.22.301
+
+Measured on the shared host, reading only what Jato keeps of itself, after a day of 0.22.290 to 0.22.300: in thirteen hours 4,675 results were given up for room and made again from the same inputs, 3,666 of them with the same bytes. That is 4 h 9 min of compilation done twice and 111 GiB written twice, between 4 and 27 minutes of work in each hour. About one result in ten that was given up was made again.
+
+Two things were wrong with what the cache learned.
+
+1. It knew a class of records by its uses alone: how many of its records were wanted again for each one stored. A crate of a workspace under edit stores a result a minute, in every worktree, and uses one in forty of them again. By that measure its results were worth the least there is (a quarter of an ordinary result, the floor), so they went within minutes of being made, while the worktree that made them was about to ask for them from another target directory. Of the results those command lines gave up, two in three were made again. The eight most mistaken command lines:
+
+| command line’s output | stored | used again | given up | made again | kept, against an ordinary result: before | now |
+|---|---|---|---|---|---|---|
+| a core library | 709 | 18 | 134 | 87 | 0.26 | 6.1 |
+| a migrations library | 668 | 14 | 175 | 86 | 0.26 | 4.7 |
+| a telemetry library | 714 | 20 | 144 | 83 | 0.25 | 5.5 |
+| a library of the application | 717 | 17 | 137 | 83 | 0.25 | 5.8 |
+| another | 746 | 20 | 149 | 79 | 0.25 | 5.0 |
+| a worker library | 166 | 13 | 134 | 51 | 0.66 | 3.6 |
+| a database library | 787 | 27 | 60 | 41 | 0.25 | 6.2 |
+| a test program’s list of sources | 132 | 2 | 85 | 35 | 0.48 | 3.8 |
+
+   The last column is the new measure on the same rows, computed outside Jato from `jato stats --retention --json`. Counts fade by half in three days, which is why they are not whole.
+
+2. A command line keeps at most 24 results, fewer where they are large, and the one used longest ago goes for the newest. Those removals left no trace. In 19 hours 15,375 compiler results went that way, 2,482 GB, beside 41,297 that went for room, 1,243 GB: more than a quarter of the results removed and two thirds of the bytes, and nothing said how many of them were made again. Until a day before, hardly any had gone that way (17,260 in the life of the cache). Why the limit began to bind then is not established.
+
+What changed:
+
+- A class is expected to be used by the larger of two measures (`Baseline::keep`): its uses for each record stored, as before, and the share of the records it gave up that were made again, each against the same number for all records. The second needs sixteen removals in the cache before it says anything, and is drawn toward the kind’s share and then toward everybody’s by four records’ worth, as the first is. The report and the choice go by one function.
+- A record that goes for a newer one of its command line leaves a ghost (`retain::superseded`, from `Links::trim_recipe_variants` where the publisher says when, `PendingLinks::remembering`). The ghost is marked in the high bit of the byte that holds its kind, which no Jato read before. Made again, it counts as a mistake like any other and on its own (`_regrets_newer`, `_regret_newer_ms`), and `jato stats` says how many there were and what they cost. Saved state leaves no ghost.
+- `jato why` says when a result that was just stored is one the cache had held: how long ago it gave it up, for room or for a newer result, and whether the same bytes came out. Until now a miss for a result that had been given up read `no matching result in this cache`, like a command nobody had run.
+
+No row an earlier Jato reads has changed, and no recipe. Old and new share a cache.
+
+**A second mask in one target directory.** Found while looking at what the two populations of this host share: processes under `umask 022` and under `077` build side by side (11 and 17 of the Jato processes at one moment), and one worktree’s decision file showed the refusal below. A build script’s output directory that a compiler is told to search is recorded as a listing that the build’s own files answer for, and is made anew wherever the build is put back, under the mask of whoever asks. So Jato recorded such a build only where the directory’s mode was exactly what the command’s own mask gives, and a check under `077` in a target where a build under `022` had run the script was not stored: `a compiler listed an uncertain output directory`. Every later check there compiled its own crates again. Reproduced with a crate whose build script compiles C, three commands in one target: build under 022, build under 077, check under 077.
+
+Such a directory is now compared by what its owner may do (`same_directory_mode`), for a recorded build as for a compiler, and recorded where its mode is one that making a directory gives its owner under any mask (`as_its_owner_made_it`). The directory holds nothing but what the build wrote, the record keeps no mode for it that restoring would reproduce, and a compiler goes by its names. The refusal says which of its four conditions it met.
+
+| test | without the change | with it |
+|---|---|---|
+| `retain::tests::a_command_line_is_kept_for_what_giving_its_records_up_has_cost` | fails: kept 1.21 times an ordinary record, by uses alone | passes |
+| `retain::tests::a_record_that_goes_for_a_newer_one_is_remembered` | no ghost | passes |
+| `cas::tests::a_result_that_went_for_newer_ones_and_is_made_again_says_so` | nothing to say | passes |
+| `a_command_under_another_mask_is_recorded_in_a_target_the_first_made` (end to end, three process masks) | fails: the check under 077 is not stored | passes |
+
+Not reached, each with what was measured:
+
+- Whether 24 results to a command line are too few. The new counters say how many of the results that went for a newer one are made again and what that costs. Decide from them.
+- The mask is part of every recipe, so the two populations share no result at all. Their compiled bytes are the same and stored once, but each compiles everything the other has. A nightly checkout that builds under `077` beside worktrees under `022` had no matching result for a third of its compile time after misses. How much of that the mask explains is not measured.
+- The first repeat of a build from nothing whose build script compiles C is not answered: its record says the object’s name was free, the target holds the object, the build goes on in place with nothing to compile and is recorded again. The third run is answered. Older than 0.22.290.
+- A third of an hour’s compile time after misses went to one clippy of a main checkout with a release build for another machine inside it: 2,717 compilations with `no matching result`, 5,290 s of work. The count of results made again rose by 471 on the whole host in those twenty minutes. Of the rest nothing is known, which is what the new line in `jato why` is for.
+- `CARGO_PRIMARY_PACKAGE` kept 13% of the compile time after misses apart (181 of 1,366 s in 45 minutes), `jato diag` went to Cargo four times in five (4,258 of 5,369), once after 107 seconds of its own work, and recorded builds alone hold 142 GB of files whose compiler results are gone.
+
 ## 2026-12-19 · Jato 0.22.300
 
 One test of the default suite failed while 0.22.299 was qualified and passed when the suite ran again: the second checkout of `a_checkouts_crates_that_run_a_macro_are_shared_between_checkouts` found no result for six commands that the first checkout had stored under the same recipes between 0.7 and 3.3 seconds before, and found the results of seven others. The same had been seen twice before, once under Clippy on Rust 1.89 and once in another test while 0.22.298 was qualified, and each time the build was right and only not shared. This time the log was kept.

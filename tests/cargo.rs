@@ -2105,6 +2105,98 @@ fn a_build_script_says_the_modes_that_are_there_whoever_compiled_its_c() {
     assert_eq!(p.count("script_stored"), 2, "{said}\n{}", p.stats());
 }
 
+/// A person's shell and the jobs it starts can differ in their masks and
+/// build in one target directory. A build script's output directory that
+/// a command under one mask made is one a compiler under the other is
+/// told to search.
+#[test]
+fn a_command_under_another_mask_is_recorded_in_a_target_the_first_made() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let root = p.temp.path().join("masks/checkout");
+    checkout_under_mask(
+        &root,
+        0o022,
+        "pub fn leaf() -> u32 { include!(concat!(env!(\"OUT_DIR\"), \"/one.rs\")) }\n",
+        false,
+    );
+    write(
+        root.join("leaf/build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(out.join("one.rs"), "1").unwrap();
+            println!("cargo:rustc-link-search=native={}", out.display());
+        }"#,
+    );
+    let run = |mask: libc::mode_t, command: &str| {
+        let mut cmd = p.command_in(&root);
+        cmd.env("JATO_LOG", "debug").args([command, "-q"]);
+        // SAFETY: the child sets its own mask before it becomes Jato.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        String::from_utf8_lossy(&success(&mut cmd).stderr).into_owned()
+    };
+    // Every directory a build script wrote to, wherever this Cargo keeps it.
+    let made = || {
+        let mut modes = Vec::new();
+        let mut left = vec![root.join("target/debug/build")];
+        while let Some(dir) = left.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.join("one.rs").is_file() {
+                    modes.push(fs::metadata(&path).unwrap().permissions().mode() & 0o7777);
+                } else if path.is_dir() {
+                    left.push(path);
+                }
+            }
+        }
+        modes
+    };
+    let said = run(0o022, "build");
+    assert_eq!(p.count("build_stored"), 1, "{said}\n{}", p.stats());
+    assert_eq!(made(), [0o755], "{said}");
+    assert_eq!(
+        success(&mut Command::new(root.join("target/debug/app"))).stdout,
+        b"2\n"
+    );
+    // Under a stricter mask in the same target, a build finds everything
+    // made and a check compiles: its compiler searches the directory the
+    // other mask made. Both are recorded, and the check is answered.
+    for mask in [0o077, 0o002] {
+        let stored = p.count("build_stored");
+        let said = run(mask, "build");
+        assert!(!said.contains("not stored"), "{mask:o}: {said}");
+        let said = run(mask, "check");
+        assert!(!said.contains("not stored"), "{mask:o}: {said}");
+        assert_eq!(
+            p.count("build_stored"),
+            stored + 2,
+            "{mask:o}: {said}\n{}",
+            p.stats()
+        );
+        let hits = p.count("build_hit");
+        let said = run(mask, "check");
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "{mask:o}: {said}\n{}",
+            p.stats()
+        );
+        // The script was not run again: its directory is still the one
+        // the first mask made.
+        assert_eq!(made(), [0o755], "{mask:o}: {said}");
+    }
+}
+
 #[test]
 fn a_build_is_tied_to_the_modes_its_scripts_could_read() {
     use std::os::unix::fs::PermissionsExt;
@@ -26943,6 +27035,15 @@ fn a_small_budget_keeps_only_recent_results() {
     write(p.root.join("leaf/src/text file"), &first);
     let out = p.run(&["run", "-q"]);
     assert!(String::from_utf8_lossy(&out.stdout).starts_with(&first[..64]));
+    // Whoever made it again is told that the cache had held it.
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert!(
+        why.lines()
+            .any(|line| line.contains("the cache held this result until")
+                && line.contains("gave it up for room")
+                && line.contains("made again from the same inputs")),
+        "{why}"
+    );
     // Giving the first revision up was a mistake, and Jato remembers it:
     // the same inputs were compiled again, to the same bytes. Records of
     // that command line are kept longer from now on.
@@ -26963,7 +27064,7 @@ fn a_small_budget_keeps_only_recent_results() {
     );
     let text = String::from_utf8(p.run(&["stats"]).stdout).unwrap();
     assert!(
-        text.contains("given up for room and made again from the same inputs"),
+        text.contains("were given up and made again from the same inputs"),
         "{text}"
     );
     // Nothing is given up by looking at what would be next.
