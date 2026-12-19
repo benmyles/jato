@@ -96,6 +96,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn jato_mdbx_cursor_del(cur: *mut RawCursor) -> c_int;
     fn jato_mdbx_dbi_entries(txn: *const RawTxn, dbi: u32, out_entries: *mut u64) -> c_int;
+    fn jato_mdbx_dbi_bytes(txn: *const RawTxn, dbi: u32, out_bytes: *mut u64) -> c_int;
     fn jato_mdbx_env_info(
         env: *const RawEnv,
         txn: *const RawTxn,
@@ -396,17 +397,25 @@ impl Env {
     /// which would otherwise race with a sibling thread's commit inside
     /// `dxb_sync_locked` (`Assertion 'legal4overwrite' failed`).
     pub fn sync(&self) -> Result<()> {
+        self.sync_timed().1
+    }
+
+    /// As `sync`, and how long this process's own writers kept it waiting.
+    pub fn sync_timed(&self) -> (std::time::Duration, Result<()>) {
+        let asked = std::time::Instant::now();
         let _guard = self
             .inner
             .write_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let waited = asked.elapsed();
         let rc = unsafe { jato_mdbx_sync(self.inner.raw) };
-        if rc == 0 || rc == -1 {
+        let done = if rc == 0 || rc == -1 {
             Ok(())
         } else {
             check(rc, "syncing libmdbx environment")
-        }
+        };
+        (waited, done)
     }
 
     /// Return current environment map size, file size, recent txnid, and active reader count.
@@ -485,6 +494,14 @@ impl<'env> RoTxn<'env> {
         let rc = unsafe { jato_mdbx_dbi_entries(self.raw, dbi.0, &mut count) };
         check(rc, "reading libmdbx table entries")?;
         Ok(count)
+    }
+
+    /// The room a table takes in the file, in whole pages.
+    pub fn table_bytes(&self, dbi: Dbi) -> Result<u64> {
+        let mut bytes = 0u64;
+        let rc = unsafe { jato_mdbx_dbi_bytes(self.raw, dbi.0, &mut bytes) };
+        check(rc, "reading the size of a libmdbx table")?;
+        Ok(bytes)
     }
 
     pub fn cursor<'txn>(&'txn self, dbi: Dbi) -> Result<RoCursor<'txn>> {
@@ -634,6 +651,15 @@ impl RwTxn<'_> {
         let rc = unsafe { jato_mdbx_dbi_entries(self.raw, dbi.0, &mut count) };
         check(rc, "reading libmdbx table entries")?;
         Ok(count)
+    }
+
+    /// The room a table takes in the file, in whole pages, with what
+    /// this transaction has written and removed.
+    pub fn table_bytes(&self, dbi: Dbi) -> Result<u64> {
+        let mut bytes = 0u64;
+        let rc = unsafe { jato_mdbx_dbi_bytes(self.raw, dbi.0, &mut bytes) };
+        check(rc, "reading the size of a libmdbx table")?;
+        Ok(bytes)
     }
 
     /// Borrow index rows in a write transaction. The cursor and its

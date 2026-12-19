@@ -94,7 +94,7 @@ const SCOPE_TEST_BIND_REPO: u8 = 10;
 const SCOPE_DISCOVERY: u8 = 11;
 
 const REPO_BUILD_VARIANTS: usize = 24;
-const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
+const PLAN_MAX_AGE_SECS: u64 = crate::plans::KEPT_FOR;
 const OVERLAY_DEFAULT_MAX_AGE_SECS: u64 = 24 * 3600;
 const OVERLAY_MAX_DIRS: usize = 32;
 const SHARED_MAX_ENTRIES: usize = 256;
@@ -214,6 +214,19 @@ impl PlanSummary {
             _ => false,
         }
     }
+}
+
+/// When a plan in the index says it was made, by the summary at its head
+/// and without reading the rest. One in the form before this says nothing.
+pub(crate) fn plan_made_at(stored: &[u8]) -> Option<u64> {
+    let mut record = crate::wire::Reader(stored.strip_prefix(crate::command::BUILD_PLAN_EPOCH)?);
+    record.digest().ok()?;
+    let summary = record.bytes().ok()?;
+    if summary.len() > SUMMARY_LIMIT {
+        return None;
+    }
+    let summary: PlanSummary = serde_json::from_slice(summary).ok()?;
+    Some(summary.recorded_at_secs)
 }
 
 fn checked_parts(bytes: &[u8]) -> Option<(Digest, &[u8], &[u8])> {

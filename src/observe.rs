@@ -1404,6 +1404,11 @@ pub struct Config {
     /// Paths under `mountpoint` reported by the child are translated back to
     /// `real_target` in the host namespace before recording.
     pub mount: Option<(PathBuf, PathBuf)>,
+    /// The workspace of a compiler that is not to learn where it is, as
+    /// `(mountpoint, workspace)`: the compiler is started inside the
+    /// mountpoint, and what it names there is recorded by the name it has
+    /// in the workspace.
+    pub shown: Option<(PathBuf, PathBuf)>,
 }
 
 /// The library that watched programs load, as it was built with this
@@ -1422,6 +1427,31 @@ const SHIM: &[u8] = &[];
 /// How a record begins to say that a program went up out of the directory
 /// its target directory was mounted on.
 pub const LEFT_MOUNT: &str = "a program left the directory its target directory is mounted on";
+
+/// How a record begins to say that a program which was shown its
+/// workspace at a place of Jato's own went above that place, by a name or
+/// by a link, or named the workspace by where it is: it saw other files
+/// than it would have, or knows what it was not told.
+pub const LEFT_WORK: &str = "a program left the directory its workspace is mounted on";
+
+/// How a record begins to say that a program which was shown its
+/// workspace at a place of Jato's own looked for a name there and then
+/// above it, where the directories above the workspace or above that
+/// place hold the name: it did not find what it would have.
+pub const LEFT_ABOVE: &str = "a program looked above its workspace for a name that is found there";
+
+/// Whether a record says that its program left a mountpoint.
+pub fn left(why: &str) -> bool {
+    left_how(why).is_some()
+}
+
+/// Which mountpoint a record says its program left, without where: that
+/// names the mountpoint, which nothing a build keeps is to name.
+pub fn left_how(why: &str) -> Option<&'static str> {
+    [LEFT_MOUNT, LEFT_WORK, LEFT_ABOVE]
+        .into_iter()
+        .find(|how| why.starts_with(how))
+}
 
 /// Whether a path names a copy of that library, wherever it is kept.
 pub fn is_fast_library(path: &Path) -> bool {
@@ -2191,6 +2221,16 @@ mod imp {
         /// Keep this sticky since relative chdir and thread sharing
         /// can change the base again without a new absolute spelling.
         fixed_cwd: bool,
+        /// The names below the mountpoint of a workspace that were
+        /// followed on the workspace itself, to see where they lead.
+        walked: HashSet<PathBuf>,
+        /// The short names a program that is shown its workspace
+        /// elsewhere looked for at the top of the workspace (1) and at
+        /// the top of its target directory (2): one it goes on looking
+        /// for in the directory above is searched for upward. And what
+        /// was found out about such a search.
+        sought: HashMap<PathBuf, u8>,
+        searched: HashMap<PathBuf, bool>,
     }
 
     /// The command line of the program a thread belongs to, for telling
@@ -2230,6 +2270,81 @@ mod imp {
     impl Tracker {
         fn incomplete(&mut self, why: &str) {
             self.report.incomplete.get_or_insert_with(|| why.to_owned());
+        }
+
+        /// A program that left a mountpoint did something else than it
+        /// would have done where its directories are. Whoever started it
+        /// has to hear of that whatever else is wrong with the record.
+        fn left_mount(&mut self, why: String) {
+            if !self.report.incomplete.as_deref().is_some_and(left) {
+                self.report.incomplete = Some(why);
+            }
+        }
+
+        /// A program that looks for a name in its workspace, then in the
+        /// directory above, and so on up, looks above the mountpoint when
+        /// it is shown its workspace there. It finds what it would have
+        /// found above the workspace where neither the directories above
+        /// the workspace nor those above the mountpoint hold the name:
+        /// nothing. Then every place it would have looked in is recorded
+        /// as it is, and the search is none that leaves the mountpoint.
+        /// `path` is the first place above it, `name` what is looked for.
+        fn searched_above(&mut self, path: &Path, name: &Path, how: &Use) -> bool {
+            if !matches!(how, Use::Read | Use::Probe | Use::ReadLink) {
+                return false;
+            }
+            // It came up through the workspace, and through nothing else.
+            if self.sought.get(name) != Some(&1) {
+                return false;
+            }
+            let Some((_, real)) = self.config.shown.clone() else {
+                return false;
+            };
+            match self.searched.get(name) {
+                Some(nothing) => *nothing,
+                None => {
+                    let absent = |dir: &Path| {
+                        fs::symlink_metadata(dir.join(name))
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    };
+                    let nothing = path.parent().is_some_and(|around| {
+                        around.ancestors().all(absent) && real.ancestors().skip(1).all(absent)
+                    });
+                    self.searched.insert(name.to_owned(), nothing);
+                    if nothing {
+                        for dir in real.ancestors().skip(1) {
+                            let again = match how {
+                                Use::Read => Use::Read,
+                                Use::ReadLink => Use::ReadLink,
+                                _ => Use::Probe,
+                            };
+                            self.touch_named(&dir.join(name), again, true);
+                        }
+                    }
+                    nothing
+                }
+            }
+        }
+
+        /// A name below the mountpoint of a workspace leads where it would
+        /// from the workspace as long as it does not go above it on the
+        /// way. Followed once on the workspace itself, when it is first
+        /// used.
+        fn left_work(&mut self, path: &Path) {
+            let Some((at, real)) = &self.config.shown else {
+                return;
+            };
+            let Ok(rest) = path.strip_prefix(at) else {
+                return;
+            };
+            if self.walked.contains(path) {
+                return;
+            }
+            let leaves = crate::mount::leaves(real, rest);
+            self.walked.insert(path.to_owned());
+            if leaves {
+                self.left_mount(format!("{LEFT_WORK} at {}", path.display()));
+            }
         }
 
         fn filesystem_view(&mut self, tid: u32, syscall: &str) {
@@ -2373,6 +2488,26 @@ mod imp {
                 }
             };
             let resolved = joined(base.as_os_str().as_bytes(), name);
+            if let Some((at, real)) = &self.config.shown {
+                if resolved.starts_with(at) {
+                    self.left_work(&resolved);
+                } else if resolved.starts_with(real)
+                    && !self
+                        .config
+                        .mount
+                        .as_ref()
+                        .is_some_and(|(_, target)| resolved.starts_with(target))
+                    // What starts the compiler is where the workspace is.
+                    && !runs_this_jato(tid)
+                {
+                    // Nothing it was given names the workspace by where
+                    // it is. Something it read did.
+                    self.left_mount(format!(
+                        "{LEFT_WORK}: it named {} by where that is",
+                        resolved.display()
+                    ));
+                }
+            }
             Some(self.recorded_path(&resolved).unwrap_or(resolved))
         }
 
@@ -2381,6 +2516,18 @@ mod imp {
                 && let Some(original) = crate::mount::unmount_path(path, mp, real)
             {
                 return Some(original);
+            }
+            if let Some((at, real)) = &self.config.shown
+                && let Some(original) = crate::mount::unmount_keeping(path, at, real)
+            {
+                // The target directory can be inside the workspace, and
+                // has names of its own.
+                return Some(
+                    self.config
+                        .roots
+                        .target_spelling(&original)
+                        .unwrap_or(original),
+                );
             }
             self.config.roots.target_spelling(path)
         }
@@ -2562,10 +2709,11 @@ mod imp {
         }
 
         fn outside_mount(&self, name: &[u8]) -> bool {
-            self.config
-                .mount
-                .as_ref()
-                .is_none_or(|(mp, _)| !Path::new(OsStr::from_bytes(name)).starts_with(mp))
+            let name = Path::new(OsStr::from_bytes(name));
+            [&self.config.mount, &self.config.shown]
+                .into_iter()
+                .flatten()
+                .all(|(mp, _)| !name.starts_with(mp))
         }
 
         /// Openat may be relative to a directory opened by absolute
@@ -2595,21 +2743,52 @@ mod imp {
             // target directory. A program that goes up from where it was
             // told its target directory is finds nothing of what it would
             // have found, and nothing it did is to be kept.
-            if let Some((mp, _)) = &self.config.mount
-                && let Some(around) = mp.parent()
-                && path != around
-                && match path.strip_prefix(mp) {
-                    // The cache may itself be named by a way that goes up.
-                    Ok(rest) => rest
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir)),
-                    Err(_) => path.starts_with(around),
+            let shown = self
+                .config
+                .shown
+                .as_ref()
+                .is_some_and(|(at, _)| path.starts_with(at));
+            let left = self.config.mount.as_ref().and_then(|(mp, _)| {
+                let around = mp.parent()?;
+                let left = path != around
+                    && match path.strip_prefix(mp) {
+                        // The cache may itself be named by a way that goes up.
+                        Ok(rest) => rest
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir)),
+                        Err(_) => !shown && path.starts_with(around),
+                    };
+                left.then(|| path.strip_prefix(around).ok().map(Path::to_owned))
+            });
+            if let Some(name) = left {
+                if let Some(name) = &name
+                    && self.searched_above(path, name, &how)
+                {
+                    return;
                 }
-            {
-                self.incomplete(&format!("{LEFT_MOUNT} at {}", path.display()));
+                let how = match &name {
+                    Some(name) if self.sought.get(name) == Some(&1) => LEFT_ABOVE,
+                    _ => LEFT_MOUNT,
+                };
+                self.left_mount(format!("{how} at {}", path.display()));
+            }
+            if shown {
+                self.left_work(path);
             }
             let mapped = self.recorded_path(path);
             let path = mapped.as_deref().unwrap_or(path);
+            if let (Some((_, work)), Some((_, target))) = (&self.config.shown, &self.config.mount) {
+                for (top, from) in [(work, 1), (target, 2)] {
+                    if let Ok(rest) = path.strip_prefix(top)
+                        && (1..=3).contains(&rest.components().count())
+                        && rest
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    {
+                        *self.sought.entry(rest.to_owned()).or_default() |= from;
+                    }
+                }
+            }
             if self.config.test_event_limit.is_some()
                 && let Ok(rest) = path.strip_prefix("/proc")
                 && (rest.as_os_str().is_empty() && matches!(how, Use::List)
@@ -3298,6 +3477,17 @@ mod imp {
                         };
                         (CWD, name)
                     };
+                    // Jato starts a compiler that is shown its workspace
+                    // elsewhere in the directory there. That is where the
+                    // compiler runs, and nothing it did.
+                    if call == CHDIR
+                        && self.config.shown.as_ref().is_some_and(|(at, _)| {
+                            Path::new(OsStr::from_bytes(&name)).starts_with(at)
+                        })
+                        && runs_this_jato(tid)
+                    {
+                        return;
+                    }
                     if let Some(path) = self.resolve(tid, fd, &name) {
                         let absolute = self.absolute_name(&name, fd != CWD, &path);
                         self.fixed_cwd |= absolute;
@@ -3516,6 +3706,14 @@ mod imp {
                                 .string(tid, a[0])
                                 .map(|b| PathBuf::from(OsString::from_vec(b)));
                             src.as_deref() == Some(real.as_path())
+                        } else if let Some((at, work)) = self.config.shown.clone()
+                            && dst.as_deref() == Some(at.as_path())
+                            && flags & libc::MS_BIND != 0
+                        {
+                            let src = self
+                                .string(tid, a[0])
+                                .map(|b| PathBuf::from(OsString::from_vec(b)));
+                            src.as_deref() == Some(work.as_path())
                         } else {
                             false
                         }
@@ -3939,6 +4137,9 @@ mod imp {
                     starting: None,
                     marker_read: None,
                     fixed_cwd: false,
+                    walked: HashSet::new(),
+                    sought: HashMap::new(),
+                    searched: HashMap::new(),
                 },
                 scopes: HashMap::new(),
                 owner: HashMap::new(),
@@ -4556,6 +4757,9 @@ mod imp {
                         starting: None,
                         marker_read: None,
                         fixed_cwd: false,
+                        walked: HashSet::new(),
+                        sought: HashMap::new(),
+                        searched: HashMap::new(),
                     },
                 ),
             );
@@ -4587,6 +4791,9 @@ mod imp {
                         starting: None,
                         marker_read: None,
                         fixed_cwd: false,
+                        walked: HashSet::new(),
+                        sought: HashMap::new(),
+                        searched: HashMap::new(),
                     },
                 ),
             );
@@ -4836,9 +5043,21 @@ mod imp {
                 (None, None)
             }
         };
-        let mount_plan = match &config.mount {
-            Some((mp, real)) => Some(crate::mount::Plan::new(real, mp)?),
-            None => None,
+        let mount_plan = match (&config.mount, &config.shown) {
+            (Some((mp, real)), Some((at, work))) => {
+                let cwd = match cmd.get_current_dir() {
+                    Some(dir) => dir.to_owned(),
+                    None => std::env::current_dir()?,
+                };
+                let shown = crate::mount::Shown {
+                    real: work,
+                    mp: at,
+                    cwd: &cwd,
+                };
+                Some(crate::mount::Plan::shown(real, mp, shown)?)
+            }
+            (Some((mp, real)), None) => Some(crate::mount::Plan::new(real, mp)?),
+            (None, _) => None,
         };
         let notes_to = writing
             .as_ref()
@@ -6068,6 +6287,7 @@ mod tests {
             programs_in: None,
             vouched: Default::default(),
             mount: None,
+            shown: None,
             recheck: None,
             predecessors: None,
         };
@@ -6187,6 +6407,7 @@ os.rmdir(sess)
                 programs_in: None,
                 vouched: Default::default(),
                 mount: None,
+                shown: None,
                 recheck: None,
                 predecessors: None,
             };
@@ -6287,6 +6508,7 @@ os.rmdir(sess)
             programs_in,
             vouched: Default::default(),
             mount: None,
+            shown: None,
             recheck: None,
             predecessors: None,
         };

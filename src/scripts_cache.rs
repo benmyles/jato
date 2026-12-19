@@ -1523,6 +1523,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 programs_in: None,
                 vouched: Default::default(),
                 mount: None,
+                shown: None,
                 predecessors: None,
                 recheck: None,
             };

@@ -38,6 +38,8 @@ mod imp {
     /// inside `CommandExt::pre_exec` (zero heap allocations after `fork`).
     pub struct Plan {
         bindings: Vec<(CString, CString)>,
+        /// The directory to go to once everything is bound.
+        cwd: Option<CString>,
         root: CString,
         setgroups: CString,
         uid_map_path: CString,
@@ -85,6 +87,26 @@ mod imp {
             Self::bindings([(real_target, mountpoint)])
         }
 
+        /// As [`Plan::new`], with a workspace bound beside the target
+        /// directory and the compiler started inside it: in the directory
+        /// that is to the mountpoint what `shown.cwd` is to the workspace.
+        pub fn shown(real_target: &Path, mountpoint: &Path, shown: Shown<'_>) -> io::Result<Self> {
+            let mut plan = Self::new(real_target, mountpoint)?;
+            let mut b = fs::DirBuilder::new();
+            b.recursive(true).mode(0o700);
+            let _ = b.create(shown.mp);
+            let rest = shown.cwd.strip_prefix(shown.real).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "outside the workspace")
+            })?;
+            let cstr = |p: &Path| {
+                CString::new(p.as_os_str().as_bytes())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
+            };
+            plan.bindings.push((cstr(shown.real)?, cstr(shown.mp)?));
+            plan.cwd = Some(cstr(&within(shown.mp, rest))?);
+            Ok(plan)
+        }
+
         fn bindings<'a>(pairs: impl IntoIterator<Item = (&'a Path, &'a Path)>) -> io::Result<Self> {
             let uid = unsafe { libc::geteuid() };
             let gid = unsafe { libc::getegid() };
@@ -99,6 +121,7 @@ mod imp {
                     .into_iter()
                     .map(|(from, to)| Ok((cstr(from)?, cstr(to)?)))
                     .collect::<io::Result<_>>()?,
+                cwd: None,
                 root: CString::new("/").unwrap(),
                 setgroups: CString::new("/proc/self/setgroups").unwrap(),
                 uid_map_path: CString::new("/proc/self/uid_map").unwrap(),
@@ -146,6 +169,11 @@ mod imp {
                     return Err(io::Error::last_os_error());
                 }
             }
+            if let Some(cwd) = &self.cwd
+                && unsafe { libc::chdir(cwd.as_ptr()) } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
             Ok(())
         }
 
@@ -161,6 +189,24 @@ mod imp {
 
     pub fn attach(cmd: &mut Command, real_target: &Path, mountpoint: &Path) -> io::Result<()> {
         let plan = Plan::new(real_target, mountpoint)?;
+        unsafe {
+            cmd.pre_exec(move || plan.enter());
+        }
+        Ok(())
+    }
+
+    /// As [`attach`], for a compiler that is shown its workspace at a place
+    /// of its own as well and is started there.
+    pub fn attach_shown(
+        cmd: &mut Command,
+        real_target: &Path,
+        mountpoint: &Path,
+        shown: Option<Shown<'_>>,
+    ) -> io::Result<()> {
+        let plan = match shown {
+            Some(shown) => Plan::shown(real_target, mountpoint, shown)?,
+            None => Plan::new(real_target, mountpoint)?,
+        };
         unsafe {
             cmd.pre_exec(move || plan.enter());
         }
@@ -285,11 +331,22 @@ mod imp {
         pub fn new(_: &Path, _: &Path) -> io::Result<Self> {
             Err(io::Error::from(io::ErrorKind::Unsupported))
         }
+        pub fn shown(_: &Path, _: &Path, _: Shown<'_>) -> io::Result<Self> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
         pub unsafe fn enter(&self) -> io::Result<()> {
             Err(io::Error::from(io::ErrorKind::Unsupported))
         }
     }
     pub fn attach(_: &mut Command, _: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    pub fn attach_shown(
+        _: &mut Command,
+        _: &Path,
+        _: &Path,
+        _: Option<Shown<'_>>,
+    ) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
     pub fn enter_for_exec(_: &Path, _: &Path) -> io::Result<()> {
@@ -302,7 +359,50 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 pub use imp::attach_files;
-pub use imp::{Plan, attach, available, enter_for_exec};
+pub use imp::{Plan, attach, attach_shown, available, enter_for_exec};
+
+/// A workspace, the place it is bound at for a compiler that is not to
+/// learn where it is, and the directory Cargo starts that compiler in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown<'a> {
+    pub real: &'a Path,
+    pub mp: &'a Path,
+    pub cwd: &'a Path,
+}
+
+/// Where a workspace is bound for a compiler whose target directory is
+/// bound at `mountpoint`: beside it.
+pub fn work_mountpoint(mountpoint: &Path) -> PathBuf {
+    mountpoint.with_file_name("work")
+}
+
+/// `rest` below `root`, spelled as it is, and `root` itself for nothing.
+pub fn within(root: &Path, rest: &Path) -> PathBuf {
+    if rest.as_os_str().is_empty() {
+        root.to_owned()
+    } else {
+        root.join(rest)
+    }
+}
+
+/// The name under `real` of what a program named under `mountpoint`, with
+/// every `..` as the program wrote it: a record then names what was
+/// examined as it does for a program that was never shown the mountpoint.
+/// Whether the name leads where it would have from `real` is for
+/// [`leaves`] to say.
+pub fn unmount_keeping(path: &Path, mountpoint: &Path, real: &Path) -> Option<PathBuf> {
+    Some(within(real, path.strip_prefix(mountpoint).ok()?))
+}
+
+/// Whether following `rest` from the directory `root` goes above `root`
+/// on the way: by a `..`, or by a link whose text goes up. Above a
+/// mountpoint is not what is above the directory bound there, so a
+/// program that went that way saw other files than it would have. A link
+/// that names its end from the top of the filesystem leads to the same
+/// file from both.
+pub fn leaves(root: &Path, rest: &Path) -> bool {
+    climbs_out(root, rest, false, true)
+}
 
 /// Whether a directory's name can stand in text a program parses without
 /// being quoted there: a Make rule, a line of dep-info, a list of paths.
@@ -349,6 +449,18 @@ pub fn replace_root(text: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
     }
     out.extend_from_slice(&text[copied..]);
     Some(out)
+}
+
+/// Whether `text` names the directory `root` or something inside it,
+/// whatever stands before the name: only the start of a sibling's name
+/// is none.
+pub fn names_root(text: &[u8], root: &[u8]) -> bool {
+    let root = root.strip_suffix(b"/").unwrap_or(root);
+    if root.is_empty() {
+        return false;
+    }
+    memchr::memmem::find_iter(text, root)
+        .any(|at| !text.get(at + root.len()).copied().is_some_and(name_byte))
 }
 
 /// What is looked for to tell that bytes name the mountpoint: the end of
@@ -512,12 +624,19 @@ pub(crate) fn has_parent(path: &Path) -> bool {
 /// resolution hits a loop or error, or if `forbid_abs_link` is set and an
 /// absolute symlink leaves the mount.
 fn suffix_escapes_target(real_target: &Path, rest: &Path, forbid_abs_link: bool) -> bool {
+    climbs_out(real_target, rest, forbid_abs_link, false)
+}
+
+/// As [`suffix_escapes_target`]. With `parents`, a `..` in `rest` itself
+/// is followed like one in a link's text: it is no way out as long as
+/// there is a directory below the root to go up from.
+fn climbs_out(real_target: &Path, rest: &Path, forbid_abs_link: bool, parents: bool) -> bool {
     const MAX_SYMLINKS: usize = 40;
     enum Step {
         Normal(OsString),
         Parent,
     }
-    if has_parent(rest) {
+    if !parents && has_parent(rest) {
         return true;
     }
     let mut pending = VecDeque::new();
@@ -525,7 +644,8 @@ fn suffix_escapes_target(real_target: &Path, rest: &Path, forbid_abs_link: bool)
         match component {
             Component::CurDir => {}
             Component::Normal(name) => pending.push_back(Step::Normal(name.to_os_string())),
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return true,
+            Component::ParentDir => pending.push_back(Step::Parent),
+            Component::RootDir | Component::Prefix(_) => return true,
         }
     }
     let mut stack: Vec<OsString> = Vec::new();
@@ -1051,5 +1171,92 @@ mod tests {
     fn available_probe_never_panics() {
         let dir = tempfile::tempdir().unwrap();
         let _ = available(dir.path());
+    }
+
+    #[test]
+    fn a_name_leaves_a_workspace_only_by_going_above_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("deep/work");
+        fs::create_dir_all(root.join("src/a")).unwrap();
+        fs::create_dir_all(dir.path().join("deep/beside")).unwrap();
+        fs::write(root.join("README.md"), "").unwrap();
+        symlink("../README.md", root.join("src/readme")).unwrap();
+        symlink("../../beside", root.join("src/out")).unwrap();
+        symlink("a", root.join("src/b")).unwrap();
+        symlink(dir.path().join("deep/beside"), root.join("src/far")).unwrap();
+        symlink("round", root.join("round")).unwrap();
+        let leaves = |rest: &str| leaves(&root, Path::new(rest));
+        // Up and down inside it, however often.
+        assert!(!leaves(""));
+        assert!(!leaves("src/lib.rs"));
+        assert!(!leaves("src/../README.md"));
+        assert!(!leaves("src/a/../../README.md"));
+        assert!(!leaves("src/missing/../../README.md"));
+        // A link's text is followed as the kernel follows it: the
+        // directory above one that is a link is the one above its end.
+        assert!(!leaves("src/readme"));
+        assert!(!leaves("src/b/../../README.md"));
+        assert!(!leaves("src/b/../a/x.rs"));
+        // Above it, by the name or by a link.
+        assert!(leaves(".."));
+        assert!(leaves("../work/src/lib.rs"));
+        assert!(leaves("src/../../beside/x"));
+        assert!(leaves("src/out"));
+        assert!(leaves("src/out/x"));
+        // A link that says where its end is from the top leads there
+        // from anywhere.
+        assert!(!leaves("src/far/x"));
+        // One that goes round leads nowhere in either place, and nobody
+        // is asked to believe that.
+        assert!(leaves("round/x"));
+        // The name is spelled as it was written.
+        let mp = Path::new("/cache/mnt/work");
+        assert_eq!(
+            unmount_keeping(Path::new("/cache/mnt/work/src/../README.md"), mp, &root),
+            Some(root.join("src/../README.md"))
+        );
+        assert_eq!(unmount_keeping(mp, mp, &root).as_deref(), Some(&*root));
+        assert_eq!(
+            unmount_keeping(Path::new("/cache/mnt/target/x"), mp, &root),
+            None
+        );
+        assert_eq!(
+            work_mountpoint(Path::new("/cache/mnt/target")),
+            Path::new("/cache/mnt/work")
+        );
+        assert!(names_root(b"-L /a/work/libs", b"/a/work"));
+        assert!(names_root(b"x=/a/work", b"/a/work/"));
+        assert!(names_root(b"/b//a/work:/c", b"/a/work"));
+        assert!(!names_root(b"/a/work-two/libs:/a/works", b"/a/work"));
+        assert!(!names_root(b"/a/wor", b"/a/work"));
+    }
+
+    #[test]
+    fn a_compiler_is_started_inside_the_workspace_it_is_shown() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let Some(mp) = available(dir.path()) else {
+            return;
+        };
+        let work = dir.path().join("one/checkout");
+        let target = dir.path().join("built");
+        fs::create_dir_all(work.join("crates/a")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(work.join("crates/a/here"), "found").unwrap();
+        let shown = Shown {
+            real: &work,
+            mp: &work_mountpoint(&mp),
+            cwd: &work.join("crates/a"),
+        };
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "pwd -P && cat here"]);
+        attach_shown(&mut cmd, &target, &mp, Some(shown)).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("{}/crates/a\nfound", shown.mp.display())
+        );
     }
 }

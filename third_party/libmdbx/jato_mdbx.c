@@ -263,6 +263,16 @@ int jato_mdbx_dbi_entries(const MDBX_txn *txn, uint32_t dbi, uint64_t *out_entri
     return rc;
 }
 
+/* The room a table takes in the file: its branch, leaf and overflow pages. */
+int jato_mdbx_dbi_bytes(const MDBX_txn *txn, uint32_t dbi, uint64_t *out_bytes) {
+    MDBX_stat st;
+    int rc = mdbx_dbi_stat(txn, (MDBX_dbi)dbi, &st, sizeof(st));
+    if (rc == MDBX_SUCCESS) {
+        *out_bytes = (st.ms_branch_pages + st.ms_leaf_pages + st.ms_overflow_pages) * (uint64_t)st.ms_psize;
+    }
+    return rc;
+}
+
 int jato_mdbx_env_info(
     const MDBX_env *env,
     const MDBX_txn *txn,

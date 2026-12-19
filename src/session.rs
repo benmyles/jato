@@ -105,8 +105,12 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             let mounted = mount_real.as_deref().zip(mount_mp.as_deref());
             let waited = place.as_ref().map_or(0, |p| p.waited.as_millis() as u64);
             let mut hidden = None;
-            if let Some(hide) = mounted.and_then(|(real, mp)| command::Hide::of(hide, real, mp)) {
-                let cwd = std::env::current_dir()?;
+            let cwd = std::env::current_dir()?;
+            let shown = mount_mp.as_deref().map(crate::mount::work_mountpoint);
+            let work = shown.as_deref().map(|at| (cwd.as_path(), at));
+            if let Some(hide) =
+                mounted.and_then(|(real, mp)| command::Hide::of(hide, real, mp, work))
+            {
                 // The supervisor saw what the compiler examined, and it
                 // looks at what the compiler wrote: what this process
                 // reads is taken for Cargo's own reading.
@@ -308,6 +312,15 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             } else {
                 (Roots::read_target_alias(&mut r)?, 0)
             };
+            // What a compiler made of the same sources in another
+            // checkout, to compare with what this one makes before
+            // anybody hears of it: said only to a process that runs this
+            // Jato, as everything about hiding is.
+            let proof = if hide & command::PROOF_FOLLOWS != 0 {
+                Some(command::Made::heard(&wire::receive(&mut stream)?)?)
+            } else {
+                None
+            };
             let config = observe::Config {
                 roots,
                 test_event_limit: None,
@@ -320,6 +333,8 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 recheck: None,
                 vouched: Default::default(),
                 mount: mounted.map(|(real, mp)| (mp.to_owned(), real.to_owned())),
+                // Said with the command line it is for.
+                shown: None,
             };
             let waited = place.as_ref().map_or(0, |p| p.waited.as_millis() as u64);
             // How it went: as asked, again where the target directory is,
@@ -328,9 +343,14 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             let mut why = String::new();
             let mut hidden = None;
             let mut tried = false;
-            if let Some(hide) = mounted.and_then(|(real, mp)| command::Hide::of(hide, real, mp)) {
+            let cwd = std::env::current_dir()?;
+            let shown = mount_mp.as_deref().map(crate::mount::work_mountpoint);
+            let work = shown.as_deref().map(|at| (cwd.as_path(), at));
+            if let Some(mut hide) =
+                mounted.and_then(|(real, mp)| command::Hide::of(hide, real, mp, work))
+            {
+                hide.proof = proof.as_deref();
                 tried = true;
-                let cwd = std::env::current_dir()?;
                 match command::run_piped_hidden(
                     &argv,
                     Some(config.clone()),
@@ -801,6 +821,16 @@ impl Server {
         let server = Arc::clone(self);
         std::thread::spawn(move || {
             std::thread::scope(|scope| {
+                // While Cargo runs this process has time for the plans of
+                // every build (`plans.rs`).
+                let tender = &server;
+                let _ = std::thread::Builder::new()
+                    .name("jato-plans".into())
+                    .spawn_scoped(scope, move || {
+                        let store = tender.store();
+                        store.tend_plans_until(&tender.stop);
+                        tender.return_store(store);
+                    });
                 let mut active: Vec<std::sync::Weak<UnixStream>> = Vec::new();
                 for stream in listener.incoming().flatten() {
                     if server.stop.load(Ordering::Acquire) {
@@ -965,6 +995,7 @@ impl Server {
                     programs_in: None,
                     vouched: Default::default(),
                     mount: None,
+                    shown: None,
                     predecessors: None,
                     recheck: None,
                 };
@@ -1183,8 +1214,12 @@ impl Server {
             };
         let mut lock = None;
         if found.is_none() {
+            let proof = checked.take_proof();
             (lock, found) =
                 command::before_running(&job, &mut store, &recipe, checked, pending.as_mut());
+            if found.is_none() {
+                job.settle_proof(proof);
+            }
         }
         let run = UnitRun {
             cargo,
@@ -1354,12 +1389,9 @@ impl Server {
                     let answer = match asked {
                         2 => {
                             let artifacts = wire::receive(&mut stream).unwrap_or_default();
-                            let left = first
-                                .incomplete
-                                .as_deref()
-                                .is_some_and(|why| why.starts_with(observe::LEFT_MOUNT));
-                            let why = if left {
-                                Some(observe::LEFT_MOUNT.to_owned())
+                            let left = first.incomplete.as_deref().and_then(observe::left_how);
+                            let why = if let Some(left) = left {
+                                Some(left.to_owned())
                             } else {
                                 job.hide().and_then(|hide| {
                                     command::wrote_mount(&artifacts, &job.request.cwd, hide)
@@ -1635,13 +1667,22 @@ impl Server {
                         w.optional(obs.state.as_deref().map(|p| p.as_os_str().as_bytes()));
                         let said = w.0.len();
                         obs.roots.write_target_alias(&mut w);
+                        let mut proof = None;
                         match job.hide_byte() {
                             0 => (),
-                            hide if w.0.len() == said => w.0.push(hide),
+                            hide if w.0.len() == said => {
+                                proof = job.proof_said();
+                                let follows = proof.as_ref().map_or(0, |_| command::PROOF_FOLLOWS);
+                                w.0.push(hide | follows);
+                            }
                             _ => job.stay_real(),
                         }
-                        let done =
-                            wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
+                        let done = wire::send(&mut stream, &w.0)
+                            .and_then(|()| match &proof {
+                                Some(proof) => wire::send(&mut stream, proof),
+                                None => Ok(()),
+                            })
+                            .and_then(|()| wire::receive(&mut stream));
                         let Ok(done) = done else {
                             drop(lock);
                             self.return_store(store);
@@ -3843,6 +3884,7 @@ fn supervise_once(
         programs_in: cargo_target.map(Path::to_owned),
         vouched: command::nested_guards(start.as_ref()),
         mount: None,
+        shown: None,
         predecessors: Some(predecessors.clone()),
         recheck: if learning && let Some(names) = LEARN.get() {
             crate::why::build_event(

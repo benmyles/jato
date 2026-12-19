@@ -715,6 +715,18 @@ fn unix_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// What follows the place a workspace was shown at in the record of a
+/// result that was compared with no other.
+const UNPROVEN: &str = "#unproven";
+
+/// Whether compilers are shown their workspace elsewhere with no result
+/// of another checkout to compare theirs with, for measuring: what such a
+/// compiler makes is believed where it does not hold the name of the
+/// place, and answers only for commands that ask the same way.
+fn hides_unproven() -> bool {
+    env::var_os("JATO_HIDE").is_some_and(|v| v == "unproven")
+}
+
 /// The target directory and the name it is mounted under for a compiler
 /// that is not to learn the first.
 #[derive(Clone, Copy)]
@@ -732,23 +744,86 @@ pub struct Hide<'a> {
     /// have it written as the same name everywhere, is left out. Nothing
     /// this compiler is given goes by that name.
     pub bare: bool,
+    /// The workspace and the name it is mounted under, for a compiler
+    /// that is not to learn where its workspace is either: it is started
+    /// in the directory there, and every variable and argument that names
+    /// the workspace names that place. Nothing such a compiler says is
+    /// passed on before it has ended and what it made was looked at.
+    pub work: Option<(&'a Path, &'a Path)>,
+    /// What a compiler in another checkout made of the same sources where
+    /// it was told where its workspace is. Only whoever knows of the
+    /// record has it: the process that starts a compiler for a build that
+    /// is watched whole asks.
+    pub proof: Option<&'a [Made]>,
 }
 
 impl<'a> Hide<'a> {
     /// As it is said to the process that starts the compiler.
     pub fn byte(&self) -> u8 {
-        1 | u8::from(self.packed) << 1 | u8::from(self.local) << 2 | u8::from(self.bare) << 3
+        1 | u8::from(self.packed) << 1
+            | u8::from(self.local) << 2
+            | u8::from(self.bare) << 3
+            | u8::from(self.work.is_some()) << 4
     }
 
-    pub fn of(byte: u8, real: &'a Path, mp: &'a Path) -> Option<Self> {
+    /// `work` is the directory the compiler would be started in and the
+    /// place that directory is shown at, for a compiler that is said to
+    /// be shown it there.
+    pub fn of(
+        byte: u8,
+        real: &'a Path,
+        mp: &'a Path,
+        work: Option<(&'a Path, &'a Path)>,
+    ) -> Option<Self> {
         (byte != 0).then_some(Hide {
             real,
             mp,
             packed: byte & 2 != 0,
             local: byte & 4 != 0,
             bare: byte & 8 != 0,
+            work: work.filter(|_| byte & 16 != 0),
+            proof: None,
         })
     }
+
+    /// The workspace as the observer is told of it: where it is shown,
+    /// and where it is.
+    pub fn shown(&self) -> Option<(PathBuf, PathBuf)> {
+        self.work.map(|(real, at)| (at.to_owned(), real.to_owned()))
+    }
+
+    /// The command line as the compiler is given it. One that keeps no
+    /// saved state, or is shown its workspace elsewhere, is not given the
+    /// argument that names where the target directory is; and every other
+    /// argument names the workspace by the place it is shown at.
+    pub fn argv(&self, argv: &[OsString]) -> Vec<OsString> {
+        let left_out = (self.bare || self.work.is_some()).then(|| target_remap(self.real));
+        let mut shown = Vec::with_capacity(argv.len());
+        for (at, arg) in argv.iter().enumerate() {
+            if at > 0 && Some(arg) == left_out.as_ref() {
+                continue;
+            }
+            let named = self.work.filter(|_| at > 0).and_then(|(work, place)| {
+                crate::mount::replace_root(
+                    arg.as_bytes(),
+                    work.as_os_str().as_bytes(),
+                    place.as_os_str().as_bytes(),
+                )
+            });
+            shown.push(named.map_or_else(|| arg.clone(), OsString::from_vec));
+        }
+        shown
+    }
+}
+
+/// The argument by which Jato has a compiler write its workspace's name
+/// as the same one everywhere.
+fn work_remap(work: &Path) -> OsString {
+    let mut arg = OsString::from("--remap-path-prefix=");
+    arg.push(work);
+    arg.push("=");
+    arg.push(WORK_ALIAS);
+    arg
 }
 
 /// The argument by which Jato has a compiler write its target directory's
@@ -769,7 +844,11 @@ fn target_remap(real: &Path) -> OsString {
 /// compiled somewhere else: those two variables say where the compiler
 /// runs. What Jato says to itself is not the compiler's to read, and is
 /// left as it is.
-fn given(name: &OsStr, value: &OsStr, real: &Path, mp: &Path, cwd: &Path) -> Option<OsString> {
+///
+/// A compiler that is not to know where its workspace is either is given
+/// the place the workspace is shown at wherever a variable names the
+/// workspace, after the target directory, which can be inside it.
+fn given(name: &OsStr, value: &OsStr, hide: &Hide<'_>, cwd: &Path) -> Option<OsString> {
     if name.as_bytes().starts_with(b"JATO_") {
         return None;
     }
@@ -778,11 +857,20 @@ fn given(name: &OsStr, value: &OsStr, real: &Path, mp: &Path, cwd: &Path) -> Opt
     } else {
         value
     };
-    let named = crate::mount::replace_root(
+    let mut named = crate::mount::replace_root(
         said.as_bytes(),
-        real.as_os_str().as_bytes(),
-        mp.as_os_str().as_bytes(),
+        hide.real.as_os_str().as_bytes(),
+        hide.mp.as_os_str().as_bytes(),
     );
+    if let Some((work, at)) = hide.work
+        && let Some(shown) = crate::mount::replace_root(
+            named.as_deref().unwrap_or(said.as_bytes()),
+            work.as_os_str().as_bytes(),
+            at.as_os_str().as_bytes(),
+        )
+    {
+        named = Some(shown);
+    }
     match named {
         Some(named) => Some(OsString::from_vec(named)),
         None => (said != value).then(|| said.to_owned()),
@@ -836,6 +924,10 @@ pub struct Job {
     /// same inputs in every one. Decided before it runs, and taken back
     /// where its output turns out to hold the name.
     hidden: std::sync::atomic::AtomicBool,
+    /// Where the compiler is shown its workspace, if it is not to learn
+    /// where that is either: a crate of a checkout that may run code not
+    /// its own. Decided with `hidden`, and of no account without it.
+    shown: Option<PathBuf>,
     /// Whether the compilation was seen to go by where its target
     /// directory is, in ways it would anywhere: for what is remembered
     /// about a command that had to be compiled where it is.
@@ -843,6 +935,11 @@ pub struct Job {
     /// What is remembered of this command having to be compiled where it
     /// is, and whether that is old enough to be written again.
     remembered: std::sync::atomic::AtomicU8,
+    /// What a compiler in another checkout made of the same sources where
+    /// it was told where its workspace is. A compiler that is shown its
+    /// workspace elsewhere has to make the same, byte for byte, for its
+    /// result to be one of any checkout.
+    proof: std::sync::OnceLock<Vec<Made>>,
     /// A compiler other than rustc, started by a build script.
     pub tool: bool,
     path: Vec<PathBuf>,
@@ -933,8 +1030,10 @@ impl Job {
             descriptor: true,
             mount: None,
             hidden: Default::default(),
+            shown: None,
             signs: Default::default(),
             remembered: Default::default(),
+            proof: Default::default(),
             tool: false,
             salt: Vec::new(),
         };
@@ -1039,8 +1138,10 @@ impl Job {
             descriptor: false,
             mount: None,
             hidden: Default::default(),
+            shown: None,
             signs: Default::default(),
             remembered: Default::default(),
+            proof: Default::default(),
             tool: true,
             salt,
         }
@@ -1066,8 +1167,10 @@ impl Job {
             descriptor: false,
             mount: None,
             hidden: Default::default(),
+            shown: None,
             signs: Default::default(),
             remembered: Default::default(),
+            proof: Default::default(),
             tool: false,
             salt,
         }
@@ -1310,7 +1413,12 @@ impl Job {
         if let Some(mp) = crate::mount::available(cache) {
             self.mount = Some(mp);
             self.descriptor = false;
-            self.hidden.store(self.can_hide(), HIDDEN_ORDER);
+            let (hidden, shown) = match self.can_hide() {
+                Some(shown) => (true, shown),
+                None => (false, None),
+            };
+            self.shown = shown;
+            self.hidden.store(hidden, HIDDEN_ORDER);
         }
     }
 
@@ -1344,23 +1452,26 @@ impl Job {
 
     /// Whether this compilation can be kept from learning where its target
     /// directory is, and be found out before anybody uses what it made if
-    /// it wrote the directory's other name into that.
-    fn can_hide(&self) -> bool {
-        let Some((real, mp)) = self.mounted() else {
-            return false;
-        };
+    /// it wrote the directory's other name into that. With the place its
+    /// workspace is shown at, where it is kept from learning that too.
+    fn can_hide(&self) -> Option<Option<PathBuf>> {
+        let (real, mp) = self.mounted()?;
         let wanted = env::var_os("JATO_HIDE");
         let args = &self.request.args;
         let options = 0..args.len();
         // Code that is not the compiler's own is known to have run only
         // when it has. A compilation that is likely to run some keeps
         // everything it says back until it is done, and that is worth it
-        // where the result can be used elsewhere: not for a crate of a
-        // checkout, which a macro ties to its checkout whatever it is
-        // told of the target directory, nor for a library that cannot be
-        // looked at afterwards.
+        // where the result can be used elsewhere: for a crate of a
+        // checkout only where the checkout is hidden from it as well,
+        // since a macro knows the directory the compiler runs in; and
+        // never for a library that cannot be looked at afterwards.
         let macros = self.facts.externs.iter().any(|path| shared_library(path));
         let elsewhere = self.used_elsewhere();
+        // Clippy looks for its settings from the package's directory up,
+        // by the name a variable gives it, and says of none that it read
+        // one: its own code goes by where the workspace is.
+        let lints = is_clippy_program(Path::new(&self.request.program));
         let names = |said: &OsStr| {
             memchr::memmem::find(said.as_bytes(), real.as_os_str().as_bytes()).is_some()
         };
@@ -1379,15 +1490,19 @@ impl Job {
                     })
                 })
         };
-        wanted.is_none_or(|v| v != "0")
+        let possible = wanted.as_ref().is_none_or(|v| v != "0")
             && self.scope == Scope::Unit
-            && !(macros && (self.packed() || !elsewhere))
             // The compiler says what it wrote as it goes: that is how its
             // output is looked at before Cargo hears of it.
             && options.clone().any(|at| self.said(at, "--json", b"artifacts"))
             // Nothing stands between Jato and the compiler whose libraries
-            // are looked at while it runs.
-            && args.first().is_some_and(|a| a.as_bytes().starts_with(b"-"))
+            // are looked at while it runs. Clippy's is the compiler: Cargo
+            // starts it as it starts whatever a workspace's crates go
+            // through, with the compiler's name first, which it drops.
+            && args.first().is_some_and(|first| {
+                first.as_bytes().starts_with(b"-")
+                    || (lints && Path::new(first).file_stem() == Some(OsStr::new("rustc")))
+            })
             && self
                 .roots
                 .spellings()
@@ -1405,22 +1520,266 @@ impl Job {
                     || self.said(at, "--codegen", b"linker-plugin-lto")
                     || args[at].as_bytes().starts_with(b"-Clinker-plugin-lto")
             })
-            // Every variable that names the directory can be given the
-            // other name: none is left that says where it is.
-            && self.request.env.iter().all(|(name, value)| {
-                let given = given(name, value, real, mp, &self.request.cwd);
-                !names(given.as_deref().unwrap_or(value))
-            })
-            // Nor does the directory it runs in, or an argument other than
-            // the one Jato adds, which a compiler without saved state is
-            // not given.
-            && !self.request.cwd.starts_with(real)
-            && self
-                .argv()
+            && !self.request.cwd.starts_with(real);
+        if !possible {
+            return None;
+        }
+        let packed = self.packed();
+        let mut hide = Hide {
+            real,
+            mp,
+            packed,
+            local: !elsewhere,
+            bare: self.facts.incremental.is_none(),
+            work: None,
+            proof: None,
+        };
+        // Every variable that names the directory can be given the other
+        // name: none is left that says where it is. Nor does an argument
+        // other than the one Jato adds, which a compiler without saved
+        // state is not given.
+        let quiet = |hide: &Hide<'_>| -> Result<(), String> {
+            let left = |said: &OsStr| {
+                names(said)
+                    || hide.work.is_some_and(|(work, _)| {
+                        crate::mount::names_root(said.as_bytes(), work.as_os_str().as_bytes())
+                    })
+            };
+            for (name, value) in &self.request.env {
+                let given = given(name, value, hide, &self.request.cwd);
+                if left(given.as_deref().unwrap_or(value)) {
+                    return Err(format!(
+                        "the variable {} names it in a way that cannot be replaced",
+                        name.to_string_lossy()
+                    ));
+                }
+            }
+            let argv = self.argv();
+            let kept = target_remap(real);
+            if hide
+                .argv(&argv)
                 .iter()
                 .skip(1)
-                .all(|arg| *arg == target_remap(real) || !names(arg))
-            && (elsewhere || !found())
+                .any(|arg| *arg != kept && left(arg))
+            {
+                return Err("an argument names it in a way that cannot be replaced".to_owned());
+            }
+            Ok(())
+        };
+        if !(macros && (packed || !elsewhere)) && (elsewhere || !(lints || found())) {
+            return quiet(&hide).is_ok().then_some(None);
+        }
+        // A crate of a checkout that may run code not its own. It is
+        // worth hiding only together with its checkout.
+        if elsewhere {
+            return None;
+        }
+        let at = crate::mount::work_mountpoint(mp);
+        let shown = self.shows_work(&at, wanted.as_deref()).and_then(|work| {
+            hide.work = Some((work, &at));
+            hide.local = false;
+            quiet(&hide)
+        });
+        match shown {
+            // Whether it is, is decided once the cache was asked.
+            Ok(()) => Some(Some(at)),
+            Err(why) => {
+                log(
+                    self.name(),
+                    format_args!("its compiler is told where its workspace is: {why}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// Whether the compilation is of a kind that is shown its workspace
+    /// at a place of Jato's own when it may run code that is not the
+    /// compiler's. Nothing such a compiler says is passed on before it has
+    /// ended. That is no loss where it says what Cargo waits for only at
+    /// its end, as a compiler that writes nothing but metadata does, or
+    /// where nobody waits for it: a program, a test. A library with code
+    /// tells Cargo of its metadata long before its code is done, and the
+    /// crates that use it start then: `JATO_HIDE_LIBRARIES=0` keeps such
+    /// a library told, for measuring what that costs.
+    fn nobody_waits(&self) -> bool {
+        self.facts.metadata_only()
+            || self.facts.links
+            || env::var_os("JATO_HIDE_LIBRARIES").is_none_or(|v| v != "0")
+    }
+
+    /// What a compiler made of the same sources in another checkout, as
+    /// it is said to a process that looks at what its compiler made
+    /// itself.
+    pub fn proof_said(&self) -> Option<Vec<u8>> {
+        self.hide()?.proof.map(Made::said)
+    }
+
+    /// Whether a result made where `pins` say is one to measure this
+    /// compilation by. The same bytes from two places say nothing of code
+    /// that makes the same of both: a length where the two names are as
+    /// long, a depth where they have as many parts, a last part where
+    /// they end alike. So the workspace it was made in has to be named
+    /// unlike the place this compiler is shown its workspace at in all
+    /// three, and its target directory unlike that one's place in
+    /// length: nearly every target directory ends alike, and is as far
+    /// down as its workspace says.
+    fn unlike_its_place(&self, pins: &[(u8, PathBuf)]) -> Result<(), String> {
+        let (Some(at), Some(mp)) = (self.shown.as_deref(), self.mount.as_deref()) else {
+            return Err("this compiler is shown its workspace nowhere else".to_owned());
+        };
+        let parts = |path: &Path| path.components().count();
+        let mut placed = false;
+        for (root, was) in pins {
+            let (place, what) = match *root {
+                roots::WORK => (at, "workspace"),
+                roots::TARGET => (mp, "target directory"),
+                _ => continue,
+            };
+            let work = *root == roots::WORK;
+            let alike = if was.as_os_str().len() == place.as_os_str().len() {
+                "is as long as"
+            } else if work && parts(was) == parts(place) {
+                "has as many parts as"
+            } else if work && was.file_name() == place.file_name() {
+                "ends like"
+            } else {
+                placed |= *root == roots::WORK;
+                continue;
+            };
+            // Which place, is not said: Cargo keeps a wrapper's lines.
+            return Err(format!(
+                "the name of its {what}, {}, {alike} that of the place a compiler is shown one at",
+                was.display()
+            ));
+        }
+        if placed {
+            Ok(())
+        } else {
+            Err("it does not say where its workspace was".to_owned())
+        }
+    }
+
+    /// Whether a lookup for this compilation is to say what a compiler
+    /// made of the same sources in another checkout.
+    pub fn wants_proof(&self) -> bool {
+        self.shown.is_some() && self.hidden()
+    }
+
+    /// After the cache was asked and before the compiler runs: a compiler
+    /// is shown its workspace elsewhere only to find out whether what a
+    /// compiler made of the same sources in another checkout, where it
+    /// was told where its workspace is, comes out the same here. Code
+    /// that is not the compiler's own can make something of the name it
+    /// is given that does not hold the name, a length or a hash, and
+    /// nothing it wrote would show that. Without a result to measure by,
+    /// the compiler is told where its workspace is, as it always was, and
+    /// its result is the one the next checkout measures by.
+    pub fn settle_proof(&self, proof: Option<Vec<Made>>) {
+        if !self.wants_proof() {
+            return;
+        }
+        // Where the workspace is shown is not said: a wrapper's lines are
+        // kept by Cargo with what the compiler said.
+        let unproven = hides_unproven();
+        match proof {
+            Some(made) => {
+                let _ = self.proof.set(made);
+                log(
+                    self.name(),
+                    "its compiler is shown its workspace elsewhere: another checkout compiled the same sources, and what this one makes is compared with that",
+                );
+            }
+            None if unproven => log(
+                self.name(),
+                "its compiler is shown its workspace elsewhere: JATO_HIDE=unproven, with nothing to compare what it makes with",
+            ),
+            None => {
+                self.stay_real();
+                log(
+                    self.name(),
+                    "its compiler is told where its workspace is: no other checkout has compiled the same sources",
+                );
+            }
+        }
+    }
+
+    /// The workspace this compilation can be shown at `at`, or why it
+    /// cannot.
+    fn shows_work(&self, at: &Path, wanted: Option<&OsStr>) -> Result<&Path, String> {
+        if wanted.is_some_and(|v| v == "target") {
+            return Err("JATO_HIDE=target".to_owned());
+        }
+        if self.packed() {
+            return Err(
+                "what it writes cannot be looked at for another name of the workspace".to_owned(),
+            );
+        }
+        if !self.nobody_waits() {
+            return Err(
+                "JATO_HIDE_LIBRARIES=0 keeps a library with code saying what Cargo waits for"
+                    .to_owned(),
+            );
+        }
+        let Some(work) = self.roots.path(roots::WORK) else {
+            return Err("it has no workspace".to_owned());
+        };
+        // Clippy looks for its settings in the directory it is told, or
+        // in the package's, and then in every directory above: what is
+        // above the workspace it finds only from where the workspace is.
+        // Compiling twice to learn that again every day is not worth it.
+        if is_clippy_program(Path::new(&self.request.program)) {
+            if self
+                .request
+                .env
+                .get(OsStr::new("CLIPPY_CONF_DIR"))
+                .is_some_and(|dir| Path::new(dir).starts_with(work))
+            {
+                return Err("Clippy is told where in it its settings are".to_owned());
+            }
+            let settings = |dir: &Path| {
+                [".clippy.toml", "clippy.toml"]
+                    .iter()
+                    .any(|name| fs::symlink_metadata(dir.join(name)).is_ok())
+            };
+            if work.ancestors().skip(1).any(settings) {
+                return Err("Clippy's settings are above it".to_owned());
+            }
+            // Nor would it find nothing above the place it is shown.
+            if at.ancestors().skip(1).any(settings) {
+                return Err("there are settings for Clippy above the cache".to_owned());
+            }
+        }
+        if work != self.request.cwd
+            || self
+                .roots
+                .spellings()
+                .iter()
+                .filter(|(id, _)| *id == roots::WORK)
+                .count()
+                != 1
+        {
+            return Err("its workspace has more than one name".to_owned());
+        }
+        if !crate::mount::plain(work) || !crate::mount::plain(at) {
+            return Err("its workspace has a name that would have to be quoted".to_owned());
+        }
+        let around = at.parent().unwrap_or(at);
+        if around.starts_with(work) || work.starts_with(around) {
+            return Err("the cache is inside it".to_owned());
+        }
+        // More than a checkout: the compiler, or what a person keeps at
+        // home, would be named through the mountpoint as well.
+        let inside = |path: &OsStr| Path::new(path).starts_with(work);
+        if inside(&self.request.program)
+            || ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
+                .iter()
+                .filter_map(|name| self.request.env.get(OsStr::new(name)))
+                .any(|value| inside(value))
+        {
+            return Err("the workspace holds the compiler or a home directory".to_owned());
+        }
+        Ok(work)
     }
 
     /// Whether the compiler is kept from learning where its target
@@ -1439,12 +1798,18 @@ impl Job {
     /// from it.
     pub fn hide(&self) -> Option<Hide<'_>> {
         let (real, mp) = self.mounted().filter(|_| self.hidden())?;
+        let work = self
+            .shown
+            .as_deref()
+            .and_then(|at| Some((self.roots.path(roots::WORK)?, at)));
         Some(Hide {
             real,
             mp,
             packed: self.packed(),
-            local: !self.used_elsewhere(),
+            local: work.is_none() && !self.used_elsewhere(),
             bare: self.facts.incremental.is_none(),
+            work,
+            proof: self.proof.get().map(Vec::as_slice),
         })
     }
 
@@ -1455,14 +1820,23 @@ impl Job {
         if !self.hidden() {
             return;
         }
-        let Some((at, said)) = store.get_aux(crate::index::AUX_KIND_PROBE, &real_key(recipe))
-        else {
+        let remembered = store
+            .get_aux(crate::index::AUX_KIND_PROBE, &real_key(recipe))
+            .map(|(at, said)| (unix_secs().saturating_sub(at), said))
+            .filter(|(age, said)| said.as_slice() == b"yes" && (0..REAL_FOR).contains(age));
+        let Some((age, _)) = remembered else {
+            // A crate whose source asked for a variable that names its
+            // workspace the last time it was compiled here would be
+            // compiled twice: once to be found out.
+            if let Some(why) = self.asked_before() {
+                self.stay_real();
+                log(
+                    self.name(),
+                    format_args!("compiled where its workspace is: {why}"),
+                );
+            }
             return;
         };
-        let age = unix_secs().saturating_sub(at);
-        if said.as_slice() != b"yes" || !(0..REAL_FOR).contains(&age) {
-            return;
-        }
         self.stay_real();
         // As long as the command is asked for, it is remembered.
         if age >= REAL_AGAIN {
@@ -1471,8 +1845,44 @@ impl Job {
         self.remembered.store(1, HIDDEN_ORDER);
         log(
             self.name(),
-            "compiled where its target directory is, as it had to be before",
+            if self.shown.is_some() {
+                "compiled where its workspace is, as it had to be before"
+            } else {
+                "compiled where its target directory is, as it had to be before"
+            },
         );
+    }
+
+    /// What the dep-info this compilation left in its output directory
+    /// the last time says of a compiler that is to be shown its workspace
+    /// elsewhere: that its source went by a variable which names the
+    /// workspace, for more than including a file. Only where to compile
+    /// goes by this. What is made of the compilation never does.
+    fn asked_before(&self) -> Option<String> {
+        let hide = self.hide()?;
+        hide.work?;
+        if !self.facts.dep_info {
+            return None;
+        }
+        let name = format!("{}{}.d", self.facts.name, self.facts.extra_filename);
+        let text = read_limited(&self.facts.hint.as_ref()?.join(name), MAX_DEP_INFO).ok()?;
+        let asked: Vec<&[u8]> = text
+            .split(|b| *b == b'\n')
+            .filter_map(|line| line.strip_prefix(b"# env-dep:"))
+            .map(|line| &line[..memchr::memchr(b'=', line).unwrap_or(line.len())])
+            .filter(|name| {
+                let name = OsStr::from_bytes(name);
+                self.request
+                    .env
+                    .get(name)
+                    .is_some_and(|value| given(name, value, &hide, &self.request.cwd).is_some())
+            })
+            .collect();
+        let real = |path: &Path| self.request.cwd.join(path);
+        match asks_for_more(&text, &asked, real) {
+            Knows::Name(why) => Some(why),
+            _ => None,
+        }
     }
 
     /// After a compilation that had to be made again where it is because
@@ -1495,6 +1905,15 @@ impl Job {
             OsStr::from_bytes(crate::manifest::MOUNT_AT).to_owned(),
             hide.mp.into(),
         );
+        if let Some((_, at)) = hide.work {
+            // A result made without another to compare it with is one of
+            // its own kind: it answers only where that is asked for.
+            let mut at = at.as_os_str().to_owned();
+            if hides_unproven() {
+                at.push(UNPROVEN);
+            }
+            env.insert(OsStr::from_bytes(crate::manifest::WORK_AT).to_owned(), at);
+        }
         std::borrow::Cow::Owned(env)
     }
 
@@ -1508,10 +1927,16 @@ impl Job {
     /// is recorded is that run, and where the first one's output named
     /// the mountpoint the next compilation starts that way.
     pub fn went_real(&self, store: &Store, recipe: &Digest, named: bool, why: &str) {
+        let place = if self.shown.is_some() {
+            "workspace"
+        } else {
+            "target directory"
+        };
         log(
             self.name(),
-            format_args!("runs again where its target directory is: {why}"),
+            format_args!("runs again where its {place} is: {why}"),
         );
+        store.count_now("hidden_again", 1);
         self.stay_real();
         if named {
             self.remember_real(store, recipe);
@@ -1534,7 +1959,11 @@ impl Job {
             store.put_aux(crate::index::AUX_KIND_PROBE, &real_key(recipe), b"no");
             log(
                 self.name(),
-                "no longer goes by where its target directory is",
+                if self.shown.is_some() {
+                    "no longer goes by where its workspace is"
+                } else {
+                    "no longer goes by where its target directory is"
+                },
             );
         }
     }
@@ -1736,6 +2165,11 @@ impl Job {
         ];
         let extra = other.then_some("--remap-path-prefix=/nonexistent/jato/probe=/nowhere");
         let mut argv = self.command_line(&replaced, extra);
+        // A compiler that is shown its workspace elsewhere is given
+        // another command line, and saves its state for that one.
+        if let Some(hide) = self.hide().filter(|hide| hide.work.is_some()) {
+            argv = hide.argv(&argv);
+        }
         // Nothing is wanted from the probe but the state it saves. Which
         // linker runs is not among the options rustc compares.
         argv.extend(["-C", "linker=true"].map(OsString::from));
@@ -1869,6 +2303,7 @@ impl Job {
             mount: self
                 .mounted()
                 .map(|(real, mp)| (mp.to_owned(), real.to_owned())),
+            shown: self.hide().and_then(|hide| hide.shown()),
         }
     }
 }
@@ -2036,6 +2471,58 @@ pub struct UnitLookup {
     candidates: Vec<crate::cas::Candidate>,
     // A scheduling hint for a tool, never evidence that a result holds.
     changed_input: Option<Digest>,
+    // What a compiler made of the same sources in another checkout, where
+    // it was told where its workspace is.
+    proof: Option<Vec<Made>>,
+}
+
+impl UnitLookup {
+    /// What the lookup found that a compiler in another checkout made of
+    /// the same sources, for a compiler that is to be shown its workspace
+    /// elsewhere.
+    pub fn take_proof(&mut self) -> Option<Vec<Made>> {
+        self.proof.take()
+    }
+}
+
+/// A file as a compiler made it in another checkout: where it is in the
+/// target directory, how long, and its digest.
+pub struct Made {
+    path: PathBuf,
+    size: u64,
+    digest: Digest,
+}
+
+/// In the byte that says how a compiler is hidden from, to the process
+/// that starts it and looks at what it made itself: what a compiler made
+/// in another checkout follows.
+pub const PROOF_FOLLOWS: u8 = 32;
+
+impl Made {
+    /// As said to the process that starts the compiler.
+    fn said(made: &[Made]) -> Vec<u8> {
+        let mut w = crate::wire::Writer(Vec::new());
+        w.number(made.len() as u64);
+        for file in made {
+            w.bytes(file.path.as_os_str().as_bytes());
+            w.number(file.size);
+            w.bytes(&file.digest);
+        }
+        w.0
+    }
+
+    /// What [`Made::said`] wrote.
+    pub fn heard(said: &[u8]) -> Result<Vec<Made>> {
+        let mut r = crate::wire::Reader(said);
+        let mut made = Vec::new();
+        for _ in 0..r.count()? {
+            let path = PathBuf::from(OsStr::from_bytes(r.bytes()?));
+            let size = r.number()?;
+            let digest = r.bytes()?.try_into().context("a digest")?;
+            made.push(Made { path, size, digest });
+        }
+        Ok(made)
+    }
 }
 
 enum Lookup<'a> {
@@ -2447,6 +2934,7 @@ fn search(
     let mut skipped_edits = 0;
     let mut edits = crate::manifest::InputEdits::default();
     let mut retry: Option<(usize, PathBuf)> = None;
+    let mut proof: Option<Vec<Made>> = None;
     let mut attempts = candidates.iter().enumerate();
     loop {
         let (idx, candidate, again) = if let Some((i, c)) = attempts.next() {
@@ -2623,6 +3111,29 @@ fn search(
                 nearest = Some(why);
                 input_mismatch = detail;
             }
+            // For a compiler that is to be shown its workspace elsewhere:
+            // what a compiler made of these sources in another checkout,
+            // where it was told where its workspace is.
+            if !tree
+                && proof.is_none()
+                && job.wants_proof()
+                && let Some(held) = manifest.holds_but_for_its_place(&mut here, store)
+            {
+                match held.and_then(|()| job.unlike_its_place(&manifest.pins)) {
+                    Ok(()) => {
+                        let made: Vec<Made> = manifest
+                            .made_alike()
+                            .into_iter()
+                            .map(|(path, size, digest)| Made { path, size, digest })
+                            .collect();
+                        proof = Some(made).filter(|made| !made.is_empty());
+                    }
+                    Err(why) => log(
+                        job.name(),
+                        format_args!("what another checkout made is no measure here: {why}"),
+                    ),
+                }
+            }
             if tree
                 && idx < NEAR
                 && let Some(c) = cache.as_deref_mut()
@@ -2756,6 +3267,7 @@ fn search(
     );
     if let Lookup::Unit(checked) = lookup {
         checked.candidates = candidates;
+        checked.proof = proof;
         if job.tool {
             checked.changed_input = input_mismatch.and_then(|m| m.workspace_contents());
         }
@@ -3169,25 +3681,30 @@ fn spawn_piped(
     hide: Option<Hide<'_>>,
 ) -> Result<(std::process::Child, Option<observe::Session>)> {
     let mut cmd = Command::new(&argv[0]);
-    let left_out = hide
-        .filter(|hide| hide.bare)
-        .map(|hide| target_remap(hide.real));
-    cmd.args(
-        argv[1..]
-            .iter()
-            .filter(|arg| Some(*arg) != left_out.as_ref()),
-    )
+    match &hide {
+        Some(hide) => cmd.args(&hide.argv(argv)[1..]),
+        None => cmd.args(&argv[1..]),
+    }
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     crate::jobs::Place::attach(place, &mut cmd);
-    if let Some(hide) = hide {
-        let cwd = env::current_dir()?;
+    let cwd = match &hide {
+        Some(_) => Some(env::current_dir()?),
+        None => None,
+    };
+    if let (Some(hide), Some(cwd)) = (&hide, &cwd) {
         for (name, value) in env::vars_os() {
-            if let Some(new) = given(&name, &value, hide.real, hide.mp, &cwd) {
+            if let Some(new) = given(&name, &value, hide, cwd) {
                 cmd.env(name, new);
             }
         }
     }
+    // Where the compiler is started, for one that is shown its workspace
+    // at a place of Jato's own.
+    let shown = hide
+        .and_then(|hide| hide.work)
+        .zip(cwd.as_deref())
+        .map(|((real, mp), cwd)| crate::mount::Shown { real, mp, cwd });
     if strip_session {
         cmd.env_remove("JATO_SESSION");
     }
@@ -3201,6 +3718,7 @@ fn spawn_piped(
             {
                 config.mount = Some((mp.to_owned(), real.to_owned()));
             }
+            config.shown = hide.and_then(|hide| hide.shown());
             let (child, session) = observe::spawn(&mut cmd, config)?;
             (child, Some(session))
         }
@@ -3211,7 +3729,7 @@ fn spawn_piped(
                 cmd.env_remove("JATO_STATE_DIR");
             }
             if let Some((real, mp)) = mounted {
-                crate::mount::attach(&mut cmd, real, mp)?;
+                crate::mount::attach_shown(&mut cmd, real, mp, shown)?;
             }
             (cmd.spawn()?, None)
         }
@@ -3380,7 +3898,12 @@ pub fn knows_mount(pid: u32, line: &serde_json::Value, cwd: &Path, hide: Hide<'_
         Err(()) => Some("the code it runs could not be told".to_owned()),
     };
     let real = |path: &Path| {
-        crate::mount::unmount_path(path, hide.mp, hide.real).unwrap_or_else(|| cwd.join(path))
+        crate::mount::unmount_path(path, hide.mp, hide.real)
+            .or_else(|| {
+                let (work, at) = hide.work?;
+                crate::mount::unmount_keeping(path, at, work)
+            })
+            .unwrap_or_else(|| cwd.join(path))
     };
     let Some(path) = line["artifact"].as_str().map(Path::new) else {
         return Knows::Name("it did not say where its dep-info is".to_owned());
@@ -3388,46 +3911,23 @@ pub fn knows_mount(pid: u32, line: &serde_json::Value, cwd: &Path, hide: Hide<'_
     let Ok(text) = read_limited(&real(path), MAX_DEP_INFO) else {
         return Knows::Name("its dep-info could not be read".to_owned());
     };
-    let lines = || text.split(|b| *b == b'\n');
-    let asked: Vec<&[u8]> = lines()
+    let asked: Vec<&[u8]> = text
+        .split(|b| *b == b'\n')
         .filter_map(|line| line.strip_prefix(b"# env-dep:"))
         .filter(|line| crate::mount::names_mount(line, hide.mp))
         .map(|line| &line[..memchr::memchr(b'=', line).unwrap_or(line.len())])
         .collect();
-    if !asked.is_empty() {
-        // Every file the crate was compiled from has a line of its own.
-        let mut includes = vec![0; asked.len()];
-        let mut read = 0;
-        for source in lines().filter_map(|line| line.strip_suffix(b":")) {
-            let source = String::from_utf8_lossy(source).replace("\\ ", " ");
-            let Ok(code) = read_limited(&real(Path::new(&source)), MAX_DEP_INFO - read) else {
-                return Knows::Name(format!("its source {source} could not be read"));
-            };
-            read += code.len() as u64;
-            for (name, includes) in asked.iter().zip(&mut includes) {
-                match only_includes(&code, name) {
-                    Some(n) => *includes += n,
-                    None => {
-                        return Knows::Name(format!(
-                            "{source} uses {}, which names the directory, for more than including a file",
-                            String::from_utf8_lossy(name)
-                        ));
-                    }
-                }
-            }
-        }
-        if let Some(at) = includes.iter().position(|n| *n == 0) {
-            return Knows::Name(format!(
-                "its source asks for {}, which names the directory, where that cannot be read",
-                String::from_utf8_lossy(asked[at])
-            ));
-        }
+    if let Knows::Name(why) = asks_for_more(&text, &asked, real) {
+        return Knows::Name(why);
     }
     match macros {
         None => Knows::Nothing,
         Some(why) if hide.packed => Knows::Name(format!(
             "{why}, and what it writes cannot be looked at for another name of the directory"
         )),
+        // It knows neither its checkout nor its target directory, and no
+        // argument names either.
+        Some(_) if hide.work.is_some() => Knows::Maybe,
         Some(why) if hide.local => {
             Knows::Name(format!("{why}, which knows the checkout it runs in"))
         }
@@ -3436,6 +3936,44 @@ pub fn knows_mount(pid: u32, line: &serde_json::Value, cwd: &Path, hide: Hide<'_
         )),
         Some(_) => Knows::Maybe,
     }
+}
+
+/// Whether the source of a crate, as the dep-info `text` lists it, uses
+/// one of the variables `asked` for more than including a file by the
+/// path it holds. `real` says where a file the dep-info names is.
+fn asks_for_more(text: &[u8], asked: &[&[u8]], real: impl Fn(&Path) -> PathBuf) -> Knows {
+    if asked.is_empty() {
+        return Knows::Nothing;
+    }
+    // Every file the crate was compiled from has a line of its own.
+    let mut includes = vec![0; asked.len()];
+    let mut read = 0;
+    let lines = text.split(|b| *b == b'\n');
+    for source in lines.filter_map(|line| line.strip_suffix(b":")) {
+        let source = String::from_utf8_lossy(source).replace("\\ ", " ");
+        let Ok(code) = read_limited(&real(Path::new(&source)), MAX_DEP_INFO - read) else {
+            return Knows::Name(format!("its source {source} could not be read"));
+        };
+        read += code.len() as u64;
+        for (name, includes) in asked.iter().zip(&mut includes) {
+            match only_includes(&code, name) {
+                Some(n) => *includes += n,
+                None => {
+                    return Knows::Name(format!(
+                        "{source} uses {}, which names the directory, for more than including a file",
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(at) = includes.iter().position(|n| *n == 0) {
+        return Knows::Name(format!(
+            "its source asks for {}, which names the directory, where that cannot be read",
+            String::from_utf8_lossy(asked[at])
+        ));
+    }
+    Knows::Nothing
 }
 
 fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -3492,6 +4030,19 @@ pub fn wrote_mount(artifacts: &[u8], cwd: &Path, hide: Hide<'_>) -> Option<Strin
             Ok(false) => (),
             Ok(true) => return Some(format!("{} {named}", path.display())),
             Err(e) => return Some(format!("{} could not be read: {e}", path.display())),
+        }
+    }
+    // And what it made is what a compiler made of the same sources in
+    // another checkout, where that one was told where its workspace is.
+    for made in hide.proof.unwrap_or_default() {
+        let path = hide.real.join(&made.path);
+        let same = crate::scan::digest_file(&path, &[])
+            .is_ok_and(|(digest, stamp, _)| stamp.size == made.size && digest == made.digest);
+        if !same {
+            return Some(format!(
+                "{} is not what a compiler made of the same sources in another checkout",
+                path.display()
+            ));
         }
     }
     None
@@ -3660,8 +4211,10 @@ pub fn run_piped_hidden(
                     knows_mount(pid, &message, cwd, hide)
                 };
                 gate = match knows {
-                    Knows::Nothing => Gate::Open,
-                    Knows::Maybe => Gate::Holding,
+                    // A compiler that runs where its workspace is not
+                    // says nothing before all it wrote was looked at.
+                    Knows::Nothing if hide.work.is_none() => Gate::Open,
+                    Knows::Nothing | Knows::Maybe => Gate::Holding,
                     Knows::Name(why) => {
                         unseen = Some(why);
                         Gate::Given
@@ -3714,12 +4267,18 @@ pub fn run_piped_hidden(
             }
             Ok(Piped::Again { told, named, why })
         };
-        if !status.success() {
+        if !status.success() && hide.work.is_none() {
             // It may have failed for the name it was given. What it says
             // of that is for whoever reads it to hear as Cargo's own
             // compiler would say it.
             return again(false, false, "it failed".to_owned());
         }
+        // A compiler that was shown its workspace elsewhere is believed
+        // when it fails as when it succeeds: where nothing it said or
+        // wrote names the place, and it went nowhere from there that it
+        // would not have gone. A crate of a checkout fails every time it
+        // is compiled with a mistake in it, and is not compiled twice for
+        // that.
         let artifacts = match said_mount(&said_err, &said_out, hide) {
             Ok(artifacts) => artifacts,
             Err(why) => return again(false, true, why),
@@ -3733,12 +4292,8 @@ pub fn run_piped_hidden(
                 }
             }
             None => {
-                if report
-                    .incomplete
-                    .as_deref()
-                    .is_some_and(|why| why.starts_with(observe::LEFT_MOUNT))
-                {
-                    return again(false, true, observe::LEFT_MOUNT.to_owned());
+                if let Some(why) = report.incomplete.as_deref().and_then(observe::left_how) {
+                    return again(false, true, why.to_owned());
                 }
                 if let Some(why) = wrote_mount(&artifacts, cwd, hide) {
                     return again(false, true, why);
@@ -4152,18 +4707,27 @@ fn name_dep_file(
     // A compiler that was given the mountpoint's name in its variables
     // names what it read through them that way, and says what the
     // variables held. Cargo reads both where there is no such directory.
-    if let Some(hide) = hidden
-        && let Some(real) = crate::mount::replace_root(
-            new.as_deref().unwrap_or(&bytes),
-            hide.mp.as_os_str().as_bytes(),
-            hide.real.as_os_str().as_bytes(),
-        )
+    for (shown, real) in hidden
+        .iter()
+        .flat_map(|hide| {
+            [
+                Some((hide.mp, hide.real)),
+                hide.work.map(|(real, at)| (at, real)),
+            ]
+        })
+        .flatten()
     {
-        anyhow::ensure!(
-            real.len() <= MAX_DEP_INFO as usize,
-            "expanded dependency file too large"
-        );
-        new = Some(real);
+        if let Some(real) = crate::mount::replace_root(
+            new.as_deref().unwrap_or(&bytes),
+            shown.as_os_str().as_bytes(),
+            real.as_os_str().as_bytes(),
+        ) {
+            anyhow::ensure!(
+                real.len() <= MAX_DEP_INFO as usize,
+                "expanded dependency file too large"
+            );
+            new = Some(real);
+        }
     }
     let Some(new) = new else {
         return Ok(());
@@ -4414,6 +4978,276 @@ struct RecordedCompiler {
     wrote: Vec<Place>,
     names: bool,
     selection: bool,
+}
+
+/// Who wrote a name that a compiler found in a directory it listed.
+#[derive(Clone, Copy)]
+enum ListedWriter<'a> {
+    Unit(usize),
+    Script(&'a Scripted),
+}
+
+/// What the compilers of a build found in the directories they listed.
+#[derive(Default)]
+struct ListedDirectories {
+    /// Each reader with the outputs that explain what it listed.
+    dependencies: HashMap<usize, Vec<Place>>,
+    /// The names a listed directory held that the build did not write,
+    /// by their digest: files it found there and examined as they were.
+    /// A directory with none is not here.
+    found: HashMap<Place, Digest>,
+}
+
+/// Whose a listed name was when the reader started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListedOwner {
+    /// The reader's own output, which its record leaves out of the listing.
+    Reader,
+    Unit,
+    /// A build script of this build, by its number: the script itself,
+    /// the tools it started, or the record that answered for it.
+    Script(u16),
+    /// A verified file of the build this one started from.
+    Carried,
+}
+
+/// What one compiler found in a directory it listed, explained name by
+/// name from what the build knows was there before that compiler started.
+struct ListingProof<'a> {
+    parts: &'a Parts,
+    roots: &'a Roots,
+    report: &'a Report,
+    writers: &'a HashMap<&'a Place, Vec<ListedWriter<'a>>>,
+    names: &'a crate::manifest::OutputNames<'a>,
+    carried: &'a HashMap<Place, &'a Output>,
+    reader: usize,
+    before: u64,
+}
+
+impl ListingProof<'_> {
+    fn access(&self, at: &Place) -> Option<&observe::Access> {
+        self.roots
+            .join(at.0, &at.1)
+            .and_then(|path| self.report.paths.get(&path))
+    }
+
+    fn script_known(&self, id: u16) -> bool {
+        id != 0 && usize::from(id) <= self.report.programs.len()
+    }
+
+    /// A live script made this name itself, before the reader started,
+    /// and nothing else has used it since.
+    fn made_live(&self, a: &observe::Access) -> Result<u16, &'static str> {
+        if a.by.as_slice() != [a.wrote] {
+            return Err("more than one build script used it");
+        }
+        self.made_before(a)
+    }
+
+    /// The same without asking who else used the name since: enough for
+    /// a directory, which is there whoever looked into it.
+    fn made_before(&self, a: &observe::Access) -> Result<u16, &'static str> {
+        if !self.script_known(a.wrote) || a.stray || a.own_wrote {
+            Err("a program that is no build script of this build wrote there")
+        } else if a.removed {
+            Err("its build script removed it")
+        } else if !a.written || !a.created {
+            Err("its build script changed what was there before the build")
+        } else if a.link.is_some() || a.origin.is_some() {
+            Err("it is a link or was moved there")
+        } else if a.made == 0 || a.made >= self.before {
+            Err("it was not finished when the compiler started")
+        } else {
+            Ok(a.wrote)
+        }
+    }
+
+    /// A regular file is explained by one compiler that had finished, by
+    /// the run of one build script, or by the build this one started from.
+    fn file(&self, file: &Place) -> Result<ListedOwner, &'static str> {
+        let parts = self.parts;
+        let completed = |window: observe::ToolWindow| {
+            window.before != 0 && window.before <= window.after && window.after < self.before
+        };
+        let kept = parts.outputs.contains_key(file);
+        let owner = match self.writers.get(file).map(Vec::as_slice) {
+            Some(&[ListedWriter::Unit(i)]) if i == self.reader => return Ok(ListedOwner::Reader),
+            Some(&[ListedWriter::Unit(i)]) => {
+                if !completed(parts.units[i].window) || !kept {
+                    return Err("its compiler had not finished when the listing was read");
+                }
+                ListedOwner::Unit
+            }
+            // A script's tools can write one name several times, as the
+            // C compiler does that is asked which flags it takes. Every
+            // one of them has to be that script's and to have finished.
+            Some(all @ &[ListedWriter::Script(first), ..]) => {
+                let under = first.under;
+                for writer in all {
+                    match writer {
+                        ListedWriter::Script(child) if child.under == under => {
+                            if !completed(child.window) {
+                                return Err(
+                                    "a tool that wrote it had not finished when the listing was read",
+                                );
+                            }
+                        }
+                        ListedWriter::Script(_) => {
+                            return Err("more than one build script wrote it");
+                        }
+                        ListedWriter::Unit(_) => {
+                            return Err("a compiler and a build script both wrote it");
+                        }
+                    }
+                }
+                if !self.script_known(under) {
+                    return Err("a program that is no build script of this build wrote it");
+                }
+                if !kept {
+                    return Err("nothing is kept of what was written there");
+                }
+                if self.access(file).is_some_and(|a| a.written || a.removed) {
+                    return Err("its build script changed it as well as a tool it started");
+                }
+                ListedOwner::Script(under)
+            }
+            Some(_) => return Err("more than one compiler wrote it"),
+            None => {
+                if kept {
+                    return Err("nothing says which part of the build wrote it");
+                }
+                match self.access(file) {
+                    Some(a) if a.written || a.removed => ListedOwner::Script(self.made_live(a)?),
+                    _ if self.carried.contains_key(file) => ListedOwner::Carried,
+                    _ => return Err("nothing the build knows of wrote it"),
+                }
+            }
+        };
+        if parts.removed.contains(file) {
+            return Err("a part of the build removed it");
+        }
+        if parts.differing.contains_key(file) {
+            return Err("two parts of the build found it in different states");
+        }
+        Ok(owner)
+    }
+
+    /// A file nobody of the build wrote, which the build examined as it
+    /// found it: it was there before the build, and so before the reader.
+    /// The record asks for it again by its bytes, and for the directory
+    /// by this name beside the build's own.
+    fn found(&self, file: &Place) -> Result<(), &'static str> {
+        let parts = self.parts;
+        if self.writers.contains_key(file) || parts.outputs.contains_key(file) {
+            return Err("a part of the build wrote it and nothing is kept of that");
+        }
+        if parts.removed.contains(file) {
+            return Err("a part of the build removed it");
+        }
+        if parts.differing.contains_key(file) {
+            return Err("two parts of the build found it in different states");
+        }
+        if self.access(file).is_some_and(|a| {
+            a.kind != Kind::File
+                || a.written
+                || a.created
+                || a.removed
+                || a.appeared
+                || a.link.is_some()
+                || a.origin.is_some()
+        }) {
+            return Err("it was there before the build and the build changed it");
+        }
+        let regular = self
+            .roots
+            .join(file.0, &file.1)
+            .and_then(|path| fs::symlink_metadata(path).ok())
+            .is_some_and(|meta| meta.is_file());
+        if !regular {
+            return Err("it is no regular file now");
+        }
+        Ok(())
+    }
+
+    /// A directory is explained by a kept file below it that was there
+    /// when the reader started. Where a live script made the directory,
+    /// the file has to be of that script's run, so that whoever listed
+    /// the name is made again with the script. Putting the file back
+    /// makes the directory again. `None` is a directory of the reader's.
+    fn directory(&self, dir: &Place) -> Result<Option<Place>, &'static str> {
+        // A directory other scripts looked into is still the one its
+        // script made. Only which script's file keeps it is then open.
+        let maker = match self.access(dir) {
+            Some(a) if a.written || a.removed => {
+                let maker = self.made_before(a)?;
+                (a.by.as_slice() == [maker]).then_some(maker)
+            }
+            _ => None,
+        };
+        let mut why = "nothing below it is kept";
+        let mut own = false;
+        let mut pending = vec![dir.1.clone()];
+        while let Some(at) = pending.pop() {
+            let Some(children) = self.names.get(&(dir.0, at.as_path())) else {
+                continue;
+            };
+            // Visit in one order, whatever order the names are kept in.
+            let mut children: Vec<_> = children.iter().collect();
+            children.sort_unstable_by(|a, b| b.cmp(a));
+            let mut below = Vec::new();
+            for name in children {
+                let child = (dir.0, at.join(name));
+                if self.names.contains_key(&(child.0, child.1.as_path())) {
+                    below.push(child.1);
+                    continue;
+                }
+                match self.file(&child) {
+                    Ok(ListedOwner::Reader) => own = true,
+                    Ok(owner) if maker.is_none_or(|id| owner == ListedOwner::Script(id)) => {
+                        return Ok(Some(child));
+                    }
+                    Ok(_) => why = "nothing its build script wrote below it is kept",
+                    Err(reason) => why = reason,
+                }
+            }
+            pending.extend(below);
+        }
+        if own && maker.is_none() {
+            return Ok(None);
+        }
+        Err(why)
+    }
+
+    /// Say what is in the directory now that the outputs do not explain.
+    fn unexplained(&self, place: &Place, entries: &HashSet<&OsStr>, found: &[&OsStr]) -> String {
+        let Some(path) = self.roots.join(place.0, &place.1) else {
+            return String::new();
+        };
+        let Ok(dir) = fs::read_dir(&path) else {
+            return String::new();
+        };
+        let mut other: Vec<_> = dir
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| {
+                !entries.contains(name.as_os_str()) && !found.contains(&name.as_os_str())
+            })
+            .collect();
+        other.sort_unstable();
+        match other.as_slice() {
+            [] => ": every name there now is an output, and one of them was another kind of \
+                   file or not there when the listing was read"
+                .into(),
+            [first, rest @ ..] => format!(
+                ": {} is there, and the build neither wrote it nor examined it as a file{}",
+                Path::new(first).display(),
+                if rest.is_empty() {
+                    String::new()
+                } else {
+                    format!(", with {} more", rest.len())
+                }
+            ),
+        }
+    }
 }
 
 struct Scripted {
@@ -5066,9 +5900,12 @@ impl Parts {
     }
 
     /// The listing in a unit record excludes the unit's own files.
-    /// Reconstruct all other names using only completed unit outputs
-    /// or verified files retained from the previous build. If any name
-    /// or file type differs, the digest alone cannot explain why.
+    /// Reconstruct every other name and its type from what was there
+    /// before the reader started: a completed unit's output, a file one
+    /// build script's run left (the script, the tools it started, or
+    /// its record), or a verified file retained from the previous build.
+    /// A name that is a directory is explained by such a file below it.
+    /// If any name or type differs, the digest alone cannot explain why.
     fn listing_dependencies(
         &self,
         roots: &Roots,
@@ -5076,36 +5913,31 @@ impl Parts {
         listings: HashMap<&Place, (u32, Digest)>,
         names: &crate::manifest::OutputNames<'_>,
         carried: &HashMap<Place, &Output>,
-    ) -> Result<HashMap<usize, Vec<Place>>, String> {
-        let mut dependencies: HashMap<usize, Vec<Place>> = HashMap::new();
+        found: &crate::manifest::OutputNames<'_>,
+    ) -> Result<ListedDirectories, String> {
+        let mut listed = ListedDirectories::default();
         if listings.is_empty() {
-            return Ok(dependencies);
+            return Ok(listed);
         }
         // Compile records and restored scripts have their own observation
         // windows. A live script's writes are in the enclosing report.
-        #[derive(Clone, Copy)]
-        enum Writer<'a> {
-            Unit(usize),
-            Script(&'a Scripted),
-        }
-        let mut writers = HashMap::new();
+        let mut writers: HashMap<&Place, Vec<ListedWriter<'_>>> = HashMap::new();
         let units = self
             .units
             .iter()
             .enumerate()
-            .map(|(i, u)| (Writer::Unit(i), &u.wrote));
-        let scripts = self.scripted.iter().map(|s| (Writer::Script(s), &s.wrote));
+            .map(|(i, u)| (ListedWriter::Unit(i), &u.wrote));
+        let scripts = self
+            .scripted
+            .iter()
+            .map(|s| (ListedWriter::Script(s), &s.wrote));
         for (writer, files) in units.chain(scripts) {
             for file in files {
                 if file.0 == roots::TARGET {
-                    writers
-                        .entry(file)
-                        .and_modify(|w| *w = None)
-                        .or_insert(Some(writer));
+                    writers.entry(file).or_default().push(writer);
                 }
             }
         }
-        let script_known = |id: u16| id != 0 && usize::from(id) <= report.programs.len();
         for (place, (number, digest)) in listings {
             let entries = names.get(&(place.0, place.1.as_path())).ok_or_else(|| {
                 format!(
@@ -5113,66 +5945,70 @@ impl Parts {
                     place.1.display()
                 )
             })?;
+            // What the build found there and did not write is the same
+            // for every reader. Keep one order for the digest.
+            let mut others: Vec<&OsStr> = found
+                .get(&(place.0, place.1.as_path()))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|name| !entries.contains(name))
+                .collect();
+            others.sort_unstable();
             for &reader in &self.directory_readers[&number] {
-                let before = self.units[reader].window.before;
-                let mut seen = Vec::with_capacity(entries.len());
-                let edges = dependencies.entry(reader).or_default();
+                let proof = ListingProof {
+                    parts: self,
+                    roots,
+                    report,
+                    writers: &writers,
+                    names,
+                    carried,
+                    reader,
+                    before: self.units[reader].window.before,
+                };
+                let mut seen = Vec::with_capacity(entries.len() + others.len());
+                let edges = listed.dependencies.entry(reader).or_default();
                 for &name in entries {
                     let file = (place.0, place.1.join(name));
-                    let writer = writers.get(&file);
-                    // Older Cargo puts the reader's own files in the same
-                    // directory as all the libraries.
-                    if matches!(writer, Some(Some(Writer::Unit(i))) if *i == reader) {
-                        continue;
-                    }
-                    let completed = |window: observe::ToolWindow| {
-                        window.before != 0
-                            && window.before <= window.after
-                            && window.after < before
-                            && self.outputs.contains_key(&file)
-                    };
-                    let access = || {
-                        roots
-                            .join(file.0, &file.1)
-                            .and_then(|p| report.paths.get(&p))
-                    };
-                    let ready = match writer {
-                        Some(Some(Writer::Unit(i))) => completed(self.units[*i].window),
-                        Some(Some(Writer::Script(child))) => {
-                            script_known(child.under)
-                                && completed(child.window)
-                                && access().is_none_or(|a| !a.written && !a.removed)
-                        }
-                        Some(None) => false,
-                        None => {
-                            !self.outputs.contains_key(&file)
-                                && match access() {
-                                    Some(a) if a.written || a.removed => {
-                                        script_known(a.wrote)
-                                            && a.by.as_slice() == [a.wrote]
-                                            && !a.stray
-                                            && !a.own_wrote
-                                            && a.written
-                                            && a.created
-                                            && !a.removed
-                                            && a.made != 0
-                                            && a.made < before
-                                            && a.link.is_none()
-                                            && a.origin.is_none()
-                                    }
-                                    _ => carried.contains_key(&file),
-                                }
-                        }
-                    };
-                    if !ready || self.removed.contains(&file) || self.differing.contains_key(&file)
-                    {
-                        return Err(format!(
-                            "a compiler listed {} without a single prior writer for {}",
+                    let refused = |what: &str, why: &str| {
+                        format!(
+                            "a compiler listed {} without a single prior writer for {}{what}: {why}",
                             place.1.display(),
                             file.1.display()
-                        ));
-                    }
-                    edges.push(file);
+                        )
+                    };
+                    let kind = if names.contains_key(&(file.0, file.1.as_path())) {
+                        // Only the name and its type were listed. One file
+                        // that was already there keeps the directory.
+                        match proof.directory(&file).map_err(|why| refused("/", why))? {
+                            Some(below) => edges.push(below),
+                            None => continue,
+                        }
+                        libc::DT_DIR
+                    } else {
+                        // Older Cargo puts the reader's own files in the same
+                        // directory as all the libraries.
+                        if proof.file(&file).map_err(|why| refused("", why))? == ListedOwner::Reader
+                        {
+                            continue;
+                        }
+                        edges.push(file);
+                        libc::DT_REG
+                    };
+                    seen.push(observe::ListedEntry {
+                        name: name.to_owned(),
+                        kind,
+                    });
+                }
+                for &name in &others {
+                    let file = (place.0, place.1.join(name));
+                    proof.found(&file).map_err(|why| {
+                        format!(
+                            "a compiler listed {} without a single prior writer for {}: {why}",
+                            place.1.display(),
+                            file.1.display()
+                        )
+                    })?;
                     seen.push(observe::ListedEntry {
                         name: name.to_owned(),
                         kind: libc::DT_REG,
@@ -5180,13 +6016,23 @@ impl Parts {
                 }
                 if observe::listing_digest(seen) != digest {
                     return Err(format!(
-                        "a compiler listed other entries in {}",
-                        place.1.display()
+                        "a compiler listed other entries in {}{}",
+                        place.1.display(),
+                        proof.unexplained(place, entries, &others)
                     ));
                 }
             }
+            if !others.is_empty() {
+                let others = others.iter().map(|name| observe::ListedEntry {
+                    name: (*name).to_owned(),
+                    kind: libc::DT_REG,
+                });
+                listed
+                    .found
+                    .insert(place.clone(), observe::listing_digest(others.collect()));
+            }
         }
-        Ok(dependencies)
+        Ok(listed)
     }
 
     /// Index only when a nested Cargo and a compiler both listed an
@@ -5751,6 +6597,22 @@ impl Parts {
                     names = true;
                 }
             }
+        }
+        // What a compiler made that was shown its workspace elsewhere is
+        // for a compilation that is shown it at the same place, and its
+        // result says so. A build has no such thing to say: it is tied to
+        // its checkout by that compilation as it was when the compiler
+        // was told, and in another checkout the compilation is asked for
+        // again, where a result of its kind answers and an earlier Jato
+        // makes its own.
+        if manifest
+            .env
+            .iter()
+            .any(|(name, _)| name == crate::manifest::WORK_AT)
+            && let Some(root) = to.path(roots::WORK)
+        {
+            self.pins.insert((roots::WORK, root.to_owned()));
+            names = true;
         }
         let mut wrote = Vec::with_capacity(manifest.outputs.len());
         for output in &manifest.outputs {
@@ -14243,6 +15105,25 @@ fn record(
     }
     let seen = job.seen_env();
     let hide = job.hide();
+    // Whether the compiler was shown its workspace at a place of Jato's
+    // own as well, and whether it can have gone by where: an argument of
+    // its own named the place.
+    let hidden_work = hide.and_then(|hide| hide.work);
+    let mut shown_work = hidden_work.is_some_and(|(work, at)| {
+        let ours = work_remap(work);
+        // Clippy reads the variable that names the package's directory
+        // without saying so.
+        is_clippy_program(Path::new(&job.request.program))
+            || job.argv().iter().skip(1).any(|arg| {
+                *arg != ours
+                    && crate::mount::replace_root(
+                        arg.as_bytes(),
+                        work.as_os_str().as_bytes(),
+                        at.as_os_str().as_bytes(),
+                    )
+                    .is_some()
+            })
+    });
     // Whether the compiler can have gone by where it was shown its target
     // directory.
     let mut shown = false;
@@ -14259,10 +15140,10 @@ fn record(
                 for name in names {
                     let real = job.request.env.get(OsStr::from_bytes(&name));
                     let value = real.map(|v| roots.mark_os(v).into_owned());
-                    if value
-                        .as_deref()
-                        .is_some_and(|marked| roots::marks_root(marked, roots::TARGET))
-                    {
+                    if value.as_deref().is_some_and(|marked| {
+                        roots::marks_root(marked, roots::TARGET)
+                            || (job.shown.is_some() && roots::marks_root(marked, roots::WORK))
+                    }) {
                         job.signs.store(true, HIDDEN_ORDER);
                     }
                     // The compiler was given this variable otherwise than
@@ -14273,16 +15154,10 @@ fn record(
                     // says besides where the compiler was shown the
                     // directory.
                     if let (Some(hide), Some(real)) = (&hide, real)
-                        && given(
-                            OsStr::from_bytes(&name),
-                            real,
-                            hide.real,
-                            hide.mp,
-                            &job.request.cwd,
-                        )
-                        .is_some()
+                        && given(OsStr::from_bytes(&name), real, hide, &job.request.cwd).is_some()
                     {
                         shown = true;
+                        shown_work |= hidden_work.is_some();
                     }
                     // Marking an observed compiler variable makes its path
                     // look portable, even if rustc folded the value into a
@@ -14294,6 +15169,7 @@ fn record(
                             // that was not told cannot have gone by.
                             if roots::marks_root(marked, id)
                                 && !(id == roots::TARGET && hide.is_some())
+                                && !(id == roots::WORK && hidden_work.is_some())
                                 && let Some(root) = roots.path(id)
                                 && !manifest.pins.iter().any(|(p, _)| *p == id)
                             {
@@ -14349,9 +15225,12 @@ fn record(
         job.signs.store(true, HIDDEN_ORDER);
         let hidden = job.hidden();
         shown |= hidden;
+        shown_work |= hidden_work.is_some();
         log(
             job.name(),
-            if hidden {
+            if shown_work {
+                "compiler read a shared library from the build, and was told neither where its workspace nor where its target directory is"
+            } else if hidden {
                 "compiler read a shared library from the build, keeping its workspace location"
             } else {
                 "compiler read a shared library from the build, keeping its workspace and target locations"
@@ -14360,6 +15239,7 @@ fn record(
         for id in [roots::WORK, roots::TARGET] {
             if let Some(path) = roots.path(id)
                 && !(hidden && id == roots::TARGET)
+                && !(hidden_work.is_some() && id == roots::WORK)
                 && !manifest.pins.iter().any(|(known, _)| *known == id)
             {
                 manifest.pins.push((id, path.to_owned()));
@@ -14392,6 +15272,29 @@ fn record(
         log(
             job.name(),
             "its compiler was not told where the target directory is",
+        );
+        for id in [roots::WORK, roots::TARGET] {
+            if value.as_deref().is_some_and(|v| roots::marks_root(v, id))
+                && let Some(root) = roots.path(id)
+                && !manifest.pins.iter().any(|(known, _)| *known == id)
+            {
+                manifest.pins.push((id, root.to_owned()));
+            }
+        }
+        manifest.env.push((at.to_vec(), value));
+    }
+    let at = crate::manifest::WORK_AT;
+    if shown_work && !manifest.env.iter().any(|(known, _)| known == at) {
+        // As for the target directory: the result holds wherever a
+        // compiler is shown its workspace at the same place, and an
+        // earlier Jato, which shows no compiler its workspace anywhere,
+        // finds a variable it was not given.
+        let value = seen
+            .get(OsStr::from_bytes(at))
+            .map(|v| roots.mark_os(v).into_owned());
+        log(
+            job.name(),
+            "its compiler was not told where the workspace is",
         );
         for id in [roots::WORK, roots::TARGET] {
             if value.as_deref().is_some_and(|v| roots::marks_root(v, id))
@@ -14464,6 +15367,10 @@ fn record(
     // elsewhere by merely omitting the outputs that name a root.
     let mut unplaced = bound_input;
     let mut listed_earlier: HashSet<Place> = HashSet::new();
+    // What the build this one started from says a directory held beside
+    // its own files, where a compiler of this build listed it again.
+    let mut earlier_listings: HashMap<Place, State> = HashMap::new();
+    let nothing_found = observe::listing_digest(Vec::new());
     let mut listed_after_creation = HashSet::new();
     let mut directory_writers = Vec::new();
     let mut compiler_listings = HashMap::new();
@@ -14745,7 +15652,8 @@ fn record(
             let replanned_set: HashSet<u32> = start.replanned.iter().copied().collect();
             let mut carry = |position: u32,
                              manifest: &mut Manifest,
-                             probe_only: bool|
+                             probe_only: bool,
+                             kept: bool|
              -> Result<Place, String> {
                 let input = &base.inputs[position as usize];
                 let place = (input.root, input.path.clone());
@@ -14765,16 +15673,47 @@ fn record(
                 // A retained output can also be an input of the earlier
                 // run. Putting back the new file cannot satisfy a condition
                 // on what the script found there before replacing it.
+                // What a compiler found beside the build's own files in a
+                // directory it listed is no less a condition where the
+                // build's files are put back.
+                let found_beside = input.root == roots::TARGET
+                    && input
+                        .state
+                        .observed_listing()
+                        .is_some_and(|found| *found != nothing_found);
                 if !planned
                     && !own_jato
                     && (!made.contains(&place)
                         || input.script_condition()
                         || input.state.is_output_listing()
+                        || found_beside
                         || carried.contains_key(&place))
                 {
                     let mut input = input.clone();
-                    if let Some(state) = start.now.get(&position) {
+                    let changed = start.now.get(&position);
+                    if let Some(state) = changed {
                         input.state = state.clone();
+                    }
+                    // A compiler of this build listed the directory, and
+                    // this build says what it found there. An earlier
+                    // observation that still held has to say the same.
+                    if input.root == roots::TARGET
+                        && input.link.is_none()
+                        && input.state.observed_listing().is_some()
+                        && parts
+                            .numbers
+                            .get(&place)
+                            .is_some_and(|number| parts.directory_readers.contains_key(number))
+                    {
+                        if changed.is_none() {
+                            // Only a compiler that is kept still goes by
+                            // the names the build had there.
+                            if kept {
+                                listed_earlier.insert(place.clone());
+                            }
+                            earlier_listings.insert(place.clone(), input.state.clone());
+                        }
+                        return Ok(place);
                     }
                     if let State::Dir(Some(_), dir) = &input.state {
                         if probe_only {
@@ -14841,7 +15780,7 @@ fn record(
                 for &position in &part.inputs {
                     let flag = &mut flags[position as usize];
                     if *flag & F_KEPT == 0 {
-                        carry(position, &mut manifest, false)?;
+                        carry(position, &mut manifest, false, true)?;
                         *flag |= F_KEPT;
                     }
                 }
@@ -14864,7 +15803,7 @@ fn record(
                 {
                     continue;
                 }
-                asked.insert(carry(position, &mut manifest, false)?);
+                asked.insert(carry(position, &mut manifest, false, false)?);
             }
             // A script that ran this time supplies its current observations,
             // including any new directory entries. Carry the earlier input
@@ -14926,7 +15865,7 @@ fn record(
                     if probe_only && f & F_CARGOS == 0 {
                         continue;
                     }
-                    let place = carry(position, &mut manifest, probe_only)?;
+                    let place = carry(position, &mut manifest, probe_only, false)?;
                     // Who examined it then still stands, unless it was
                     // examined this time.
                     if !examined_now.contains(&place) {
@@ -15339,16 +16278,131 @@ fn record(
         }
     }
     manifest.check_recreated_directories(roots, report, &recreated_dirs, &repopulated, &dir_own)?;
-    let mut listing_dependencies = if let Some(parts) = parts {
-        parts.listing_dependencies(roots, report, compiler_listings, &dir_own, &carried)?
+    // A directory the build did not make, in which a script that ran
+    // again wrote where it had written before, is explained in the same
+    // way wherever the script alone does not account for the listing.
+    let mut listed_in_place: HashSet<Place> = HashSet::new();
+    if let Some(parts) = parts {
+        for input in &manifest.inputs {
+            let place = (input.root, input.path.clone());
+            if input.root == roots::TARGET
+                && input.link.is_none()
+                && let Some(digest) = input.state.observed_listing()
+                && (!listed_earlier.contains(&place) || earlier_listings.contains_key(&place))
+                && !listed_after_creation.contains(&place)
+                && !listings.contains_key(&place)
+                && direct_out_parents.contains(&(place.0, place.1.as_path()))
+                && let Some((at, (None, state))) = parts.inputs.get_key_value(&place)
+                && state == &input.state
+                && !compiler_listings.contains_key(at)
+                && let Some(&number) = parts.numbers.get(&place)
+                && parts.directory_readers.contains_key(&number)
+                && !parts.other_listings.contains(&number)
+                && !parts.differing.contains_key(&place)
+                && !parts.removed.contains(&place)
+                && let Some(names) = dir_own.get(&(place.0, place.1.as_path()))
+                && !parts.script_listing_holds(&place, names)
+                && parts
+                    .supplied_listing(roots, report, &place, names, Kind::Dir, &rewritten)
+                    .is_none()
+                && roots
+                    .join(place.0, &place.1)
+                    .and_then(|path| report.paths.get(&path))
+                    .is_none_or(|a| {
+                        a.kind == Kind::Dir
+                            && !a.created
+                            && !a.removed
+                            && !a.appeared
+                            && a.link.is_none()
+                            && a.origin.is_none()
+                    })
+            {
+                compiler_listings.insert(at, (number, *digest));
+                listed_in_place.insert(place);
+            }
+        }
+    }
+    let listed = if let Some(parts) = parts {
+        // The files in a listed directory that the build examined as it
+        // found them, and did not write.
+        let mut found = crate::manifest::OutputNames::new();
+        let listed_here: HashSet<&Path> = compiler_listings
+            .keys()
+            .filter(|place| place.0 == roots::TARGET)
+            .map(|place| place.1.as_path())
+            .collect();
+        for input in &manifest.inputs {
+            if input.root == roots::TARGET
+                && input.link.is_none()
+                && matches!(
+                    input.state,
+                    State::File(..) | State::Program(..) | State::Update(..)
+                )
+                && let Some(dir) = input.path.parent()
+                && let Some(name) = input.path.file_name()
+                && listed_here.contains(dir)
+            {
+                found.entry((input.root, dir)).or_default().insert(name);
+            }
+        }
+        parts.listing_dependencies(roots, report, compiler_listings, &dir_own, &carried, &found)?
     } else {
-        HashMap::new()
+        ListedDirectories::default()
     };
+    let ListedDirectories {
+        dependencies: mut listing_dependencies,
+        found: found_listings,
+    } = listed;
     let mut prior_names = None;
     let mut directory_producers = None;
     let target_root = roots.path(roots::TARGET);
     for input in &mut manifest.inputs {
         let place = (input.root, input.path.clone());
+        // What a compiler listed where the build did not write every
+        // name: the record asks for the directory with the names it
+        // found, each of which it asks for as a file besides.
+        let explained = listed_in_place.contains(&place) || found_listings.contains_key(&place);
+        if explained && let State::Dir(Some(_), dir) = &input.state {
+            let found = found_listings.get(&place).copied().unwrap_or(nothing_found);
+            if let Some(State::Dir(earlier, was)) = earlier_listings.remove(&place)
+                && (earlier != Some(found) || was.mode != dir.mode)
+            {
+                return Err(format!(
+                    "inconsistent observations of {}",
+                    input.path.display()
+                ));
+            }
+            input.state = State::directory(Some(found), dir.mode);
+        }
+        // What an earlier build found beside its own files in a directory
+        // one of its compilers listed still says what that compiler saw
+        // only while the build's own names there are the same.
+        if place.0 == roots::TARGET
+            && let Some(found) = input.state.observed_listing()
+            && *found != nothing_found
+            && (explained || listed_earlier.contains(&place))
+            && !listings.contains_key(&place)
+        {
+            if listed_earlier.contains(&place)
+                && let Some(start) = start
+            {
+                let old = prior_names.get_or_insert_with(|| start.manifest.index_dir_own());
+                let dir = (place.0, place.1.as_path());
+                if old.get(&dir).is_some() && old.get(&dir) != dir_own.get(&dir) {
+                    return Err(format!(
+                        "outputs changed under an earlier compiler listing: {}",
+                        place.1.display()
+                    ));
+                }
+            }
+            continue;
+        }
+        if explained && matches!(input.state, State::Dir(Some(_), _)) {
+            if listings.contains_key(&place) {
+                return Err(format!("a second command listed {}", place.1.display()));
+            }
+            continue;
+        }
         if listed_after_creation.remove(&place) {
             let Some((number, mode, output)) = parts.and_then(|parts| {
                 (input.state == State::RequiresAbsence && input.link.is_none()).then_some(())?;
@@ -15475,6 +16529,12 @@ fn record(
     }
     if !listed_after_creation.is_empty() {
         return Err("a compiler listing lost its script's directory condition".into());
+    }
+    if let Some(place) = earlier_listings.keys().next() {
+        return Err(format!(
+            "inconsistent observations of {}",
+            place.1.display()
+        ));
     }
     let restored_files = match parts {
         Some(parts) => parts.restored_files(roots, report)?,
@@ -17128,7 +18188,15 @@ fn options_mark(job: &Job, cache_dir: &Path) -> Option<(Vec<u8>, [u8; 8])> {
             .env_clear()
             .envs(&job.request.env);
         if let Some((real, mp)) = job.mounted() {
-            crate::mount::attach(&mut cmd, real, mp).ok()?;
+            let hide = job.hide();
+            let shown = hide
+                .and_then(|hide| hide.work)
+                .map(|(real, mp)| crate::mount::Shown {
+                    real,
+                    mp,
+                    cwd: &job.request.cwd,
+                });
+            crate::mount::attach_shown(&mut cmd, real, mp, shown).ok()?;
         }
         Some(cmd)
     })?;
@@ -18082,10 +19150,12 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         drop(store);
         return passthrough(original(program, args));
     }
+    let proof = checked.take_proof();
     let mut lock = match before_running(&job, &mut store, &recipe, checked, None) {
         (_, Some((outcome, _))) => return print(outcome),
         (lock, None) => lock,
     };
+    job.settle_proof(proof);
     let run = choose(&job, &mut store, &recipe, false, false);
     // The compiler will run. With other builds going on, wait for a
     // processor to run it on.
@@ -19327,6 +20397,182 @@ mod tests {
         report.paths.get_mut(&second).unwrap().by.pop();
         report.paths.get_mut(&path).unwrap().exclusive_create = false;
         assert!(supplied(&parts, &report).is_none());
+    }
+
+    #[test]
+    fn a_listed_directory_is_explained_name_by_name() {
+        use observe::ToolWindow;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            work: Some(roots::Root::at(tmp.path().to_owned())),
+            target: Some(roots::Root::at(tmp.path().join("target"))),
+        };
+        let at = (roots::TARGET, PathBuf::from("debug/build/app/1/out"));
+        let path = roots.join(at.0, &at.1).unwrap();
+        fs::create_dir_all(path.join("include")).unwrap();
+        fs::write(path.join("found.c"), "int main(void) { return 0; }").unwrap();
+        let place = |name: &str| (at.0, at.1.join(name));
+        let output = |at: &Place| Output {
+            root: at.0,
+            path: at.1.clone(),
+            digest: [1; 32],
+            size: 1,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        let window = |before, after| ToolWindow { before, after };
+        let mut parts = Parts::default();
+        // The compiler that lists the directory, and what it wrote.
+        let program = (roots::TARGET, PathBuf::from("debug/app"));
+        parts.outputs.insert(program.clone(), output(&program));
+        parts.units.push(RecordedCompiler {
+            window: window(10, 12),
+            examined: vec![0],
+            wrote: vec![program],
+            names: false,
+            selection: false,
+        });
+        parts.numbers.insert(at.clone(), 0);
+        parts.directory_readers.insert(0, vec![0]);
+        // One object that the script's C compiler wrote three times.
+        let check = place("flag_check");
+        parts.outputs.insert(check.clone(), output(&check));
+        let tool = |under, window| Scripted {
+            under,
+            numbers: vec![],
+            wrote: vec![check.clone()],
+            names: false,
+            window,
+            contributor: 0,
+            role: "tool",
+        };
+        for at in [1, 3, 5] {
+            parts.scripted.push(tool(1, window(at, at + 1)));
+        }
+        // A directory the script made, and a file it wrote there.
+        let mut report = Report::default();
+        report.programs.push(PathBuf::from("build-script-build"));
+        report.programs.push(PathBuf::from("another-build-script"));
+        let header = place("include/a.h");
+        let made = |report: &mut Report, at: &Place, when| {
+            let mut a = observe::test_access(when, false);
+            a.by.push(1);
+            a.wrote = 1;
+            a.created = true;
+            a.written = true;
+            a.made = when;
+            report.paths.insert(roots.join(at.0, &at.1).unwrap(), a);
+        };
+        made(&mut report, &place("include"), 7);
+        made(&mut report, &header, 8);
+        let outputs = [check.clone(), header.clone()];
+        let mut names = crate::manifest::OutputNames::new();
+        for (dir, name) in [
+            (at.1.as_path(), "flag_check"),
+            (at.1.as_path(), "include"),
+            (header.1.parent().unwrap(), "a.h"),
+        ] {
+            names
+                .entry((at.0, dir))
+                .or_default()
+                .insert(OsStr::new(name));
+        }
+        // And the source of the flag check, which was there already.
+        let found = crate::manifest::OutputNames::from([(
+            (at.0, at.1.as_path()),
+            HashSet::from([OsStr::new("found.c")]),
+        )]);
+        let entry = |name: &str, kind| observe::ListedEntry {
+            name: name.into(),
+            kind,
+        };
+        let seen = |include| {
+            observe::listing_digest(vec![
+                entry("flag_check", libc::DT_REG),
+                entry("found.c", libc::DT_REG),
+                entry("include", include),
+            ])
+        };
+        let explain = |parts: &Parts, report: &Report, digest| {
+            parts.listing_dependencies(
+                &roots,
+                report,
+                HashMap::from([(&at, (0, digest))]),
+                &names,
+                &HashMap::new(),
+                &found,
+            )
+        };
+        let listed = explain(&parts, &report, seen(libc::DT_DIR)).unwrap();
+        let mut read = listed.dependencies[&0].clone();
+        read.sort();
+        assert_eq!(read, outputs);
+        assert_eq!(
+            listed.found[&at],
+            observe::listing_digest(vec![entry("found.c", libc::DT_REG)])
+        );
+        let refused = |parts: &Parts, report: &Report, digest| match explain(parts, report, digest)
+        {
+            Ok(_) => panic!("explained"),
+            Err(why) => why,
+        };
+        // A directory is no regular file.
+        let why = refused(&parts, &report, seen(libc::DT_REG));
+        assert!(why.contains("listed other entries"), "{why}");
+        // A tool that was still running, and one of another script.
+        parts.scripted.push(tool(1, window(9, 10)));
+        let why = refused(&parts, &report, seen(libc::DT_DIR));
+        assert!(
+            why.contains("flag_check: a tool that wrote it had not finished"),
+            "{why}"
+        );
+        parts.scripted.pop();
+        parts.scripted.push(tool(2, window(7, 8)));
+        let why = refused(&parts, &report, seen(libc::DT_DIR));
+        assert!(
+            why.contains("flag_check: more than one build script wrote it"),
+            "{why}"
+        );
+        parts.scripted.pop();
+        // Another script may have looked into the directory.
+        let include = path.join("include");
+        report.paths.get_mut(&include).unwrap().by.push(2);
+        assert!(explain(&parts, &report, seen(libc::DT_DIR)).is_ok());
+        report.paths.get_mut(&include).unwrap().removed = true;
+        let why = refused(&parts, &report, seen(libc::DT_DIR));
+        assert!(
+            why.contains("include/: its build script removed it"),
+            "{why}"
+        );
+        made(&mut report, &place("include"), 7);
+        // The file below the directory has to have been there.
+        made(&mut report, &header, 10);
+        let why = refused(&parts, &report, seen(libc::DT_DIR));
+        assert!(why.contains("include/: it was not finished"), "{why}");
+        made(&mut report, &header, 8);
+        // What the build found, it must not have changed.
+        made(&mut report, &place("found.c"), 2);
+        let why = refused(&parts, &report, seen(libc::DT_DIR));
+        assert!(
+            why.contains("found.c: a part of the build") || why.contains("found.c: it was there"),
+            "{why}"
+        );
+        report.paths.remove(&path.join("found.c"));
+        // A name nothing accounts for is named.
+        fs::write(path.join("stray"), "").unwrap();
+        let other = observe::listing_digest(vec![
+            entry("flag_check", libc::DT_REG),
+            entry("found.c", libc::DT_REG),
+            entry("include", libc::DT_DIR),
+            entry("stray", libc::DT_REG),
+        ]);
+        let why = refused(&parts, &report, other);
+        assert!(
+            why.contains("listed other entries") && why.contains("stray is there"),
+            "{why}"
+        );
+        assert!(explain(&parts, &report, seen(libc::DT_DIR)).is_ok());
     }
 
     #[test]
@@ -21368,8 +22614,17 @@ mod tests {
         let real = Path::new("/home/u/checkout/target");
         let mp = Path::new("/home/u/.cache/jato/mnt/target");
         let cwd = Path::new("/home/u/.cargo/registry/src/index/crate-1.0.0");
+        let hide = Hide {
+            real,
+            mp,
+            packed: true,
+            local: false,
+            bare: true,
+            work: None,
+            proof: None,
+        };
         let given = |name: &str, value: &str| {
-            given(OsStr::new(name), OsStr::new(value), real, mp, cwd)
+            given(OsStr::new(name), OsStr::new(value), &hide, cwd)
                 .map(|new| new.into_string().unwrap())
         };
         assert_eq!(
@@ -21397,20 +22652,111 @@ mod tests {
         assert_eq!(given("PWD", cwd.to_str().unwrap()), None);
         // What Jato says to itself stays.
         assert_eq!(given("JATO_LOG", "/home/u/checkout/target/log"), None);
-        let hide = Hide {
-            real,
-            mp,
-            packed: true,
-            local: false,
-            bare: true,
-        };
-        let back = Hide::of(hide.byte(), real, mp).unwrap();
-        assert!(back.packed && !back.local && back.bare);
-        assert!(Hide::of(0, real, mp).is_none());
+        let back = Hide::of(hide.byte(), real, mp, None).unwrap();
+        assert!(back.packed && !back.local && back.bare && back.work.is_none());
+        assert!(Hide::of(0, real, mp, None).is_none());
         assert_eq!(
             target_remap(real),
             OsString::from("--remap-path-prefix=/home/u/checkout/target=/proc/self/cwd/target")
         );
+    }
+
+    #[test]
+    fn a_compiler_shown_its_workspace_elsewhere_is_given_no_name_for_it() {
+        let work = Path::new("/home/u/checkout");
+        let at = Path::new("/home/u/.cache/jato/mnt/work");
+        let real = Path::new("/home/u/checkout/target");
+        let mp = Path::new("/home/u/.cache/jato/mnt/target");
+        let hide = Hide {
+            real,
+            mp,
+            packed: false,
+            local: false,
+            bare: false,
+            work: Some((work, at)),
+            proof: None,
+        };
+        let given = |name: &str, value: &str| {
+            given(OsStr::new(name), OsStr::new(value), &hide, work)
+                .map(|new| new.into_string().unwrap())
+        };
+        assert_eq!(
+            given("CARGO_MANIFEST_DIR", "/home/u/checkout/crates/a").as_deref(),
+            Some("/home/u/.cache/jato/mnt/work/crates/a")
+        );
+        // The target directory inside it has a place of its own.
+        assert_eq!(
+            given(
+                "LD_LIBRARY_PATH",
+                "/home/u/checkout/target/debug/deps:/home/u/checkout/libs:/usr/lib"
+            )
+            .as_deref(),
+            Some(
+                "/home/u/.cache/jato/mnt/target/debug/deps:/home/u/.cache/jato/mnt/work/libs:/usr/lib"
+            )
+        );
+        // Where the shell was is where the compiler runs.
+        assert_eq!(
+            given("PWD", "/somewhere/else").as_deref(),
+            Some("/home/u/.cache/jato/mnt/work")
+        );
+        assert_eq!(given("A", "/home/u/checkout-two/x"), None);
+        assert_eq!(given("HOME", "/home/u"), None);
+        assert_eq!(given("JATO_LOG", "/home/u/checkout/log"), None);
+        // Said in one byte, and only to whoever is told where to show it.
+        let back = Hide::of(hide.byte(), real, mp, Some((work, at))).unwrap();
+        assert_eq!(back.work, Some((work, at)));
+        assert!(
+            Hide::of(hide.byte(), real, mp, None)
+                .unwrap()
+                .work
+                .is_none()
+        );
+        assert!(
+            Hide::of(1, real, mp, Some((work, at)))
+                .unwrap()
+                .work
+                .is_none()
+        );
+        // The command line names the workspace by that place, and the
+        // target directory by none: a compiler that is shown the
+        // workspace elsewhere is not given the argument that says where
+        // the target directory is, saved state or not.
+        let argv: Vec<OsString> = [
+            "/home/u/checkout/rustc",
+            "--edition=2021",
+            "crates/a/src/lib.rs",
+            "-L",
+            "native=/home/u/checkout/libs",
+            "--remap-path-prefix=/home/u/checkout=/proc/self/cwd",
+            "--remap-path-prefix=/home/u/checkout/target=/proc/self/cwd/target",
+            "--remap-path-prefix=/home/u/.cache/jato/mnt/target=/proc/self/cwd/target",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        assert_eq!(
+            hide.argv(&argv),
+            [
+                "/home/u/checkout/rustc",
+                "--edition=2021",
+                "crates/a/src/lib.rs",
+                "-L",
+                "native=/home/u/.cache/jato/mnt/work/libs",
+                "--remap-path-prefix=/home/u/.cache/jato/mnt/work=/proc/self/cwd",
+                "--remap-path-prefix=/home/u/.cache/jato/mnt/target=/proc/self/cwd/target",
+            ]
+            .map(OsString::from)
+        );
+        // One that is only kept from its target directory keeps the
+        // argument with its saved state, and loses it without.
+        let target_only = Hide { work: None, ..hide };
+        assert_eq!(target_only.argv(&argv), argv);
+        let bare = Hide {
+            bare: true,
+            ..target_only
+        };
+        assert_eq!(bare.argv(&argv).len(), argv.len() - 1);
+        assert_eq!(bare.argv(&argv)[5], argv[5]);
     }
 
     #[test]

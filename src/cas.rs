@@ -981,6 +981,12 @@ pub struct Stats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub targets_storage: Option<Vec<crate::sweep::TargetStorage>>,
     pub database_bytes: u64,
+    /// The room the plans take in the index and the room they may take.
+    pub plan_bytes: u64,
+    pub plan_room: u64,
+    /// Whether every plan an earlier Jato wrote has been given a time, so
+    /// that the oldest can go.
+    pub plans_seen: bool,
     pub entries: u64,
     pub objects: u64,
     pub remembered_files: u64,
@@ -2726,6 +2732,16 @@ impl Store {
         Ok(store)
     }
 
+    #[cfg(test)]
+    pub(crate) fn index(&self) -> &Env {
+        &self.env
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tables(&self) -> &Tables {
+        &self.tables
+    }
+
     pub fn at(dir: PathBuf) -> Result<Self> {
         fs::DirBuilder::new()
             .recursive(true)
@@ -2976,15 +2992,130 @@ impl Store {
     }
 
     fn write_plans(&self, tx: &mut crate::mdbx::RwTxn<'_>, plans: &[PlanWrite]) -> Result<()> {
+        let at = (now() / 1_000_000) as u64;
         for plan in plans {
             for key in &plan.deletes {
-                tx.del(self.tables.check_plans, key)?;
+                crate::plans::del(tx, &self.tables, key)?;
             }
             for key in &plan.keys {
-                tx.put(self.tables.check_plans, key, &plan.encoded)?;
+                crate::plans::put(tx, &self.tables, key, &plan.encoded, at)?;
             }
         }
         Ok(())
+    }
+
+    /// A stretch of the plans, looked at before the writer is taken
+    /// (`plans.rs`).
+    fn look_at_plans(&self) -> Option<crate::plans::Seen> {
+        let ro = self.env.begin_ro().ok()?;
+        crate::plans::look(
+            &ro,
+            &self.tables,
+            (now() / 1_000_000) as u64,
+            crate::plans::WRITER_LOOK,
+            crate::plans::WRITER_PATIENCE,
+        )
+        .ok()
+    }
+
+    fn plan_room(&self, limit: Option<u64>) -> u64 {
+        crate::plans::room(
+            limit
+                .or(self.env_limit)
+                .unwrap_or_else(|| default_budget(&self.dir)),
+        )
+    }
+
+    /// What a writer of plans does for all of them while it is there: it
+    /// keeps what the look found, and takes the oldest away where they are
+    /// over their room or too old to be used.
+    fn tend_plans(
+        &self,
+        tx: &mut crate::mdbx::RwTxn<'_>,
+        seen: Option<crate::plans::Seen>,
+        most: usize,
+    ) -> Result<()> {
+        if let Some(seen) = seen {
+            crate::plans::note(tx, &self.tables, seen)?;
+        }
+        let room = self.plan_room(index::get_u64_setting_rw(tx, &self.tables, b"limit")?);
+        let at = (now() / 1_000_000) as u64;
+        let (plans, bytes) = crate::plans::trim(tx, &self.tables, room, at, most)?;
+        if plans > 0 {
+            crate::command::log(
+                "plans",
+                format_args!("took {plans} plans of {bytes} bytes away for room {room}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// Look through the plans an earlier Jato left, and take away what is
+    /// over their room, a step at a time until there is nothing left to do
+    /// or the build is over. One process of a cache does this at a time,
+    /// and none where a writer of plans has nothing to catch up with.
+    pub fn tend_plans_until(&self, stop: &std::sync::atomic::AtomicBool) {
+        use std::sync::atomic::Ordering;
+        if std::env::var_os("JATO_PLANS_TEND").is_some_and(|v| v == "0") {
+            return;
+        }
+        let Ok(Some(_one)) = crate::ofd_lock::OfdLock::try_lock(&self.dir, "plans", 0) else {
+            return;
+        };
+        let (mut steps, started) = (0u64, std::time::Instant::now());
+        while !stop.load(Ordering::Acquire) {
+            let step = (|| -> Result<bool> {
+                let at = (now() / 1_000_000) as u64;
+                let seen = {
+                    let ro = self.env.begin_ro()?;
+                    if crate::plans::seen_all(&ro, &self.tables)? {
+                        let room =
+                            self.plan_room(index::get_u64_setting(&ro, &self.tables, b"limit")?);
+                        if !crate::plans::due(&ro, &self.tables, room, at)? {
+                            return Ok(false);
+                        }
+                        None
+                    } else {
+                        Some(crate::plans::look(
+                            &ro,
+                            &self.tables,
+                            at,
+                            crate::plans::LOOK,
+                            crate::plans::PATIENCE,
+                        )?)
+                    }
+                };
+                if stop.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                self.flush_ahead_of_sync();
+                // Every other writer of the cache comes first, and the
+                // end of the build is not kept waiting for one.
+                let Some(mut wg) = WriteGuard::try_begin(&self.env, &self.dir, "bookkeeping")?
+                else {
+                    return Ok(true);
+                };
+                self.tend_plans(&mut wg.tx, seen, crate::plans::TRIM)?;
+                wg.commit_synced(&self.env, &self.stamps)?;
+                steps += 1;
+                Ok(true)
+            })();
+            match step {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) => {
+                    crate::command::log("plans", format_args!("left as they are: {err:#}"));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if steps > 0 {
+            crate::command::log(
+                "plans",
+                format_args!("tended in {steps} steps over {:?}", started.elapsed()),
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -3109,7 +3240,10 @@ impl Store {
         {
             return Ok(());
         }
-        let wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
+        self.flush_ahead_of_sync();
+        let seen = self.look_at_plans();
+        let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
+        self.tend_plans(&mut wg.tx, seen, crate::plans::WRITER_TRIM)?;
         self.commit_unit_plans(wg, plans)
     }
 
@@ -3137,6 +3271,39 @@ impl Store {
         plans.clear();
     }
 
+    /// A steady sync writes out every page committed since the last one
+    /// while it holds the writer, and every other writer of the cache waits
+    /// behind it. Where one is due within the second, write the pages out
+    /// first, holding nothing: the sync then has little left to write. One
+    /// writer of the cache does that at a time, and a sync that falls due
+    /// meanwhile is left for the next commit.
+    fn flush_ahead_of_sync(&self) {
+        if std::env::var_os("JATO_INDEX_FLUSH").is_some_and(|v| v == "0")
+            || !self.stamps.claim_flush()
+        {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let wrote = fs::File::open(self.dir.join("index-v3.mdbx")).and_then(|f| f.sync_data());
+        // Done or not, nobody waits for it any longer.
+        self.stamps.flush_done();
+        self.stamps
+            .add_counter(crate::stamps::Counter::index_flushes as usize, 1);
+        let took = started.elapsed();
+        if let Err(e) = &wrote {
+            crate::command::log("index-flush", format_args!("failed: {e}"));
+        } else if took >= Duration::from_secs(1) || std::env::var_os("JATO_LOG").is_some() {
+            let detail = format!("flush_us={}", took.as_micros());
+            crate::command::log("index-flush", &detail);
+            if took >= Duration::from_secs(1)
+                && std::env::var_os("JATO_SESSION").is_none()
+                && std::env::var_os("JATO_SCRIPT_TARGET").is_none()
+            {
+                crate::why::event("index-flush", &detail);
+            }
+        }
+    }
+
     pub fn put_check_plans(&self, items: &[(&[u8], &[u8])]) {
         self.put_check_plans_with_deletes(items, &[]);
     }
@@ -3145,14 +3312,18 @@ impl Store {
         if items.is_empty() && deletes.is_empty() {
             return;
         }
+        self.flush_ahead_of_sync();
+        let seen = self.look_at_plans();
         if let Err(err) = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
+            let at = (now() / 1_000_000) as u64;
             for &k in deletes {
-                let _ = wg.tx.del(self.tables.check_plans, k);
+                let _ = crate::plans::del(&mut wg.tx, &self.tables, k);
             }
             for &(k, v) in items {
-                wg.tx.put(self.tables.check_plans, k, v)?;
+                crate::plans::put(&mut wg.tx, &self.tables, k, v, at)?;
             }
+            self.tend_plans(&mut wg.tx, seen, crate::plans::WRITER_TRIM)?;
             wg.commit_synced(&self.env, &self.stamps)
         })() {
             crate::command::log("diag-rec", format_args!("put_check_plans failed: {err:#}"));
@@ -3925,6 +4096,14 @@ impl Store {
             self.stamps.add_counter(slot, value);
         } else {
             *self.counts.entry(name.to_owned()).or_default() += value as i64;
+        }
+    }
+
+    /// As [`Store::count`], for a counter that has a place of its own,
+    /// from whoever only looks at the store.
+    pub fn count_now(&self, name: &str, value: u64) {
+        if let Some(slot) = crate::stamps::counter_slot(name) {
+            self.stamps.add_counter(slot, value);
         }
     }
 
@@ -6995,6 +7174,7 @@ impl Store {
                         .add_counter(crate::stamps::Counter::index_publish_retry as usize, 1);
                 }
                 Some(mut waiting) => {
+                    self.flush_ahead_of_sync();
                     writer = Some(WriteGuard::begin(&self.env, &self.dir, "publish")?);
                     let batch = waiting.take().unwrap();
                     #[cfg(target_os = "linux")]
@@ -7057,6 +7237,7 @@ impl Store {
             WriteGuard::try_begin(&self.env, &self.dir, "publish")?
                 .context("index writer busy during compiler version query")?
         } else {
+            self.flush_ahead_of_sync();
             WriteGuard::begin(&self.env, &self.dir, "publish")?
         };
         let mut guard = CommitGuard::new(&self.objects);
@@ -7272,11 +7453,12 @@ impl Store {
                     )?;
                     let launch_key = crate::direct_exec::exec_key(&key);
                     if let Some(value) = launch {
-                        tx.put(self.tables.check_plans, &launch_key, value)?;
+                        let at = (now() / 1_000_000) as u64;
+                        crate::plans::put(tx, &self.tables, &launch_key, value, at)?;
                     } else {
                         // Republishing without a launch must retire any
                         // earlier capture, even if the binary is unchanged.
-                        tx.del(self.tables.check_plans, &launch_key)?;
+                        crate::plans::del(tx, &self.tables, &launch_key)?;
                     }
                     index::clear_other_selection(
                         tx,
@@ -8135,6 +8317,7 @@ impl Store {
             .get(self.tables.settings, b"disk_sample")?
             .and_then(|b| serde_json::from_slice(b).ok());
         let limit = index::get_u64_setting(&ro, &self.tables, b"limit")?.or(self.env_limit);
+        let (plan_bytes, plans_seen) = crate::plans::size(&ro, &self.tables)?;
         let memory_bytes = index::get_u64_setting(&ro, &self.tables, b"memory")?
             .or(self.env_memory)
             .unwrap_or(0);
@@ -8205,6 +8388,9 @@ impl Store {
             stored_bytes: counters.remove("bytes").unwrap_or(0),
             artifact_bytes,
             database_bytes,
+            plan_bytes,
+            plan_room: self.plan_room(Some(limit_bytes)),
+            plans_seen,
             entries,
             objects,
             remembered_files,

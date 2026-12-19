@@ -790,7 +790,10 @@ pub(crate) fn watched_env(
                     || matches!(k, b"CARGO" | b"OUT_DIR" | b"LD_LIBRARY_PATH" | b"PATH"));
             // Where a compiler was shown its target directory is nothing
             // the caller set.
-            !from_cargo && !script.contains(k) && k != crate::manifest::MOUNT_AT
+            !from_cargo
+                && !script.contains(k)
+                && k != crate::manifest::MOUNT_AT
+                && k != crate::manifest::WORK_AT
         })
         // Compiler records store marked paths. Direct plans check the
         // literal caller environment, even at the original location.
@@ -1319,6 +1322,7 @@ impl<'a> CompilerReads<'a> {
             programs_in: None,
             vouched: Default::default(),
             mount: None,
+            shown: None,
         };
         let (child, session) = observe::spawn(cmd, cfg)?;
         self.session = Some(session);

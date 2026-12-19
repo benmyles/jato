@@ -262,6 +262,8 @@ counters! {
     index_retire_slot_waits,
     index_retire_slot_wait_us,
     index_worker_syncs,
+    index_flushes,
+    hidden_again,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -737,6 +739,11 @@ struct Header {
     /// Keep the seconds field for older writers. Only trust the precise
     /// completion time when both fields describe the same second.
     last_sync_ns: AtomicU64,
+    /// When a writer that held nothing last began to write the index's
+    /// pages out ahead of a steady sync, and when it was done. Zero in a
+    /// cache no such writer has used; older writers leave both alone.
+    flush_started_ns: AtomicU64,
+    flush_done_ns: AtomicU64,
 }
 
 const _: () = assert!(std::mem::offset_of!(Header, counters) == 32);
@@ -747,7 +754,25 @@ const _: () = assert!(std::mem::offset_of!(Header, removals) == 3648);
 const _: () = assert!(std::mem::size_of::<RemovalCounters>() == 32);
 const _: () = assert!(PRODUCERS.len() <= 13);
 const _: () = assert!(std::mem::offset_of!(Header, last_sync_ns) == 4064);
+const _: () = assert!(std::mem::offset_of!(Header, flush_started_ns) == 4072);
+const _: () = assert!(std::mem::offset_of!(Header, flush_done_ns) == 4080);
 const _: () = assert!(std::mem::size_of::<Header>() == HEADER_BYTES);
+
+/// How long the index goes without a steady sync while it is written to,
+/// and after how many commits it gets one regardless.
+const SYNC_EVERY: Duration = Duration::from_secs(5);
+const SYNC_COMMITS: u64 = 128;
+/// How long before a sync is due a writer writes the pages out first,
+/// holding nothing, and how many commits before.
+const FLUSH_LEAD: Duration = Duration::from_secs(1);
+const FLUSH_COMMITS: u64 = 16;
+/// How long a sync that is due waits for such a flush, and how long it
+/// takes before another writer starts one.
+const FLUSH_PATIENCE: Duration = Duration::from_secs(2);
+
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
 
 fn unix_time() -> Duration {
     SystemTime::now()
@@ -762,6 +787,16 @@ impl Header {
             Ordering::Relaxed,
         );
         self.last_sync_secs.store(now.as_secs(), Ordering::Relaxed);
+    }
+
+    /// Whether a writer is writing the index's pages out right now. A
+    /// time that is ahead of the clock says nothing: nobody waits for it.
+    fn flush_running(&self, now: Duration) -> bool {
+        let started = self.flush_started_ns.load(Ordering::Relaxed);
+        started > self.flush_done_ns.load(Ordering::Relaxed)
+            && nanos(now)
+                .checked_sub(started)
+                .is_some_and(|d| d < nanos(FLUSH_PATIENCE))
     }
 
     fn last_sync(&self) -> Duration {
@@ -1235,27 +1270,81 @@ impl StampCache {
 
     fn sync_due_at(&self, force: bool, clock: impl Fn() -> Duration) -> Option<&'static str> {
         let hdr = self.header();
-        const INTERVAL: u64 = 128;
+        const INTERVAL: u64 = SYNC_COMMITS;
         let previous = hdr.txns_since_sync.load(Ordering::Relaxed);
+        let now = clock();
         let reason = if force {
             "forced"
         } else if previous >= INTERVAL {
             "retry"
         } else if previous == INTERVAL - 1 {
             "commits"
-        } else if clock()
+        } else if now
             .checked_sub(hdr.last_sync())
-            .is_none_or(|d| d >= Duration::from_secs(5))
+            .is_none_or(|d| d >= SYNC_EVERY)
         {
             "elapsed"
         } else {
             hdr.txns_since_sync.store(previous + 1, Ordering::Relaxed);
             return None;
         };
+        // A writer that holds nothing is writing the pages out. The sync
+        // would wait for that with every other writer behind it: leave it
+        // due for the next commit, when there is little left to write.
+        if !force && hdr.flush_running(now) {
+            hdr.txns_since_sync
+                .store((previous + 1).min(INTERVAL), Ordering::Relaxed);
+            return None;
+        }
         // Even a forced sync can fail or lose its process. Keep it due
         // for the next writer until the environment confirms success.
         hdr.txns_since_sync.store(INTERVAL, Ordering::Relaxed);
         Some(reason)
+    }
+
+    /// Whether the caller, who holds neither the writer nor a
+    /// transaction, is the one to write the index's pages out now: a
+    /// steady sync is due soon and nobody began to within the last while.
+    /// The caller says when it is done.
+    pub fn claim_flush(&self) -> bool {
+        self.claim_flush_at(unix_time())
+    }
+
+    fn claim_flush_at(&self, now: Duration) -> bool {
+        let hdr = self.header();
+        let soon = hdr.txns_since_sync.load(Ordering::Relaxed) + FLUSH_COMMITS >= SYNC_COMMITS
+            || now
+                .checked_sub(hdr.last_sync())
+                .is_none_or(|d| d + FLUSH_LEAD >= SYNC_EVERY);
+        if !soon {
+            return false;
+        }
+        let started = hdr.flush_started_ns.load(Ordering::Relaxed);
+        let recent = nanos(now)
+            .checked_sub(started)
+            .is_some_and(|d| d < nanos(FLUSH_PATIENCE));
+        !recent
+            && hdr
+                .flush_started_ns
+                .compare_exchange(
+                    started,
+                    nanos(now).max(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+    }
+
+    pub fn flush_done(&self) {
+        self.flush_done_at(unix_time());
+    }
+
+    fn flush_done_at(&self, now: Duration) {
+        let hdr = self.header();
+        // Never earlier than the start it answers, on a clock set back.
+        let started = hdr.flush_started_ns.load(Ordering::Relaxed);
+        hdr.flush_done_ns
+            .store(nanos(now).max(started), Ordering::Relaxed);
     }
 
     pub fn sync_completed(&self) {
@@ -1525,6 +1614,110 @@ mod tests {
         });
         assert!(cache.approx_entries() > 0);
         assert!(cache.capacity_slots() >= 8192);
+    }
+
+    #[test]
+    fn one_writer_writes_the_pages_out_ahead_of_a_sync_and_the_sync_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = StampCache::open(dir.path()).unwrap();
+        let peer = StampCache::open(dir.path()).unwrap();
+        let at = |ms| move || Duration::from_millis(ms);
+        let ms = Duration::from_millis;
+        cache.sync_at(true, at(100_000), |_| true);
+        // Nothing is due within the second.
+        assert!(!cache.claim_flush_at(ms(103_999)));
+        // One writer of the cache takes it, and no other while it is at it.
+        assert!(cache.claim_flush_at(ms(104_000)));
+        assert!(!peer.claim_flush_at(ms(104_100)));
+        assert!(!cache.claim_flush_at(ms(104_900)));
+        // A sync that falls due meanwhile is left for a later commit.
+        peer.sync_at(false, at(105_000), |_| {
+            panic!("the pages are being written out")
+        });
+        peer.sync_at(false, at(105_500), |_| {
+            panic!("the pages are being written out")
+        });
+        cache.flush_done_at(ms(105_600));
+        let mut synced = None;
+        peer.sync_at(false, at(105_601), |why| {
+            synced = Some(why);
+            true
+        });
+        assert_eq!(synced, Some("elapsed"));
+        assert_eq!(cache.header().last_sync(), ms(105_601));
+        assert_eq!(cache.header().txns_since_sync.load(Ordering::Relaxed), 0);
+
+        // A writer that never says it is done holds a sync up for two
+        // seconds and no longer, and then another takes the flush.
+        assert!(cache.claim_flush_at(ms(109_700)));
+        peer.sync_at(false, at(110_700), |_| panic!("within its patience"));
+        assert!(!peer.claim_flush_at(ms(111_699)));
+        let mut synced = None;
+        peer.sync_at(false, at(111_700), |why| {
+            synced = Some(why);
+            true
+        });
+        assert_eq!(synced, Some("elapsed"));
+        assert!(peer.claim_flush_at(ms(115_800)));
+        peer.flush_done_at(ms(115_900));
+
+        // A forced sync waits for nobody.
+        assert!(cache.claim_flush_at(ms(118_000)));
+        let mut synced = None;
+        peer.sync_at(true, at(118_001), |why| {
+            synced = Some(why);
+            true
+        });
+        assert_eq!(synced, Some("forced"));
+
+        // Commits bring a sync on as the clock does, and a flush ahead of
+        // it: sixteen commits before the hundred and twenty-eighth.
+        cache.flush_done_at(ms(118_002));
+        for commit in 0..SYNC_COMMITS - FLUSH_COMMITS - 1 {
+            peer.sync_at(false, at(118_010), |_| panic!("commit {commit}"));
+            assert!(!peer.claim_flush_at(ms(120_100)), "commit {commit}");
+        }
+        peer.sync_at(false, at(118_010), |_| panic!("not yet"));
+        assert!(peer.claim_flush_at(ms(120_100)));
+        peer.flush_done_at(ms(120_200));
+        let mut reasons = Vec::new();
+        for _ in 0..FLUSH_COMMITS {
+            peer.sync_at(false, at(120_300), |why| {
+                reasons.push(why);
+                true
+            });
+        }
+        assert_eq!(reasons, ["commits"]);
+
+        // A flush that began while a sync was due by its commits keeps it
+        // due: the next commit makes it.
+        for _ in 0..SYNC_COMMITS - 1 {
+            peer.sync_at(false, at(120_400), |_| true);
+        }
+        assert!(cache.claim_flush_at(ms(122_300)));
+        peer.sync_at(false, at(122_350), |_| {
+            panic!("the pages are being written out")
+        });
+        cache.flush_done_at(ms(122_400));
+        let mut synced = None;
+        peer.sync_at(false, at(122_401), |why| {
+            synced = Some(why);
+            true
+        });
+        assert_eq!(synced, Some("retry"));
+
+        // A clock set back makes no flush look as if it were running.
+        assert!(cache.claim_flush_at(ms(127_000)));
+        let mut synced = None;
+        peer.sync_at(false, at(60_000), |why| {
+            synced = Some(why);
+            true
+        });
+        assert_eq!(synced, Some("elapsed"));
+        // And a start that lies ahead of the clock is taken over.
+        assert!(peer.claim_flush_at(ms(70_000)));
+        peer.flush_done_at(ms(69_000));
+        assert!(!peer.header().flush_running(ms(70_001)));
     }
 
     #[test]
@@ -1838,6 +2031,10 @@ mod tests {
             assert_eq!(counter_slot(name), Some(index));
         }
         assert_eq!(counter_slot("index_worker_syncs"), Some(190));
+        assert_eq!(counter_slot("index_flushes"), Some(191));
+        // The last one there is room for before the counts of misses.
+        assert_eq!(counter_slot("hidden_again"), Some(192));
+        assert_eq!(COUNTER_NAMES.len() + PRODUCERS.len(), MISSES_END);
         assert_eq!(counter_slot("index_writer_typo"), None);
         let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), COUNTER_NAMES.len());

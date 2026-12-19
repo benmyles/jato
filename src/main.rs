@@ -57,6 +57,7 @@ mod manifest;
 mod mount;
 mod observe;
 mod parallel;
+mod plans;
 #[cfg(target_os = "linux")]
 mod ra;
 mod why;
@@ -233,6 +234,10 @@ Environment
   JATO_MAX_SIZE       Cache budget when none is stored with `jato limit`
   JATO_MIN_FREE       Filesystem headroom to preserve before trimming large caches
                       (default 5% of filesystem up to 50GiB; 0 disables)
+  JATO_PLANS_MAX      Room for diagnostic and test plans in the index
+                      (default 1% of the cache budget, 256MiB to 8GiB)
+  JATO_PLANS_TEND     0 keeps a build's supervisor from reading and removing old plans
+  JATO_INDEX_FLUSH    0 keeps writers from writing index pages out ahead of a sync
   JATO_STAMPS_MB      Fixed size in MiB of the shared mmap stamp cache
                       stamps-v3.cache (auto-sized 128–512 MiB from host RAM)
   JATO_STRAY_GRACE_SECS
@@ -295,6 +300,10 @@ Environment
   JATO_COALESCE=0     Let identical concurrent compilations run independently
   JATO_REMAP=0        Leave real workspace and target paths in compiled output
   JATO_MOUNT=0        Disable unprivileged mount-namespace target canonicalization
+  JATO_HIDE=target    Tell every compiler where its workspace is, as before
+                      0.22.291 (0: where its target directory is as well)
+  JATO_HIDE_LIBRARIES=0
+                      Tell libraries with code where their workspace is
   JATO_STORAGE=packed Keep compressed copies even where files can be cloned
   JATO_VERIFY=1       Check restored bytes on filesystems that checksum them
   JATO_REMOTE         Shared/remote cache URL (file:///path or http://host[:port][/prefix])
@@ -1941,6 +1950,19 @@ fn report(stats: &cas::Stats) -> String {
         mib(stats.database_bytes),
         stats.remembered_files
     );
+    if stats.plan_bytes > 0 {
+        let _ = writeln!(
+            out,
+            "Plans      {} of the index, room for {}{}",
+            mib(stats.plan_bytes),
+            mib(stats.plan_room),
+            if stats.plans_seen || stats.plan_bytes <= stats.plan_room {
+                ""
+            } else {
+                ", none taken away until all were looked at once"
+            }
+        );
+    }
     if count("index_writes") > 0 {
         let _ = writeln!(
             out,
@@ -1994,7 +2016,7 @@ fn report(stats: &cas::Stats) -> String {
     if count("index_syncs") > 0 {
         let _ = writeln!(
             out,
-            "Sync       {} attempts, {} forced, {} failed, {} by time, {} by commit count, {} retries, {} on a worker",
+            "Sync       {} attempts, {} forced, {} failed, {} by time, {} by commit count, {} retries, {} on a worker, {} with the pages written out ahead by a writer that held nothing",
             count("index_syncs"),
             count("index_forced_syncs"),
             count("index_sync_failures"),
@@ -2002,9 +2024,11 @@ fn report(stats: &cas::Stats) -> String {
             count("index_commit_syncs"),
             count("index_sync_retries"),
             count("index_worker_syncs"),
+            count("index_flushes"),
         );
     }
     const SHOWN: &[&str] = &[
+        "index_flushes",
         "index_syncs",
         "index_forced_syncs",
         "index_sync_failures",

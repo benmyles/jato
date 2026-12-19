@@ -71,6 +71,8 @@ pub struct Tables {
     /// Records given up for room, by key, and by the time they went.
     pub ghosts: Dbi,
     pub ghosts_by_at: Dbi,
+    /// When each plan was last written, by plan and by time (`plans.rs`).
+    pub plan_times: Dbi,
 }
 
 impl Tables {
@@ -99,6 +101,7 @@ impl Tables {
             learned: ro.open_db("learned")?,
             ghosts: ro.open_db("ghosts")?,
             ghosts_by_at: ro.open_db("ghosts_by_at")?,
+            plan_times: ro.open_db("plan_times")?,
         })
     }
 
@@ -127,6 +130,7 @@ impl Tables {
             learned: rw.open_or_create_db("learned")?,
             ghosts: rw.open_or_create_db("ghosts")?,
             ghosts_by_at: rw.open_or_create_db("ghosts_by_at")?,
+            plan_times: rw.open_or_create_db("plan_times")?,
         })
     }
 }
@@ -397,6 +401,7 @@ struct WriterTiming {
     sync: Duration,
     sync_reason: Option<&'static str>,
     reader_check: Duration,
+    sync_own_writers: Duration,
     readers_cleared: i32,
     sync_error: Option<anyhow::Error>,
     commit: Duration,
@@ -435,6 +440,7 @@ impl WriterTiming {
             sync: Duration::ZERO,
             sync_reason: None,
             reader_check: Duration::ZERO,
+            sync_own_writers: Duration::ZERO,
             retire_slot_wait: None,
             readers_cleared: 0,
             sync_error: None,
@@ -454,7 +460,9 @@ impl WriterTiming {
         self.readers_cleared = env.reader_check();
         self.reader_check = sync.elapsed();
         // The transaction has committed. Only retry the sync.
-        self.sync_error = env.sync().err();
+        let (own_writers, synced) = env.sync_timed();
+        self.sync_own_writers = own_writers;
+        self.sync_error = synced.err();
         self.sync = sync.elapsed();
         if self.sync_error.is_none() {
             stamps.sync_completed();
@@ -527,13 +535,14 @@ impl Drop for WriterTiming {
         }
         if let Some(reason) = self.sync_reason {
             let detail = format!(
-                "operation={} reason={} reader_check_us={} readers_cleared={} env_sync_us={} sync_us={}",
+                "operation={} reason={} reader_check_us={} readers_cleared={} env_sync_us={} sync_us={} own_writers_us={}",
                 self.operation,
                 reason,
                 self.reader_check.as_micros(),
                 self.readers_cleared,
                 (self.sync - self.reader_check).as_micros(),
                 self.sync.as_micros(),
+                self.sync_own_writers.as_micros(),
             );
             crate::command::log("index-sync", &detail);
             if slow || self.sync_error.is_some() {

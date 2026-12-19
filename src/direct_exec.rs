@@ -30,7 +30,7 @@ pub(crate) mod run_output;
 
 /// Key prefix inside `index-v3.mdbx`'s `check_plans` sub-DB, disjoint from
 /// `diag.rs`'s `SCOPE_WORKSPACE = 0` and `SCOPE_REPO = 1`.
-const SCOPE_EXEC: u8 = 2;
+pub(crate) const SCOPE_EXEC: u8 = 2;
 
 const EXEC_MAGIC: &[u8; 4] = b"JEX2";
 

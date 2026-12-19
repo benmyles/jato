@@ -1665,6 +1665,24 @@ pub fn above(_: TokenStream) -> TokenStream {
     let found = std::path::Path::new(&out).ancestors().any(|dir| dir.join("Cargo.lock").exists());
     format!("{found}").parse().unwrap()
 }
+
+/// The directory the compiler runs in, as a macro learns it.
+#[proc_macro]
+pub fn here(_: TokenStream) -> TokenStream {
+    format!("{:?}", std::env::current_dir().unwrap().display().to_string()).parse().unwrap()
+}
+
+/// What a program the macro starts says: the branch git finds the
+/// compiler's directory on, or that it finds none.
+#[proc_macro]
+pub fn branch(_: TokenStream) -> TokenStream {
+    let said = std::process::Command::new("git").args(["rev-parse", "--abbrev-ref", "HEAD"]).output();
+    let said = match said {
+        Ok(said) if said.status.success() => String::from_utf8_lossy(&said.stdout).trim().to_owned(),
+        _ => "none".to_owned(),
+    };
+    format!("{said:?}").parse().unwrap()
+}
 "#,
     );
     package("made", "");
@@ -1760,6 +1778,249 @@ fn checkout_using_kept_crates(root: &Path, kept: &Path) {
 fn hid_the_target(output: &Output) -> bool {
     String::from_utf8_lossy(&output.stderr)
         .contains("its compiler was not told where the target directory is")
+}
+
+/// A checkout as a person whose mask is `mask` would have it, with the
+/// target directory an earlier command of theirs left where `target` says
+/// so.
+fn checkout_under_mask(root: &Path, mask: u32, leaf: &str, target: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['leaf','mid','app']\n",
+    );
+    write(
+        root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(root.join("leaf/src/lib.rs"), leaf);
+    write(
+        root.join("mid/Cargo.toml"),
+        "[package]\nname='mid'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}\n",
+    );
+    write(
+        root.join("mid/src/lib.rs"),
+        "pub fn mid() -> u32 { leaf::leaf() + 1 }\n",
+    );
+    write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmid={path='../mid'}\n",
+    );
+    write(
+        root.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", mid::mid()); }\n",
+    );
+    if target {
+        for made in ["deps", "build", ".fingerprint", "incremental", "examples"] {
+            fs::create_dir_all(root.join("target/debug").join(made)).unwrap();
+        }
+    }
+    let mut left = vec![root.to_owned()];
+    while let Some(path) = left.pop() {
+        let directory = path.is_dir();
+        let mode = if directory { 0o777 } else { 0o666 } & !mask;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        if directory {
+            left.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        }
+    }
+}
+
+#[test]
+fn a_checkout_and_a_target_made_under_another_mask_take_the_same_results() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let first = p.temp.path().join("one/checkout");
+    let second = p.temp.path().join("two/further/checkout");
+    let third = p.temp.path().join("three/checkout");
+    let crates = ["leaf", "mid", "app"];
+    let build = |root: &Path, mask: u32, prints: &str| {
+        // What the mask of whoever made them left of the directories a
+        // compilation is looked up by.
+        for made in ["target", "target/debug", "target/debug/deps", "leaf/src"] {
+            assert_eq!(
+                fs::metadata(root.join(made)).unwrap().permissions().mode() & 0o777,
+                0o777 & !mask,
+                "{made} in {root:?}"
+            );
+        }
+        let output = success(
+            p.command_in(root)
+                .env("JATO_LOG", "debug")
+                .args(["build", "-q"]),
+        );
+        assert_eq!(
+            success(&mut Command::new(root.join("target/debug/app"))).stdout,
+            prints.as_bytes(),
+            "in {root:?}"
+        );
+        output
+    };
+    let missed = |output: &Output| -> Vec<String> {
+        crates
+            .iter()
+            .flat_map(|name| {
+                decisions(output, name)
+                    .into_iter()
+                    .filter(|said| said.starts_with("miss"))
+                    .map(move |said| format!("{name}: {said}"))
+            })
+            .collect()
+    };
+    let one = "pub fn leaf() -> u32 { 1 }\n";
+    let two = "pub fn leaf() -> u32 { 5 }\n";
+    checkout_under_mask(&first, 0o022, one, true);
+    checkout_under_mask(&second, 0o077, one, true);
+    checkout_under_mask(&third, 0o002, two, true);
+    let made = build(&first, 0o022, "2\n");
+    assert_eq!(missed(&made).len(), crates.len(), "{:?}", missed(&made));
+    // Directories nobody else may enter, and sources nobody else may
+    // read: to their owner they are what the first checkout's were.
+    let used = build(&second, 0o077, "2\n");
+    assert_eq!(
+        missed(&used),
+        Vec::<String>::new(),
+        "{}",
+        String::from_utf8_lossy(&used.stderr)
+    );
+    // What is recorded there serves a checkout others may write to.
+    write(second.join("leaf/src/lib.rs"), two);
+    fs::set_permissions(
+        second.join("leaf/src/lib.rs"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let edited = build(&second, 0o077, "6\n");
+    assert!(
+        missed(&edited)
+            .iter()
+            .any(|said| said.starts_with("leaf: ")),
+        "{:?}",
+        missed(&edited)
+    );
+    let shared = build(&third, 0o002, "6\n");
+    assert_eq!(
+        missed(&shared),
+        Vec::<String>::new(),
+        "{}",
+        String::from_utf8_lossy(&shared.stderr)
+    );
+    // What its owner may do with a file is another matter: a source that
+    // can now be run is not the file that was compiled.
+    let fourth = p.temp.path().join("four/checkout");
+    checkout_under_mask(&fourth, 0o022, two, true);
+    fs::set_permissions(
+        fourth.join("leaf/src/lib.rs"),
+        fs::Permissions::from_mode(0o744),
+    )
+    .unwrap();
+    let changed = build(&fourth, 0o022, "6\n");
+    assert!(
+        missed(&changed)
+            .iter()
+            .any(|said| said.starts_with("leaf: ") && said.contains("permissions")),
+        "{:?}\n{}",
+        missed(&changed),
+        String::from_utf8_lossy(&changed.stderr)
+    );
+}
+
+#[test]
+fn a_build_is_tied_to_the_modes_its_scripts_could_read() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    // A build script copies a file and its mode with it, and a compiler
+    // takes the copy in. What others may do with the file is nothing to
+    // the compiler and everything to the copy.
+    let p = Project::whole();
+    let checkout = |root: &Path, mask: u32| {
+        checkout_under_mask(root, mask, "pub fn leaf() -> u32 { 1 }\n", false);
+        write(
+            root.join("leaf/build.rs"),
+            r#"fn main() {
+                println!("cargo:rerun-if-changed=data");
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::copy("data", out.join("data")).unwrap();
+            }"#,
+        );
+        write(root.join("leaf/data"), "1");
+        write(
+            root.join("leaf/src/lib.rs"),
+            "pub fn leaf() -> u32 { include_str!(concat!(env!(\"OUT_DIR\"), \"/data\")).parse().unwrap() }\n",
+        );
+        for (name, mode) in [
+            ("leaf/build.rs", 0o666),
+            ("leaf/data", 0o666),
+            ("leaf/src/lib.rs", 0o666),
+        ] {
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode & !mask)).unwrap();
+        }
+    };
+    // Wherever this Cargo keeps a build script's output directory.
+    let copied = |root: &Path| {
+        let mut modes = Vec::new();
+        let mut left = vec![root.join("target/debug/build")];
+        while let Some(dir) = left.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    left.push(path);
+                } else if path.ends_with("out/data") {
+                    modes.push(fs::metadata(&path).unwrap().permissions().mode() & 0o777);
+                }
+            }
+        }
+        modes
+    };
+    let build = |root: &Path| {
+        let output = success(
+            p.command_in(root)
+                .env("JATO_LOG", "debug")
+                .args(["build", "-q"]),
+        );
+        assert_eq!(
+            success(&mut Command::new(root.join("target/debug/app"))).stdout,
+            b"2\n",
+            "in {root:?}"
+        );
+        output
+    };
+    let first = p.temp.path().join("one/checkout");
+    checkout(&first, 0o022);
+    build(&first);
+    assert_eq!(copied(&first), [0o644]);
+    assert_eq!(p.count("build_stored"), 1);
+    // In an empty target the build is its record.
+    fs::remove_dir_all(first.join("target")).unwrap();
+    let hits = p.count("build_hit");
+    build(&first);
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    assert_eq!(copied(&first), [0o644]);
+    // Others may no longer read the file. Its owner reads what he read
+    // before, and the copy a build from nothing makes is another.
+    for mode in [0o640, 0o600, 0o664] {
+        fs::set_permissions(first.join("leaf/data"), fs::Permissions::from_mode(mode)).unwrap();
+        fs::remove_dir_all(first.join("target")).unwrap();
+        let hits = p.count("build_hit");
+        let output = build(&first);
+        assert_eq!(copied(&first), [mode], "{mode:o}");
+        assert_eq!(
+            p.count("build_hit"),
+            hits,
+            "{mode:o}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // And that build is its own record.
+        fs::remove_dir_all(first.join("target")).unwrap();
+        build(&first);
+        assert_eq!(p.count("build_hit"), hits + 1, "{mode:o}: {}", p.stats());
+        assert_eq!(copied(&first), [mode], "{mode:o}");
+    }
 }
 
 #[test]
@@ -1861,6 +2122,1178 @@ fn compilations_that_could_know_their_target_directory_are_shared_between_checko
             );
         }
     }
+}
+
+/// A workspace whose crates use the macros kept beside Cargo's own. Five
+/// that make the same of the same sources in every checkout: a derive with
+/// a warning, a macro that reads a file of its package by the name a
+/// variable gives it, a file included by that name, a macro that says where
+/// the compiler runs in code nobody keeps for a check, and a program with a
+/// test that uses the first three. And six that say where they are, or
+/// look outside: a variable naming the package, a file above the workspace
+/// included by going up and by a link, a macro that starts git, and a
+/// program that prints all of it with the directory its own compiler ran
+/// in.
+fn checkout_running_macros(root: &Path, kept: &Path) {
+    let members = [
+        "derives", "reads", "includes", "embeds", "tool", "asks", "above", "linked", "gits", "app",
+    ];
+    write(
+        root.join("Cargo.toml"),
+        &format!(
+            "[workspace]\nresolver='2'\nmembers={members:?}\n[workspace.dependencies]\nmac={{path='{}/mac'}}\n",
+            kept.display()
+        ),
+    );
+    let package = |name: &str, uses: &[&str]| {
+        let mut manifest = format!(
+            "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={{workspace=true}}\n"
+        );
+        for other in uses {
+            manifest.push_str(&format!("{other}={{path='../{other}'}}\n"));
+        }
+        write(root.join(name).join("Cargo.toml"), &manifest);
+    };
+    package("derives", &[]);
+    write(
+        root.join("derives/src/lib.rs"),
+        "#[derive(mac::Named)]\npub struct Thing;\npub fn thing() -> &'static str {\n    let unused = 1;\n    Thing::name()\n}\n",
+    );
+    package("reads", &[]);
+    write(root.join("reads/said.txt"), "first");
+    write(
+        root.join("reads/src/lib.rs"),
+        "#[derive(mac::Named)]\npub struct Reader;\npub fn read() -> &'static str { mac::text!(\"said.txt\") }\n",
+    );
+    package("includes", &[]);
+    write(root.join("includes/note.txt"), "note");
+    write(
+        root.join("includes/src/lib.rs"),
+        "#[derive(mac::Named)]\npub struct Includer;\npub fn note() -> &'static str { include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/note.txt\")) }\n",
+    );
+    package("embeds", &[]);
+    write(
+        root.join("embeds/src/lib.rs"),
+        "pub fn here() -> &'static str { mac::here!() }\n",
+    );
+    package("tool", &["derives", "reads", "includes"]);
+    write(
+        root.join("tool/src/main.rs"),
+        "#[derive(mac::Named)]\nstruct Tool;\nfn said() -> String { format!(\"{} {} {} {}\", Tool::name(), derives::thing(), reads::read(), includes::note()) }\nfn main() { println!(\"{}\", said()); }\n#[test]\nfn says() { assert!(said().starts_with(\"Tool Thing \")); }\n",
+    );
+    package("asks", &[]);
+    write(
+        root.join("asks/src/lib.rs"),
+        "#[derive(mac::Named)]\npub struct Asker;\npub fn dir() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n",
+    );
+    // What is above a workspace is another file above every checkout.
+    let shared = root.parent().unwrap().join("shared.txt");
+    write(&shared, &format!("shared with {}", root.display()));
+    package("above", &[]);
+    write(
+        root.join("above/src/lib.rs"),
+        "#[derive(mac::Named)]\npub struct Above;\npub fn above() -> &'static str { include_str!(\"../../../shared.txt\") }\n",
+    );
+    package("linked", &[]);
+    write(
+        root.join("linked/src/lib.rs"),
+        "#[derive(mac::Named)]\npub struct Linked;\npub fn linked() -> &'static str { include_str!(\"out.txt\") }\n",
+    );
+    std::os::unix::fs::symlink("../../../shared.txt", root.join("linked/src/out.txt")).unwrap();
+    package("gits", &[]);
+    write(
+        root.join("gits/src/lib.rs"),
+        "pub fn branch() -> &'static str { mac::branch!() }\n",
+    );
+    package("app", &["embeds", "asks", "above", "linked", "gits"]);
+    write(
+        root.join("app/src/main.rs"),
+        "fn said() -> String { [mac::here!(), embeds::here(), asks::dir(), above::above(), linked::linked(), gits::branch()].join(\"\\n\") }\nfn main() { println!(\"{}\", said()); }\n#[test]\nfn says() { assert_eq!(said().lines().count(), 6); }\n",
+    );
+}
+
+/// What the programs of a checkout made as [`checkout_running_macros`]
+/// makes it have to say: all of it true of that checkout, never of
+/// another one, and never of a place a compiler was shown instead.
+fn said_by_checkout(root: &Path, said: &str, branch: &str) -> String {
+    let shared = format!("shared with {}", root.display());
+    [
+        root.to_str().unwrap(),
+        root.to_str().unwrap(),
+        root.join("asks").to_str().unwrap(),
+        &shared,
+        &shared,
+        branch,
+        &format!("Tool Thing {said}"),
+    ]
+    .join("\n")
+        + "\n"
+}
+
+/// Whether a compiler of the build that logged `log` was kept from
+/// learning where its workspace is, which takes a system that lets Jato
+/// mount it elsewhere.
+fn hid_the_workspace(log: &str) -> bool {
+    log.contains("its compiler was not told where the workspace is")
+}
+
+/// The decisions Jato wrote for the crate `name` to the file `JATO_LOG`
+/// named, whose text is `log`, in order.
+fn logged(log: &str, name: &str) -> Vec<String> {
+    let prefix = format!(" [{name}] ");
+    log.lines()
+        .filter_map(|line| line.find(&prefix).map(|at| &line[at + prefix.len()..]))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What a build said that Jato did not, and that is no account of what
+/// Cargo did: the compilers' diagnostics, as Cargo shows them.
+fn shown_by_cargo(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| !line.starts_with("jato"))
+        .filter(|line| {
+            let line = line.trim_start();
+            ![
+                "Compiling",
+                "Checking",
+                "Finished",
+                "Running",
+                "Fresh",
+                "Locking",
+                "Blocking",
+                "Doc-tests",
+            ]
+            .iter()
+            .any(|status| line.starts_with(status))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_checkouts_crates_that_run_a_macro_are_shared_between_checkouts() {
+    if !observes() {
+        return;
+    }
+    // A target directory in the checkout, one outside it, and one inside a
+    // package Cargo lists; each compilation asked for alone, as part of a
+    // build that is recorded whole, and by a Cargo that only has Jato
+    // start its compilers.
+    for (layout, mode) in [
+        (0, "units"),
+        (1, "units"),
+        (2, "units"),
+        (0, "whole"),
+        (1, "wrapper"),
+    ] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let kept = kept_crates(&p);
+        // The checkout that compiles first tells its compilers where it
+        // is, as every checkout did before any was hidden: what it makes
+        // is what the next one's compilers are measured by.
+        let nought = p.temp.path().join("nought/and/further/checkout");
+        let first = p.temp.path().join("one/checkout");
+        let second = p.temp.path().join("two/further/checkout");
+        let target = |root: &Path| match layout {
+            0 => root.join("target"),
+            1 => root.parent().unwrap().join("built-elsewhere/out"),
+            _ => root.join("tool/target"),
+        };
+        // What Jato decided goes to a file: on the terminal its lines
+        // would stand among the compilers' own, which are compared.
+        let log = p.temp.path().join("decisions.log");
+        let run = |root: &Path, args: &[&str]| {
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(env!("CARGO").as_ref(), root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                p.command_in(root)
+            };
+            let _ = fs::remove_file(&log);
+            let output = success(
+                cmd.env("CARGO_TARGET_DIR", target(root))
+                    .env("JATO_LOG", &log)
+                    // Git looks no further up than the test's own files.
+                    .env("GIT_CEILING_DIRECTORIES", p.temp.path())
+                    .args(args),
+            );
+            (output, fs::read_to_string(&log).unwrap_or_default())
+        };
+        let context =
+            |root: &Path, args: &[&str]| format!("layout {layout}, {mode}, {args:?} in {root:?}");
+        checkout_running_macros(&nought, &kept);
+        checkout_running_macros(&first, &kept);
+        checkout_running_macros(&second, &kept);
+        // Clippy is no part of every toolchain.
+        let clippy = Command::new(env!("CARGO"))
+            .args(["clippy", "--version"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        let mut commands: Vec<&[&str]> = vec![&["check"], &["build"], &["test"]];
+        if clippy {
+            commands.insert(1, &["clippy"]);
+        }
+        for args in commands {
+            let (told, alone) = run(&nought, args);
+            assert!(
+                !hid_the_workspace(&alone),
+                "{}: {alone}",
+                context(&nought, args)
+            );
+            let (made, before) = run(&first, args);
+            assert_eq!(
+                shown_by_cargo(&told),
+                shown_by_cargo(&made),
+                "{}",
+                context(&first, args)
+            );
+            let hid = hid_the_workspace(&before);
+            // Where the system is known to let Jato mount a directory, say
+            // so, and a build that hid nothing fails.
+            assert!(
+                hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+                "{}: {before}",
+                context(&first, args),
+            );
+            let (used, log) = run(&second, args);
+            // Each of them says the same in both checkouts, and names the
+            // file as Cargo does: from the workspace.
+            let warned = shown_by_cargo(&made);
+            assert!(
+                warned.contains("unused variable") && warned.contains("--> derives/src/lib.rs:4:9"),
+                "{}: {warned}",
+                context(&first, args)
+            );
+            assert_eq!(warned, shown_by_cargo(&used), "{}", context(&second, args));
+            if args == ["build"] || args == ["test"] {
+                for root in [&nought, &first, &second] {
+                    let mut said =
+                        success(&mut Command::new(target(root).join("debug/app"))).stdout;
+                    said.extend(success(&mut Command::new(target(root).join("debug/tool"))).stdout);
+                    assert_eq!(
+                        String::from_utf8(said).unwrap(),
+                        said_by_checkout(root, "first note", "none"),
+                        "{}",
+                        context(root, args)
+                    );
+                    // Nothing Cargo or anybody else reads says where a
+                    // compiler was shown its workspace or its target
+                    // directory.
+                    assert_eq!(
+                        naming_the_mount(&p, &target(root)),
+                        Vec::<PathBuf>::new(),
+                        "{}",
+                        context(root, args)
+                    );
+                    // Cargo finds nothing to do after a build.
+                    if args == ["build"] {
+                        assert_eq!(
+                            p.stale_for_cargo(root, &target(root)),
+                            0,
+                            "{}",
+                            context(root, args)
+                        );
+                    }
+                }
+            }
+            if !hid {
+                continue;
+            }
+            // What the first checkout's compilers made hidden was what
+            // the one before it had made where it is: those are answered
+            // in the second checkout, libraries with code among them. A
+            // crate whose macro starts git is none of them: git looked
+            // through other directories above each of these checkouts,
+            // and what one made is no measure for the next.
+            let shared = ["derives", "reads", "includes", "tool"];
+            for name in shared {
+                let said = logged(&before, name);
+                assert!(
+                    mode == "whole" || said.iter().any(|d| d.contains("is compared with that")),
+                    "{}, {name}: {before}",
+                    context(&first, args),
+                );
+                assert!(
+                    !said.iter().any(|d| d.starts_with("runs again")),
+                    "{}, {name}: {before}",
+                    context(&first, args),
+                );
+                let said = logged(&log, name);
+                assert!(
+                    !said.iter().any(|d| d.starts_with("miss")),
+                    "{}, {name}: {log}\nafter: {before}",
+                    context(&second, args),
+                );
+                assert!(
+                    mode == "whole" || said.iter().any(|d| d == "hit"),
+                    "{}, {name}: {log}",
+                    context(&second, args)
+                );
+            }
+            // A crate that says where it is was compiled where it is.
+            for name in ["asks", "above", "linked"] {
+                assert!(
+                    mode == "whole" || logged(&log, name).iter().any(|d| d.starts_with("miss")),
+                    "{}, {name}: {log}",
+                    context(&second, args)
+                );
+            }
+            // So was one that makes something of where it is without
+            // saying so: the metadata of a crate that embeds its path
+            // holds a hash of the path and not the path.
+            if mode != "whole" && args != ["build"] && args != ["test"] {
+                let said = logged(&before, "embeds");
+                assert!(
+                    said.iter()
+                        .any(|d| d.starts_with("runs again where its workspace is")),
+                    "{}: {before}",
+                    context(&first, args)
+                );
+                assert!(
+                    logged(&log, "embeds").iter().any(|d| d.starts_with("miss")),
+                    "{}: {log}",
+                    context(&second, args)
+                );
+            }
+        }
+    }
+}
+
+/// Run Jato in a checkout made by [`checkout_running_macros`] with what it
+/// decides written to a file: what it printed, and the decisions. Its
+/// compilers are shown their workspace elsewhere though no other checkout
+/// has compiled the same, unless `env` says how to hide: these tests are
+/// about what a hidden compiler is given, reads and writes, and the first
+/// checkout of each is the one that shows it.
+fn run_logged(p: &Project, root: &Path, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
+    let unproven: &[(&str, &str)] = if env.iter().any(|(name, _)| *name == "JATO_HIDE") {
+        &[]
+    } else {
+        &[("JATO_HIDE", "unproven")]
+    };
+    run_as_asked(p, root, args, &[env, unproven].concat())
+}
+
+/// The same with nothing said of hiding but what `env` says.
+fn run_as_asked(p: &Project, root: &Path, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
+    let log = p.temp.path().join("decisions.log");
+    let _ = fs::remove_file(&log);
+    let mut cmd = p.command_in(root);
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
+    let output = success(
+        cmd.env("JATO_LOG", &log)
+            // Git looks no further up than the test's own files.
+            .env("GIT_CEILING_DIRECTORIES", p.temp.path())
+            .args(args),
+    );
+    (output, fs::read_to_string(&log).unwrap_or_default())
+}
+
+/// What the two programs of a checkout made by
+/// [`checkout_running_macros`] print.
+fn said_in(root: &Path) -> String {
+    let mut said = success(&mut Command::new(root.join("target/debug/app"))).stdout;
+    said.extend(success(&mut Command::new(root.join("target/debug/tool"))).stdout);
+    String::from_utf8(said).unwrap()
+}
+
+#[test]
+fn results_made_with_the_workspace_hidden_and_without_do_not_answer_for_each_other() {
+    if !observes() {
+        return;
+    }
+    // An earlier Jato told the compiler of every crate of a checkout where
+    // the workspace is, as `JATO_HIDE=target` has this one do and
+    // `JATO_HIDE=0`, under the same commands, and one of them may still be
+    // running in a build while this one is installed. Neither may take the
+    // other's result where it would not have made the same.
+    for told in ["target", "0"] {
+        for hidden_first in [true, false] {
+            let p = Project::new();
+            let kept = kept_crates(&p);
+            let first = p.temp.path().join("one/checkout");
+            let second = p.temp.path().join("two/further/checkout");
+            checkout_running_macros(&first, &kept);
+            checkout_running_macros(&second, &kept);
+            let check = |root: &Path, hide: bool| {
+                let env: &[(&str, &str)] = if hide { &[] } else { &[("JATO_HIDE", told)] };
+                run_logged(&p, root, &["check"], env).1
+            };
+            let missed = |log: &str, name: &str| {
+                let said = logged(log, name);
+                assert!(!said.is_empty(), "{name}: {log}");
+                said.iter().any(|d| d.starts_with("miss"))
+            };
+            let made = check(&first, hidden_first);
+            if hidden_first && !hid_the_workspace(&made) {
+                // Nothing is hidden on this system, and nothing differs.
+                assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{made}");
+                return;
+            }
+            assert!(hidden_first || !hid_the_workspace(&made), "{made}");
+
+            // The other kind, where the results were made.
+            fs::remove_dir_all(first.join("target")).unwrap();
+            let same = check(&first, !hidden_first);
+            assert!(!hid_the_workspace(&same), "{told}, {hidden_first}: {same}");
+            // Made where the workspace is, a result is what Cargo makes
+            // there, and is as good to a compiler that would not be told.
+            // Made by one that was not told, it says so, and a Jato that
+            // tells its compilers makes its own.
+            for name in ["derives", "reads", "includes", "embeds", "gits"] {
+                assert_eq!(
+                    missed(&same, name),
+                    hidden_first,
+                    "{told}, {hidden_first}, {name}: {same}"
+                );
+            }
+            // A crate that keeps the name of its directory was compiled
+            // where that is by both.
+            assert!(!missed(&same, "asks"), "{told}, {hidden_first}: {same}");
+
+            // And somewhere else: whatever is there of this kind was made
+            // where the workspace is, and is tied to that place; what is
+            // there of the other kind is not for this one.
+            let other = check(&second, !hidden_first);
+            for name in ["derives", "reads", "includes", "embeds", "gits", "asks"] {
+                assert!(
+                    missed(&other, name),
+                    "{told}, {hidden_first}, {name}: {other}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_checkouts_crates_are_tied_to_it_without_the_mount() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let kept = kept_crates(&p);
+    let roots: Vec<PathBuf> = ["one/checkout", "two/further/checkout", "three/checkout"]
+        .iter()
+        .map(|at| p.temp.path().join(at))
+        .collect();
+    for root in &roots {
+        checkout_running_macros(root, &kept);
+    }
+    let missing = |log: &str| -> Vec<&str> {
+        ["derives", "reads", "includes", "embeds", "gits"]
+            .into_iter()
+            .filter(|name| logged(log, name).iter().any(|d| d.starts_with("miss")))
+            .collect()
+    };
+    let all = ["derives", "reads", "includes", "embeds", "gits"];
+    for (root, expected) in [(&roots[0], true), (&roots[1], true)] {
+        let (_, log) = run_logged(&p, root, &["check"], &[("JATO_MOUNT", "0")]);
+        assert!(!hid_the_workspace(&log), "{log}");
+        assert_eq!(missing(&log) == all, expected, "{log}");
+    }
+    // What the mount would have shared is not taken from a build that had
+    // none, either: those results say where they were made.
+    let (_, log) = run_logged(&p, &roots[2], &["check"], &[]);
+    assert_eq!(missing(&log), all, "{log}");
+    // Each of them is answered where it was made, mount or none.
+    fs::remove_dir_all(roots[0].join("target")).unwrap();
+    let (_, log) = run_logged(&p, &roots[0], &["check"], &[]);
+    assert_eq!(missing(&log), Vec::<&str>::new(), "{log}");
+}
+
+#[test]
+fn a_crate_that_says_where_its_checkout_is_runs_again_there_once() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let kept = kept_crates(&p);
+    let first = p.temp.path().join("one/checkout");
+    let second = p.temp.path().join("two/further/checkout");
+    checkout_running_macros(&first, &kept);
+    checkout_running_macros(&second, &kept);
+    let again = |log: &str, name: &str| -> Vec<String> {
+        logged(log, name)
+            .into_iter()
+            .filter(|d| d.starts_with("runs again where its workspace is"))
+            .collect()
+    };
+    let at_once = |log: &str, name: &str| {
+        logged(log, name)
+            .iter()
+            .any(|d| d.starts_with("compiled where its workspace is"))
+    };
+    assert_eq!(p.count("hidden_again"), 0);
+    // The program's own compiler runs a macro that says which directory
+    // it runs in. What it linked names the place it was shown, so nobody
+    // is given that: it is compiled again where the checkout is, and the
+    // program says so when it runs.
+    let (_, log) = run_logged(&p, &first, &["build"], &[]);
+    if !hid_the_workspace(&log) {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{log}");
+        return;
+    }
+    assert_eq!(again(&log, "app").len(), 1, "{log}");
+    assert_eq!(again(&log, "tool"), Vec::<String>::new(), "{log}");
+    assert_eq!(
+        said_in(&first),
+        said_by_checkout(&first, "first note", "none")
+    );
+    let counted = p.count("hidden_again");
+    assert!(counted >= 1, "{}", p.stats());
+    // That is remembered for the command: the next checkout compiles it
+    // where it is at once.
+    let (_, log) = run_logged(&p, &second, &["build"], &[]);
+    assert_eq!(again(&log, "app"), Vec::<String>::new(), "{log}");
+    assert!(at_once(&log, "app"), "{log}");
+    assert_eq!(
+        said_in(&second),
+        said_by_checkout(&second, "first note", "none")
+    );
+    assert_eq!(p.count("hidden_again"), counted, "{}", p.stats());
+
+    // A source that asks for a variable naming the workspace is known
+    // when the compiler says what it read, a file above the workspace and
+    // a link out of it by where the name led.
+    let (_, log) = run_logged(&p, &first, &["check"], &[]);
+    let asked = again(&log, "asks");
+    assert_eq!(asked.len(), 1, "{log}");
+    assert!(asked[0].contains("CARGO_MANIFEST_DIR"), "{log}");
+    for name in ["above", "linked"] {
+        let left = again(&log, name);
+        assert_eq!(left.len(), 1, "{name}: {log}");
+        assert!(
+            left[0].contains("left the directory its workspace is mounted on"),
+            "{name}: {log}"
+        );
+    }
+    for name in ["derives", "reads", "includes", "embeds", "gits"] {
+        assert_eq!(again(&log, name), Vec::<String>::new(), "{name}: {log}");
+    }
+    assert_eq!(p.count("hidden_again"), counted + 3, "{}", p.stats());
+    // After an edit none of them is compiled twice.
+    for name in ["asks", "above", "linked"] {
+        let source = first.join(name).join("src/lib.rs");
+        let text = fs::read_to_string(&source).unwrap();
+        write(&source, &format!("{text}pub fn more() {{}}\n"));
+    }
+    let (_, log) = run_logged(&p, &first, &["check"], &[]);
+    for name in ["asks", "above", "linked"] {
+        assert!(
+            logged(&log, name).iter().any(|d| d.starts_with("miss")),
+            "{name}: {log}"
+        );
+        assert_eq!(again(&log, name), Vec::<String>::new(), "{name}: {log}");
+        assert!(at_once(&log, name), "{name}: {log}");
+    }
+    assert_eq!(p.count("hidden_again"), counted + 3, "{}", p.stats());
+}
+
+#[test]
+fn an_edit_after_a_shared_result_was_put_back_is_compiled() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let kept = kept_crates(&p);
+    let first = p.temp.path().join("one/checkout");
+    let second = p.temp.path().join("two/further/checkout");
+    let third = p.temp.path().join("three/checkout");
+    for root in [&first, &second, &third] {
+        checkout_running_macros(root, &kept);
+    }
+    let hit = |log: &str, name: &str| logged(log, name).iter().any(|d| d == "hit");
+    let missed = |log: &str, name: &str| logged(log, name).iter().any(|d| d.starts_with("miss"));
+    let (_, made) = run_logged(&p, &first, &["check"], &[]);
+    run_logged(&p, &first, &["build"], &[]);
+    let (_, log) = run_logged(&p, &second, &["check"], &[]);
+    let hid = hid_the_workspace(&made);
+    assert!(
+        hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+        "{made}"
+    );
+    if hid {
+        assert!(hit(&log, "reads") && hit(&log, "derives"), "{log}");
+    }
+    run_logged(&p, &second, &["build"], &[]);
+    assert_eq!(
+        said_in(&second),
+        said_by_checkout(&second, "first note", "none")
+    );
+
+    // A file included by the name a variable gives: Cargo knows of it by
+    // what the compiler said it read, which was put right before Cargo
+    // saw it.
+    write(second.join("includes/note.txt"), "noted");
+    let (_, log) = run_logged(&p, &second, &["check"], &[]);
+    assert!(
+        missed(&log, "includes") && !missed(&log, "derives"),
+        "{log}"
+    );
+    run_logged(&p, &second, &["build"], &[]);
+    assert_eq!(
+        said_in(&second),
+        said_by_checkout(&second, "first noted", "none")
+    );
+    // Nothing of that reaches the checkout it was put back from.
+    let (_, log) = run_logged(&p, &first, &["check"], &[]);
+    assert!(!missed(&log, "includes"), "{log}");
+    run_logged(&p, &first, &["build"], &[]);
+    assert_eq!(
+        said_in(&first),
+        said_by_checkout(&first, "first note", "none")
+    );
+    // A third checkout with the same edit is answered by the second. The
+    // file a macro reads there without telling anybody is another: Cargo
+    // would not see it change, and Jato never answers with what was made
+    // of another file.
+    write(third.join("includes/note.txt"), "noted");
+    write(third.join("reads/said.txt"), "third");
+    let (_, log) = run_logged(&p, &third, &["check"], &[]);
+    if hid {
+        assert!(hit(&log, "includes") && hit(&log, "derives"), "{log}");
+    }
+    assert!(missed(&log, "reads"), "{log}");
+    run_logged(&p, &third, &["build"], &[]);
+    assert_eq!(
+        said_in(&third),
+        said_by_checkout(&third, "third noted", "none")
+    );
+
+    // A source file: the warning moves a line down, in the checkout that
+    // was edited and in the one that has the same edit, and stays where
+    // it was in the first.
+    for root in [&second, &third] {
+        let source = root.join("derives/src/lib.rs");
+        let text = fs::read_to_string(&source).unwrap();
+        write(&source, &format!("// Edited.\n{text}"));
+    }
+    let (edited, log) = run_logged(&p, &second, &["check"], &[]);
+    assert!(missed(&log, "derives"), "{log}");
+    let warned = shown_by_cargo(&edited);
+    assert!(warned.contains("--> derives/src/lib.rs:5:9"), "{warned}");
+    let (same, log) = run_logged(&p, &third, &["check"], &[]);
+    if hid {
+        assert!(hit(&log, "derives"), "{log}");
+    }
+    assert_eq!(shown_by_cargo(&same), warned);
+    let (before, _) = run_logged(&p, &first, &["check"], &[]);
+    assert!(
+        shown_by_cargo(&before).contains("--> derives/src/lib.rs:4:9"),
+        "{}",
+        shown_by_cargo(&before)
+    );
+}
+
+#[test]
+fn crates_that_run_a_macro_are_shared_between_worktrees_of_a_repository() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::new();
+    let kept = kept_crates(&p);
+    let first = p.temp.path().join("one/checkout");
+    let second = p.temp.path().join("two/further/checkout");
+    let third = p.temp.path().join("three/and/yet/further/checkout");
+    checkout_running_macros(&first, &kept);
+    write(first.join(".gitignore"), "target\n");
+    git(&first, &["init", "-q"]);
+    git(&first, &["add", "-A"]);
+    git(&first, &["commit", "-q", "-m", "one"]);
+    for (root, branch) in [(&second, "topic"), (&third, "side")] {
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        git(
+            &first,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                root.to_str().unwrap(),
+            ],
+        );
+        // What is above a workspace is no part of the repository.
+        write(
+            root.parent().unwrap().join("shared.txt"),
+            &format!("shared with {}", root.display()),
+        );
+    }
+    let hit = |log: &str, name: &str| logged(log, name).iter().any(|d| d == "hit");
+    // Nothing is said of hiding. The first worktree to compile tells its
+    // compilers where it is; the second is shown its workspace elsewhere
+    // and makes the same; the third is answered.
+    let (_, told) = run_as_asked(&p, &first, &["check"], &[]);
+    assert!(!hid_the_workspace(&told), "{told}");
+    let (_, made) = run_as_asked(&p, &second, &["check"], &[]);
+    let hid = hid_the_workspace(&made);
+    assert!(
+        hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+        "{made}"
+    );
+    let (_, log) = run_as_asked(&p, &third, &["check"], &[]);
+    if hid {
+        for name in ["derives", "reads", "includes", "tool"] {
+            assert!(hit(&log, name), "{name}: {log}");
+        }
+    }
+    // The macro that asks git which branch this is was answered by the
+    // repository of each: the other worktrees are on other branches.
+    assert!(
+        logged(&log, "gits").iter().any(|d| d.starts_with("miss")),
+        "{log}"
+    );
+    for (root, branch) in [(&first, "main"), (&second, "topic"), (&third, "side")] {
+        let (_, log) = run_as_asked(&p, root, &["build"], &[]);
+        // Libraries with code are answered like the rest.
+        if hid && root == &third {
+            for name in ["derives", "reads", "includes", "tool"] {
+                assert!(hit(&log, name), "{name}: {log}");
+            }
+        }
+        assert_eq!(said_in(root), said_by_checkout(root, "first note", branch));
+        assert_eq!(
+            naming_the_mount(&p, &root.join("target")),
+            Vec::<PathBuf>::new()
+        );
+    }
+    // Cargo does not know what git said, and compiles nothing again for
+    // another branch. In an empty target directory nothing made on the
+    // branch before answers.
+    git(&second, &["checkout", "-q", "-b", "other"]);
+    fs::remove_dir_all(second.join("target")).unwrap();
+    let (_, log) = run_logged(&p, &second, &["check"], &[]);
+    assert!(
+        logged(&log, "gits").iter().any(|d| d.starts_with("miss")),
+        "{log}"
+    );
+    run_logged(&p, &second, &["build"], &[]);
+    assert_eq!(
+        said_in(&second),
+        said_by_checkout(&second, "first note", "other")
+    );
+}
+
+#[test]
+fn a_build_recorded_whole_is_tied_to_its_checkout_by_what_was_compiled_hidden() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let kept = kept_crates(&p);
+    let roots: Vec<PathBuf> = ["one/checkout", "two/further/checkout", "three/checkout"]
+        .iter()
+        .map(|at| p.temp.path().join(at))
+        .collect();
+    for root in &roots {
+        checkout_running_macros(root, &kept);
+    }
+    let shared = ["derives", "reads", "includes", "embeds", "gits"];
+    let (_, made) = run_logged(&p, &roots[0], &["check"], &[]);
+    if !hid_the_workspace(&made) {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{made}");
+        return;
+    }
+    // The record of a build says nothing of where a compiler was shown
+    // its workspace. A Jato that tells its compilers where it is, as
+    // every earlier one does, starts from that build in another checkout:
+    // it has to make its own of each of them.
+    let (_, told) = run_logged(&p, &roots[1], &["check"], &[("JATO_HIDE", "target")]);
+    assert!(!hid_the_workspace(&told), "{told}");
+    for name in shared {
+        assert!(
+            logged(&told, name).iter().any(|d| d.starts_with("miss")),
+            "{name}: {told}"
+        );
+    }
+    // One that does not tell them is answered for each by what the first
+    // build made.
+    let (_, used) = run_logged(&p, &roots[2], &["check"], &[]);
+    for name in shared {
+        let said = logged(&used, name);
+        assert!(
+            said.iter().any(|d| d == "hit") && !said.iter().any(|d| d.starts_with("miss")),
+            "{name}: {used}"
+        );
+    }
+    // Where it was made the build is put back whole by both.
+    for env in [&[][..], &[("JATO_HIDE", "target")][..]] {
+        fs::remove_dir_all(roots[0].join("target")).unwrap();
+        let (_, again) = run_logged(&p, &roots[0], &["check"], env);
+        for name in shared {
+            assert!(
+                !logged(&again, name).iter().any(|d| d.starts_with("miss")),
+                "{name}: {again}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_library_with_code_is_told_where_its_workspace_is_where_asked() {
+    if !observes() {
+        return;
+    }
+    // A library's metadata is what the crates that use it wait for, and a
+    // compiler that is shown its workspace elsewhere says nothing before
+    // it has ended. So a library with code is told where it is unless
+    // someone asks otherwise.
+    for asked in [false, true] {
+        let p = Project::new();
+        let kept = kept_crates(&p);
+        let first = p.temp.path().join("one/checkout");
+        let second = p.temp.path().join("two/further/checkout");
+        checkout_running_macros(&first, &kept);
+        checkout_running_macros(&second, &kept);
+        let env: &[(&str, &str)] = if asked {
+            &[]
+        } else {
+            &[("JATO_HIDE_LIBRARIES", "0")]
+        };
+        let hit = |log: &str, name: &str| logged(log, name).iter().any(|d| d == "hit");
+        let missed =
+            |log: &str, name: &str| logged(log, name).iter().any(|d| d.starts_with("miss"));
+        let (_, made) = run_logged(&p, &first, &["build"], env);
+        if !hid_the_workspace(&made) {
+            assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{made}");
+            return;
+        }
+        let libraries = ["derives", "reads", "includes", "gits"];
+        for name in libraries {
+            let said = logged(&made, name);
+            assert_eq!(
+                said.iter()
+                    .any(|d| d == "its compiler was not told where the workspace is"),
+                asked,
+                "{name}: {made}"
+            );
+            // Why not is said.
+            assert_eq!(
+                said.iter().any(|d| d.starts_with(
+                    "its compiler is told where its workspace is: JATO_HIDE_LIBRARIES=0"
+                )),
+                !asked,
+                "{name}: {made}"
+            );
+        }
+        // The library whose macro says which directory the compiler runs
+        // in names the place it was shown: it is compiled where it is,
+        // and its program says where that is.
+        assert_eq!(
+            logged(&made, "embeds")
+                .iter()
+                .any(|d| d.starts_with("runs again where its workspace is")),
+            asked,
+            "{made}"
+        );
+        let (_, used) = run_logged(&p, &second, &["build"], env);
+        for name in libraries {
+            assert_eq!(hit(&used, name), asked, "{name}: {used}");
+            assert_eq!(missed(&used, name), !asked, "{name}: {used}");
+        }
+        assert!(missed(&used, "embeds"), "{used}");
+        assert!(
+            !logged(&used, "embeds")
+                .iter()
+                .any(|d| d.starts_with("runs again")),
+            "{used}"
+        );
+        for root in [&first, &second] {
+            assert_eq!(said_in(root), said_by_checkout(root, "first note", "none"));
+            assert_eq!(
+                naming_the_mount(&p, &root.join("target")),
+                Vec::<PathBuf>::new()
+            );
+            assert_eq!(p.stale_for_cargo(root, &root.join("target")), 0);
+        }
+        // An edit to a library that was put back is compiled, and what
+        // was made of it is for the next checkout with that edit.
+        if asked {
+            let third = p.temp.path().join("three/checkout");
+            checkout_running_macros(&third, &kept);
+            for root in [&second, &third] {
+                write(root.join("includes/note.txt"), "noted");
+            }
+            let (_, log) = run_logged(&p, &second, &["build"], env);
+            assert!(
+                missed(&log, "includes") && !missed(&log, "derives"),
+                "{log}"
+            );
+            assert_eq!(
+                said_in(&second),
+                said_by_checkout(&second, "first noted", "none")
+            );
+            let (_, log) = run_logged(&p, &third, &["build"], env);
+            assert!(hit(&log, "includes") && hit(&log, "derives"), "{log}");
+            assert_eq!(
+                said_in(&third),
+                said_by_checkout(&third, "first noted", "none")
+            );
+        }
+    }
+}
+
+/// A workspace whose library holds a number its macro made of where the
+/// package is, in the body of a function that is no part of what the
+/// crate tells others of itself: one of its own that no other crate is
+/// given the code of. A program prints the number. The macro writes no
+/// name, and nothing it wrote holds one; the metadata still differs,
+/// because it holds a hash the compiler makes of every body.
+fn checkout_folding_its_place(root: &Path) {
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['macros','lib','app']\n",
+    );
+    write(
+        root.join("macros/Cargo.toml"),
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        root.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn size(_: TokenStream) -> TokenStream {
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    format!("{}usize", dir.len()).parse().unwrap()
+}
+"#,
+    );
+    write(
+        root.join("lib/Cargo.toml"),
+        "[package]\nname='lib'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+    );
+    write(
+        root.join("lib/src/lib.rs"),
+        "#[inline(never)]\nfn made() -> usize {\n    macros::size!()\n}\n#[inline(never)]\npub fn n() -> usize {\n    made()\n}\n#[test]\nfn says() {\n    println!(\"number {}\", n());\n}\n",
+    );
+    write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlib={path='../lib'}\n",
+    );
+    write(
+        root.join("app/src/main.rs"),
+        "fn main() {\n    println!(\"{}\", lib::n());\n}\n",
+    );
+}
+
+/// Build and test a checkout made by [`checkout_folding_its_place`], and
+/// see that its program and its test say this checkout's number. What
+/// Jato decided of the library for the build is returned.
+fn number_of_checkout(p: &Project, root: &Path) -> Vec<String> {
+    let number = root.join("lib").as_os_str().len();
+    let (_, log) = run_as_asked(p, root, &["build"], &[]);
+    assert_eq!(
+        String::from_utf8(success(&mut Command::new(root.join("target/debug/app"))).stdout)
+            .unwrap(),
+        format!("{number}\n"),
+        "in {root:?}: {log}"
+    );
+    let (tested, tests) = run_as_asked(p, root, &["test", "--", "--nocapture"], &[]);
+    let said = String::from_utf8_lossy(&tested.stdout);
+    assert!(
+        said.contains(&format!("number {number}\n")),
+        "in {root:?}: {said}\n{tests}"
+    );
+    assert_eq!(
+        naming_the_mount(p, &root.join("target")),
+        Vec::<PathBuf>::new(),
+        "in {root:?}"
+    );
+    logged(&log, "lib")
+}
+
+#[test]
+fn a_number_a_macro_makes_of_where_a_library_is_is_right_in_every_checkout() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    // Three places whose names differ in length from each other and from
+    // the place a compiler is shown its workspace at.
+    let roots =
+        ["a/co", "bb/and/further/co", "cccc/and/yet/further/co"].map(|at| p.temp.path().join(at));
+    for root in &roots {
+        checkout_folding_its_place(root);
+    }
+    let shown = |said: &[String]| said.iter().any(|d| d.contains("is compared with that"));
+    let again = |said: &[String]| {
+        said.iter()
+            .any(|d| d.starts_with("runs again where its workspace is"))
+    };
+    // The first tells its compiler where it is.
+    let said = number_of_checkout(&p, &roots[0]);
+    assert!(!shown(&said) && !again(&said), "{said:?}");
+    // The second is shown its workspace elsewhere, because the first
+    // compiled the same sources. Its library holds another number than
+    // the first one's, in code alone: it is found out by what the first
+    // made, and compiled again where it is.
+    let said = number_of_checkout(&p, &roots[1]);
+    if !shown(&said) {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{said:?}");
+        return;
+    }
+    assert!(again(&said), "{said:?}");
+    assert!(p.count("hidden_again") >= 1, "{}", p.stats());
+    // Which is remembered of the command: the third compiles where it is
+    // at once.
+    let said = number_of_checkout(&p, &roots[2]);
+    assert!(!shown(&said) && !again(&said), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|d| d == "compiled where its workspace is, as it had to be before"),
+        "{said:?}"
+    );
+}
+
+/// A workspace of two libraries with code, one above the other, and a
+/// program, each of which runs a macro.
+fn checkout_of_libraries_above_one_another(root: &Path) {
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['macros','low','mid','app']\n",
+    );
+    write(
+        root.join("macros/Cargo.toml"),
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        root.join("macros/src/lib.rs"),
+        "use proc_macro::TokenStream;\n#[proc_macro]\npub fn seven(_: TokenStream) -> TokenStream {\n    \"7u32\".parse().unwrap()\n}\n",
+    );
+    for (name, uses, body) in [
+        (
+            "low",
+            "",
+            "pub fn low() -> u32 {\n    macros::seven!()\n}\n",
+        ),
+        (
+            "mid",
+            "low={path='../low'}\n",
+            "pub fn mid() -> u32 {\n    low::low() + macros::seven!()\n}\n",
+        ),
+    ] {
+        write(
+            root.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={{path='../macros'}}\n{uses}"
+            ),
+        );
+        write(root.join(name).join("src/lib.rs"), body);
+    }
+    write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\nmid={path='../mid'}\n",
+    );
+    write(
+        root.join("app/src/main.rs"),
+        "fn main() {\n    println!(\"{}\", mid::mid() + macros::seven!());\n}\n",
+    );
+}
+
+#[test]
+fn libraries_above_one_another_are_measured_and_then_answered() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let roots =
+        ["a/co", "bb/and/further/co", "cccc/and/yet/further/co"].map(|at| p.temp.path().join(at));
+    let build = |root: &Path| {
+        checkout_of_libraries_above_one_another(root);
+        let (_, log) = run_as_asked(&p, root, &["build"], &[]);
+        assert_eq!(
+            success(&mut Command::new(root.join("target/debug/app"))).stdout,
+            b"21\n",
+            "in {root:?}"
+        );
+        log
+    };
+    let crates = ["low", "mid", "app"];
+    let told = build(&roots[0]);
+    assert!(!hid_the_workspace(&told), "{told}");
+    // Cargo starts the compiler of the library above when the one below
+    // has said where its metadata is, and that file has other names for a
+    // while. In the second checkout the one below has ended before
+    // anybody hears of it. How many names its metadata had when the
+    // first checkout's compiler read it is no part of what that made.
+    let made = build(&roots[1]);
+    if !hid_the_workspace(&made) {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{made}");
+        return;
+    }
+    for name in crates {
+        let said = logged(&made, name);
+        assert!(
+            said.iter().any(|d| d.contains("is compared with that"))
+                && !said.iter().any(|d| d.starts_with("runs again")),
+            "{name}: {made}"
+        );
+    }
+    let used = build(&roots[2]);
+    for name in crates {
+        let said = logged(&used, name);
+        assert!(
+            said.iter().any(|d| d == "hit") && !said.iter().any(|d| d.starts_with("miss")),
+            "{name}: {used}"
+        );
+    }
+}
+
+#[test]
+fn a_checkout_named_like_the_place_compilers_are_shown_is_no_measure() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    // The place a compiler is shown its workspace at, and a checkout
+    // whose name is exactly as long: of both, a macro that takes the
+    // length of the name makes the same number.
+    let place = p.temp.path().join("cache/mnt/work");
+    let long = place.as_os_str().len() - p.temp.path().as_os_str().len() - "/co".len() - 1;
+    let alike = p.temp.path().join("l".repeat(long)).join("co");
+    assert_eq!(alike.as_os_str().len(), place.as_os_str().len());
+    let roots = [
+        alike,
+        p.temp.path().join("bb/co"),
+        p.temp.path().join("cccc/and/yet/further/co"),
+    ];
+    for root in &roots {
+        checkout_folding_its_place(root);
+    }
+    let shown = |said: &[String]| said.iter().any(|d| d.contains("is compared with that"));
+    let said = number_of_checkout(&p, &roots[0]);
+    assert!(!shown(&said), "{said:?}");
+    // What the first made would be what a compiler shown the place makes,
+    // and of no other checkout: nobody is measured by it.
+    let said = number_of_checkout(&p, &roots[1]);
+    assert!(!shown(&said), "{said:?}");
+    assert!(
+        said.iter().any(|d| d.starts_with(
+            "what another checkout made is no measure here: the name of its workspace"
+        ) && d.contains("is as long as")),
+        "{said:?}"
+    );
+    // The second is unlike the place. The third is measured by it, and
+    // found out.
+    let said = number_of_checkout(&p, &roots[2]);
+    if !shown(&said) {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{said:?}");
+        return;
+    }
+    assert!(
+        said.iter()
+            .any(|d| d.starts_with("runs again where its workspace is")),
+        "{said:?}"
+    );
 }
 
 #[test]
@@ -1984,7 +3417,9 @@ fn results_made_with_the_target_directory_hidden_and_without_do_not_answer_for_e
             assert_eq!(missed(&same, name), hidden_first, "{name}: {log}");
         }
         // Hidden or not, a compiler makes the same of these crates: the
-        // program made from them the first time answers for both.
+        // program made from them the first time answers for both. Its
+        // compiler loads the macro its library uses, and was told where
+        // the checkout is: no other checkout had compiled the same.
         assert!(!missed(&same, "app"), "{hidden_first}: {log}");
 
         // And somewhere else.
@@ -15800,6 +17235,412 @@ fn a_compiler_sees_only_a_scripts_new_files_in_an_existing_search_directory() {
     write(&input, "two");
     make_old(&input);
     assert!(build().0.ends_with(b" two"));
+}
+
+/// Every file of a target directory with what it holds. The locks
+/// Cargo makes for itself and what it remembers of the compiler are no
+/// part of a build.
+fn files_in(target: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    files_of(target)
+        .into_iter()
+        .filter(|file| {
+            let name = file.file_name().unwrap().to_string_lossy();
+            !name.starts_with(".cargo-") && name != ".rustc_info.json"
+        })
+        .map(|file| {
+            let bytes = fs::read(target.join(&file)).unwrap();
+            (file, bytes)
+        })
+        .collect()
+}
+
+/// The build in `target` file for file against one of the same sources
+/// from nothing, made in the same place with a cache of its own. A
+/// library's archive names its objects anew in every compiler session
+/// that keeps state, so it is compared by name alone. The oldest Cargo
+/// writes the files a unit was made from in an order no two of its runs
+/// share, so that list is compared without its order. The build is put
+/// back from `p`'s cache afterwards.
+fn assert_as_from_nothing(p: &Project, target: &Path, cache: &str) {
+    let ours = files_in(target);
+    p.clean();
+    success(
+        p.command()
+            .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+            .arg("build"),
+    );
+    let nothing = files_in(target);
+    assert_eq!(
+        ours.keys().collect::<Vec<_>>(),
+        nothing.keys().collect::<Vec<_>>()
+    );
+    let unordered = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        bytes.sort_unstable();
+        bytes
+    };
+    for (file, bytes) in &ours {
+        let name = file.file_name().unwrap().to_string_lossy();
+        let made_from = name.starts_with("dep-") && !name.starts_with("dep-run-build-script");
+        assert!(
+            bytes == &nothing[file]
+                || file.extension().is_some_and(|kind| kind == "rlib")
+                || made_from && unordered(bytes) == unordered(&nothing[file]),
+            "{} differs",
+            file.display()
+        );
+    }
+    p.clean();
+    let hits = p.count("build_hit");
+    p.run(&["build"]);
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+}
+
+/// What a person does with a build whose compiler lists a build script's
+/// output directory: the build is recorded; the same command again where
+/// it was made is the record; an empty target gets it back whole, file
+/// for file what a build from nothing with a cache of its own makes; each
+/// of Cargo's compilations asked for alone in another target directory is
+/// answered; and after `edit` all of that holds for the new sources.
+fn a_listed_script_directory(p: &Project, old: &[u8], edit: impl Fn(), new: &[u8]) {
+    let target = p.root.join("target");
+    let why = || String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    let build = || {
+        p.run(&["build"]);
+        let said = success(&mut Command::new(target.join("debug/app"))).stdout;
+        assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+        said
+    };
+    let from_nothing = |name: &str| {
+        assert_as_from_nothing(p, &target, &format!("{name}-cache"));
+        // Every compilation of Cargo's is answered by a record of its own.
+        let alone = p.temp.path().join(format!("{name}-alone"));
+        let (hits, misses) = p.during(|| {
+            success(
+                p.command()
+                    .env("JATO_WHOLE_BUILDS", "0")
+                    .env("CARGO_TARGET_DIR", &alone)
+                    .arg("build"),
+            );
+        });
+        assert_eq!(misses, 0, "{}", p.stats());
+        assert!(hits >= 3, "{}", p.stats());
+        assert_eq!(
+            success(&mut Command::new(alone.join("debug/app"))).stdout,
+            success(&mut Command::new(target.join("debug/app"))).stdout
+        );
+    };
+    assert_eq!(build(), old);
+    assert_eq!(p.count("build_stored"), 1, "{}", why());
+    // Where the build was made, the script's conditions on what it found
+    // missing are met by what it wrote there itself.
+    assert_eq!(build(), old);
+    let hits = p.count("build_hit");
+    assert_eq!(build(), old);
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+    p.clean();
+    assert_eq!(build(), old);
+    assert_eq!(p.count("build_hit"), hits + 2, "{}", why());
+    from_nothing("nothing");
+
+    // After a change that looks older than the build, a script that
+    // compiles C may be run once more where the build is before the
+    // record says what is there.
+    edit();
+    let hits = p.count("build_hit");
+    assert_eq!(build(), new);
+    assert_eq!(build(), new);
+    assert_eq!(build(), new);
+    assert!(p.count("build_hit") > hits, "{}", why());
+    // A record made where the script found what its earlier run had left
+    // is one to start from in an empty target. The build made there is
+    // put back whole the next time.
+    p.clean();
+    assert_eq!(build(), new);
+    p.clean();
+    let hits = p.count("build_hit");
+    assert_eq!(build(), new);
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+    from_nothing("nothing-edited");
+}
+
+/// A compiler reads the names in every directory it is told to search
+/// for libraries, and a build script's output directory is one. A
+/// directory the script made there is a name of another kind than a file.
+#[test]
+fn a_compiler_lists_a_script_directory_that_holds_a_directory() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let value = p.root.join("value");
+    write(&value, "old");
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf};
+        fn main() {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            let include = out.join("include");
+            fs::create_dir_all(include.join("deep")).unwrap();
+            fs::copy("value", include.join("value.h")).unwrap();
+            fs::write(include.join("deep/other.h"), "other").unwrap();
+            fs::write(out.join("top.txt"), "top").unwrap();
+            println!("cargo:rustc-link-search=native={}", out.display());
+            println!("cargo:rerun-if-changed=value");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+            print!("{} {}", leaf::value(), include_str!(concat!(env!("OUT_DIR"), "/include/value.h")));
+        }"#,
+    );
+    a_listed_script_directory(
+        &p,
+        b"one:none old",
+        || {
+            write(&value, "new");
+            make_old(&value);
+        },
+        b"one:none new",
+    );
+}
+
+/// As the `cc` crate builds a library: it asks the C compiler which
+/// flags it takes by compiling one source, written only where there is
+/// none, to one object several times, compiles each source to an object
+/// and puts them in an archive it removed first.
+fn compile_c_as_the_cc_crate_does(root: &Path) {
+    write(root.join("native/both.h"), "int two(void);\n");
+    write(
+        root.join("native/one.c"),
+        "#include \"both.h\"\nint one(void) { return 1 + two(); }\n",
+    );
+    write(
+        root.join("native/two.c"),
+        "#include \"both.h\"\nint two(void) { return 2; }\n",
+    );
+    write(
+        root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+        fn main() {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            let check = out.join("flag_check.c");
+            if !check.exists() {
+                fs::write(&check, "int main(void) { return 0; }").unwrap();
+            }
+            let mut flags = Vec::new();
+            for flag in ["-Wno-unused-parameter", "-fvisibility=hidden", "-fno-plt"] {
+                let taken = Command::new("cc")
+                    .arg(flag)
+                    .arg("-o")
+                    .arg(out.join("flag_check"))
+                    .arg("-c")
+                    .arg(&check)
+                    .status()
+                    .unwrap()
+                    .success();
+                if taken {
+                    flags.push(flag);
+                }
+            }
+            let mut objects = Vec::new();
+            for name in ["one", "two"] {
+                let object = out.join(format!("0123456789abcdef-{name}.o"));
+                let compiled = Command::new("cc")
+                    .args(&flags)
+                    .args(["-Inative", "-c"])
+                    .arg(format!("native/{name}.c"))
+                    .arg("-o")
+                    .arg(&object)
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(compiled);
+                objects.push(object);
+            }
+            let archive = out.join("libnative.a");
+            let _ = fs::remove_file(&archive);
+            let ar = |how: &str| {
+                let mut ar = Command::new("ar");
+                ar.arg(how).arg(&archive);
+                ar
+            };
+            assert!(ar("cqD").args(&objects).status().unwrap().success());
+            assert!(ar("sD").status().unwrap().success());
+            println!("cargo:rustc-link-search=native={}", out.display());
+            println!("cargo:rustc-link-lib=static=native");
+            for file in ["one.c", "two.c", "both.h"] {
+                println!("cargo:rerun-if-changed=native/{file}");
+            }
+        }"#,
+    );
+    write(
+        root.join("src/main.rs"),
+        r#"extern "C" { fn one() -> i32; }
+        fn main() { print!("{} {}", leaf::value(), unsafe { one() }); }"#,
+    );
+}
+
+/// The object of a flag check is one name the script's C compiler wrote
+/// three times before any compiler of Cargo's listed the directory.
+#[test]
+fn a_compiler_lists_a_script_directory_its_c_compiler_wrote_a_name_in_three_times() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    compile_c_as_the_cc_crate_does(&p.root);
+    let source = p.root.join("native/two.c");
+    a_listed_script_directory(
+        &p,
+        b"one:none 3",
+        || {
+            write(
+                &source,
+                "#include \"both.h\"\nint two(void) { return 4; }\n",
+            );
+            make_old(&source);
+        },
+        b"one:none 5",
+    );
+}
+
+/// A target directory Cargo built before Jato knew of it holds what the
+/// script's first run left. The script runs again there, finds the
+/// source of its flag check and leaves it alone: the compiler that lists
+/// the directory sees a file this build did not write.
+#[test]
+fn a_file_a_script_finds_and_keeps_is_listed_beside_what_it_writes() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    compile_c_as_the_cc_crate_does(&p.root);
+    let target = p.root.join("target");
+    let why = || String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    success(
+        p.command()
+            .env("JATO_DISABLE", "1")
+            .args(["cargo", "build"]),
+    );
+    let kept = compiled_c(&target, "flag_check.c");
+    assert_eq!(kept.len(), 1);
+    let build = |said: &[u8]| {
+        p.run(&["build"]);
+        assert_eq!(
+            success(&mut Command::new(target.join("debug/app"))).stdout,
+            said
+        );
+        assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+    };
+    // A build goes on where it is until the record says what is there:
+    // the objects and the archive Cargo's own build left are replaced
+    // once, and a record that still asks for them is one to start from.
+    let settles = |said: &[u8]| {
+        let hits = p.count("build_hit");
+        for _ in 0..4 {
+            build(said);
+            if p.count("build_hit") > hits {
+                return;
+            }
+        }
+        panic!("the build never was its record: {}", why());
+    };
+    settles(b"one:none 3");
+    assert!(p.count("build_stored") >= 1, "{}", why());
+    // The compiler that lists the directory is made again, the script is
+    // not: the file is still what the build found.
+    let main = p.root.join("src/main.rs");
+    write(
+        &main,
+        r#"extern "C" { fn one() -> i32; }
+        fn main() { print!("{}! {}", leaf::value(), unsafe { one() }); }"#,
+    );
+    make_old(&main);
+    settles(b"one:none! 3");
+    // The script runs again and finds the file once more.
+    let source = p.root.join("native/two.c");
+    write(
+        &source,
+        "#include \"both.h\"\nint two(void) { return 4; }\n",
+    );
+    make_old(&source);
+    settles(b"one:none! 5");
+    assert_eq!(fs::read(&kept[0]).unwrap(), b"int main(void) { return 0; }");
+    let hits = p.count("build_hit");
+    // The file is no part of what this record puts back, and without it
+    // the record does not hold: the directory has other names.
+    fs::remove_file(&kept[0]).unwrap();
+    build(b"one:none! 5");
+    assert_eq!(p.count("build_hit"), hits, "{}", why());
+    assert_eq!(fs::read(&kept[0]).unwrap(), b"int main(void) { return 0; }");
+    // In an empty target the script writes the file itself, and that
+    // build is put back whole, file for file what one from nothing is.
+    p.clean();
+    build(b"one:none! 5");
+    p.clean();
+    let hits = p.count("build_hit");
+    build(b"one:none! 5");
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+    assert_as_from_nothing(&p, &target, "nothing-cache");
+}
+
+/// What a compiler listed has to be explained name by name by one
+/// writer. A file one build script wrote and another's then wrote again
+/// is nobody's: the build is not recorded, and the reason names the file.
+#[test]
+fn a_listed_script_directory_a_second_script_wrote_in_is_not_recorded() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\nlinks='leafnative'\n",
+    );
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"use std::{env, fs, path::PathBuf};
+        fn main() {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            fs::write(out.join("shared.txt"), "leaf").unwrap();
+            fs::write(out.join("own.txt"), "leaf").unwrap();
+            println!("cargo:rustc-link-search=native={}", out.display());
+            println!("cargo:dir={}", out.display());
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf};
+        fn main() {
+            let theirs = PathBuf::from(env::var_os("DEP_LEAFNATIVE_DIR").unwrap());
+            fs::write(theirs.join("shared.txt"), "app").unwrap();
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+    );
+    let target = p.root.join("target");
+    let build = || {
+        p.run(&["build"]);
+        assert_eq!(
+            success(&mut Command::new(target.join("debug/app"))).stdout,
+            b"one:none\n"
+        );
+    };
+    build();
+    assert_eq!(p.count("build_stored"), 0, "{}", p.stats());
+    assert!(p.count("build_uncacheable") >= 1, "{}", p.stats());
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert!(
+        why.contains("without a single prior writer for") && why.contains("out/shared.txt"),
+        "{why}"
+    );
+    // The compilers are answered one by one all the same.
+    p.clean();
+    let (_, misses) = p.during(build);
+    assert_eq!(misses, 0, "{}", p.stats());
+    assert_eq!(p.count("build_hit"), 0, "{}", p.stats());
 }
 
 fn names_in_search_directory(p: &Project) {

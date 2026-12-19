@@ -170,7 +170,7 @@ fn cargo_build_env() -> Digest {
 }
 const DIAG_SLOW_GOAL_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
-const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
+const PLAN_MAX_AGE_SECS: u64 = crate::plans::KEPT_FOR;
 const DIAG_OVERLAY_MAX_AGE_SECS: u64 = 48 * 3600;
 const DIAG_OVERLAY_MAX_DIRS: usize = 64;
 const DIAG_OVERLAY_INC_MAX_BYTES: u64 = 2 << 30;
@@ -1082,6 +1082,17 @@ impl CheckPlan {
         }
         serde_json::from_slice::<Self>(raw).map_or(0, |p| p.recorded_at_secs)
     }
+}
+
+/// When a plan in the index says it was made, by the head of the record.
+pub(crate) fn plan_made_at(stored: &[u8]) -> Option<u64> {
+    let mut head = [0u8; 16];
+    zstd::stream::read::Decoder::with_buffer(stored)
+        .ok()?
+        .read_exact(&mut head)
+        .ok()?;
+    head.starts_with(b"JCP")
+        .then(|| u64::from_le_bytes(head[8..16].try_into().unwrap()))
 }
 
 fn root_hash(ctx: &str, root: &Path) -> [u8; 32] {

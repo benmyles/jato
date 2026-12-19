@@ -72,6 +72,15 @@ pub enum State {
 }
 
 impl State {
+    /// Why a name that is taken now had to be free, for `jato why`.
+    fn free_name(&self) -> &'static str {
+        match self {
+            Self::RequiresAbsence => "a build script found the name free and went by that",
+            Self::SuppliedDirectory(_) => "a build script made that directory itself",
+            _ => "it was not there before",
+        }
+    }
+
     // The pin scan and full decode must agree on every condition,
     // including the legacy encodings used when evicting old entries.
     #[inline]
@@ -146,6 +155,16 @@ impl State {
 
     pub fn is_output_listing(&self) -> bool {
         matches!(self, Self::Dir(Some(_), dir) if dir.generated)
+    }
+
+    /// The names a directory was seen to hold beside a command's own
+    /// files, where those names are a condition of their own and not
+    /// answered for by the files a build puts back.
+    pub fn observed_listing(&self) -> Option<&Digest> {
+        match self {
+            Self::Dir(Some(names), dir) if !dir.generated => Some(names),
+            _ => None,
+        }
     }
 
     pub fn observed_directory(access: &crate::observe::Access) -> Self {
@@ -488,6 +507,9 @@ pub const LIBRARY_PATH: &[u8] = b"LD_LIBRARY_PATH";
 /// where the directory is. Such a result is for a compilation that is
 /// shown the directory at the same place, wherever the directory is.
 pub const MOUNT_AT: &[u8] = b"JATO_MOUNT_AT";
+/// The same for its workspace, of a compiler that was shown that at a
+/// place of Jato's own too and was started there.
+pub const WORK_AT: &[u8] = b"JATO_WORK_AT";
 
 /// A name the command looked for in the directories above its workspace,
 /// one after another: the way Cargo looks for its settings and for a
@@ -1523,7 +1545,7 @@ impl Manifest {
             let recorded = Path::new(OsStr::from_bytes(r.bytes()?));
             if mismatch.is_none() && roots.path(root) != Some(recorded) {
                 mismatch = Some(format!(
-                    "its output names {}, which is not where this build is",
+                    "it is tied to {}, which is not where this build is (its output names that place, or its compiler ran code that could read where it was)",
                     recorded.display()
                 ));
             }
@@ -1876,6 +1898,10 @@ pub struct Here<'a> {
     /// Earlier compiler records always pinned paths read by env!, but
     /// omitted pins for the loader's own search list.
     pub compiler: bool,
+    /// The result is looked at as one made somewhere else, to measure
+    /// another by: a variable that names where it was made is not held
+    /// to that place, nor a file to the number of names it had.
+    elsewhere: bool,
     /// What each path was found to be, kept across the candidates of one
     /// lookup so no file is examined twice.
     seen: HashMap<PathBuf, Seen>,
@@ -1887,8 +1913,30 @@ struct Seen {
     kind: Kind,
     stamp: Option<Stamp>,
     mode: u16,
+    /// Whether the file is the caller's own.
+    owned: bool,
     links: u64,
     digest: Option<(DigestUse, Digest)>,
+}
+
+/// What its owner may do with a file, and what running it or making
+/// files below it does on top of that.
+const OWNER: u16 = 0o7700;
+
+/// Whether a file is to whoever asks now what a record's mode says it
+/// was. What a mode lets others do is the mask of whoever made the file.
+/// A compiler acts on a file as its owner and passes no mode on, so a
+/// checkout or a target directory made under another mask is the same to
+/// it: inside the workspace and the target directory, which the one who
+/// builds there made, for a file that is the caller's own. A test or a
+/// build script can read a mode and copy it, and anything recorded for
+/// one is compared bit for bit.
+fn same_mode(recorded: u16, seen: &Seen, root: u8, compiler: bool) -> bool {
+    recorded == seen.mode
+        || (compiler
+            && seen.owned
+            && matches!(root, WORK | crate::roots::TARGET)
+            && recorded & OWNER == seen.mode & OWNER)
 }
 
 // A placed target input and its original name can resolve to the
@@ -1941,6 +1989,7 @@ impl<'a> Here<'a> {
             width,
             ansi,
             compiler: false,
+            elsewhere: false,
             seen: HashMap::new(),
         }
     }
@@ -1960,6 +2009,7 @@ impl<'a> Here<'a> {
             width,
             ansi,
             compiler: false,
+            elsewhere: false,
             seen: seen.0,
         }
     }
@@ -2070,6 +2120,7 @@ fn inspect(path: &Path, roots: &Roots) -> io::Result<Seen> {
             kind: kind_of(&meta),
             stamp: Some(Stamp::of(&meta)),
             mode: crate::observe::file_mode(&meta),
+            owned: meta.uid() == unsafe { libc::geteuid() },
             links: meta.nlink(),
             digest: None,
         },
@@ -2078,6 +2129,7 @@ fn inspect(path: &Path, roots: &Roots) -> io::Result<Seen> {
             kind: Kind::lookup_error(&e).ok_or(e)?,
             stamp: None,
             mode: 0,
+            owned: false,
             links: 0,
             digest: None,
         },
@@ -2364,6 +2416,7 @@ impl Manifest {
                 continue;
             }
             let roots = here.roots;
+            let compiler = here.compiler;
             let prior_seen = &here.seen;
             let stamps = store.stamps();
             let shared = store.shared_stamps().map(|s| s.as_ref());
@@ -2400,6 +2453,7 @@ impl Manifest {
                                 &mut path_buf,
                                 None,
                                 &mut hashed,
+                                compiler,
                             ) {
                                 Ok(()) => (),
                                 Err((why, change)) => {
@@ -2512,6 +2566,7 @@ impl Manifest {
                 continue;
             }
             let roots = here.roots;
+            let compiler = here.compiler;
             let prior_seen = &here.seen;
             let stamps = store.stamps();
             let shared = store.shared_stamps().map(|s| s.as_ref());
@@ -2550,6 +2605,7 @@ impl Manifest {
                                 &mut path_buf,
                                 sink,
                                 &mut hashed,
+                                compiler,
                             ) {
                                 diff_count.fetch_add(1, Ordering::Relaxed);
                                 diffs.push((Difference::new(at as u32, changed), why));
@@ -2953,6 +3009,7 @@ impl Manifest {
         path_buf: &mut PathBuf,
         mut seen_local: Option<&mut Vec<(PathBuf, Seen)>>,
         hashed: &mut u64,
+        compiler: bool,
     ) -> Result<(), (String, Changed)> {
         let other = |why: String| Err((why, Changed::Otherwise));
         if !roots.join_into(input.root, &input.path, path_buf) {
@@ -3020,27 +3077,43 @@ impl Manifest {
                 Ok(())
             }
             (State::Absent, Kind::File) => {
+                let mut why = "the record wrote no file there";
                 if let Some(out) = self.own_output_found_absent(input) {
                     let (result, bytes) =
                         crate::cas::holds_readonly(out, path, None, roots, stamps, shared);
                     *hashed += bytes;
-                    if result.is_ok() {
-                        push_seen(seen);
-                        return Ok(());
+                    match result {
+                        Ok(()) => {
+                            push_seen(seen);
+                            return Ok(());
+                        }
+                        Err(reason) => why = reason,
                     }
                 }
                 push_seen(seen);
-                Err((format!("{} now exists", path.display()), Changed::Added))
+                Err((
+                    format!("{} now exists ({why})", path.display()),
+                    Changed::Added,
+                ))
             }
             (State::Absent | State::RequiresAbsence | State::SuppliedDirectory(_), _) => {
                 push_seen(seen);
-                Err((format!("{} now exists", path.display()), Changed::Added))
+                Err((
+                    format!(
+                        "{} now exists ({})",
+                        path.display(),
+                        input.state.free_name()
+                    ),
+                    Changed::Added,
+                ))
             }
             (_, Kind::Absent) => {
                 push_seen(seen);
                 Err((format!("{} is gone", path.display()), Changed::Removed))
             }
-            (State::Dir(_, dir), Kind::Dir) if seen.mode != dir.mode => {
+            (State::Dir(_, dir), Kind::Dir)
+                if !same_mode(dir.mode, &seen, input.root, compiler) =>
+            {
                 push_seen(seen);
                 Err((
                     format!("{} changed permissions", path.display()),
@@ -3086,7 +3159,7 @@ impl Manifest {
                         },
                     ));
                 }
-                if seen.mode != *mode {
+                if !same_mode(*mode, &seen, input.root, compiler) {
                     return Err((
                         format!("the permissions of {} changed", path.display()),
                         Changed::Permissions,
@@ -3967,12 +4040,64 @@ impl Manifest {
         for (root, recorded) in &self.pins {
             if roots.path(*root) != Some(recorded.as_path()) {
                 return Err(format!(
-                    "its output names {}, which is not where this build is",
+                    "it is tied to {}, which is not where this build is (its output names that place, or its compiler ran code that could read where it was)",
                     recorded.display()
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Whether this result would be found here but for where it was made:
+    /// one a compiler made that was told where its workspace and its
+    /// target directory are, somewhere else, of sources that are the same
+    /// here. What such a compiler made is what a compiler here is
+    /// measured by, when it is shown its workspace at a place of Jato's
+    /// own: only where both make the same is the result one of any place.
+    pub(crate) fn holds_but_for_its_place(
+        &self,
+        here: &mut Here<'_>,
+        store: &mut Store,
+    ) -> Option<Result<(), String>> {
+        if self.placed(here.roots).is_ok()
+            || self
+                .env
+                .iter()
+                .any(|(name, _)| name == MOUNT_AT || name == WORK_AT)
+        {
+            return None;
+        }
+        here.elsewhere = true;
+        let held = self
+            .settled_anywhere(here)
+            .map_err(|e| e.why)
+            .and_then(|()| {
+                self.inputs.iter().try_for_each(|input| {
+                    self.as_recorded(input, here, store).map_err(|(why, _)| why)
+                })
+            });
+        here.elsewhere = false;
+        Some(held)
+    }
+
+    /// The files of this result that a compiler makes the same of the
+    /// same sources every time, by their place in the target directory,
+    /// length and digest: the metadata of a crate, which holds a hash of
+    /// all its source once every macro has run, and a program. An archive
+    /// names the objects in it otherwise each time, and goes by the
+    /// metadata beside it.
+    pub(crate) fn made_alike(&self) -> Vec<(PathBuf, u64, Digest)> {
+        self.outputs
+            .iter()
+            .filter(|out| {
+                let extension = out.path.extension();
+                out.root == crate::roots::TARGET
+                    && out.encoding == Encoding::Raw
+                    && (extension == Some(OsStr::new("rmeta"))
+                        || (out.mode & 0o111 != 0 && extension.is_none()))
+            })
+            .map(|out| (out.path.clone(), out.size, out.digest))
+            .collect()
     }
 
     /// The same as `settled`, wherever the result was made.
@@ -4028,16 +4153,27 @@ impl Manifest {
                 // has the name without a place, and is tied as before.
                 // So is a result whose compiler was shown the directory
                 // at a place inside it.
+                //
+                // The same holds for the workspace of a compiler that was
+                // shown its workspace at such a place, by the entry that
+                // says where.
                 let shown = |id| {
-                    id == crate::roots::TARGET
-                        && self.env.iter().any(|(name, at)| {
-                            name == MOUNT_AT
-                                && at.as_ref().is_some_and(|at| {
-                                    !crate::roots::marks_root(at, crate::roots::TARGET)
-                                })
-                        })
+                    let entry = if id == crate::roots::TARGET {
+                        MOUNT_AT
+                    } else {
+                        WORK_AT
+                    };
+                    self.env.iter().any(|(name, at)| {
+                        name == entry
+                            && at.as_ref().is_some_and(|at| {
+                                !crate::roots::marks_root(at, crate::roots::TARGET)
+                                    && (id == crate::roots::TARGET
+                                        || !crate::roots::marks_root(at, WORK))
+                            })
+                    })
                 };
                 if !assigned_target
+                    && !here.elsewhere
                     && !(name == LIBRARY_PATH && (self.loader_only || here.compiler))
                     && let Some(value) = recorded
                     && [WORK, crate::roots::TARGET].into_iter().any(|id| {
@@ -4256,21 +4392,45 @@ impl Manifest {
             ) => Ok(()),
             (state, Kind::Absent) if state.is_output_listing() => Ok(()),
             (State::Absent, Kind::File) => {
-                if let Some(out) = self.own_output_found_absent(input)
-                    && store.holds(out, &path, here.roots)
-                {
-                    return Ok(());
+                let mut why = "the record wrote no file there";
+                if let Some(out) = self.own_output_found_absent(input) {
+                    if store.holds(out, &path, here.roots) {
+                        return Ok(());
+                    }
+                    why = crate::cas::holds_readonly(
+                        out,
+                        &path,
+                        None,
+                        here.roots,
+                        store.stamps(),
+                        None,
+                    )
+                    .0
+                    .err()
+                    .unwrap_or("it changed meanwhile");
                 }
-                Err((format!("{} now exists", path.display()), Changed::Added))
+                Err((
+                    format!("{} now exists ({why})", path.display()),
+                    Changed::Added,
+                ))
             }
-            (State::Absent | State::RequiresAbsence | State::SuppliedDirectory(_), _) => {
-                Err((format!("{} now exists", path.display()), Changed::Added))
-            }
-            (_, Kind::Absent) => Err((format!("{} is gone", path.display()), Changed::Removed)),
-            (State::Dir(_, dir), Kind::Dir) if seen.mode != dir.mode => Err((
-                format!("{} changed permissions", path.display()),
-                Changed::Permissions,
+            (State::Absent | State::RequiresAbsence | State::SuppliedDirectory(_), _) => Err((
+                format!(
+                    "{} now exists ({})",
+                    path.display(),
+                    input.state.free_name()
+                ),
+                Changed::Added,
             )),
+            (_, Kind::Absent) => Err((format!("{} is gone", path.display()), Changed::Removed)),
+            (State::Dir(_, dir), Kind::Dir)
+                if !same_mode(dir.mode, &seen, input.root, here.compiler) =>
+            {
+                Err((
+                    format!("{} changed permissions", path.display()),
+                    Changed::Permissions,
+                ))
+            }
             (State::Dir(None, _), Kind::Dir) => Ok(()),
             (State::Dir(Some(recorded), _), Kind::Dir) => {
                 let outputs = self
@@ -4293,7 +4453,11 @@ impl Manifest {
                 | State::Update(recorded, mode, links),
                 Kind::File,
             ) => {
-                if seen.links != *links {
+                // How many names a file has is no part of what a compiler
+                // made of it: Cargo and the cache give a library's metadata
+                // other names while and after it is written, and a result
+                // that is only a measure was read at another moment.
+                if seen.links != *links && !here.elsewhere {
                     return Err((
                         format!("the hard-link count of {} changed", path.display()),
                         if *links == 2 && seen.links == 3 {
@@ -4303,7 +4467,7 @@ impl Manifest {
                         },
                     ));
                 }
-                if seen.mode != *mode {
+                if !same_mode(*mode, &seen, input.root, here.compiler) {
                     return Err((
                         format!("the permissions of {} changed", path.display()),
                         Changed::Permissions,
@@ -5337,6 +5501,63 @@ mod tests {
         assert!(m.settled(&mut here).is_ok());
         assert!(Manifest::read_env(&mut Reader(&[2, 0]), b"WATCHED").is_err());
         assert!(Manifest::read_env(&mut Reader(&[2, 2]), LIBRARY_PATH).is_err());
+    }
+
+    #[test]
+    fn a_mode_is_compared_by_what_the_owner_may_do_with_a_file_of_the_build() {
+        let seen = |mode: u16, owned: bool| Seen {
+            link: None,
+            kind: Kind::Dir,
+            stamp: None,
+            mode,
+            owned,
+            links: 1,
+            digest: None,
+        };
+        for root in [WORK, crate::roots::TARGET] {
+            // Another mask: what others may do there.
+            for (recorded, now) in [
+                (0o755, 0o700),
+                (0o755, 0o775),
+                (0o2700, 0o2775),
+                (0o644, 0o600),
+            ] {
+                assert!(
+                    same_mode(recorded, &seen(now, true), root, true),
+                    "{recorded:o} {now:o}"
+                );
+                // Somebody else's file is to the caller what its other
+                // bits say, and a test or a script can read any of them.
+                assert!(
+                    !same_mode(recorded, &seen(now, false), root, true),
+                    "{recorded:o} {now:o}"
+                );
+                assert!(
+                    !same_mode(recorded, &seen(now, true), root, false),
+                    "{recorded:o} {now:o}"
+                );
+            }
+            // What the owner may do.
+            for (recorded, now) in [
+                (0o755, 0o555),
+                (0o644, 0o744),
+                (0o755, 0o655),
+                (0o600, 0o400),
+                (0o755, 0o2775),
+                (0o755, 0o4755),
+            ] {
+                assert!(
+                    !same_mode(recorded, &seen(now, true), root, true),
+                    "{recorded:o} {now:o}"
+                );
+            }
+        }
+        // Outside the workspace and the target directory nothing says
+        // who made a file.
+        for root in [crate::roots::ABSOLUTE, crate::roots::ORIGINAL] {
+            assert!(!same_mode(0o755, &seen(0o700, true), root, true));
+            assert!(same_mode(0o755, &seen(0o755, false), root, false));
+        }
     }
 
     #[test]
