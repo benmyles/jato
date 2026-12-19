@@ -105,12 +105,14 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             let mounted = mount_real.as_deref().zip(mount_mp.as_deref());
             let waited = place.as_ref().map_or(0, |p| p.waited.as_millis() as u64);
             let mut hidden = None;
+            let mut said = false;
             let cwd = std::env::current_dir()?;
             let shown = mount_mp.as_deref().map(crate::mount::work_mountpoint);
             let work = shown.as_deref().map(|at| (cwd.as_path(), at));
             if let Some(hide) =
                 mounted.and_then(|(real, mp)| command::Hide::of(hide, real, mp, work))
             {
+                said = hide.said;
                 // The supervisor saw what the compiler examined, and it
                 // looks at what the compiler wrote: what this process
                 // reads is taken for Cargo's own reading.
@@ -183,9 +185,10 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             w.number(waited);
             // Only a process that says so kept the target directory from
             // its compiler: one of another version of Jato does not know
-            // it was asked to.
+            // it was asked to. Nor does one know to give the compiler a
+            // variable that names the place the directory is shown at.
             if kept {
-                w.0.push(1);
+                w.0.push(if said { command::KEPT_AND_SAID } else { 1 });
             }
             // The supervisor decides when the compiler can return.
             // Metadata must be captured before Cargo can replace it.
@@ -346,11 +349,13 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             let cwd = std::env::current_dir()?;
             let shown = mount_mp.as_deref().map(crate::mount::work_mountpoint);
             let work = shown.as_deref().map(|at| (cwd.as_path(), at));
+            let mut said = false;
             if let Some(mut hide) =
                 mounted.and_then(|(real, mp)| command::Hide::of(hide, real, mp, work))
             {
                 hide.proof = proof.as_deref();
                 tried = true;
+                said = hide.said;
                 match command::run_piped_hidden(
                     &argv,
                     Some(config.clone()),
@@ -423,6 +428,11 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             if tried {
                 w.0.push(went);
                 w.bytes(why.as_bytes());
+                // And that the compiler was given a variable naming the
+                // place its target directory is shown at.
+                if said && went == 0 {
+                    w.0.push(command::KEPT_AND_SAID);
+                }
             }
             if wire::send(&mut stream, &w.0).is_ok() {
                 let _ = wire::receive(&mut stream);
@@ -1475,8 +1485,12 @@ impl Server {
                     &mut store,
                     std::time::Duration::from_millis(r.number()?),
                 );
-                if job.hidden() && r.0 != [1] {
-                    job.stay_real();
+                if job.hidden() {
+                    match r.0 {
+                        [command::KEPT_AND_SAID] => (),
+                        [1] => job.left_unsaid(),
+                        _ => job.stay_real(),
+                    }
                 }
                 // For a successful rustc compilation started by Cargo itself
                 // (not by a build script probe, which may delete its temp
@@ -1734,6 +1748,9 @@ impl Server {
                         } else if let went @ 1.. = r.byte()? {
                             let why = String::from_utf8_lossy(r.bytes()?).into_owned();
                             job.went_real(&store, &recipe, went == 2, &why);
+                        } else if r.bytes().is_err() || r.0 != [command::KEPT_AND_SAID] {
+                            // Nor that it was given the variable.
+                            job.left_unsaid();
                         }
                         job.name_dep_outputs(&ran, &mut report);
                         command::waited(

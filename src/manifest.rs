@@ -507,6 +507,33 @@ pub const LIBRARY_PATH: &[u8] = b"LD_LIBRARY_PATH";
 /// where the directory is. Such a result is for a compilation that is
 /// shown the directory at the same place, wherever the directory is.
 pub const MOUNT_AT: &[u8] = b"JATO_MOUNT_AT";
+
+const TARGET_DIR: &[u8] = b"CARGO_TARGET_DIR";
+
+/// Among a result's variables: its compiler came out the same as one
+/// that was told where its target directory is, in another checkout,
+/// where `CARGO_TARGET_DIR` was set for one of the two and not for the
+/// other. Neither went by whether the variable is set, and the result is
+/// one for every build whose variable says no more than which directory
+/// Cargo uses. An earlier Jato is given no such variable and misses the
+/// result.
+pub const SAID_ALIKE: &[u8] = b"JATO_TARGET_SAID";
+
+/// How a build said where its target directory is, for a line that says
+/// why a result was not used: never the value, which is long and tells
+/// nobody more.
+fn said_how(said: Option<&[u8]>, be: &str, name: &str) -> String {
+    match said {
+        None => format!("{be} not set"),
+        Some(said) if crate::roots::is_root(said, crate::roots::TARGET) => {
+            format!("{name} the target directory in full")
+        }
+        Some(said) if said.first() == Some(&b'/') || said.contains(&0) => {
+            format!("{name} another directory")
+        }
+        Some(_) => format!("{name} a directory from where Cargo was started"),
+    }
+}
 /// The same for its workspace, of a compiler that was shown that at a
 /// place of Jato's own too and was started there.
 pub const WORK_AT: &[u8] = b"JATO_WORK_AT";
@@ -2024,6 +2051,11 @@ pub struct Here<'a> {
     /// another by: a variable that names where it was made is not held
     /// to that place, nor a file to the number of names it had.
     elsewhere: bool,
+    /// The `CARGO_TARGET_DIR` the build was started with, as a record
+    /// keeps one, where the compiler here is given the variable naming
+    /// the place its target directory is shown at instead
+    /// (`Job::target_dir_said`), which is what `env` then says.
+    pub target_dir_said: Option<Option<Vec<u8>>>,
     /// What each path was found to be, kept across the candidates of one
     /// lookup so no file is examined twice.
     seen: HashMap<PathBuf, Seen>,
@@ -2112,6 +2144,7 @@ impl<'a> Here<'a> {
             ansi,
             compiler: false,
             elsewhere: false,
+            target_dir_said: None,
             seen: HashMap::new(),
         }
     }
@@ -2132,6 +2165,7 @@ impl<'a> Here<'a> {
             ansi,
             compiler: false,
             elsewhere: false,
+            target_dir_said: None,
             seen: seen.0,
         }
     }
@@ -4248,6 +4282,19 @@ impl Manifest {
         Ok(())
     }
 
+    /// Whether `recorded`, the `CARGO_TARGET_DIR` of a compiler that was
+    /// told where its target directory is, said no more than which
+    /// directory that is: not set, the directory's name, or the end of it.
+    fn said_no_more(&self, recorded: Option<&[u8]>) -> bool {
+        let Some(said) = recorded else {
+            return true;
+        };
+        crate::roots::is_root(said, crate::roots::TARGET)
+            || self.pins.iter().any(|(root, dir)| {
+                *root == crate::roots::TARGET && crate::roots::ends_as(dir, said)
+            })
+    }
+
     /// Whether this result would be found here but for where it was made:
     /// one a compiler made that was told where its workspace and its
     /// target directory are, somewhere else, of sources that are the same
@@ -4369,7 +4416,42 @@ impl Manifest {
         }
         for (name, recorded) in &self.env {
             let variable = OsStr::from_bytes(name);
-            let current = here.env.get(variable).map(|v| here.roots.mark_os(v));
+            let mut current = here.env.get(variable).map(|v| here.roots.mark_os(v));
+            // The compiler here is kept from its target directory, in a
+            // build whose `CARGO_TARGET_DIR` says no more than which
+            // directory Cargo uses: not set, the directory's name, or
+            // the end of it. The last two say the same to such a
+            // compiler, which is given the place the directory is shown
+            // at for either, and `env` says the name.
+            if name == TARGET_DIR
+                && let Some(said) = &here.target_dir_said
+            {
+                let has = |entry: &[u8]| self.env.iter().any(|(name, _)| name == entry);
+                let kept = has(MOUNT_AT);
+                let taken = if !kept {
+                    // A compiler that was told where its directory is saw
+                    // the variable as its build had it. Somewhere else,
+                    // with a variable that said no more, it is one to
+                    // measure this compiler by: only where both make the
+                    // same is anything kept, and what is kept says
+                    // whether the two differed in having the variable.
+                    here.elsewhere && self.said_no_more(recorded.as_deref())
+                } else {
+                    // One that was kept from it and given what its build
+                    // said, by a Jato that left the variable alone,
+                    // answers a build that says the same, as it did. One
+                    // that came out the same whether the variable was
+                    // set or not says so.
+                    said.as_deref() == recorded.as_deref()
+                        || (has(SAID_ALIKE) && self.said_no_more(recorded.as_deref()))
+                };
+                if taken {
+                    current = recorded.as_deref().map(std::borrow::Cow::Borrowed);
+                } else if !kept {
+                    // Here it answers a build that says the same.
+                    current = said.as_deref().map(std::borrow::Cow::Borrowed);
+                }
+            }
             if current.as_deref() == recorded.as_deref() {
                 // Legacy script and whole-build records marked watched
                 // paths without pinning them. This check also applies
@@ -4440,6 +4522,21 @@ impl Manifest {
                 self.libraries_found_alike(recorded.as_deref(), here)
                     .map_err(|why| CheckFailure::new("loader", why))?;
                 continue;
+            }
+            if name == TARGET_DIR {
+                let own = here.env.get(variable).map(|v| here.roots.mark_os(v));
+                let said = here
+                    .target_dir_said
+                    .as_ref()
+                    .map_or(own.as_deref(), |said| said.as_deref());
+                return Err(CheckFailure::new(
+                    "env",
+                    format!(
+                        "the environment variable CARGO_TARGET_DIR changed: it {} then and {} now",
+                        said_how(recorded.as_deref(), "was", "named"),
+                        said_how(said, "is", "names"),
+                    ),
+                ));
             }
             return Err(CheckFailure::new(
                 "env",
@@ -5991,6 +6088,177 @@ mod tests {
         for root in [crate::roots::ABSOLUTE, crate::roots::ORIGINAL] {
             assert!(!same_mode(0o755, &seen(0o700, true), root, true));
             assert!(same_mode(0o755, &seen(0o755, false), root, false));
+        }
+    }
+
+    #[test]
+    fn a_target_directory_said_another_way_is_taken_only_where_that_says_no_more() {
+        use crate::roots::Root;
+        let at = |work: &str| Roots {
+            work: Some(Root::at(work.into())),
+            target: Some(Root::at(format!("{work}/target").into())),
+        };
+        let (here, there) = (at("/repo"), at("/other/checkout"));
+        let shown = b"/cache/mnt/target".to_vec();
+        // What a compiler that is kept from its target directory is said
+        // to have been given: the place the directory is shown at, the
+        // variable naming the directory where the build set it, and that
+        // a result made either way will do.
+        let env = |set: bool| -> Env {
+            let mut env: Env = [
+                (
+                    OsStr::from_bytes(MOUNT_AT).to_owned(),
+                    "/cache/mnt/target".into(),
+                ),
+                (OsStr::from_bytes(SAID_ALIKE).to_owned(), "either".into()),
+            ]
+            .into_iter()
+            .collect();
+            if set {
+                env.insert("CARGO_TARGET_DIR".into(), "/repo/target".into());
+            }
+            env
+        };
+        // The build said nothing, the end of the name, or the name.
+        let said = [
+            None,
+            Some(b"target".to_vec()),
+            Some(here.mark(b"/repo/target").into_owned()),
+        ];
+        let check = |m: &Manifest, set: bool, said: Option<&Option<Vec<u8>>>, elsewhere: bool| {
+            let env = env(set);
+            let mut at = Here::new(&here, &env, &[], None, false);
+            at.target_dir_said = said.cloned();
+            at.elsewhere = elsewhere;
+            m.settled_anywhere(&mut at).map_err(|e| e.why)
+        };
+        let hidden = |recorded: Option<&[u8]>, either: bool| {
+            let mut env = vec![
+                (MOUNT_AT.to_vec(), Some(shown.clone())),
+                (TARGET_DIR.to_vec(), recorded.map(<[u8]>::to_vec)),
+            ];
+            if either {
+                env.push((SAID_ALIKE.to_vec(), Some(b"either".to_vec())));
+            }
+            Manifest {
+                env,
+                ..Manifest::default()
+            }
+        };
+        let name = here.mark(b"/repo/target").into_owned();
+        // A result whose compiler was given the directory's name answers
+        // a build that says the name or its end, and not one that says
+        // nothing: whether the variable is set is something code goes by.
+        let named = hidden(Some(&name), false);
+        assert_eq!(check(&named, true, Some(&said[1]), false), Ok(()));
+        assert_eq!(check(&named, true, Some(&said[2]), false), Ok(()));
+        assert_eq!(
+            check(&named, false, Some(&said[0]), false),
+            Err("the environment variable CARGO_TARGET_DIR changed: it named the target directory in full then and is not set now".to_owned())
+        );
+        // And the reverse.
+        let unset = hidden(None, false);
+        assert_eq!(check(&unset, false, Some(&said[0]), false), Ok(()));
+        assert_eq!(
+            check(&unset, true, Some(&said[1]), false),
+            Err("the environment variable CARGO_TARGET_DIR changed: it was not set then and names a directory from where Cargo was started now".to_owned())
+        );
+        assert!(check(&unset, true, Some(&said[2]), false).is_err());
+        // One that came out the same either way says so, and answers all
+        // three.
+        for either in [hidden(Some(&name), true), hidden(None, true)] {
+            for (set, said) in [(false, &said[0]), (true, &said[1]), (true, &said[2])] {
+                assert_eq!(check(&either, set, Some(said), false), Ok(()));
+            }
+            // Not a build whose variable names another directory, which
+            // is not said to take either.
+            let mut other = env(true);
+            other.remove(OsStr::from_bytes(SAID_ALIKE));
+            other.insert("CARGO_TARGET_DIR".into(), "/somewhere/else".into());
+            let mut at = Here::new(&here, &other, &[], None, false);
+            assert!(either.settled_anywhere(&mut at).is_err());
+        }
+        // A result an earlier Jato made, for a compiler that was given
+        // the end of the name, answers a build that says the same.
+        let end = hidden(Some(b"target"), false);
+        assert_eq!(check(&end, true, Some(&said[1]), false), Ok(()));
+        assert!(check(&end, true, Some(&said[2]), false).is_err());
+        assert!(check(&end, false, Some(&said[0]), false).is_err());
+        // A compiler that was told where its directory is, in another
+        // checkout, is one to measure by whichever of the three ways its
+        // build said the directory, and only to measure by.
+        let told = |recorded: Option<&[u8]>| Manifest {
+            env: vec![(TARGET_DIR.to_vec(), recorded.map(<[u8]>::to_vec))],
+            pins: vec![
+                (WORK, "/other/checkout".into()),
+                (crate::roots::TARGET, "/other/checkout/target".into()),
+            ],
+            ..Manifest::default()
+        };
+        let there_name = there.mark(b"/other/checkout/target").into_owned();
+        for recorded in [None, Some(&b"target"[..]), Some(&there_name[..])] {
+            let m = told(recorded);
+            for (set, said) in [(false, &said[0]), (true, &said[1]), (true, &said[2])] {
+                let mut wanted = env(set);
+                wanted.remove(OsStr::from_bytes(MOUNT_AT));
+                let mut at = Here::new(&here, &wanted, &[], None, false);
+                at.target_dir_said = Some(said.clone());
+                at.elsewhere = true;
+                assert_eq!(
+                    m.settled_anywhere(&mut at).map_err(|e| e.why),
+                    Ok(()),
+                    "{recorded:?} {said:?}"
+                );
+                // Not to use as it is, unless it says what this build
+                // says and no place: where it was made is asked first.
+                at.elsewhere = false;
+                let same =
+                    recorded.map(<[u8]>::to_vec) == *said && recorded != Some(&there_name[..]);
+                assert_eq!(
+                    m.settled_anywhere(&mut at).is_ok(),
+                    same,
+                    "{recorded:?} {said:?}"
+                );
+            }
+        }
+        // One whose variable named another directory, or the end of
+        // another name, is none.
+        for recorded in [&b"/somewhere/else"[..], b"out", b"../target"] {
+            let m = told(Some(recorded));
+            let wanted = env(false);
+            let mut at = Here::new(&here, &wanted, &[], None, false);
+            at.target_dir_said = Some(None);
+            at.elsewhere = true;
+            assert!(m.settled_anywhere(&mut at).is_err(), "{recorded:?}");
+        }
+        // And a build that is not said to take any of this is held to
+        // what its variable says, as every build was.
+        assert!(check(&told(None), true, None, true).is_err());
+        // A compiler that was told, here, saw the variable as its build
+        // had it, and answers a build that says exactly that.
+        let told_here = |recorded: Option<&[u8]>| Manifest {
+            env: vec![(TARGET_DIR.to_vec(), recorded.map(<[u8]>::to_vec))],
+            pins: vec![
+                (WORK, "/repo".into()),
+                (crate::roots::TARGET, "/repo/target".into()),
+            ],
+            ..Manifest::default()
+        };
+        for (at, recorded) in [None, Some(&b"target"[..]), Some(&name[..])]
+            .into_iter()
+            .enumerate()
+        {
+            let m = told_here(recorded);
+            for (asked, (set, said)) in [(false, &said[0]), (true, &said[1]), (true, &said[2])]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    check(&m, set, Some(said), false).is_ok(),
+                    at == asked,
+                    "{recorded:?} {said:?}"
+                );
+            }
         }
     }
 

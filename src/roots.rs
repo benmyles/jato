@@ -142,6 +142,28 @@ pub(crate) fn marks_root(bytes: &[u8], id: u8) -> bool {
             .any(|mark| memchr::memmem::find(bytes, mark).is_some())
 }
 
+/// Whether stored text is a root's name and nothing more.
+pub(crate) fn is_root(bytes: &[u8], id: u8) -> bool {
+    matches!(id, WORK | TARGET) && (bytes == MARKS[id as usize] || bytes == REAL_MARKS[id as usize])
+}
+
+/// Whether `said` is the end of the name of `dir`: a name that does not
+/// start at the top of the filesystem, goes nowhere up, and leads to
+/// `dir` from one of the directories above it.
+pub(crate) fn ends_as(dir: &Path, said: &[u8]) -> bool {
+    use std::path::Component;
+    let said = Path::new(OsStr::from_bytes(said));
+    let mut parts = said.components().peekable();
+    while parts.peek() == Some(&Component::CurDir) {
+        parts.next();
+    }
+    let rest: PathBuf = parts.collect();
+    dir.is_absolute()
+        && !rest.as_os_str().is_empty()
+        && rest.components().all(|c| matches!(c, Component::Normal(_)))
+        && dir.ends_with(&rest)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Root {
     /// As Cargo spells it.
@@ -961,6 +983,42 @@ mod tests {
                 real: None,
             }),
         }
+    }
+
+    #[test]
+    fn the_end_of_a_directorys_name_leads_to_it_from_above() {
+        let dir = Path::new("/home/u/checkout/target");
+        for said in [
+            "target",
+            "./target",
+            "target/",
+            "checkout/target",
+            "././checkout/target",
+        ] {
+            assert!(ends_as(dir, said.as_bytes()), "{said}");
+        }
+        for said in [
+            "",
+            ".",
+            "/home/u/checkout/target",
+            "/target",
+            "../target",
+            "checkout/../target",
+            "arget",
+            "out",
+            "target/debug",
+        ] {
+            assert!(!ends_as(dir, said.as_bytes()), "{said}");
+        }
+        assert!(!ends_as(Path::new("target"), b"target"));
+        let roots = roots("/home/u/checkout", "/home/u/checkout/target");
+        assert!(is_root(&roots.mark(b"/home/u/checkout/target"), TARGET));
+        assert!(!is_root(&roots.mark(b"/home/u/checkout/target"), WORK));
+        assert!(!is_root(
+            &roots.mark(b"/home/u/checkout/target/debug"),
+            TARGET
+        ));
+        assert!(!is_root(b"target", TARGET));
     }
 
     #[test]

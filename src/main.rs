@@ -304,6 +304,8 @@ Environment
                       0.22.291 (0: where its target directory is as well)
   JATO_HIDE_LIBRARIES=0
                       Tell libraries with code where their workspace is
+  JATO_SAY_TARGET=0   Keep results apart by how CARGO_TARGET_DIR named the target
+                      directory, as before 0.22.296
   JATO_STORAGE=packed Keep compressed copies even where files can be cloned
   JATO_VERIFY=1       Check restored bytes on filesystems that checksum them
   JATO_REMOTE         Shared/remote cache URL (file:///path or http://host[:port][/prefix])

@@ -758,7 +758,74 @@ pub struct Hide<'a> {
     /// record has it: the process that starts a compiler for a build that
     /// is watched whole asks.
     pub proof: Option<&'a [Made]>,
+    /// The compiler is given `CARGO_TARGET_DIR` naming the mountpoint
+    /// where the build was started with the variable naming the end of
+    /// the directory's name, and that end leads to the directory from
+    /// where the compiler runs as it did from where Cargo was started.
+    /// The directory's full name is replaced by the mountpoint like any
+    /// other name of it, so both say the same to a compiler that is not
+    /// to learn where the directory is. A variable that is not set stays
+    /// so: whether it is set is something code can go by without a
+    /// letter of the name. See [`says_no_more`].
+    pub said: bool,
 }
+
+/// In the byte that says how a compiler is hidden from: it is given
+/// `CARGO_TARGET_DIR` naming the mountpoint whatever its caller's says.
+const SAYS_TARGET: u8 = 64;
+
+const TARGET_DIR: &str = "CARGO_TARGET_DIR";
+
+/// `JATO_SAY_TARGET=0`: every build's `CARGO_TARGET_DIR` is part of what
+/// its compilers made exactly as it was set, as before 0.22.296.
+fn says_alike() -> bool {
+    env::var_os("JATO_SAY_TARGET").is_none_or(|v| v != "0")
+}
+
+/// What the process that started a compiler says of one it kept from its
+/// target directory and gave `CARGO_TARGET_DIR` naming the mountpoint,
+/// where one that only kept it says `1`.
+pub const KEPT_AND_SAID: u8 = 3;
+
+/// Whether `said`, the `CARGO_TARGET_DIR` a build was started with, says
+/// no more of the target directory `real` to a compiler that runs in
+/// `cwd` than that it is the one Cargo uses: not set, where Cargo went by
+/// an argument, its configuration or the workspace; the directory's
+/// name; or the end of that name, where it leads to the directory from
+/// `cwd`. Cargo reads such a name from the directory it was started in,
+/// and code a compiler runs reads it from the compiler's: a crate Cargo
+/// keeps elsewhere, and any crate of a build started further down in the
+/// workspace, is led somewhere else by it. A value that names another
+/// directory says something else again. Those are left alone everywhere.
+pub fn says_no_more(said: Option<&OsStr>, cwd: &Path, real: &Path) -> bool {
+    match said {
+        None => true,
+        Some(said) => said == real.as_os_str() || names_from(said, cwd, real),
+    }
+}
+
+/// Whether `said` is the end of the name of `real` and leads there from
+/// `cwd`.
+fn names_from(said: &OsStr, cwd: &Path, real: &Path) -> bool {
+    let rest: PathBuf = Path::new(said)
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir))
+        .collect();
+    roots::ends_as(real, said.as_bytes()) && cwd.join(rest) == real
+}
+
+/// Whether the dep-info `text` says that the crate's source asked for
+/// `CARGO_TARGET_DIR`, with `env!` or `option_env!`.
+fn asks_target_dir(text: &[u8]) -> bool {
+    text.split(|b| *b == b'\n')
+        .filter_map(|line| line.strip_prefix(b"# env-dep:"))
+        .any(|line| {
+            line.strip_prefix(TARGET_DIR.as_bytes())
+                .is_some_and(|rest| rest.is_empty() || rest[0] == b'=')
+        })
+}
+
+const ASKS_TARGET_DIR: &str = "its source asks for CARGO_TARGET_DIR, which the compiler was given otherwise than the build was started with";
 
 impl<'a> Hide<'a> {
     /// As it is said to the process that starts the compiler.
@@ -767,6 +834,7 @@ impl<'a> Hide<'a> {
             | u8::from(self.local) << 2
             | u8::from(self.bare) << 3
             | u8::from(self.work.is_some()) << 4
+            | if self.said { SAYS_TARGET } else { 0 }
     }
 
     /// `work` is the directory the compiler would be started in and the
@@ -786,6 +854,7 @@ impl<'a> Hide<'a> {
             bare: byte & 8 != 0,
             work: work.filter(|_| byte & 16 != 0),
             proof: None,
+            said: byte & SAYS_TARGET != 0,
         })
     }
 
@@ -927,6 +996,12 @@ pub struct Job {
     /// same inputs in every one. Decided before it runs, and taken back
     /// where its output turns out to hold the name.
     hidden: std::sync::atomic::AtomicBool,
+    /// Whoever started the compiler left `CARGO_TARGET_DIR` as it was,
+    /// where this would have had it name the mountpoint.
+    unsaid: std::sync::atomic::AtomicBool,
+    /// Whether the result this compiler is measured by says that
+    /// `CARGO_TARGET_DIR` was set for its compiler: 1 not set, 2 set.
+    measure_said: std::sync::atomic::AtomicU8,
     /// Where the compiler is shown its workspace, if it is not to learn
     /// where that is either: a crate of a checkout that may run code not
     /// its own. Decided with `hidden`, and of no account without it.
@@ -1038,6 +1113,8 @@ impl Job {
             descriptor: true,
             mount: None,
             hidden: Default::default(),
+            unsaid: Default::default(),
+            measure_said: Default::default(),
             shown: None,
             signs: Default::default(),
             remembered: Default::default(),
@@ -1147,6 +1224,8 @@ impl Job {
             descriptor: false,
             mount: None,
             hidden: Default::default(),
+            unsaid: Default::default(),
+            measure_said: Default::default(),
             shown: None,
             signs: Default::default(),
             remembered: Default::default(),
@@ -1177,6 +1256,8 @@ impl Job {
             descriptor: false,
             mount: None,
             hidden: Default::default(),
+            unsaid: Default::default(),
+            measure_said: Default::default(),
             shown: None,
             signs: Default::default(),
             remembered: Default::default(),
@@ -1630,6 +1711,7 @@ impl Job {
             bare: self.facts.incremental.is_none(),
             work: None,
             proof: None,
+            said: false,
         };
         // Every variable that names the directory can be given the other
         // name: none is left that says where it is. Nor does an argument
@@ -1918,7 +2000,66 @@ impl Job {
             bare: self.facts.incremental.is_none(),
             work,
             proof: self.proof.get().map(Vec::as_slice),
+            said: self.says_target(real),
         })
+    }
+
+    /// Whether the compiler is given `CARGO_TARGET_DIR` naming the place
+    /// its target directory is shown at, where the build was started with
+    /// the variable naming the end of the directory's name.
+    /// `JATO_SAY_TARGET=0` leaves the variable as it was.
+    fn says_target(&self, real: &Path) -> bool {
+        !self.unsaid.load(HIDDEN_ORDER)
+            && says_alike()
+            && self
+                .request
+                .env
+                .get(OsStr::new(TARGET_DIR))
+                .is_some_and(|said| names_from(said, &self.request.cwd, real))
+    }
+
+    /// The process that started the compiler did not say that it gave it
+    /// the variable: one of another version of Jato, which left the
+    /// variable as it was. What is recorded is what the compiler saw.
+    pub fn left_unsaid(&self) {
+        self.unsaid.store(true, HIDDEN_ORDER);
+    }
+
+    /// The `CARGO_TARGET_DIR` this build was started with, as a record
+    /// keeps one, for a compiler that is kept from its target directory
+    /// in a build whose variable said no more than which directory Cargo
+    /// uses. A lookup for it takes a result made for a caller that said
+    /// the same, as it always did; one whose compiler was told where its
+    /// directory is by a variable that said no more, to measure this
+    /// compiler by; and one that came out the same whether the variable
+    /// was set or not.
+    pub fn target_dir_said(&self) -> Option<Option<Vec<u8>>> {
+        let hide = self.hide()?;
+        let said = self.request.env.get(OsStr::new(TARGET_DIR));
+        (says_alike() && says_no_more(said.map(|v| v.as_os_str()), &self.request.cwd, hide.real))
+            .then(|| said.map(|said| self.roots.mark_os(said).into_owned()))
+    }
+
+    /// The lookup found a result to measure this compiler by, made by a
+    /// compiler that was told where its target directory is: whether
+    /// `CARGO_TARGET_DIR` was set for that one, where its record says.
+    pub fn measured_by(&self, set: Option<bool>) {
+        self.measure_said
+            .store(set.map_or(0, |set| 1 + u8::from(set)), HIDDEN_ORDER);
+    }
+
+    /// Whether this compiler, which came out the same as one in another
+    /// checkout, was given `CARGO_TARGET_DIR` where that one was not, or
+    /// the reverse: neither went by whether the variable is set.
+    fn either_way(&self) -> bool {
+        let here = self.request.env.contains_key(OsStr::new(TARGET_DIR));
+        self.proof.get().is_some()
+            && self.target_dir_said().is_some()
+            && match self.measure_said.load(HIDDEN_ORDER) {
+                1 => here,
+                2 => !here,
+                _ => false,
+            }
     }
 
     /// Before the compiler runs: a command whose output named the place it
@@ -1938,9 +2079,14 @@ impl Job {
             // compiled twice: once to be found out.
             if let Some(why) = self.asked_before() {
                 self.stay_real();
+                let place = if self.shown.is_some() {
+                    "workspace"
+                } else {
+                    "target directory"
+                };
                 log(
                     self.name(),
-                    format_args!("compiled where its workspace is: {why}"),
+                    format_args!("compiled where its {place} is: {why}"),
                 );
                 let _ = self.told.set(why);
             }
@@ -1977,12 +2123,15 @@ impl Job {
     /// goes by this. What is made of the compilation never does.
     fn asked_before(&self) -> Option<String> {
         let hide = self.hide()?;
-        hide.work?;
-        if !self.facts.dep_info {
+        if !self.facts.dep_info || (hide.work.is_none() && !hide.said) {
             return None;
         }
         let name = format!("{}{}.d", self.facts.name, self.facts.extra_filename);
         let text = read_limited(&self.facts.hint.as_ref()?.join(name), MAX_DEP_INFO).ok()?;
+        if hide.said && asks_target_dir(&text) {
+            return Some(ASKS_TARGET_DIR.to_owned());
+        }
+        hide.work?;
         let asked: Vec<&[u8]> = text
             .split(|b| *b == b'\n')
             .filter_map(|line| line.strip_prefix(b"# env-dep:"))
@@ -2022,6 +2171,20 @@ impl Job {
             OsStr::from_bytes(crate::manifest::MOUNT_AT).to_owned(),
             hide.mp.into(),
         );
+        if hide.said {
+            // As a build that names the directory in full has it: the
+            // compiler is given the same, and the result is one for both.
+            env.insert(TARGET_DIR.into(), hide.real.into());
+        }
+        if self.target_dir_said().is_some() {
+            // A result that says so came out the same with the variable
+            // set and not set, and is one for a build that says no more
+            // than which directory Cargo uses, either way.
+            env.insert(
+                OsStr::from_bytes(crate::manifest::SAID_ALIKE).to_owned(),
+                "either".into(),
+            );
+        }
         if let Some((_, at)) = hide.work {
             // A result made without another to compare it with is one of
             // its own kind: it answers only where that is asked for.
@@ -2742,6 +2905,7 @@ fn lookup(
             job.facts.width,
             job.facts.ansi,
         );
+        here.target_dir_said = job.target_dir_said();
         if store.pull_remote(recipe, &mut here, &job.roots, true) {
             if let Lookup::Build(c) = &mut lookup {
                 c.candidates = None;
@@ -3109,6 +3273,7 @@ fn search(
         seen,
     );
     here.compiler = job.scope == Scope::Unit;
+    here.target_dir_said = job.target_dir_said();
     let mut nearest = None;
     let mut input_mismatch = None;
     // Taken before anything is looked at: a source edited while a build
@@ -3368,6 +3533,13 @@ fn search(
                                 ));
                                 proof =
                                     Some(made).filter(|made| made.iter().any(|made| !made.take));
+                                job.measured_by(
+                                    manifest
+                                        .env
+                                        .iter()
+                                        .find(|(name, _)| name == TARGET_DIR.as_bytes())
+                                        .map(|(_, said)| said.is_some()),
+                                );
                                 if proof.is_none() {
                                     elsewhere.no_measure.get_or_insert_with(|| {
                                         "what the other checkout made holds no file a compiler makes the same every time"
@@ -3956,6 +4128,9 @@ fn spawn_piped(
                 cmd.env(name, new);
             }
         }
+        if hide.said {
+            cmd.env(TARGET_DIR, hide.mp);
+        }
     }
     // Where the compiler is started, for one that is shown its workspace
     // at a place of Jato's own.
@@ -4169,6 +4344,11 @@ pub fn knows_mount(pid: u32, line: &serde_json::Value, cwd: &Path, hide: Hide<'_
     let Ok(text) = read_limited(&real(path), MAX_DEP_INFO) else {
         return Knows::Name("its dep-info could not be read".to_owned());
     };
+    // A source that asks for the variable gets what the build was started
+    // with, and a compiler that fails for the lack of it has to fail.
+    if hide.said && asks_target_dir(&text) {
+        return Knows::Name(ASKS_TARGET_DIR.to_owned());
+    }
     let asked: Vec<&[u8]> = text
         .split(|b| *b == b'\n')
         .filter_map(|line| line.strip_prefix(b"# env-dep:"))
@@ -16307,6 +16487,19 @@ fn record(
         }
         manifest.env.push((at.to_vec(), value));
     }
+    let alike = crate::manifest::SAID_ALIKE;
+    if shown_work && job.either_way() && !manifest.env.iter().any(|(known, _)| known == alike) {
+        // The compiler another checkout's was measured against was told
+        // where its target directory is with `CARGO_TARGET_DIR` set where
+        // this one's was not, or the reverse, and both made the same.
+        log(
+            job.name(),
+            "its compiler made the same as one for which CARGO_TARGET_DIR was set otherwise: the result is one for either",
+        );
+        manifest
+            .env
+            .push((alike.to_vec(), Some(b"either".to_vec())));
+    }
     let at = crate::manifest::WORK_AT;
     if shown_work && !manifest.env.iter().any(|(known, _)| known == at) {
         // As for the target directory: the result holds wherever a
@@ -17031,10 +17224,26 @@ fn record(
         // reach Cargo even if no compiler saw the variable unset. PATH is
         // special: we offer Cargo the stand-ins, then remove them before
         // starting rustc. A crate reading the path depends on both.
+        // A compiler that was kept from its target directory was given
+        // the directory's name for `CARGO_TARGET_DIR` where this command
+        // was started with the end of that name, and its result says the
+        // name: the variable is this command's to depend on as it was
+        // when the result said the end.
+        let whole = roots
+            .path(roots::TARGET)
+            .map(|dir| roots.mark_os(dir.as_os_str()).into_owned());
         for (name, values) in &parts.env {
             let ours = job.request.env.get(OsStr::from_bytes(name));
+            let said_alike = name == TARGET_DIR.as_bytes()
+                && whole.is_some()
+                && values.contains(&whole)
+                && ours.is_some_and(|said| {
+                    roots
+                        .path(roots::TARGET)
+                        .is_some_and(|dir| roots::ends_as(dir, said.as_bytes()))
+                });
             let ours = ours.map(|v| roots.mark_os(v).into_owned());
-            if ours.is_none() || values.contains(&ours) || name == b"PATH" {
+            if ours.is_none() || values.contains(&ours) || name == b"PATH" || said_alike {
                 manifest.env.push((name.clone(), ours));
             }
         }
@@ -23734,6 +23943,65 @@ mod tests {
     }
 
     #[test]
+    fn a_target_directory_is_said_alike_only_where_the_short_name_leads_to_it() {
+        let real = Path::new("/home/u/checkout/target");
+        let top = Path::new("/home/u/checkout");
+        let says = |said: Option<&str>, cwd: &Path| says_no_more(said.map(OsStr::new), cwd, real);
+        // Not set, the name, and the end of the name from the top of the
+        // workspace, where Cargo was started and the compiler runs.
+        assert!(says(None, top));
+        assert!(says(Some("/home/u/checkout/target"), top));
+        for said in ["target", "./target", "target/"] {
+            assert!(says(Some(said), top), "{said}");
+            assert!(names_from(OsStr::new(said), top, real), "{said}");
+        }
+        // A compiler that runs somewhere else is led somewhere else by
+        // the end of the name: in a crate Cargo keeps, and in a build
+        // that was started further down.
+        let kept = Path::new("/home/u/.cargo/registry/src/index/crate-1.0.0");
+        assert!(!says(Some("target"), kept));
+        assert!(says(None, kept));
+        assert!(says(Some("/home/u/checkout/target"), kept));
+        let lower = Path::new("/home/u/checkout/target");
+        assert!(!says(Some("target"), lower));
+        assert!(!says(Some("checkout/target"), top));
+        assert!(says(Some("checkout/target"), Path::new("/home/u")));
+        // And a name of another directory says something else.
+        for said in ["/somewhere/else", "out", "../checkout/target", ""] {
+            assert!(!says(Some(said), top), "{said}");
+        }
+        // What the source asked for, by the compiler's own account.
+        assert!(asks_target_dir(b"a.rs:\n# env-dep:CARGO_TARGET_DIR=/x\n"));
+        assert!(asks_target_dir(b"# env-dep:CARGO_TARGET_DIR\n"));
+        assert!(asks_target_dir(b"# env-dep:CARGO_TARGET_DIR"));
+        assert!(!asks_target_dir(b"# env-dep:CARGO_TARGET_DIRECTORY=/x\n"));
+        assert!(!asks_target_dir(b"# env-dep:OUT_DIR=CARGO_TARGET_DIR\n"));
+        // The process that starts the compiler is told with the rest of
+        // how to hide, and one that does not know the bit leaves it.
+        let mp = Path::new("/home/u/.cache/jato/mnt/target");
+        let hide = Hide {
+            real,
+            mp,
+            packed: false,
+            local: false,
+            bare: true,
+            work: None,
+            proof: None,
+            said: true,
+        };
+        let heard = Hide::of(hide.byte(), real, mp, None).unwrap();
+        assert!(heard.said && heard.bare && !heard.packed);
+        let plain = Hide {
+            said: false,
+            ..hide
+        };
+        assert!(!Hide::of(plain.byte(), real, mp, None).unwrap().said);
+        assert_eq!(hide.byte() & !SAYS_TARGET, plain.byte());
+        assert_eq!(SAYS_TARGET & PROOF_FOLLOWS, 0);
+        assert_ne!(KEPT_AND_SAID, 1);
+    }
+
+    #[test]
     fn a_hidden_compiler_is_given_no_name_for_its_target_or_the_checkout() {
         let real = Path::new("/home/u/checkout/target");
         let mp = Path::new("/home/u/.cache/jato/mnt/target");
@@ -23746,6 +24014,7 @@ mod tests {
             bare: true,
             work: None,
             proof: None,
+            said: false,
         };
         let given = |name: &str, value: &str| {
             given(OsStr::new(name), OsStr::new(value), &hide, cwd)
@@ -23799,6 +24068,7 @@ mod tests {
             bare: false,
             work: Some((work, at)),
             proof: None,
+            said: false,
         };
         let given = |name: &str, value: &str| {
             given(OsStr::new(name), OsStr::new(value), &hide, work)

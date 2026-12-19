@@ -1648,6 +1648,14 @@ pub fn var(input: TokenStream) -> TokenStream {
     format!("{:?}", std::env::var(name.trim_matches('"')).unwrap()).parse().unwrap()
 }
 
+/// Whether a variable is set, as a macro learns it: not a letter of what
+/// the variable holds is in what the compiler makes of this.
+#[proc_macro]
+pub fn set(input: TokenStream) -> TokenStream {
+    let name = input.to_string();
+    format!("{}", std::env::var_os(name.trim_matches('"')).is_some()).parse().unwrap()
+}
+
 /// The text of a file of the package that is being compiled.
 #[proc_macro]
 pub fn text(input: TokenStream) -> TokenStream {
@@ -2633,6 +2641,319 @@ fn a_checkouts_crates_that_run_a_macro_are_shared_between_checkouts() {
             }
         }
     }
+}
+
+/// A workspace whose crates use the macros kept beside Cargo's own: a
+/// library with a derive, which makes the same however its build was told
+/// where the target directory is; one whose macro says whether
+/// `CARGO_TARGET_DIR` is set, without a letter of what it holds; one whose
+/// source asks for the variable; and a program that prints all three.
+fn checkout_saying_its_target(root: &Path, kept: &Path) {
+    let members = ["derives", "tells", "asks", "app"];
+    write(
+        root.join("Cargo.toml"),
+        &format!(
+            "[workspace]\nresolver='2'\nmembers={members:?}\n[workspace.dependencies]\nmac={{path='{}/mac'}}\n",
+            kept.display()
+        ),
+    );
+    let package = |name: &str, uses: &[&str]| {
+        let mut manifest = format!(
+            "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={{workspace=true}}\n"
+        );
+        for other in uses {
+            manifest.push_str(&format!("{other}={{path='../{other}'}}\n"));
+        }
+        write(root.join(name).join("Cargo.toml"), &manifest);
+    };
+    package("derives", &[]);
+    write(
+        root.join("derives/src/lib.rs"),
+        "#[derive(mac::Named)]\npub struct Thing;\npub fn thing() -> &'static str { Thing::name() }\n",
+    );
+    package("tells", &[]);
+    write(
+        root.join("tells/src/lib.rs"),
+        "pub fn set() -> bool { mac::set!(\"CARGO_TARGET_DIR\") }\n",
+    );
+    package("asks", &[]);
+    write(
+        root.join("asks/src/lib.rs"),
+        "#[derive(mac::Named)]\npub struct Asker;\npub fn said() -> Option<&'static str> { option_env!(\"CARGO_TARGET_DIR\") }\n",
+    );
+    package("app", &["derives", "tells", "asks"]);
+    write(
+        root.join("app/src/main.rs"),
+        "fn main() { println!(\"{} {} {:?}\", derives::thing(), tells::set(), asks::said()); }\n",
+    );
+}
+
+/// How a build is told where its target directory is, which is the
+/// directory `target` of its workspace every time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Said {
+    /// Not at all: Cargo goes by the workspace.
+    Nothing,
+    /// By the end of its name, from where Cargo is started.
+    End,
+    /// By its name.
+    Name,
+    /// By an argument, with the variable naming another directory.
+    Other,
+    /// By the end of the name of another directory, `target` in the
+    /// package Cargo is started in. The compilers run at the top of the
+    /// workspace, where that end leads somewhere else.
+    Lower,
+}
+
+/// Build a checkout made by [`checkout_saying_its_target`] and run its
+/// program: what that printed, what it has to print if every crate was
+/// made as Cargo alone would have made it, and what Jato decided.
+fn build_said(
+    p: &Project,
+    mode: &str,
+    root: &Path,
+    said: Said,
+    more: &[(&str, &str)],
+) -> (String, String, String) {
+    let log = p.temp.path().join("decisions.log");
+    let _ = fs::remove_file(&log);
+    let mut cmd = if mode == "wrapper" {
+        let mut cmd = p.command_with(env!("CARGO").as_ref(), root);
+        cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+        cmd
+    } else {
+        p.command_in(root)
+    };
+    let elsewhere = p.temp.path().join("elsewhere/out");
+    cmd.arg("build");
+    let mut program = root.join("target/debug/app");
+    let expected = match said {
+        Said::Lower => {
+            cmd.current_dir(root.join("app"))
+                .env("CARGO_TARGET_DIR", "target");
+            program = root.join("app/target/debug/app");
+            "Thing true Some(\"target\")\n".to_owned()
+        }
+        Said::Nothing => {
+            cmd.env_remove("CARGO_TARGET_DIR");
+            "Thing false None\n".to_owned()
+        }
+        Said::End => {
+            cmd.env("CARGO_TARGET_DIR", "target");
+            "Thing true Some(\"target\")\n".to_owned()
+        }
+        Said::Name => {
+            cmd.env("CARGO_TARGET_DIR", root.join("target"));
+            format!("Thing true Some({:?})\n", root.join("target"))
+        }
+        Said::Other => {
+            cmd.env("CARGO_TARGET_DIR", &elsewhere)
+                .args(["--target-dir", "target"]);
+            format!("Thing true Some({elsewhere:?})\n")
+        }
+    };
+    for (name, value) in more {
+        cmd.env(name, value);
+    }
+    success(
+        cmd.env("JATO_LOG", &log)
+            // Git looks no further up than the test's own files.
+            .env("GIT_CEILING_DIRECTORIES", p.temp.path()),
+    );
+    let printed = success(&mut Command::new(program)).stdout;
+    (
+        String::from_utf8(printed).unwrap(),
+        expected,
+        fs::read_to_string(&log).unwrap_or_default(),
+    )
+}
+
+#[test]
+fn a_target_directory_said_three_ways_is_one_to_a_compiler_kept_from_it() {
+    if !observes() {
+        return;
+    }
+    // Each compilation asked for alone, as part of a build that is
+    // recorded whole, and by a Cargo that only has Jato start its
+    // compilers.
+    for mode in ["units", "whole", "wrapper"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let kept = kept_crates(&p);
+        // The first checkout tells its compilers where it is. The second
+        // says the directory another way, and its compilers are measured
+        // by the first one's all the same: one of them was given the
+        // variable and the other was not, and where they made the same
+        // the result is one for either. The other three are answered.
+        let builds = [
+            ("a/checkout", Said::Nothing),
+            ("bb/further/checkout", Said::End),
+            ("ccc/and/further/checkout", Said::Name),
+            ("dddd/checkout", Said::Nothing),
+            ("eeeee/still/further/checkout", Said::End),
+        ];
+        let mut logs = Vec::new();
+        for (place, said) in builds {
+            let root = p.temp.path().join(place);
+            checkout_saying_its_target(&root, &kept);
+            let (printed, expected, log) = build_said(&p, mode, &root, said, &[]);
+            // A crate that goes by whether the variable is set, and one
+            // whose source asks for it, are what Cargo alone makes them
+            // in every checkout.
+            assert_eq!(printed, expected, "{mode}, {place}, {said:?}: {log}");
+            assert_eq!(
+                naming_the_mount(&p, &root.join("target")),
+                Vec::<PathBuf>::new(),
+                "{mode}, {place}"
+            );
+            logs.push(log);
+        }
+        let hid = hid_the_workspace(&logs[1]);
+        // Where the system is known to let Jato mount a directory, say
+        // so, and a build that hid nothing fails.
+        assert!(
+            hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+            "{mode}: {}",
+            logs[1]
+        );
+        if !hid {
+            continue;
+        }
+        if mode != "whole" {
+            let measured = logged(&logs[1], "derives");
+            assert!(
+                measured.iter().any(|d| d.contains("is compared with that"))
+                    && measured
+                        .iter()
+                        .any(|d| d.contains("the result is one for either"))
+                    && !measured.iter().any(|d| d.starts_with("runs again")),
+                "{mode}: {}\nafter: {}",
+                logs[1],
+                logs[0]
+            );
+            // The macro that says whether the variable is set said
+            // otherwise than in the first checkout.
+            assert!(
+                logged(&logs[1], "tells")
+                    .iter()
+                    .any(|d| d.starts_with("runs again where its workspace is")),
+                "{mode}: {}",
+                logs[1]
+            );
+            // And a source that asks for the variable gets what its
+            // build was started with.
+            assert!(
+                logged(&logs[1], "asks")
+                    .iter()
+                    .any(|d| d.contains("asks for CARGO_TARGET_DIR")),
+                "{mode}: {}",
+                logs[1]
+            );
+        }
+        for (at, (place, said)) in builds.iter().enumerate().skip(2) {
+            let decided = logged(&logs[at], "derives");
+            assert!(
+                !decided.iter().any(|d| d.starts_with("miss")),
+                "{mode}, {place}, {said:?}: {}",
+                logs[at]
+            );
+            assert!(
+                mode == "whole" || decided.iter().any(|d| d == "hit"),
+                "{mode}, {place}, {said:?}: {}",
+                logs[at]
+            );
+        }
+        // A variable that names another directory says something else,
+        // and so does the end of a name that leads the compilers
+        // somewhere else, and any variable where Jato is asked to leave
+        // it alone: each is a build of its own, as all of them were.
+        for (place, said, more) in [
+            ("ffffff/checkout", Said::Other, &[][..]),
+            ("ggggggg/checkout", Said::Lower, &[][..]),
+            (
+                "hhhhhhhh/checkout",
+                Said::End,
+                &[("JATO_SAY_TARGET", "0")][..],
+            ),
+        ] {
+            let root = p.temp.path().join(place);
+            checkout_saying_its_target(&root, &kept);
+            let (printed, expected, log) = build_said(&p, mode, &root, said, more);
+            assert_eq!(printed, expected, "{mode}, {place}, {said:?}: {log}");
+            assert!(
+                mode == "whole"
+                    || logged(&log, "derives")
+                        .iter()
+                        .any(|d| d.starts_with("miss")),
+                "{mode}, {place}, {said:?}: {log}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_result_made_before_the_target_directory_was_said_alike_answers_as_it_did() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let kept = kept_crates(&p);
+    let leave = &[("JATO_SAY_TARGET", "0")][..];
+    // Two checkouts whose builds name the end of the directory, with the
+    // variable left as it is, as every Jato before 0.22.296 left it: the
+    // second one's compiler was given that end. Its result answers a
+    // build that says the same. A build that does not set the variable
+    // is measured by the first checkout's, where it was set, and what
+    // came out the same answers one that names the directory in full.
+    let builds = [
+        ("a/checkout", Said::End, leave),
+        ("bb/further/checkout", Said::End, leave),
+        ("ccc/and/further/checkout", Said::End, &[][..]),
+        ("dddd/checkout", Said::Nothing, &[][..]),
+        ("eeeee/still/further/checkout", Said::Name, &[][..]),
+    ];
+    let mut logs = Vec::new();
+    for (place, said, more) in builds {
+        let root = p.temp.path().join(place);
+        checkout_saying_its_target(&root, &kept);
+        let (printed, expected, log) = build_said(&p, "units", &root, said, more);
+        assert_eq!(printed, expected, "{place}, {said:?}: {log}");
+        logs.push(log);
+    }
+    let hid = hid_the_workspace(&logs[1]);
+    assert!(
+        hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+        "{}",
+        logs[1]
+    );
+    if !hid {
+        return;
+    }
+    let decided = |at: usize| logged(&logs[at], "derives");
+    assert!(
+        decided(1)
+            .iter()
+            .any(|d| d.contains("is compared with that"))
+            && !decided(1).iter().any(|d| d.contains("one for either")),
+        "{}",
+        logs[1]
+    );
+    assert!(decided(2).iter().any(|d| d == "hit"), "{}", logs[2]);
+    assert!(
+        decided(3)
+            .iter()
+            .any(|d| d.contains("is compared with that"))
+            && decided(3)
+                .iter()
+                .any(|d| d.contains("the result is one for either")),
+        "{}",
+        logs[3]
+    );
+    assert!(decided(4).iter().any(|d| d == "hit"), "{}", logs[4]);
 }
 
 /// Run Jato in a checkout made by [`checkout_running_macros`] with what it
