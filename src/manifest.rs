@@ -527,6 +527,34 @@ pub struct Walk {
     pub found: Vec<PathBuf>,
 }
 
+/// Kinds of command by the targets they ask Cargo for, for
+/// `Manifest::tellers`: the libraries and programs of the packages they
+/// select, as `check`, `build` and Clippy do, or what Cargo tests of them.
+pub(crate) const CHOSEN_BUILT: u8 = 1;
+pub(crate) const CHOSEN_TESTED: u8 = 2;
+
+/// What the compiler of a part that saw the package selection was told
+/// and asked for. All of it is as it was when the compiler ran, whichever
+/// builds have kept its files since.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Told {
+    /// The part's position.
+    pub part: u32,
+    /// The compiler was told that its package is primary.
+    pub primary: bool,
+    /// Its package is kept outside the workspace the build was made in:
+    /// one Cargo fetched, or one a manifest names by a way out. Such a
+    /// package is no member, and no command makes it primary without
+    /// naming it.
+    pub outside: bool,
+    /// It was asked for a description of the crate and no code, as
+    /// `cargo check` asks and `cargo build` and `cargo test` never do.
+    pub described: bool,
+    /// A mark of the package the compiler ran for, from where its
+    /// manifest is kept, or nought where nothing said.
+    pub package: u64,
+}
+
 /// One compiler command of a whole build, as the build's record keeps it:
 /// which of the build's inputs it examined and which of its outputs it
 /// wrote, by their positions in those lists. Only commands Cargo started
@@ -842,6 +870,9 @@ pub struct Stale {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RebuildCauses {
     selection: usize,
+    /// Compilers that saw the package selection and are kept, because
+    /// this command is known to select as the one that ran them did.
+    pub(crate) told: usize,
     inputs: usize,
     programs: usize,
     missing: usize,
@@ -872,6 +903,9 @@ impl RebuildCauses {
         );
         if self.selection != 0 {
             line.push_str(&format!(" package_selection={}", self.selection));
+        }
+        if self.told != 0 {
+            line.push_str(&format!(" package_selection_kept={}", self.told));
         }
         if self.missing != 0 {
             line.push_str(&format!(" missing_producers={}", self.missing));
@@ -1027,6 +1061,19 @@ pub struct Manifest {
     /// The positions of the outputs the command's own program wrote:
     /// what Cargo keeps for itself in a target directory.
     pub ours: Vec<u32>,
+    /// What command lines said of the packages Cargo makes primary, where
+    /// Jato could tell that they said all of it: the kind of command, and
+    /// the workspace, the working directory and the arguments Cargo plans
+    /// with. Commands of one kind that say the same make the same
+    /// packages primary for as long as Cargo plans with the same files.
+    pub tellers: Vec<(u8, Digest)>,
+    /// What each part with `selection` was told, by rising position.
+    pub told: Vec<Told>,
+    /// What a command of `tellers`, by its position there, told the
+    /// compilers of a package, by the package's mark: that it is primary
+    /// or that it is not. Cargo tells every compiler of a package the
+    /// same in one build. A build that Cargo planned again keeps none.
+    pub packages: Vec<(u64, u32, bool)>,
     /// True when `decode_for_reuse` left a non-zero build tail unparsed so
     /// `is_build_manifest()` still recognizes whole-build manifests during
     /// `holds()` before `decode_tail()` runs.
@@ -1396,6 +1443,10 @@ impl Manifest {
             .map(|(i, _)| i as u32)
             .collect();
         let started = self.scripts.iter().any(|script| !script.started.is_empty());
+        // What the parts that saw the selection were told. Each list
+        // that follows another is written with it.
+        let told = !self.told.is_empty();
+        let started = started || told;
         if started || !selection.is_empty() || self.parts.iter().any(|part| !part.reads.is_empty())
         {
             for part in &self.parts {
@@ -1408,6 +1459,29 @@ impl Manifest {
         if started {
             for script in &self.scripts {
                 positions(&mut w, &script.started);
+            }
+        }
+        if told {
+            w.number(self.tellers.len() as u64);
+            for (kind, said) in &self.tellers {
+                w.0.push(*kind);
+                w.0.extend_from_slice(said);
+            }
+            let parts: Vec<u32> = self.told.iter().map(|told| told.part).collect();
+            positions(&mut w, &parts);
+            for told in &self.told {
+                w.0.push(
+                    u8::from(told.primary)
+                        | u8::from(told.outside) << 1
+                        | u8::from(told.described) << 2,
+                );
+                w.0.extend_from_slice(&told.package.to_le_bytes());
+            }
+            w.number(self.packages.len() as u64);
+            for (package, teller, primary) in &self.packages {
+                w.0.extend_from_slice(&package.to_le_bytes());
+                w.number((*teller).into());
+                w.0.push(u8::from(*primary));
             }
         }
         ensure!(w.0.len() <= MAX_MANIFEST, "too many inputs to record");
@@ -1801,7 +1875,55 @@ impl Manifest {
                 script.started = read_positions(&mut r, self.outputs.len())?;
                 any |= !script.started.is_empty();
             }
-            ensure!(any, "empty list of started programs");
+            // Only what the selection parts were told may follow lists
+            // of none.
+            ensure!(any || !r.0.is_empty(), "empty list of started programs");
+        }
+        if !r.0.is_empty() {
+            for _ in 0..r.count()? {
+                let kind = r.byte()?;
+                ensure!(
+                    matches!(kind, CHOSEN_BUILT | CHOSEN_TESTED),
+                    "a package selection of no kind"
+                );
+                self.tellers.push((kind, r.digest()?));
+            }
+            let parts = read_positions(&mut r, self.parts.len())?;
+            ensure!(!parts.is_empty(), "empty account of the package selection");
+            for part in parts {
+                ensure!(
+                    self.parts[part as usize].selection
+                        && self.told.last().is_none_or(|last| last.part < part),
+                    "a part that never saw the package selection"
+                );
+                let flags = r.byte()?;
+                ensure!(flags < 8, "unknown account of a package selection");
+                let mut package = [0; 8];
+                for byte in &mut package {
+                    *byte = r.byte()?;
+                }
+                self.told.push(Told {
+                    part,
+                    primary: flags & 1 != 0,
+                    outside: flags & 2 != 0,
+                    described: flags & 4 != 0,
+                    package: u64::from_le_bytes(package),
+                });
+            }
+            for _ in 0..r.count()? {
+                let mut package = [0; 8];
+                for byte in &mut package {
+                    *byte = r.byte()?;
+                }
+                let teller = u32::try_from(r.number()?)?;
+                let primary = r.byte()?;
+                ensure!(
+                    (teller as usize) < self.tellers.len() && primary < 2,
+                    "an unknown command"
+                );
+                self.packages
+                    .push((u64::from_le_bytes(package), teller, primary != 0));
+            }
         }
         ensure!(r.0.is_empty(), "trailing manifest bytes");
         self.unparsed_build_tail = false;
@@ -3296,6 +3418,15 @@ impl Manifest {
         Some(part)
     }
 
+    /// What the part at `part` was told of the package selection.
+    pub(crate) fn told_of(&self, part: usize) -> Option<Told> {
+        let at = self
+            .told
+            .binary_search_by_key(&(part as u32), |told| told.part)
+            .ok()?;
+        Some(self.told[at])
+    }
+
     pub(crate) fn stale_for_selection(
         &self,
         differences: &[Difference],
@@ -3313,6 +3444,21 @@ impl Manifest {
         elsewhere: bool,
         other: bool,
         live: bool,
+    ) -> Result<Stale, (u32, CheckFailure<&'static str>)> {
+        self.stale_told(differences, elsewhere, other, live, &[])
+    }
+
+    /// As above. `told` says of each part whether the command at hand is
+    /// known to tell its compiler the same of the package selection as
+    /// the one that made the build did. It counts for another command's
+    /// build and only while Cargo plans with the files it planned with.
+    pub(crate) fn stale_told(
+        &self,
+        differences: &[Difference],
+        elsewhere: bool,
+        other: bool,
+        live: bool,
+        told: &[bool],
     ) -> Result<Stale, (u32, CheckFailure<&'static str>)> {
         let mut stale = Stale {
             again: vec![false; self.parts.len()],
@@ -3430,8 +3576,16 @@ impl Manifest {
         // Ask it for each affected compiler again. A matching unit can
         // still hit once its actual environment is known.
         if other || !stale.replanned.is_empty() {
-            for (part, again) in self.parts.iter().zip(&mut stale.again) {
+            let planned = stale.replanned.is_empty();
+            for (at, (part, again)) in self.parts.iter().zip(&mut stale.again).enumerate() {
                 if part.selection && !*again {
+                    // Cargo plans as it planned and the command says
+                    // what makes this package primary or not as the
+                    // other did: the compiler is told what it was told.
+                    if planned && told.get(at).is_some_and(|told| *told) {
+                        stale.causes.told += 1;
+                        continue;
+                    }
                     stale.causes.selection += 1;
                     *again = true;
                 }
@@ -6054,7 +6208,7 @@ mod tests {
             asked: vec![1],
             parts: vec![
                 Part {
-                    selection: false,
+                    selection: true,
                     inputs: vec![1],
                     reads: vec![0],
                     outputs: vec![0],
@@ -6074,6 +6228,15 @@ mod tests {
             read: vec![0],
             strays: vec![2],
             ours: vec![0],
+            tellers: vec![(CHOSEN_TESTED, [7; 32])],
+            told: vec![Told {
+                part: 0,
+                primary: true,
+                outside: false,
+                described: true,
+                package: 0x0123_4567_89ab_cdef,
+            }],
+            packages: vec![(0x0123_4567_89ab_cdef, 0, true)],
             unparsed_build_tail: false,
             verified_key: None,
         };
@@ -6112,7 +6275,21 @@ mod tests {
         let mut quiet = m.clone();
         quiet.scripts[0].started.clear();
         assert_eq!(Manifest::decode(&quiet.encode().unwrap()).unwrap(), quiet);
+        // What the compilers were told follows those lists, which are
+        // written for it. Without either the record says nothing of them.
+        quiet.tellers.clear();
+        quiet.told.clear();
+        quiet.packages.clear();
+        assert_eq!(Manifest::decode(&quiet.encode().unwrap()).unwrap(), quiet);
         assert!(quiet.encode().unwrap().len() < m.encode().unwrap().len());
+        // An account that names a command or a compiler the record does
+        // not hold is not believed.
+        let mut wrong = m.clone();
+        wrong.packages[0].1 = 1;
+        assert!(Manifest::decode(&wrong.encode().unwrap()).is_err());
+        let mut wrong = m.clone();
+        wrong.parts[0].selection = false;
+        assert!(Manifest::decode(&wrong.encode().unwrap()).is_err());
         other.saved_at += 1;
         assert_ne!(other.key(&[1; 32]), key);
         other.saved.clear();

@@ -56284,3 +56284,476 @@ fn newer_build_dependency(change: DependencyEdit) {
         }
     }
 }
+
+/// A program with a build script that compiles C, a library of its
+/// workspace that takes a text from a procedural macro, and a library
+/// with a macro of its own where Cargo unpacks what it fetched.
+fn commands_to_follow_one_another(root: &Path) {
+    add_macros(root);
+    compile_c_as_the_cc_crate_does(root);
+    write(
+        root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+    );
+    write(
+        root.join("leaf/src/lib.rs"),
+        "pub fn value() -> String { format!(\"{}:{}\", include_str!(\"text file\"), macros::setting!()) }",
+    );
+    let kept = root.parent().unwrap().join("cargo/registry/src/index");
+    write(
+        kept.join("fetched-macros-0.1.0/Cargo.toml"),
+        "[package]\nname='fetched-macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        kept.join("fetched-macros-0.1.0/src/lib.rs"),
+        "use proc_macro::TokenStream;\n#[proc_macro]\npub fn seven(_: TokenStream) -> TokenStream { \"7\".parse().unwrap() }\n",
+    );
+    write(
+        kept.join("fetched-0.1.0/Cargo.toml"),
+        "[package]\nname='fetched'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nfetched-macros={path='../fetched-macros-0.1.0'}\n",
+    );
+    write(
+        kept.join("fetched-0.1.0/src/lib.rs"),
+        "pub fn seven() -> i32 { fetched_macros::seven!() }\n",
+    );
+    write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['leaf','macros']\n[dependencies]\nleaf={path='leaf'}\nfetched={path='../cargo/registry/src/index/fetched-0.1.0'}\n",
+    );
+    write(
+        root.join("src/main.rs"),
+        r#"extern "C" { fn one() -> i32; }
+        fn main() { print!("{} {} {}", leaf::value(), unsafe { one() }, fetched::seven()); }"#,
+    );
+}
+
+/// The crates Cargo said it compiled or checked, each once.
+fn crates_cargo_made(out: &Output) -> std::collections::BTreeSet<String> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let rest = line
+                .strip_prefix("Compiling ")
+                .or_else(|| line.strip_prefix("Checking "))?;
+            Some(rest.split(' ').next()?.to_owned())
+        })
+        .collect()
+}
+
+/// A check's record holds what the commands before it in its target
+/// made: a build's archives and program, a test's programs, and the
+/// descriptions of the dependencies, which Clippy made first. After an
+/// edit a test makes its programs again, and the check that follows finds
+/// in the test's build what its own record holds stale. But that build
+/// has none of the descriptions a check asks Cargo for. Resting on it
+/// would leave every one of them unaccounted for and Cargo would make
+/// each again: the check goes on from its own record, and Cargo is asked
+/// for what it makes alone.
+#[test]
+fn a_check_after_an_edit_and_a_test_goes_on_from_its_own_record() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    commands_to_follow_one_another(&p.root);
+    let plain = p.temp.path().join("plain");
+    let go = |args: &[&str]| follow(&p, &p.root, &plain, args, &[]);
+    go(&["build"]);
+    // No test has told the library yet that it is primary: Cargo tests
+    // nothing of a library that says so, and here it is asked.
+    follow(&p, &p.root, &plain, &["test", "--no-run"], &["leaf"]);
+    go(&["clippy"]);
+    go(&["check"]);
+    write(p.root.join("leaf/src/text file"), "two");
+    go(&["test", "--no-run"]);
+    let log = go(&["check"]);
+    assert!(
+        log.contains("continuing in-place from recorded build"),
+        "{log}"
+    );
+    // The same the other way round: a test after an edit and a check
+    // asks for its programs and the library, not for the dependencies.
+    write(p.root.join("leaf/src/text file"), "four");
+    go(&["check"]);
+    go(&["test", "--no-run"]);
+    go(&["build"]);
+    assert_eq!(app_says(&p.root), b"four: 3 7");
+}
+
+/// One command of a person's loop in `root`: first by Cargo alone in a
+/// target directory of its own, then by Jato. Where Jato had Cargo run,
+/// Cargo was asked for the crates it makes again by itself and no other.
+/// Returns what Jato logged.
+fn follow(p: &Project, root: &Path, plain: &Path, args: &[&str], more: &[&str]) -> String {
+    let alone = success(
+        p.command_in(root)
+            .env("JATO_DISABLE", "1")
+            .env("CARGO_TARGET_DIR", plain)
+            .arg("cargo")
+            .args(args),
+    );
+    let put_back = p.count("build_hit");
+    let out = success(p.command_in(root).env("JATO_LOG", "debug").args(args));
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(p.count("build_uncacheable"), 0, "{args:?}: {log}");
+    if p.count("build_hit") == put_back {
+        let mut expected = crates_cargo_made(&alone);
+        expected.extend(more.iter().map(|name| name.to_string()));
+        assert_eq!(crates_cargo_made(&out), expected, "{args:?}: {log}");
+    }
+    log
+}
+
+/// What `app` prints, as Jato's build in `root` left it.
+fn app_says(root: &Path) -> Vec<u8> {
+    success(&mut Command::new(root.join("target/debug/app"))).stdout
+}
+
+/// A package kept outside the workspace's directory is a member where its
+/// own manifest names the workspace and a member depends on it by its
+/// path. Nothing below the workspace says so, and a command that asks for
+/// the whole workspace makes it primary without naming it.
+#[test]
+fn a_member_kept_outside_is_told_again_when_the_workspace_is_asked_for() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    fs::remove_dir_all(&p.root).unwrap();
+    told_whether_primary(&p.root, "");
+    let manifest =
+        (p.root.parent().unwrap()).join("cargo/registry/src/index/fetched-0.1.0/Cargo.toml");
+    let name = p.root.file_name().unwrap().to_str().unwrap();
+    let text = fs::read_to_string(&manifest).unwrap().replace(
+        "[package]\n",
+        &format!("[package]\nworkspace='../../../../../{name}'\n"),
+    );
+    fs::write(&manifest, text).unwrap();
+    for (command, says) in [("build", "false false"), ("build --workspace", "true true")] {
+        let args: Vec<&str> = command.split(' ').collect();
+        success(
+            p.command()
+                .env("CARGO_TARGET_DIR", p.root.join("target"))
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(&args),
+        );
+        assert_eq!(p.count("build_uncacheable"), 0, "{command}");
+        assert_eq!(
+            String::from_utf8(app_says(&p.root)).unwrap(),
+            says,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_command_that_follows_another_asks_cargo_for_what_cargo_makes_again() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    commands_to_follow_one_another(&p.root);
+    let plain = p.temp.path().join("plain");
+    let go = |args: &[&str], more: &[&str]| follow(&p, &p.root, &plain, args, more);
+    go(&["check"], &[]);
+    // Each of these finds the build of the one before it, with compilers
+    // that saw the package selection: a member's and a fetched crate's.
+    // None is left out for it, and nothing of the other command's goes.
+    for args in [&["clippy"][..], &["test", "--no-run"], &["build"]] {
+        let before = files_in(&p.root.join("target"));
+        let log = go(args, &[]);
+        assert!(
+            log.contains("resting on another command's build"),
+            "{args:?}: {log}"
+        );
+        assert!(!log.contains("package_selection="), "{args:?}: {log}");
+        let after = files_in(&p.root.join("target"));
+        let gone: Vec<_> = before.keys().filter(|f| !after.contains_key(*f)).collect();
+        assert!(gone.is_empty(), "{args:?} took away {gone:?}: {log}");
+    }
+    assert_eq!(app_says(&p.root), b"one: 3 7");
+    // Again in the same order, and in another: nothing is made.
+    for args in [
+        &["check"][..],
+        &["clippy"],
+        &["test", "--no-run"],
+        &["build"],
+        &["clippy"],
+        &["build"],
+        &["check"],
+        &["test", "--no-run"],
+    ] {
+        let log = go(args, &[]);
+        assert!(!log.contains("package_selection="), "{args:?}: {log}");
+    }
+    assert_eq!(app_says(&p.root), b"one: 3 7");
+
+    // An edit between two commands of different kinds, and each
+    // command after it: the library a build made again stands for the
+    // test that follows, which a test before the edit told the same.
+    write(p.root.join("leaf/src/text file"), "two");
+    for args in [
+        &["clippy"][..],
+        &["build"],
+        &["test", "--no-run"],
+        &["check"],
+        &["build"],
+    ] {
+        let log = go(args, &[]);
+        assert!(!log.contains("package_selection="), "{args:?}: {log}");
+    }
+    assert_eq!(app_says(&p.root), b"two: 3 7");
+    write(p.root.join("leaf/src/text file"), "four");
+    for args in [
+        &["check"][..],
+        &["clippy"],
+        &["test", "--no-run"],
+        &["build"],
+    ] {
+        let log = go(args, &[]);
+        assert!(!log.contains("package_selection="), "{args:?}: {log}");
+    }
+    assert_eq!(app_says(&p.root), b"four: 3 7");
+    // A check straight after a test that followed an edit. The check's
+    // record holds the program too, from a check that followed a build,
+    // and the test has made the program again. But the test's build has
+    // none of the descriptions a check asks for: it is nothing to rest
+    // on, and the check goes on from its own record.
+    write(p.root.join("leaf/src/text file"), "six");
+    for args in [&["test", "--no-run"][..], &["build"], &["check"]] {
+        go(args, &[]);
+    }
+    assert_eq!(app_says(&p.root), b"six: 3 7");
+    write(p.root.join("leaf/src/text file"), "seven");
+    for args in [
+        &["test", "--no-run"][..],
+        &["check"],
+        &["clippy"],
+        &["build"],
+    ] {
+        go(args, &[]);
+    }
+    assert_eq!(app_says(&p.root), b"seven: 3 7");
+    write(p.root.join("leaf/src/text file"), "two");
+    for args in [
+        &["test", "--no-run"][..],
+        &["build"],
+        &["clippy"],
+        &["check"],
+    ] {
+        go(args, &[]);
+    }
+    assert_eq!(app_says(&p.root), b"two: 3 7");
+
+    // Each of them is put back in an empty target, and what was there
+    // is file for file what Cargo is asked for from nothing.
+    let target = p.root.join("target");
+    let steps = [
+        &["check"][..],
+        &["clippy"],
+        &["test", "--no-run"],
+        &["build"],
+    ];
+    let ours = files_in(&target);
+    for args in steps {
+        p.clean();
+        let hits = p.count("build_hit");
+        let out = success(p.command().env("JATO_LOG", "debug").args(args));
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(p.count("build_hit"), hits + 1, "{args:?}: {log}");
+        assert!(crates_cargo_made(&out).is_empty(), "{args:?}: {log}");
+    }
+    assert_eq!(app_says(&p.root), b"two: 3 7");
+    p.clean();
+    for args in steps {
+        success(
+            p.command()
+                .env("JATO_CACHE_DIR", p.temp.path().join("nothing-cache"))
+                .env("JATO_NEAR", "0")
+                .args(args),
+        );
+    }
+    let nothing = files_in(&target);
+    for (file, bytes) in &nothing {
+        let name = file.file_name().unwrap().to_string_lossy();
+        let ours = ours
+            .get(file)
+            .unwrap_or_else(|| panic!("{} is missing", file.display()));
+        let mut sorted = [bytes.clone(), ours.clone()];
+        sorted.iter_mut().for_each(|bytes| bytes.sort_unstable());
+        assert!(
+            bytes == ours
+                || file.extension().is_some_and(|kind| kind == "rlib")
+                || name.starts_with("dep-") && sorted[0] == sorted[1],
+            "{} differs",
+            file.display()
+        );
+    }
+
+    // Another checkout starts from these builds and comes to the same.
+    let other = p.temp.path().join("other");
+    commands_to_follow_one_another(&other);
+    write(other.join("leaf/src/text file"), "two");
+    for args in steps {
+        success(p.command_in(&other).args(args));
+        assert_eq!(p.count("build_uncacheable"), 0, "{args:?}");
+    }
+    assert_eq!(app_says(&other), b"two: 3 7");
+    write(other.join("leaf/src/text file"), "three");
+    for args in [&["build"][..], &["test", "--no-run"], &["clippy"]] {
+        success(p.command_in(&other).args(args));
+    }
+    assert_eq!(app_says(&other), b"three: 3 7");
+    assert_eq!(app_says(&p.root), b"two: 3 7");
+}
+
+/// A program that prints whether the compilers of two libraries were told
+/// that their package is primary: one of its workspace and one kept
+/// where Cargo unpacks what it fetched. Each asks a macro, which leaves
+/// Cargo's own record of the library's compilation as it is. A test
+/// beside the program has every test command build the program too.
+fn told_whether_primary(root: &Path, library: &str) {
+    let asks = r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn primary(_: TokenStream) -> TokenStream {
+    std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some().to_string().parse().unwrap()
+}
+"#;
+    let manifest = |name: &str, more: &str| {
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{more}")
+    };
+    let kept = root.parent().unwrap().join("cargo/registry/src/index");
+    for (dir, name) in [
+        (root.join("macros"), "macros"),
+        (kept.join("fetched-macros-0.1.0"), "fetched-macros"),
+    ] {
+        write(
+            dir.join("Cargo.toml"),
+            &manifest(name, "[lib]\nproc-macro=true\n"),
+        );
+        write(dir.join("src/lib.rs"), asks);
+    }
+    write(
+        kept.join("fetched-0.1.0/Cargo.toml"),
+        &manifest(
+            "fetched",
+            "[dependencies]\nfetched-macros={path='../fetched-macros-0.1.0'}\n",
+        ),
+    );
+    write(
+        kept.join("fetched-0.1.0/src/lib.rs"),
+        "pub const PRIMARY: bool = fetched_macros::primary!();",
+    );
+    write(
+        root.join("leaf/Cargo.toml"),
+        &manifest(
+            "leaf",
+            &format!("{library}[dependencies]\nmacros={{path='../macros'}}\n"),
+        ),
+    );
+    write(
+        root.join("leaf/src/lib.rs"),
+        "pub const PRIMARY: bool = macros::primary!();",
+    );
+    write(
+        root.join("Cargo.toml"),
+        &manifest(
+            "app",
+            "[workspace]\nmembers=['leaf','macros']\n[dependencies]\nleaf={path='leaf'}\nfetched={path='../cargo/registry/src/index/fetched-0.1.0'}\n",
+        ),
+    );
+    write(
+        root.join("src/main.rs"),
+        "fn main() { print!(\"{} {}\", leaf::PRIMARY, fetched::PRIMARY); }",
+    );
+    write(root.join("tests/runs.rs"), "#[test]\nfn runs() {}\n");
+}
+
+/// Two commands in one target directory that do not make the same
+/// packages primary, or of which Jato cannot tell: the second has every
+/// compiler told again that the first told otherwise.
+#[test]
+fn a_selection_that_differs_has_its_compilers_told_again() {
+    if !observes() {
+        return;
+    }
+    let untested = "[lib]\ntest=false\ndoctest=false\n";
+    // A library, the first command and the second, each with the
+    // directory it is given in, and what the program says afterwards.
+    type Given = (&'static str, &'static str);
+    let cases: &[(&str, Given, Given, &str)] = &[
+        ("", ("build --workspace", ""), ("build", ""), "false false"),
+        ("", ("build", ""), ("build --workspace", ""), "true false"),
+        ("", ("build", "leaf"), ("build", ""), "false false"),
+        (
+            "",
+            ("build --workspace", ""),
+            ("build --workspace --bin app", ""),
+            "false false",
+        ),
+        (
+            "",
+            ("build -p leaf", ""),
+            ("build -p app", ""),
+            "false false",
+        ),
+        ("", ("build -p fetched", ""), ("build", ""), "false false"),
+        // Cargo reads one-letter flags written together, and a package
+        // named that way is as much named.
+        (
+            "",
+            ("build", ""),
+            ("build -vp fetched -vp app", ""),
+            "false true",
+        ),
+        ("", ("check --workspace", ""), ("build", ""), "false false"),
+        // A library Cargo tests nothing of is primary for a build of the
+        // workspace and not for a test of it.
+        (
+            untested,
+            ("build --workspace", ""),
+            ("test --workspace --no-run", ""),
+            "false false",
+        ),
+        (
+            untested,
+            ("test --workspace --no-run", ""),
+            ("build --workspace", ""),
+            "true false",
+        ),
+        // One it tests is primary for both, and stands as the test left it.
+        (
+            "",
+            ("test --workspace --no-run", ""),
+            ("build --workspace", ""),
+            "true false",
+        ),
+        (
+            "",
+            ("build --workspace", ""),
+            ("test --workspace --no-run", ""),
+            "true false",
+        ),
+    ];
+    for (library, first, second, says) in cases {
+        let p = Project::whole();
+        fs::remove_dir_all(&p.root).unwrap();
+        told_whether_primary(&p.root, library);
+        for (command, dir) in [first, second] {
+            let args: Vec<&str> = command.split(' ').collect();
+            success(
+                p.command_in(&p.root.join(dir))
+                    .env("CARGO_TARGET_DIR", p.root.join("target"))
+                    .env_remove("CARGO_PRIMARY_PACKAGE")
+                    .args(&args),
+            );
+            assert_eq!(p.count("build_uncacheable"), 0, "{command}");
+        }
+        assert_eq!(
+            String::from_utf8(app_says(&p.root)).unwrap(),
+            *says,
+            "{library:?} {first:?} {second:?}"
+        );
+    }
+}

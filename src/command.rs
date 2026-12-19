@@ -8,7 +8,7 @@ use crate::cas::{RecordIndex, Staged, Store, TestSelection, UpdateScope};
 use crate::facts::{Facts, keyed};
 use crate::manifest::{
     CompilerChange, Difference, Encoding, Env, Here, Input, Manifest, Output, Part, Place, Script,
-    Stale, State, Walk, path_dirs, which,
+    Stale, State, Told, Walk, path_dirs, which,
 };
 use crate::observe::{self, Kind, Report, Stamp};
 use crate::roots::{self, Roots, Surroundings};
@@ -84,9 +84,12 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// From v59 a compiler can list a directory supplied by a script.
 /// Keep its initial condition, including any files the script read
 /// before replacing them, separate from the later compiler listing.
+/// From v61 a record says what its command line said of the packages
+/// Cargo makes primary, and what each compiler that saw the selection
+/// was told. Another command that says the same keeps those compilers.
 macro_rules! whole_build_version {
     () => {
-        "v60"
+        "v61"
     };
 }
 
@@ -1232,6 +1235,83 @@ impl Job {
                     || name == crate::manifest::LIBRARY_PATH)
             }
         }
+    }
+
+    /// What this command line says of the packages Cargo makes primary,
+    /// as `Manifest::tellers` keeps it. None where Jato cannot tell that
+    /// the words it sees are all Cargo goes by: `check`, `build` and
+    /// `test` are Cargo's own and cannot be given another meaning, and
+    /// `clippy` is Clippy's where nothing Cargo is configured with
+    /// mentions an alias.
+    ///
+    /// Cargo makes a package primary where the command asks for one of
+    /// its targets. Which packages it asks about is said by the working
+    /// directory and the arguments together with the manifests, and
+    /// which of their targets by the arguments and the kind of command:
+    /// `check`, `build` and Clippy's `check` ask for the same ones.
+    pub(crate) fn chosen(&self) -> Option<Chosen> {
+        if self.scope != Scope::Build {
+            return None;
+        }
+        let args = &self.request.args;
+        let lead = usize::from(
+            args.first()
+                .is_some_and(|arg| arg.as_bytes().starts_with(b"+")),
+        );
+        let word = args.get(lead)?.to_str()?;
+        let rest = &args[lead + 1..];
+        let end = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+        let rest = &rest[..end];
+        let kind = match word {
+            "check" | "build" => crate::manifest::CHOSEN_BUILT,
+            "clippy" if clippy_unaliased(&self.request, rest) => crate::manifest::CHOSEN_BUILT,
+            "test" => crate::manifest::CHOSEN_TESTED,
+            _ => return None,
+        };
+        // Cargo names a package by where it is kept. Only in the same
+        // place do the same manifests name the same packages.
+        let work = self.roots.path(roots::WORK)?;
+        let mut hash = blake3::Hasher::new_derive_key("jato package selection v1");
+        field(&mut hash, work.as_os_str().as_bytes());
+        field(&mut hash, self.request.cwd.as_os_str().as_bytes());
+        let mut named = false;
+        let mut value = false;
+        for arg in rest {
+            let text = arg.to_str();
+            // Whether to run what was built, and how much to say of it.
+            let apart = !value
+                && matches!(
+                    text,
+                    Some(
+                        "--no-run"
+                            | "--no-fail-fast"
+                            | "--keep-going"
+                            | "--locked"
+                            | "--offline"
+                            | "--frozen"
+                            | "-q"
+                            | "--quiet"
+                            | "-v"
+                            | "--verbose"
+                    )
+                );
+            // Cargo reads one-letter flags written together: `-qp name`.
+            named |= !value
+                && text.is_none_or(|text| {
+                    text.starts_with("--package")
+                        || text.starts_with("--manifest-path")
+                        || (text.starts_with('-') && !text.starts_with("--") && text.contains('p'))
+                });
+            value = !value && text.is_some_and(|text| crate::VALUED.contains(&text));
+            if !apart {
+                field(&mut hash, arg.as_bytes());
+            }
+        }
+        Some(Chosen {
+            said: (kind, *hash.finalize().as_bytes()),
+            named,
+            coded: matches!(word, "build" | "test"),
+        })
     }
 
     pub fn clippy_no_deps(&self) -> bool {
@@ -4978,6 +5058,10 @@ struct RecordedCompiler {
     wrote: Vec<Place>,
     names: bool,
     selection: bool,
+    /// Of one that saw the selection: what it was told and asked for.
+    /// Its place among the parts and the command that told it are known
+    /// only once the record is laid out.
+    told: Told,
 }
 
 /// Who wrote a name that a compiler found in a directory it listed.
@@ -5266,6 +5350,15 @@ pub struct Contributor<'a> {
     pub under: u16,
     pub window: observe::ToolWindow,
     pub child: Option<&'a ChildReads>,
+    /// Whether the command compiled a crate whose source is below the
+    /// directory it ran in. Where that directory is outside the build's
+    /// workspace it is the directory of a package Cargo keeps there: one
+    /// it fetched, or one a manifest names by a way out.
+    pub outside: bool,
+    /// Whether it was asked for a description of the crate and no code.
+    pub described: bool,
+    /// Where the manifest of its package is kept, as Cargo told it.
+    pub package: Option<&'a Path>,
 }
 
 /// Live diagnostic evidence only. A stored file condition cannot tell a
@@ -6325,6 +6418,9 @@ impl Parts {
             under,
             window,
             child,
+            outside,
+            described,
+            package,
         } = part;
         let contributor = self.contributors.len();
         self.contributors.push((self.numbers.len(), name.into()));
@@ -6643,16 +6739,36 @@ impl Parts {
             }
         }
         if apart {
-            let selection = manifest
+            let told = manifest
                 .env
                 .iter()
-                .any(|(name, _)| name == b"CARGO_PRIMARY_PACKAGE");
+                .find(|(name, _)| name == b"CARGO_PRIMARY_PACKAGE");
             self.units.push(RecordedCompiler {
                 window,
                 examined,
                 wrote,
                 names,
-                selection,
+                selection: told.is_some(),
+                told: Told {
+                    primary: told.is_some_and(|(_, value)| value.is_some()),
+                    outside: outside
+                        && to.path(roots::WORK).is_some()
+                        && (from.path(roots::WORK))
+                            .is_some_and(|ran| to.split(ran).0 == roots::ABSOLUTE)
+                        && package.is_some_and(names_no_workspace),
+                    described,
+                    // By its place in the workspace, where it has one:
+                    // another checkout keeps the same package there.
+                    package: package.map_or(0, |dir| {
+                        let (root, rest) = to.split(dir);
+                        let mut hash = blake3::Hasher::new_derive_key("jato package v1");
+                        field(&mut hash, &[root]);
+                        field(&mut hash, rest.as_os_str().as_bytes());
+                        let mark = hash.finalize();
+                        u64::from_le_bytes(mark.as_bytes()[..8].try_into().unwrap()).max(1)
+                    }),
+                    ..Told::default()
+                },
             });
         } else if !cargo && under != 0 {
             self.scripted.push(Scripted {
@@ -8748,8 +8864,18 @@ fn try_near(
     // on disk (for example `jato test --no-run --message-format=json` followed
     // by `jato test`) with an older stale build of this recipe.
     if (count > 0 || !replanned.is_empty())
-        && let Some(rested) =
-            rest_on_over_stale(job, store, recipe, &manifest, &again, &mut here, begun)
+        && let Some(rested) = rest_on_over_stale(
+            job,
+            store,
+            recipe,
+            &manifest,
+            &again,
+            &mut here,
+            begun,
+            Instead::PutBack {
+                replanned: !replanned.is_empty(),
+            },
+        )
     {
         store.end_read();
         return Ok(Some(rested));
@@ -10630,7 +10756,13 @@ fn continue_checked(
     };
     timing.next("selection");
     let live = reuse == Reuse::Same && !inherited_fingerprints(manifest);
-    let mut stale = match manifest.stale_where(&differences, elsewhere.is_some(), other, live) {
+    let told = if other {
+        told_alike(job, manifest)
+    } else {
+        Vec::new()
+    };
+    let mut stale = match manifest.stale_told(&differences, elsewhere.is_some(), other, live, &told)
+    {
         Ok(s) => s,
         Err((at, why)) => {
             let input = &manifest.inputs[at as usize];
@@ -10693,6 +10825,41 @@ fn continue_checked(
         }
         store.end_read();
         return Err(ContinuationMiss::new("left_to_cargo_non_compiler", stage));
+    }
+    // Another command may have made since the edit what this record
+    // holds stale: a test the library that a build is about to ask for.
+    // Going on from this record would take that away to have it made
+    // again. Go on from the other command's build instead where that
+    // leaves less to make, by the count a start from the cache goes by.
+    if !other
+        && !differences.is_empty()
+        && elsewhere.is_none()
+        && replanned.is_empty()
+        && !scripts.contains(&true)
+        && stale.again.contains(&true)
+        && env::var_os("JATO_SAME_SELECTION").is_none_or(|v| v != "0")
+    {
+        // Once for a command: a second record of its own that it tries
+        // would be weighed against the same builds.
+        static LOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let recipe = job.recipe();
+        let newest = builds_here(&job.roots).pop();
+        if newest.is_some_and(|(theirs, _)| theirs != recipe)
+            && !LOOKED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && let Some(start) = rest_on_over_stale(
+                job,
+                store,
+                &recipe,
+                manifest,
+                &stale.again,
+                here,
+                begun,
+                Instead::InPlace,
+            )
+        {
+            store.end_read();
+            return Ok(start);
+        }
     }
     if other
         && manifest.outputs.iter().any(|output| {
@@ -10842,10 +11009,13 @@ fn continue_checked(
     // current cache in place and let Cargo decide whether to update it.
     // No script or compiler may depend on either version. Other changed
     // files must already be due to be remade by this selection.
+    // What a build script left here is checked as it is without this:
+    // the cache is Cargo's alone, and Clippy has it written anew every
+    // time it follows another command. A build that goes on that way
+    // confirms no script's files for a later launch.
     let mut active = None;
     if let Some(failure) = mismatch
-        && reuse == Reuse::Same
-        && existing.is_empty()
+        && reuse != Reuse::Other
         && elsewhere.is_none()
         && !differences.is_empty()
         && replanned.is_empty()
@@ -10929,6 +11099,7 @@ fn continue_checked(
     let applied_paths = if !other && differences.is_empty() && !leave.iter().any(|&skip| skip) {
         script_paths_stamp(&job.roots, manifest, existing).map(ScriptConfirmation::Unchanged)
     } else if !other
+        && active.is_none()
         && !existing.is_empty()
         && !differences.is_empty()
         && replanned.is_empty()
@@ -11603,6 +11774,72 @@ fn host_profiles_below_made_directories(manifest: &Manifest) -> BTreeSet<PathBuf
     hosts
 }
 
+/// What a start from another command's build is weighed against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Instead {
+    /// Going on from the command's own record where its files are.
+    InPlace,
+    /// Putting that record's files back, after Cargo planned the build
+    /// again or not.
+    PutBack { replanned: bool },
+}
+
+/// Which compilations of a record its command asks Cargo for where
+/// they are missing. A build or a test asks for all the code the record
+/// holds, whoever made it. A check or Clippy asks for what its own
+/// compilations read, directly, through one another and through the
+/// build scripts whose files they read: the descriptions another command
+/// made first, the macros, the libraries those are linked with. It does
+/// not ask for another command's code that none of them reads: the
+/// archives of a build, the programs of a test. A record with no
+/// compilation of its own says nothing of that, and all of it counts.
+fn asked_of_cargo(manifest: &Manifest, coded: bool, keys: &[Vec<CompiledOutputKey>]) -> Vec<bool> {
+    let all = || keys.iter().map(|keys| !keys.is_empty()).collect();
+    if coded {
+        return all();
+    }
+    let mut asked: Vec<bool> = (0..manifest.parts.len())
+        .map(|at| manifest.theirs.binary_search(&(at as u32)).is_err())
+        .collect();
+    if !(asked.iter().zip(keys)).any(|(own, keys)| *own && !keys.is_empty()) {
+        return all();
+    }
+    const NOBODY: u32 = u32::MAX;
+    let mut writer = vec![NOBODY; manifest.outputs.len()];
+    for (at, part) in manifest.parts.iter().enumerate() {
+        for &output in &part.outputs {
+            if let Some(writer) = writer.get_mut(output as usize) {
+                *writer = at as u32;
+            }
+        }
+    }
+    let mut program = vec![NOBODY; manifest.outputs.len()];
+    for script in &manifest.scripts {
+        for &output in &script.outputs {
+            if let Some(program) = program.get_mut(output as usize) {
+                *program = script.program;
+            }
+        }
+    }
+    let mut todo: Vec<usize> = (0..asked.len()).filter(|at| asked[*at]).collect();
+    while let Some(at) = todo.pop() {
+        for &read in &manifest.parts[at].reads {
+            let mut read = read as usize;
+            if writer.get(read) == Some(&NOBODY) && program[read] != NOBODY {
+                read = program[read] as usize;
+            }
+            if let Some(&by) = writer.get(read)
+                && by != NOBODY
+                && !asked[by as usize]
+            {
+                asked[by as usize] = true;
+                todo.push(by as usize);
+            }
+        }
+    }
+    asked
+}
+
 /// Check whether this target directory already holds another command's
 /// verified, up-to-date build that covers compiled crates marked stale in
 /// `stale_manifest` (so restoring `stale_manifest` would overwrite Cargo
@@ -11613,6 +11850,18 @@ fn host_profiles_below_made_directories(manifest: &Manifest) -> BTreeSet<PathBuf
 /// library, or the executable binary for a bin/test target) is already
 /// verified on disk in the candidate build — so a metadata-only `check` never
 /// preempts a `build_near` restore for `build` / `test`.
+///
+/// Cargo is told that whatever the build it rests on does not answer for
+/// is missing, and makes it again. So a candidate is weighed by the
+/// compilations of `stale_manifest` that stand, that this command asks
+/// Cargo for and that the candidate does not hold: see `asked_of_cargo`.
+/// A compilation is the candidate's as well where it wrote the very same
+/// files. A name without its hash is shared by a crate's description for
+/// a check and the one beside its archive, and by what Clippy and a
+/// check make of one crate, which are different compilations: names
+/// decide only where Cargo planned the build again and may have given a
+/// compilation another hash.
+#[allow(clippy::too_many_arguments)]
 fn rest_on_over_stale(
     job: &Job,
     store: &mut Store,
@@ -11621,6 +11870,7 @@ fn rest_on_over_stale(
     again: &[bool],
     here: &mut Here<'_>,
     begun: Instant,
+    instead: Instead,
 ) -> Option<Start> {
     if job.declares_env() {
         return None;
@@ -11629,16 +11879,27 @@ fn rest_on_over_stale(
     if recent.is_empty() {
         return None;
     }
-    let part_keys: Vec<Vec<CompiledOutputKey>> = stale_manifest
-        .parts
-        .iter()
-        .map(|part| {
-            part.outputs
-                .iter()
-                .filter_map(|&idx| retained_output_key(stale_manifest, idx as usize))
-                .collect()
+    // A build or a test asks Cargo for no description alone. What its
+    // earlier build holds of another command's checks is nothing it
+    // would make again, and no reason to start from that command.
+    let coded = job.chosen().is_some_and(|chosen| chosen.coded);
+    let part_keys = part_keys(stale_manifest, coded);
+    let part_files: Vec<Vec<(u8, &Path)>> = (stale_manifest.parts.iter().zip(&part_keys))
+        .map(|(part, keys)| {
+            let compiled = |at: &&u32| retained_output_key(stale_manifest, **at as usize).is_some();
+            let place = |at: &u32| {
+                let output = &stale_manifest.outputs[*at as usize];
+                (output.root, output.path.as_path())
+            };
+            if keys.is_empty() {
+                Vec::new()
+            } else {
+                part.outputs.iter().filter(compiled).map(place).collect()
+            }
         })
         .collect();
+    let asked = asked_of_cargo(stale_manifest, coded, &part_keys);
+    let by_files = instead != Instead::PutBack { replanned: true };
     let has_stale_compiled = part_keys
         .iter()
         .zip(again)
@@ -11653,7 +11914,7 @@ fn rest_on_over_stale(
         there: usize,
         manifest: Manifest,
         placed: Vec<bool>,
-        reselect: bool,
+        untold: bool,
     }
 
     let mut best: Option<Choice> = None;
@@ -11667,7 +11928,13 @@ fn rest_on_over_stale(
         if manifest.parts.is_empty() {
             continue;
         }
-        let reselect = manifest.parts.iter().any(|p| p.selection);
+        // A build with compilers that saw the package selection is one
+        // to go on from, with every check that makes, and only where it
+        // covers more than it costs. Those this command tells the same
+        // stay as they are.
+        let told = told_alike(job, &manifest);
+        let reselect = manifest.parts.iter().any(|part| part.selection);
+        let untold = (manifest.parts.iter().zip(&told)).any(|(p, told)| p.selection && !told);
         if ((reselect || job.verify_target_units()) && inherited_fingerprints(&manifest))
             || (reselect && env::var_os("JATO_RECORD_EDITS").is_some_and(|v| v == "0"))
         {
@@ -11693,9 +11960,10 @@ fn rest_on_over_stale(
         }
         // Cargo may select different primary packages this time. Score
         // only the files a continuation would leave in place after
-        // dropping the readers of that marker and their consumers.
+        // dropping the readers of that marker that are not known to be
+        // told the same, and their consumers.
         let excluded = if reselect {
-            let Ok(stale) = manifest.stale_for_selection(&[], false, true) else {
+            let Ok(stale) = manifest.stale_told(&[], false, true, false, &told) else {
                 continue;
             };
             if stale.scripts.contains(&true) || !stale.replanned.is_empty() {
@@ -11711,6 +11979,14 @@ fn rest_on_over_stale(
             .filter(|(i, ok)| **ok && excluded.as_ref().is_none_or(|leave| !leave[*i]))
             .filter_map(|(index, _)| retained_output_key(&manifest, index))
             .collect();
+        let b_files: HashSet<(u8, &Path)> = (placed.iter().enumerate())
+            .filter(|(i, ok)| **ok && excluded.as_ref().is_none_or(|leave| !leave[*i]))
+            .filter(|(index, _)| retained_output_key(&manifest, *index).is_some())
+            .map(|(index, _)| {
+                let output = &manifest.outputs[index];
+                (output.root, output.path.as_path())
+            })
+            .collect();
         let mut clobbered_stale = 0usize;
         let mut c_needs_from_cache = 0usize;
         let mut covered_total = 0usize;
@@ -11718,24 +11994,33 @@ fn rest_on_over_stale(
             if keys.is_empty() {
                 continue;
             }
-            if keys.iter().all(|k| b_keys.contains(k)) {
+            let covered = if by_files {
+                part_files[p_idx].iter().all(|file| b_files.contains(file))
+            } else {
+                keys.iter().all(|k| b_keys.contains(k))
+            };
+            if covered {
                 covered_total += 1;
                 if again[p_idx] {
                     clobbered_stale += 1;
                 }
-            } else if !again[p_idx]
-                && stale_manifest
-                    .theirs
-                    .binary_search(&(p_idx as u32))
-                    .is_err()
-            {
+            } else if !again[p_idx] && asked[p_idx] {
                 c_needs_from_cache += 1;
             }
         }
-        if clobbered_stale == 0
-            || clobbered_stale * 8 < c_needs_from_cache
-            || (reselect && clobbered_stale <= c_needs_from_cache)
-        {
+        // Where the record would go on in place nothing may be lost:
+        // nothing is put back there, and Cargo alone is asked for no
+        // more than the edit made stale. Against putting an older build
+        // back, which takes what the candidate made since away, a
+        // little may be.
+        let lost = match instead {
+            Instead::InPlace => c_needs_from_cache != 0,
+            Instead::PutBack { .. } => {
+                clobbered_stale * 8 < c_needs_from_cache
+                    || (reselect && clobbered_stale <= c_needs_from_cache)
+            }
+        };
+        if clobbered_stale == 0 || lost {
             continue;
         }
         let rank = (clobbered_stale, covered_total, there);
@@ -11749,12 +12034,12 @@ fn rest_on_over_stale(
                 there,
                 manifest,
                 placed,
-                reselect,
+                untold,
             });
         }
     }
     let best = best?;
-    if best.reselect {
+    if best.untold {
         return continue_in_target(job, store, best.manifest, None, Reuse::Other).ok();
     }
     log(
@@ -11784,6 +12069,213 @@ fn rest_on_over_stale(
         applied_paths: None,
         cost_ms: 0,
     })
+}
+
+/// What a command line says of the packages Cargo makes primary.
+pub(crate) struct Chosen {
+    /// The kind of command with a digest of the workspace, the working
+    /// directory and the arguments Cargo plans with.
+    pub said: (u8, Digest),
+    /// It names a package or a manifest.
+    pub named: bool,
+    /// It asks for code of everything it compiles, as `build` and `test`
+    /// do, and for no description alone.
+    pub coded: bool,
+}
+
+/// Whether nothing Cargo is configured with could give `clippy` another
+/// meaning than Clippy's, which hands the arguments before `--` to
+/// `cargo check`. A mention of an alias or of another file to take in
+/// counts wherever it stands, and so does anything that cannot be read.
+fn clippy_unaliased(request: &Request, args: &[OsString]) -> bool {
+    let told = |arg: &OsString| {
+        let arg = arg.as_bytes();
+        arg == b"--fix" || arg.starts_with(b"--config")
+    };
+    if args.iter().any(told)
+        || request
+            .env
+            .keys()
+            .any(|name| name.as_bytes().starts_with(b"CARGO_ALIAS_"))
+    {
+        return false;
+    }
+    let env = |name: &str| request.env.get(OsStr::new(name)).map(PathBuf::from);
+    let Some(home) = env("CARGO_HOME").or_else(|| Some(env("HOME")?.join(".cargo"))) else {
+        return false;
+    };
+    let above = request.cwd.ancestors().map(|dir| dir.join(".cargo"));
+    for dir in above.chain([home]) {
+        for name in ["config.toml", "config"] {
+            match fs::read(dir.join(name)) {
+                Ok(text) => {
+                    if memchr::memchr(b'\\', &text).is_some()
+                        || memchr::memmem::find(&text, b"alias").is_some()
+                        || memchr::memmem::find(&text, b"include").is_some()
+                    {
+                        return false;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => (),
+                Err(_) => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Whether the workspace at `work` has every member below it, as far as
+/// the manifests on the way from `cwd` say: no member named by a way up
+/// or from the top of the filesystem, and no workspace named somewhere
+/// else. Cargo takes for members the package at the top, what the list
+/// names, and what a member depends on by a path inside the directory.
+fn members_below(work: &Path, cwd: &Path) -> bool {
+    use std::path::Component;
+    let mut top = None;
+    for dir in cwd.ancestors() {
+        if !dir.starts_with(work) {
+            break;
+        }
+        match fs::read_to_string(dir.join("Cargo.toml")) {
+            Ok(text) => {
+                let Ok(manifest) = text.parse::<toml::Table>() else {
+                    return false;
+                };
+                let package = manifest.get("package").and_then(toml::Value::as_table);
+                if package.is_some_and(|package| package.contains_key("workspace")) {
+                    return false;
+                }
+                if dir == work {
+                    top = Some(manifest);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => return false,
+        }
+    }
+    let Some(top) = top else {
+        return false;
+    };
+    let Some(workspace) = top.get("workspace") else {
+        return true;
+    };
+    let below = |member: &toml::Value| {
+        member.as_str().is_some_and(|member| {
+            Path::new(member)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        })
+    };
+    match workspace.get("members") {
+        None => workspace.is_table(),
+        Some(members) => members
+            .as_array()
+            .is_some_and(|list| list.iter().all(below)),
+    }
+}
+
+/// Whether the manifest of the package kept at `dir` names no workspace
+/// it belongs to. A package kept outside a workspace's directory is a
+/// member of it where its own manifest says so and a member depends on
+/// it by its path: nothing in the workspace's directory shows that.
+fn names_no_workspace(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+        return false;
+    };
+    if !text.contains("workspace") {
+        return true;
+    }
+    text.parse::<toml::Table>().is_ok_and(|manifest| {
+        !(manifest.get("package"))
+            .and_then(toml::Value::as_table)
+            .is_some_and(|package| package.contains_key("workspace"))
+    })
+}
+
+/// Which compilers of another command's build this command is known to
+/// tell the same of the package selection as they were told, so that
+/// each stands as it is. Every reason holds only while Cargo plans with
+/// the files it planned with, which is for whoever uses the answer to
+/// see: a build that Cargo planned again keeps no such compiler and no
+/// account of what a command told a package.
+///
+/// A command that says the same of what Cargo makes primary as this one,
+/// in the same workspace and in a kind of command that asks for the same
+/// targets, told a compiler of the same package what this compiler was
+/// told. Cargo makes the same packages primary for both, and tells every
+/// compiler of a package the same.
+///
+/// Or a test that says the same told the package that it is primary, as
+/// this compiler was told, and this command builds. The package is one
+/// it selects, and wherever it asks for a library, a program or a build
+/// script of a package it selects, it asks for that package's library
+/// or program by name too.
+///
+/// Or the compiler ran for a package kept outside the workspace, was not
+/// told that it is primary, and this command names no package. It makes
+/// primary only members of its workspace, all of which are below the
+/// workspace's directory, and the package is not: its source, which is
+/// below its own directory, is no file of this workspace.
+///
+/// Or the compiler was asked for a description and no code, and this
+/// command builds or tests: Cargo asks it for no such compilation.
+fn told_alike(job: &Job, manifest: &Manifest) -> Vec<bool> {
+    use crate::manifest::{CHOSEN_BUILT, CHOSEN_TESTED};
+    let mut alike = vec![false; manifest.parts.len()];
+    if manifest.told.is_empty() || env::var_os("JATO_SAME_SELECTION").is_some_and(|v| v == "0") {
+        return alike;
+    }
+    let Some(Chosen {
+        said: (kind, said),
+        named,
+        coded,
+    }) = job.chosen()
+    else {
+        return alike;
+    };
+    // What a command that says the same told a package, by its kind.
+    let teller = |kind: u8| manifest.tellers.iter().position(|t| *t == (kind, said));
+    let (this, test) = (teller(kind), teller(CHOSEN_TESTED));
+    let was_told = |package: u64, teller: Option<usize>| -> Option<bool> {
+        let teller = teller? as u32;
+        let at = manifest
+            .packages
+            .binary_search_by_key(&(package, teller), |&(package, teller, _)| {
+                (package, teller)
+            })
+            .ok()?;
+        Some(manifest.packages[at].2)
+    };
+    let mut members = None;
+    let mut members = || {
+        *members.get_or_insert_with(|| {
+            !named
+                && job
+                    .roots
+                    .path(roots::WORK)
+                    .is_some_and(|work| members_below(work, &job.request.cwd))
+        })
+    };
+    for told in &manifest.told {
+        let part = &manifest.parts[told.part as usize];
+        let known = match was_told(told.package, this) {
+            Some(primary) => primary == told.primary,
+            None => {
+                (told.primary && kind == CHOSEN_BUILT && was_told(told.package, test) == Some(true))
+                    || (told.outside && !told.primary && members())
+            }
+        };
+        // Nothing the compiler examined by a name from the top of the
+        // filesystem is a file of this workspace.
+        alike[told.part as usize] = (known || (told.described && coded))
+            && part.selection
+            && part.inputs.iter().all(|&at| {
+                let input = &manifest.inputs[at as usize];
+                input.root != roots::ABSOLUTE || job.roots.split(&input.path).0 == roots::ABSOLUTE
+            });
+    }
+    alike
 }
 
 /// A whole build of another command whose files are in this target
@@ -11827,6 +12319,100 @@ pub(crate) fn diagnostic_start(job: &Job, store: &mut Store) -> Option<Start> {
     rest_on_target(job, store, None)
 }
 
+/// What the compilers of a build wrote, by the names Cargo gives it
+/// whatever the unit, for each compilation. A build or a test asks
+/// Cargo for no description alone: for one of those a compilation that
+/// wrote nothing else has no names.
+fn part_keys(manifest: &Manifest, coded: bool) -> Vec<Vec<CompiledOutputKey>> {
+    manifest
+        .parts
+        .iter()
+        .map(|part| {
+            let keys: Vec<_> = part
+                .outputs
+                .iter()
+                .filter_map(|&idx| retained_output_key(manifest, idx as usize))
+                .collect();
+            if coded && keys.iter().all(|key| key.ext == "rmeta") {
+                Vec::new()
+            } else {
+                keys
+            }
+        })
+        .collect()
+}
+
+/// What this command had Cargo make or keep when it last ran in this
+/// target directory: what it is likely to ask for now.
+fn asked_here(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+) -> Option<Vec<Vec<CompiledOutputKey>>> {
+    let (_, key) =
+        (builds_here(&job.roots).into_iter().rev()).find(|(theirs, _)| theirs == recipe)?;
+    let entry = store.entry(&key).ok()??;
+    let stored = store.record(&entry).unwrap_or_default();
+    let manifest = Manifest::decode_verified(&stored, recipe, &key).ok()?;
+    let coded = job.chosen().is_some_and(|chosen| chosen.coded);
+    let mut asked = part_keys(&manifest, coded);
+    asked.retain(|keys| !keys.is_empty());
+    (!asked.is_empty()).then_some(asked)
+}
+
+/// How many of those compilations a start from `manifest` leaves in
+/// place, with the outputs marked in `leave` left out.
+fn asked_and_kept(
+    job: &Job,
+    store: &mut Store,
+    asked: &[Vec<CompiledOutputKey>],
+    manifest: &Manifest,
+    leave: Option<&[bool]>,
+) -> usize {
+    let kept: HashSet<CompiledOutputKey> = (manifest.outputs.iter().enumerate())
+        .filter(|(at, output)| {
+            leave.is_none_or(|leave| !leave[*at])
+                && job
+                    .roots
+                    .join(output.root, &output.path)
+                    .is_some_and(|path| store.holds(output, &path, &job.roots))
+        })
+        .filter_map(|(at, _)| retained_output_key(manifest, at))
+        .collect();
+    (asked.iter())
+        .filter(|keys| keys.iter().all(|key| kept.contains(key)))
+        .count()
+}
+
+/// The same for a build some of whose inputs differ, or whose compilers
+/// have to be told of the package selection again: what would stay once
+/// those compilers and whoever read what they wrote are left out, as
+/// `continue_checked` leaves them out. None where it would not go on.
+fn asked_and_kept_after(
+    job: &Job,
+    store: &mut Store,
+    here: &mut Here<'_>,
+    asked: &[Vec<CompiledOutputKey>],
+    manifest: &mut Manifest,
+) -> Option<usize> {
+    if manifest.parts.is_empty() || manifest.placed(&job.roots).is_err() {
+        return None;
+    }
+    let told = told_alike(job, manifest);
+    // What a build script left here stands for its own probe, as where
+    // the build goes on. The record is not carried anywhere from here.
+    existing_script_paths(job, store, manifest, None, None);
+    store.begin_read();
+    let differences = manifest.differences_with_seen(here, store, MOST, false);
+    store.end_read();
+    let stale = (manifest.stale_told(&differences.ok()?, false, true, false, &told)).ok()?;
+    if !stale.replanned.is_empty() || stale.scripts.contains(&true) {
+        return None;
+    }
+    let leave = omissions(manifest, &stale.again, &stale.scripts, false, &stale.light).leave;
+    Some(asked_and_kept(job, store, asked, manifest, Some(&leave)))
+}
+
 fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> Option<Start> {
     let require_complete = other_than.is_none() || job.verify_target_units();
     if env::var_os("JATO_NEAR").is_some_and(|v| v == "0") {
@@ -11849,12 +12435,27 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
     );
     struct Local {
         there: usize,
+        asked: usize,
         manifest: Manifest,
         placed: Vec<bool>,
         applied_paths: Option<ScriptConfirmation>,
     }
     let mut best: Option<Local> = None;
     let mut edited = Vec::new();
+    let record_edits =
+        edit_window() == 0 && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0");
+    // After an edit the newest build in the target need not be the one
+    // that leaves this command the least to make: a check that followed
+    // the edit holds none of the code a test asks for, and a build from
+    // before it nearly all. Weigh them by what this command asked for
+    // when it last ran here.
+    let asked = (other_than
+        .filter(|_| record_edits && env::var_os("JATO_SAME_SELECTION").is_none_or(|v| v != "0")))
+    .and_then(|recipe| asked_here(job, store, recipe));
+    // A build whose every input is as it was, with compilers that must
+    // be told of the package selection again: how many of its files a
+    // start from it would leave in place.
+    let mut partly: Option<(usize, usize)> = None;
     for (theirs, key, entry) in other_build_candidates(recent, other_than, |key| store.entry(key)) {
         let stored = store.record(&entry).unwrap_or_default();
         let mut manifest = match Manifest::decode_verified(&stored, &theirs, &key) {
@@ -11871,17 +12472,42 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         // now. It counts as that script's doing only with every file of
         // the build in its place, looked at under that Cargo's locks.
         let made = script_made_locks(job, &manifest);
-        let reselect = manifest.parts.iter().any(|p| p.selection);
+        let told = told_alike(job, &manifest);
+        let reselect = (manifest.parts.iter().zip(&told)).any(|(p, told)| p.selection && !told);
         let locks = if other_than.is_some() && made.is_none() && !reselect {
             borrowed_script_locks(job, &manifest)
         } else {
             None
         };
-        let existing = if reselect {
-            None
-        } else {
-            matching_local_inputs(job, store, &mut manifest, &mut here, made.as_ref())
-        };
+        let existing = matching_local_inputs(job, store, &mut manifest, &mut here, made.as_ref());
+        let existing = existing.filter(|_| {
+            if !reselect {
+                return true;
+            }
+            // Count what stays once those compilers and whoever read
+            // what they wrote are left out. An edited build has no count.
+            if other_than.is_some()
+                && edited.len() < 4
+                && let Ok(stale) = manifest.stale_told(&[], false, true, false, &told)
+                && stale.replanned.is_empty()
+                && !stale.scripts.contains(&true)
+            {
+                let leave = omissions(&manifest, &stale.again, &stale.scripts, false, &[]).leave;
+                let kept = (manifest.outputs.iter().zip(&leave))
+                    .filter(|(output, leave)| {
+                        !**leave
+                            && job
+                                .roots
+                                .join(output.root, &output.path)
+                                .is_some_and(|path| store.holds(output, &path, &job.roots))
+                    })
+                    .count();
+                if partly.is_none_or(|(most, _)| kept > most) {
+                    partly = Some((kept, edited.len()));
+                }
+            }
+            false
+        });
         let Some(existing) = existing else {
             if (other_than.is_some() || (!job.verify_target_units() && !job.clippy_no_deps()))
                 && edited.len() < 4
@@ -11910,7 +12536,10 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         // most verified files (ties keep the more recent entry), so an
         // intermediate smaller command such as `jato run -p server` never
         // hides a complete test build already sitting in the same target.
-        if best.as_ref().is_none_or(|b| there > b.there) {
+        let kept = (asked.as_deref()).map_or(0, |asked| {
+            asked_and_kept(job, store, asked, &manifest, None)
+        });
+        if (best.as_ref()).is_none_or(|b| (kept, there) > (b.asked, b.there)) {
             let applied_paths = locks.and_then(|_locks| {
                 if there != placed.len() {
                     return None;
@@ -11923,10 +12552,50 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
             });
             best = Some(Local {
                 there,
+                asked: kept,
                 manifest,
                 placed,
                 applied_paths,
             });
+        }
+    }
+    // A build that has to be gone on from, for an edit or for compilers
+    // to tell again, where it leaves more of that in place than the best
+    // one to rest on.
+    if let Some(asked) = asked.as_deref() {
+        let mut most: Option<(usize, usize)> = None;
+        for (at, (theirs, entry)) in edited.iter().enumerate() {
+            if let Some(mut manifest) = build_manifest(store, theirs, entry, None)
+                && let Some(kept) =
+                    asked_and_kept_after(job, store, &mut here, asked, &mut manifest)
+                && most.is_none_or(|(most, _)| kept > most)
+            {
+                most = Some((kept, at));
+            }
+        }
+        if let Some((kept, at)) = most
+            && best.as_ref().is_none_or(|best| kept > best.asked)
+        {
+            let (theirs, entry) = edited.remove(at);
+            if let Some(manifest) = build_manifest(store, &theirs, &entry, None)
+                && let Ok(start) = continue_in_target(job, store, manifest, None, Reuse::Other)
+            {
+                return Some(start);
+            }
+        }
+        partly = None;
+    }
+    // Where a build that has compilers to tell again leaves more in place
+    // than the best one that has none, start from that one.
+    if record_edits
+        && let Some((kept, at)) = partly
+        && best.as_ref().is_none_or(|best| kept > best.there)
+    {
+        let (theirs, entry) = edited.remove(at);
+        if let Some(manifest) = build_manifest(store, &theirs, &entry, None)
+            && let Ok(start) = continue_in_target(job, store, manifest, None, Reuse::Other)
+        {
+            return Some(start);
         }
     }
     if let Some(Local {
@@ -11934,6 +12603,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         manifest,
         placed,
         applied_paths,
+        ..
     }) = best
     {
         if there != placed.len()
@@ -11973,7 +12643,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
             cost_ms: 0,
         });
     }
-    if edit_window() == 0 && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0") {
+    if record_edits {
         for (theirs, entry) in edited {
             if let Some(manifest) = build_manifest(store, &theirs, &entry, None)
                 && let Ok(start) = continue_in_target(job, store, manifest, None, Reuse::Other)
@@ -15358,7 +16028,7 @@ fn record(
     let mut known: HashMap<Digest, &Output> = HashMap::new();
     // Compilers of the build this one started from that were not run again,
     // and directories that build recorded the entries of.
-    let mut kept: Vec<(&Part, bool, bool)> = Vec::new();
+    let mut kept: Vec<(&Part, bool, bool, Option<Told>)> = Vec::new();
     // Output that names where the build is, by what it holds, among what
     // the build's own programs wrote; and whether any of it, or any such
     // output of a build this one started from, is no compiler's of
@@ -15790,6 +16460,7 @@ fn record(
                     part,
                     theirs,
                     base.pinned.binary_search(&(at as u32)).is_ok(),
+                    base.told_of(at),
                 ));
             }
             for &position in &base.asked {
@@ -16884,6 +17555,39 @@ fn record(
             .flat_map(|number| position[*number as usize].iter().copied())
             .collect();
         let mut pinned: Vec<u32> = Vec::new();
+        // What the compilers that saw the package selection were told,
+        // and what this command and earlier ones told each package. An
+        // earlier build's account stands while Cargo plans as it planned.
+        let mut tellers: Vec<(u8, Digest)> = Vec::new();
+        let mut told: Vec<Told> = Vec::new();
+        let mut packages: BTreeMap<(u64, u32), Option<bool>> = BTreeMap::new();
+        let mut tells =
+            |tellers: &mut Vec<(u8, Digest)>, said: (u8, Digest), of: u64, how: bool| {
+                let at = tellers.iter().position(|known| *known == said);
+                let at = at.unwrap_or_else(|| {
+                    tellers.push(said);
+                    tellers.len() - 1
+                });
+                // Two accounts that differ leave nothing known.
+                packages
+                    .entry((of, at as u32))
+                    .and_modify(|known| *known = known.filter(|known| *known == how))
+                    .or_insert(Some(how));
+            };
+        if let Some(start) = start
+            && start.replanned.is_empty()
+        {
+            let base = &start.manifest;
+            for &(package, teller, primary) in &base.packages {
+                tells(
+                    &mut tellers,
+                    base.tellers[teller as usize],
+                    package,
+                    primary,
+                );
+            }
+        }
+        let chosen = job.chosen().map(|chosen| chosen.said);
         unplaced |= parts.unplaced;
         for (
             index,
@@ -16893,6 +17597,7 @@ fn record(
                 wrote,
                 names,
                 selection,
+                told: was_told,
             },
         ) in parts.units.iter().enumerate()
         {
@@ -16930,6 +17635,17 @@ fn record(
                             }))
                             .collect(),
                     );
+                if *selection {
+                    if let Some(chosen) = chosen
+                        && was_told.package != 0
+                    {
+                        tells(&mut tellers, chosen, was_told.package, was_told.primary);
+                    }
+                    told.push(Told {
+                        part: apart.len() as u32,
+                        ..*was_told
+                    });
+                }
                 apart.push(Part {
                     selection: *selection,
                     inputs,
@@ -16944,7 +17660,7 @@ fn record(
             // Resolve each old input position and any additional names
             // for it once. Each reader still gets every new position.
             let mut remapped = HashMap::<u32, Vec<u32>>::new();
-            for (part, another, names) in &kept {
+            for (part, another, names, was_told) in &kept {
                 let mut inputs = Vec::with_capacity(part.inputs.len());
                 for &at in &part.inputs {
                     let mapped = remapped.entry(at).or_insert_with(|| {
@@ -16984,6 +17700,14 @@ fn record(
                             ));
                         }
                         reads.push(now);
+                    }
+                    if part.selection
+                        && let Some(was) = was_told
+                    {
+                        told.push(Told {
+                            part: apart.len() as u32,
+                            ..*was
+                        });
                     }
                     apart.push(Part {
                         selection: part.selection,
@@ -17212,6 +17936,12 @@ fn record(
         manifest.ours = ordered(ours.iter().filter_map(output_at).collect());
         manifest.own = theirs;
         manifest.parts = apart;
+        manifest.packages = packages
+            .into_iter()
+            .filter_map(|((package, teller), primary)| Some((package, teller, primary?)))
+            .collect();
+        manifest.tellers = tellers;
+        manifest.told = told;
         check_script_readers(
             &manifest,
             roots,
@@ -17443,8 +18173,8 @@ fn record(
                     &start.manifest,
                     &manifest,
                     kept.iter()
-                        .filter(|(_, borrowed, _)| !borrowed)
-                        .flat_map(|(part, _, _)| part.outputs.iter().copied()),
+                        .filter(|(_, borrowed, ..)| !borrowed)
+                        .flat_map(|(part, ..)| part.outputs.iter().copied()),
                 );
             }
             Ok(manifest)
@@ -20184,6 +20914,9 @@ mod tests {
                         before: 1,
                         after: 2,
                     },
+                    outside: false,
+                    described: false,
+                    package: None,
                 },
             );
         };
@@ -20234,6 +20967,7 @@ mod tests {
             wrote: vec![child.clone()],
             names: false,
             selection: false,
+            told: Told::default(),
         };
         parts.units.push(writer());
         parts.outputs.insert(
@@ -20434,6 +21168,7 @@ mod tests {
             wrote: vec![program],
             names: false,
             selection: false,
+            told: Told::default(),
         });
         parts.numbers.insert(at.clone(), 0);
         parts.directory_readers.insert(0, vec![0]);
@@ -20624,6 +21359,9 @@ mod tests {
                         before: 1,
                         after: 4,
                     },
+                    outside: false,
+                    described: false,
+                    package: None,
                 },
             );
             let mut unit = Manifest::default();
@@ -20642,6 +21380,9 @@ mod tests {
                     cargo: true,
                     under: 0,
                     window: ToolWindow { before, after: 0 },
+                    outside: false,
+                    described: false,
+                    package: None,
                 },
             );
             parts
@@ -20670,6 +21411,9 @@ mod tests {
                     cargo: true,
                     under: 0,
                     window: ToolWindow { before, after: 0 },
+                    outside: false,
+                    described: false,
+                    package: None,
                 },
             );
             assert_eq!(
@@ -20703,6 +21447,9 @@ mod tests {
                     before: 8,
                     after: 9,
                 },
+                outside: false,
+                described: false,
+                package: None,
             },
         );
         assert!(supplied.differing.contains_key(&at));
@@ -20767,6 +21514,9 @@ mod tests {
                     before: 2,
                     after: 3,
                 },
+                outside: false,
+                described: false,
+                package: None,
             },
         );
         late.add(
@@ -20782,6 +21532,9 @@ mod tests {
                     before: 1,
                     after: 4,
                 },
+                outside: false,
+                described: false,
+                package: None,
             },
         );
         assert!(late.differing.is_empty());
@@ -20813,6 +21566,9 @@ mod tests {
                         before: 6,
                         after: 7,
                     },
+                    outside: false,
+                    described: false,
+                    package: None,
                 },
             );
             assert!(parts.differing.contains_key(&at));
@@ -20951,6 +21707,9 @@ mod tests {
                         before: 1,
                         after: 4,
                     },
+                    outside: false,
+                    described: false,
+                    package: None,
                 },
             );
             record.inputs = vec![input(state, link)];
@@ -20965,6 +21724,9 @@ mod tests {
                     cargo: false,
                     under: second,
                     window: ToolWindow { before, after: 8 },
+                    outside: false,
+                    described: false,
+                    package: None,
                 },
             );
             parts
@@ -22924,5 +23686,289 @@ mod tests {
         }
         recorded.outputs[0].mode = 0o644;
         assert!(retained_output_key(&recorded, 0).is_none());
+    }
+
+    /// A check asks Cargo for what its own compilations read of another
+    /// command's, however far down, and through a build script. A build
+    /// asks for all the code there is.
+    #[test]
+    fn a_check_asks_for_what_its_own_compilations_read() {
+        let out = |path: &str, mode: u32| Output {
+            root: roots::TARGET,
+            path: PathBuf::from(path),
+            digest: [0u8; 32],
+            size: 1,
+            mode,
+            encoding: crate::manifest::Encoding::Raw,
+        };
+        let part = |reads: &[u32], outputs: &[u32]| Part {
+            selection: false,
+            inputs: Vec::new(),
+            reads: reads.to_vec(),
+            outputs: outputs.to_vec(),
+        };
+        let mut record = Manifest {
+            outputs: vec![
+                // 0: the member, checked by this command.
+                out("debug/deps/libmember-1111111111111111.rmeta", 0o644),
+                // 1, 2: two dependencies Clippy described first, one
+                // below the other.
+                out("debug/deps/libdep-2222222222222222.rmeta", 0o644),
+                out("debug/deps/libdeeper-3333333333333333.rmeta", 0o644),
+                // 3: a build's archive of the dependency, which nothing
+                // of the check reads.
+                out("debug/deps/libdep-4444444444444444.rlib", 0o644),
+                // 4: a test's program.
+                out("debug/deps/member-5555555555555555", 0o755),
+                // 5, 6, 7: what a build script wrote, its program, and
+                // a library the program is linked with.
+                out("debug/build/dep-6666666666666666/out/made.rs", 0o644),
+                out(
+                    "debug/build/dep-7777777777777777/build_script_build-7777777777777777",
+                    0o755,
+                ),
+                out("debug/deps/libhelper-8888888888888888.rlib", 0o644),
+            ],
+            parts: vec![
+                part(&[1], &[0]),
+                part(&[2, 5], &[1]),
+                part(&[], &[2]),
+                part(&[], &[3]),
+                part(&[3], &[4]),
+                part(&[7], &[6]),
+                part(&[], &[7]),
+            ],
+            theirs: vec![1, 2, 3, 4, 5, 6],
+            ..Manifest::default()
+        };
+        record.scripts.push(Script {
+            program: 6,
+            inputs: vec![],
+            outputs: vec![5],
+            started: Vec::new(),
+        });
+        let keys = part_keys(&record, false);
+        assert_eq!(
+            asked_of_cargo(&record, false, &keys),
+            [true, true, true, false, false, true, true]
+        );
+        // A record with no compilation of its own says nothing of it.
+        record.theirs.insert(0, 0);
+        assert_eq!(asked_of_cargo(&record, false, &keys), [true; 7]);
+        // A build asks for code, and for no description alone.
+        record.theirs.remove(0);
+        let keys = part_keys(&record, true);
+        assert_eq!(
+            asked_of_cargo(&record, true, &keys),
+            [false, false, false, true, true, true, true]
+        );
+    }
+
+    /// A command in a workspace kept in `work`, started in `cwd`.
+    fn selecting(work: &Path, cwd: &Path, args: &[&str]) -> Job {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let mut request = Request::current(OsStr::new("cargo"), &args).unwrap();
+        request.cwd = cwd.to_owned();
+        request.env.retain(|name, _| {
+            let name = name.as_bytes();
+            !name.starts_with(b"CARGO_ALIAS_") && name != b"CARGO_HOME" && name != b"HOME"
+        });
+        request
+            .env
+            .insert("HOME".into(), work.join("no home").into());
+        let roots = Roots {
+            work: Some(roots::Root::at(work.to_owned())),
+            target: Some(roots::Root::at(work.join("target"))),
+        };
+        Job::build(request, "cargo", roots, vec![])
+    }
+
+    #[test]
+    fn a_command_line_says_which_packages_cargo_makes_primary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        fs::create_dir_all(work.join("member")).unwrap();
+        let said = |cwd: &Path, args: &[&str]| selecting(&work, cwd, args).chosen();
+        let check = said(&work, &["check"]).unwrap();
+        let build = said(&work, &["build", "--locked", "-q"]).unwrap();
+        let clippy = said(&work, &["clippy", "--offline", "--", "-D", "warnings"]).unwrap();
+        let test = said(&work, &["test", "--no-run"]).unwrap();
+        assert_eq!(check.said, build.said);
+        assert_eq!(check.said, clippy.said);
+        assert_eq!(check.said.1, test.said.1);
+        assert_eq!(check.said.0, crate::manifest::CHOSEN_BUILT);
+        assert_eq!(test.said.0, crate::manifest::CHOSEN_TESTED);
+        assert!(!check.coded && !clippy.coded && build.coded && test.coded);
+        assert!(!check.named && !test.named);
+        // Another directory, another workspace and other words say
+        // something else, and so does the name of a package.
+        let differs = |job: Option<Chosen>| job.unwrap().said.1 != check.said.1;
+        assert!(differs(said(&work.join("member"), &["check"])));
+        assert!(differs(said(&work, &["check", "--workspace"])));
+        assert!(differs(said(&work, &["check", "--bin", "app"])));
+        assert!(differs(said(&work, &["check", "--features", "locked"])));
+        assert!(differs(
+            selecting(&tmp.path().join("other"), &work, &["check"]).chosen()
+        ));
+        for named in [
+            &["check", "-p", "member"][..],
+            &["check", "-pmember"],
+            &["check", "-qp", "member"],
+            &["build", "-vqpmember"],
+            &["build", "--package=member"],
+            &["test", "--manifest-path", "member/Cargo.toml"],
+        ] {
+            let job = said(&work, named).unwrap();
+            assert!(job.named && job.said.1 != check.said.1, "{named:?}");
+        }
+        // The value of an option is no name, and nothing after `--` is.
+        assert!(!said(&work, &["check", "--target-dir", "-p"]).unwrap().named);
+        assert!(!said(&work, &["test", "--", "-p"]).unwrap().named);
+        // What Jato cannot tell the meaning of says nothing.
+        for unknown in [&["c"][..], &["run"], &["bench"], &["clippy", "--fix"], &[]] {
+            assert!(said(&work, unknown).is_none(), "{unknown:?}");
+        }
+        fs::create_dir_all(work.join(".cargo")).unwrap();
+        fs::write(
+            work.join(".cargo/config.toml"),
+            "[alias]\nclippy = 'check'\n",
+        )
+        .unwrap();
+        assert!(said(&work.join("member"), &["clippy"]).is_none());
+        assert!(said(&work, &["check"]).is_some());
+    }
+
+    #[test]
+    fn a_package_outside_says_whether_it_names_a_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = |name: &str, manifest: &str| {
+            let dir = tmp.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+            dir
+        };
+        let plain = "[package]\nname = \"dep\"\nversion = \"1.0.0\"\n";
+        assert!(names_no_workspace(&kept("plain", plain)));
+        // A workspace of its own, and a word that is no key of the package.
+        let own = format!("{plain}description = \"a workspace of tools\"\n[workspace]\n");
+        assert!(names_no_workspace(&kept("own", &own)));
+        let member = format!("{plain}workspace = \"../work\"\n");
+        assert!(!names_no_workspace(&kept("member", &member)));
+        let inline = "package = { name = \"dep\", version = \"1.0.0\", workspace = \"../work\" }\n";
+        assert!(!names_no_workspace(&kept("inline", inline)));
+        // What cannot be read says nothing.
+        assert!(!names_no_workspace(&kept("broken", "[package\nworkspace")));
+        assert!(!names_no_workspace(&tmp.path().join("none")));
+    }
+
+    #[test]
+    fn members_are_below_their_workspace_where_the_manifests_say_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        fs::create_dir_all(work.join("deep/member")).unwrap();
+        let top = |text: &str| fs::write(work.join("Cargo.toml"), text).unwrap();
+        assert!(!members_below(&work, &work));
+        top("[workspace]\nmembers = ['deep/*', './other']\n");
+        assert!(members_below(&work, &work));
+        assert!(members_below(&work, &work.join("deep/member")));
+        fs::write(
+            work.join("deep/member/Cargo.toml"),
+            "[package]\nname = 'member'\nworkspace = '../..'\n",
+        )
+        .unwrap();
+        assert!(!members_below(&work, &work.join("deep/member")));
+        assert!(members_below(&work, &work));
+        for outside in ["['../beside']", "['/top']", "['deep/../../beside']"] {
+            top(&format!("[workspace]\nmembers = {outside}\n"));
+            assert!(!members_below(&work, &work), "{outside}");
+        }
+        top("[workspace\n");
+        assert!(!members_below(&work, &work));
+    }
+
+    #[test]
+    fn a_compiler_is_told_the_same_only_where_the_record_shows_it() {
+        use crate::manifest::{CHOSEN_BUILT, CHOSEN_TESTED};
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("Cargo.toml"), "[workspace]\nmembers = ['a']\n").unwrap();
+        let job = |args: &[&str]| selecting(&work, &work, args);
+        let said = job(&["check"]).chosen().unwrap().said.1;
+        let told = |part: u32, primary, outside, described, package| Told {
+            part,
+            primary,
+            outside,
+            described,
+            package,
+        };
+        let part = || Part {
+            selection: true,
+            ..Part::default()
+        };
+        let mut record = Manifest {
+            parts: vec![part(), part(), part(), part(), part(), Part::default()],
+            tellers: vec![(CHOSEN_BUILT, said), (CHOSEN_TESTED, said)],
+            told: vec![
+                // A member a build told that it is not primary.
+                told(0, false, false, false, 5),
+                // One a test told that it is.
+                told(1, true, false, false, 6),
+                // A description of one a build with other words told.
+                told(2, true, false, true, 7),
+                // A fetched crate, and one nothing is known of.
+                told(3, false, true, false, 8),
+                told(4, true, true, false, 0),
+            ],
+            packages: vec![(5, 0, false), (6, 1, true)],
+            ..Manifest::default()
+        };
+        let alike = |record: &Manifest, args: &[&str]| told_alike(&job(args), record);
+        assert_eq!(
+            alike(&record, &["check"]),
+            [true, true, false, true, false, false]
+        );
+        assert_eq!(
+            alike(&record, &["build"]),
+            [true, true, true, true, false, false]
+        );
+        // A test knows nothing of what a build told a member.
+        assert_eq!(
+            alike(&record, &["test"]),
+            [false, true, true, true, false, false]
+        );
+        // Other words, a package named, and a command of unknown meaning.
+        assert_eq!(
+            alike(&record, &["build", "--workspace"]),
+            [false, false, true, true, false, false]
+        );
+        assert_eq!(
+            alike(&record, &["build", "-p", "a"]),
+            [false, false, true, false, false, false]
+        );
+        assert_eq!(alike(&record, &["run"]), [false; 6]);
+        // A build that told the package otherwise than the compiler was
+        // told settles it against the test.
+        record.packages = vec![(5, 0, false), (6, 0, false), (6, 1, true)];
+        assert!(!alike(&record, &["check"])[1]);
+        assert!(alike(&record, &["test"])[1]);
+        // A workspace with a member kept elsewhere may make any package
+        // primary, and a file of this workspace named from the top of
+        // the filesystem makes the compiler one of this workspace's.
+        record.inputs = vec![Input {
+            root: roots::ABSOLUTE,
+            path: work.join("a/src/lib.rs"),
+            link: None,
+            state: State::Absent,
+        }];
+        record.parts[0].inputs = vec![0];
+        assert!(!alike(&record, &["check"])[0]);
+        record.inputs[0].path = tmp.path().join("elsewhere/lib.rs");
+        assert!(alike(&record, &["check"])[0]);
+        fs::write(work.join("Cargo.toml"), "[workspace]\nmembers = ['../a']\n").unwrap();
+        assert!(!alike(&record, &["check"])[3]);
+        // Nothing is known of a record that says nothing.
+        record.told.clear();
+        assert_eq!(alike(&record, &["check"]), [false; 6]);
     }
 }

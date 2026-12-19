@@ -800,6 +800,12 @@ impl Server {
                 under,
                 window,
                 child: Some(&reads),
+                // Cargo runs the compiler of a package that is no part
+                // of the workspace's own tree in the package's directory.
+                outside: (job.facts.source.as_deref())
+                    .is_some_and(|source| source.starts_with(&job.request.cwd)),
+                described: job.facts.metadata_only(),
+                package: (job.request.env.get(OsStr::new("CARGO_MANIFEST_DIR"))).map(Path::new),
             },
             observed,
         );
@@ -961,6 +967,9 @@ impl Server {
                             before,
                             after: scopes.events(),
                         },
+                        outside: false,
+                        described: false,
+                        package: None,
                     },
                     None,
                 );

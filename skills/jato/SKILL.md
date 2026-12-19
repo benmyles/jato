@@ -33,7 +33,7 @@ If a target has already served another checkout, leave it intact. Cargo can conf
 - `jato dev run` and `jato dev test` use a separate `jato-dev` profile with workspace line tables. This changes the profile, so keep the project's required checks in their usual profile.
 - For tools that launch Cargo themselves, `RUSTC_WRAPPER="$(command -v jato)" COMMAND` enables compilation reuse. Keep an existing custom wrapper intact. Prefer the top-level Jato command for whole-build reuse.
 - You can set `RUST_LOG` after `jato test --no-run`. Runtime logging alone can reuse the build. A compiler or build script that depends on the value still needs a matching environment.
-- If prebuild and test flags differ, look for `using verified files from another Cargo command` in `jato why`. The `package_selection` count covers compilations Cargo needs to reconsider because they may depend on which packages you selected.
+- If prebuild and test flags differ, look for `using verified files from another Cargo command` in `jato why`. The `package_selection` count covers compilations Cargo needs to reconsider because they may depend on which packages you selected. From 0.22.293 `package_selection_kept` counts those Jato left as they were because the earlier command is known to have told them the same. Use the same words for check, Clippy, build and test (`--workspace` on all or on none, no `-p` on one of them) to keep them: the second command of another kind in a target then costs about what Cargo’s own freshness check costs.
 - For a procedural macro reading caller environment variables, name them in `JATO_KEY_ENV=NAME,OTHER`. Jato observes files and directories that macros and scripts examine.
 
 ## Read a diagnostic result
@@ -110,6 +110,7 @@ A program that embeds a real checkout or target path may require rebuilding in a
 | `JATO_CACHE_TESTS=0` | Run test binaries live. The build and executable can still be reused. |
 | `JATO_DIRECT_TEST=0 JATO_DIRECT_EXEC=0` | Disable direct test compilation and direct executable launches. Whole-build and compiler reuse remain available. |
 | `JATO_WHOLE_BUILDS=0` | Disable whole-build reuse for a compiler-level comparison. |
+| `JATO_SAME_SELECTION=0` | Have every compiler that saw the package selection told again after another command, and start from the newest build after an edit, as before 0.22.293. |
 | `JATO_CACHE_SCRIPTS=0` | Disable individual build-script result caching. |
 | `JATO_ACCELERATE=1` | Opt into additional incremental variants, seed selection and native tools. Use consistently across the edits being compared. |
 
