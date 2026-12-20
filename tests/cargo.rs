@@ -62388,3 +62388,257 @@ pub fn inspect(_: TokenStream) -> TokenStream {
         "jato diag must detect stat_file length change via GuardCheck::Probed"
     );
 }
+
+#[test]
+fn a_build_script_that_recreates_a_native_dir_records_whole_builds_when_listed() {
+    let p = Project::named("recreated-native-dir");
+    fs::remove_dir_all(&p.root).unwrap();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='native_demo'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("lua_ver.txt"), "42\n");
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+
+fn main() {
+    println!("cargo:rerun-if-changed=lua_ver.txt");
+    let val = fs::read_to_string("lua_ver.txt").unwrap().trim().to_string();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let lib_dir = out.join("lua-build").join("lib");
+    if lib_dir.exists() {
+        fs::remove_dir_all(&lib_dir).unwrap();
+    }
+    fs::create_dir_all(&lib_dir).unwrap();
+    let src = out.join("lua_stub.c");
+    let obj = out.join("lua_stub.o");
+    let archive = lib_dir.join("liblua_test.a");
+    fs::write(&src, format!("int lua_test_val(void) {{ return {val}; }}\n")).unwrap();
+    let status = Command::new("cc")
+        .args(["-c", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(status.success(), "cc failed");
+    let status = Command::new("ar")
+        .args(["rcsD"])
+        .arg(&archive)
+        .arg(&obj)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ar failed");
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    println!("cargo:rustc-link-lib=static=lua_test");
+}
+"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "extern \"C\" { fn lua_test_val() -> i32; }\nfn main() { println!(\"val={}\", unsafe { lua_test_val() }); }\n",
+    );
+
+    // 1. Cold build in an empty target records the initial whole build.
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    let out = success(cmd.args(["run", "--quiet"]));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "val=42");
+    assert_eq!(
+        p.count("build_stored"),
+        1,
+        "initial empty-target build should store:\n{}",
+        p.stats()
+    );
+
+    // 2. Populated target with a LIVE script running remove_dir_all + create_dir_all
+    //    followed by rustc listing `-L native=.../lua-build/lib` (Scenario B).
+    write(p.root.join("lua_ver.txt"), "77\n");
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    let out = success(cmd.args(["run", "--quiet"]));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "val=77");
+    assert_eq!(
+        p.count("build_stored"),
+        2,
+        "live remove_dir_all+create_dir_all script build must record whole build:\n{}",
+        p.stats()
+    );
+
+    // 3. Populated target where the build script HITS from the script cache
+    //    (restoring over the existing lua-build/lib) while rustc lists
+    //    `-L native=.../lua-build/lib` (Scenario A: live mlua-sys failure).
+    //    Revert lua_ver.txt back to 77 after putting 42's files in place,
+    //    plus edit src/main.rs so the whole build cannot hit directly and runs
+    //    Cargo with a script cache hit for 77 over 42's populated lua-build/lib.
+    write(p.root.join("lua_ver.txt"), "42\n");
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "0");
+    let out = success(cmd.args(["run", "--quiet"]));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "val=42");
+
+    write(p.root.join("lua_ver.txt"), "77\n");
+    write(
+        p.root.join("src/main.rs"),
+        "extern \"C\" { fn lua_test_val() -> i32; }\nfn main() { println!(\"cached={}\", unsafe { lua_test_val() }); }\n",
+    );
+    let stored_before = p.count("build_stored");
+    let script_hits_before = p.count("script_hit");
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    let out = success(cmd.args(["run", "--quiet"]));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cached=77");
+    assert!(
+        p.count("script_hit") > script_hits_before,
+        "step 3 must exercise a cached script hit recreating lua-build/lib:\n{}",
+        p.stats()
+    );
+    assert_eq!(
+        p.count("build_stored"),
+        stored_before + 1,
+        "cached script hit recreating native dir must record whole build:\n{}",
+        p.stats()
+    );
+
+    // 4. Repeating the exact same build in place must get a whole-build hit.
+    //    First `build` records the B77 -> B77 populated-target state; second hits.
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    success(cmd.args(["build"]));
+    let hits_before = p.count("build_hit");
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    success(cmd.args(["build"]));
+    assert_eq!(
+        p.count("build_hit"),
+        hits_before + 1,
+        "repeat build should hit the recorded whole build:\n{}\nWHY:\n{}",
+        p.stats(),
+        String::from_utf8_lossy(&success(p.command().arg("why")).stdout)
+    );
+
+    // 5. Dropping a stray file into lua-build/lib must invalidate the whole build.
+    let lib_dir = fs::read_dir(p.root.join("target/debug/build"))
+        .unwrap()
+        .flatten()
+        .find_map(|entry| {
+            let direct = entry.path().join("out/lua-build/lib");
+            if direct.is_dir() {
+                return Some(direct);
+            }
+            fs::read_dir(entry.path()).ok()?.flatten().find_map(|sub| {
+                let nested = sub.path().join("out/lua-build/lib");
+                nested.is_dir().then_some(nested)
+            })
+        })
+        .expect("lua-build/lib must exist");
+    let stray = lib_dir.join("stray.a");
+    write(&stray, "not from script");
+    let hits_before_stray = p.count("build_hit");
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    success(cmd.args(["build"]));
+    assert_eq!(
+        p.count("build_hit"),
+        hits_before_stray,
+        "whole build must miss when a stray file sits in lua-build/lib:\n{}",
+        p.stats()
+    );
+    let _ = fs::remove_file(&stray);
+
+    // 6. Changing lua_ver.txt must rerun the script AND recompile native_demo
+    //    (proving the listing_dependencies edge from rustc to the script output).
+    write(p.root.join("lua_ver.txt"), "99\n");
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    let out = success(cmd.args(["run", "--quiet"]));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cached=99");
+}
+
+#[test]
+fn a_whole_build_publishes_without_waiting_for_a_steady_index_sync() {
+    let p = Project::named("deferred-build-sync");
+    fs::remove_dir_all(&p.root).unwrap();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['a', 'b']\nresolver='2'\n",
+    );
+    write(
+        p.root.join("a/Cargo.toml"),
+        "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("a/src/lib.rs"), "pub fn a() -> u32 { 1 }\n");
+    write(
+        p.root.join("b/Cargo.toml"),
+        "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n[dependencies]\na={path='../a'}\n",
+    );
+    write(
+        p.root.join("b/src/lib.rs"),
+        "pub fn b() -> u32 { a::a() + 1 }\n",
+    );
+
+    // 1. Seed unit cache for both `a` and `b`.
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    success(cmd.args(["check", "--workspace"]));
+
+    // 2. Wait past SYNC_EVERY (5s) so the next regular commit would trigger
+    //    both flush_ahead_of_sync and an elapsed steady sync.
+    std::thread::sleep(std::time::Duration::from_millis(5200));
+
+    let elapsed_before = p.count("index_elapsed_syncs");
+    let flushes_before = p.count("index_flushes");
+    let stored_before = p.count("build_stored");
+
+    // 3. Build a new whole-build recipe (`-p b`) whose units all hit cache so
+    //    only the whole-build record and post-Cargo bookkeeping commit.
+    p.clean();
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    success(cmd.args(["check", "-p", "b"]));
+    assert_eq!(
+        p.count("build_stored"),
+        stored_before + 1,
+        "new whole-build recipe must store:\n{}",
+        p.stats()
+    );
+    assert_eq!(
+        p.count("index_elapsed_syncs"),
+        elapsed_before,
+        "whole-build publication must not wait for a steady elapsed sync:\n{}",
+        p.stats()
+    );
+    assert_eq!(
+        p.count("index_flushes"),
+        flushes_before,
+        "whole-build publication must not run flush_ahead_of_sync:\n{}",
+        p.stats()
+    );
+
+    // 4. The deferred-sync whole build is immediately readable from a fresh process.
+    p.clean();
+    let hits_before = p.count("build_hit");
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    success(cmd.args(["check", "-p", "b"]));
+    assert_eq!(
+        p.count("build_hit"),
+        hits_before + 1,
+        "deferred-sync whole build must hit immediately in a fresh process:\n{}",
+        p.stats()
+    );
+
+    // 5. A subsequent unit compilation picks up the overdue steady sync.
+    write(
+        p.root.join("b/src/lib.rs"),
+        "pub fn b() -> u32 { a::a() + 2 }\n",
+    );
+    let mut cmd = p.command();
+    cmd.env("JATO_WHOLE_BUILDS", "1");
+    success(cmd.args(["check", "-p", "b"]));
+    assert!(
+        p.count("index_elapsed_syncs") > elapsed_before,
+        "next unit compilation must pick up the overdue steady sync:\n{}",
+        p.stats()
+    );
+}

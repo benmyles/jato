@@ -7647,6 +7647,11 @@ pub(crate) fn verify_probed_file_size(
     actual.is_ok_and(|d| d == digest)
 }
 
+struct ScriptListing {
+    window: observe::ToolWindow,
+    guarded: Option<HashSet<OsString>>,
+}
+
 /// What the compiler commands inside a build relied on and wrote, gathered
 /// from their own records as each one finishes.
 #[derive(Default)]
@@ -7667,9 +7672,15 @@ pub struct Parts {
     /// A script hit verified an absence or an old file and restored a
     /// new file there. Only later Cargo compilers can use that output.
     restored_probes: HashMap<Place, observe::ToolWindow>,
-    /// Only one part may have listed this directory. Keep the exact
-    /// names it excluded and guarded as its own regular files.
-    script_listings: HashMap<Place, Option<HashSet<OsString>>>,
+    /// Only one non-compiler part may have listed this directory as empty
+    /// after excluding its own outputs. Keep the script's window and the
+    /// exact names it excluded and guarded as its own regular files.
+    script_listings: HashMap<Place, Option<ScriptListing>>,
+    /// Cargo-started compilers that listed an `OUT_DIR` subdirectory, with
+    /// their agreed listing digest, mode, and earliest start time so a single
+    /// restored script listing can pair with later compiler listings in any
+    /// recorder finish order.
+    compiler_script_listings: HashMap<Place, Result<(Digest, crate::manifest::Directory, u64), ()>>,
     /// Earliest start of a Cargo compiler that read a file in OUT_DIR
     /// or listed a target directory.
     /// The order in which recorders finish is not the order of the reads.
@@ -8298,7 +8309,10 @@ impl Parts {
     }
 
     fn script_listing_holds(&self, place: &Place, names: &HashSet<&OsStr>) -> bool {
-        let Some(Some(guarded)) = self.script_listings.get(place) else {
+        let Some(Some(script)) = self.script_listings.get(place) else {
+            return false;
+        };
+        let Some(guarded) = &script.guarded else {
             return false;
         };
         guarded.len() == names.len()
@@ -8311,6 +8325,13 @@ impl Parts {
                     && !self.removed.contains(&child)
                     && matches!(self.inputs.get(&child), Some((None, State::File(_, _, 1))))
             })
+    }
+
+    fn script_listing_window(&self, place: &Place) -> Option<observe::ToolWindow> {
+        self.script_listings
+            .get(place)
+            .and_then(Option::as_ref)
+            .map(|script| script.window)
     }
 
     /// A script supplied a directory's contents before rustc listed it. Check the
@@ -8566,21 +8587,65 @@ impl Parts {
                 lost = true;
                 continue;
             };
-            // A restored script can have listed the directory it then
-            // rebuilt. Every old name must still have its own guard.
-            // A second listing might exclude a different set of names.
-            // Invalidate any earlier proof even if this one cannot be used.
-            if at.0 == roots::TARGET
-                && let State::Dir(Some(digest), _) = input.state
-                && Manifest::is_build_script_out_path(&at.1)
-                && self.script_listings.insert(at.clone(), None).is_none()
-                && nested_outputs.is_some()
+            let nothing_found = observe::listing_digest(Vec::new());
+            let compiler_dir_listing = apart
+                && under == 0
+                && at.0 == roots::TARGET
                 && input.root == at.0
                 && input.path == at.1
                 && input.link.is_none()
-                && digest == observe::listing_digest(Vec::new())
+                && Manifest::is_build_script_out_path(&at.1)
+                && matches!(input.state, State::Dir(Some(_), _));
+            // A restored script can have listed the directory it then
+            // rebuilt. Every old name must still have its own guard.
+            // A second non-compiler listing might exclude a different set of
+            // names; invalidate any earlier proof even if this one cannot be
+            // used. Cargo-started compilers listing the rebuilt directory
+            // afterwards are checked separately through listing_dependencies().
+            if !compiler_dir_listing
+                && at.0 == roots::TARGET
+                && let State::Dir(Some(digest), _) = input.state
+                && Manifest::is_build_script_out_path(&at.1)
             {
-                listed.insert(input.path.as_path());
+                if self.script_listings.insert(at.clone(), None).is_none()
+                    && nested_outputs.is_some()
+                    && input.root == at.0
+                    && input.path == at.1
+                    && input.link.is_none()
+                    && digest == nothing_found
+                    && window.before != 0
+                    && window.before <= window.after
+                {
+                    self.script_listings.insert(
+                        at.clone(),
+                        Some(ScriptListing {
+                            window,
+                            guarded: None,
+                        }),
+                    );
+                    listed.insert(input.path.as_path());
+                }
+            } else if compiler_dir_listing && let State::Dir(Some(digest), dir) = input.state {
+                match self.compiler_script_listings.entry(at.clone()) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(if window.before != 0 {
+                            Ok((digest, dir, window.before))
+                        } else {
+                            Err(())
+                        });
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        if let Ok((prev_d, prev_dir, earliest)) = slot.get_mut()
+                            && *prev_d == digest
+                            && prev_dir.mode == dir.mode
+                            && window.before != 0
+                        {
+                            *earliest = (*earliest).min(window.before);
+                        } else {
+                            *slot.get_mut() = Err(());
+                        }
+                    }
+                }
             }
             if let Some(outputs) = &nested_outputs
                 && (input.state.is_file() || input.state.absent())
@@ -8649,6 +8714,7 @@ impl Parts {
             }
             let next = self.numbers.len() as u32;
             let number = *self.numbers.entry(at.clone()).or_insert(next);
+            let was_other_listing = self.other_listings.contains(&number);
             if at.0 == roots::TARGET
                 && matches!(input.state, State::Dir(Some(_), _))
                 && (!apart || under != 0 || input.root != at.0 || input.link.is_some())
@@ -8749,7 +8815,48 @@ impl Parts {
                             after: state_label(&value.1),
                         });
                     } else if !earlier.1.merge(&value.1) {
-                        if let Some(size) = earlier.1.merge_probed_file(&value.1) {
+                        if compiler_dir_listing
+                            && earlier.0.is_none()
+                            && !self.differing.contains_key(&at)
+                            && self
+                                .compiler_script_listings
+                                .get(&at)
+                                .is_some_and(Result::is_ok)
+                            && let (State::Dir(Some(s_digest), s_dir), State::Dir(Some(_), c_dir)) =
+                                (&earlier.1, &value.1)
+                            && *s_digest == nothing_found
+                            && s_dir.mode == c_dir.mode
+                            && self
+                                .script_listings
+                                .get(&at)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|script| window.after_tool(script.window))
+                        {
+                            // Keep the restored script's pre-script empty listing;
+                            // record() proves the compiler listing through
+                            // listing_dependencies().
+                        } else if listed.contains(input.path.as_path())
+                            && earlier.0.is_none()
+                            && !was_other_listing
+                            && !self.differing.contains_key(&at)
+                            && let (
+                                State::Dir(Some(c_digest), c_dir),
+                                State::Dir(Some(s_digest), s_dir),
+                            ) = (&earlier.1, &value.1)
+                            && *s_digest == nothing_found
+                            && c_dir.mode == s_dir.mode
+                            && self.compiler_script_listings.get(&at).is_some_and(|seen| {
+                                matches!(
+                                    seen,
+                                    Ok((d, dir, earliest))
+                                        if d == c_digest
+                                            && dir.mode == c_dir.mode
+                                            && *earliest > window.after
+                                )
+                            })
+                        {
+                            earlier.1 = value.1;
+                        } else if let Some(size) = earlier.1.merge_probed_file(&value.1) {
                             if *self.probed_sizes.entry(at.clone()).or_insert(size) != size {
                                 self.differing.entry(at).or_insert_with(|| Disagreement {
                                     contributor,
@@ -8786,11 +8893,12 @@ impl Parts {
                     && outputs
                         .get(&(input.root, &input.path))
                         .is_some_and(|out| out.needs_single_link())
-                    && let Some(names) = self
+                    && let Some(Some(script)) = self
                         .script_listings
                         .get_mut(&(input.root, parent.to_owned()))
                 {
-                    names
+                    script
+                        .guarded
                         .get_or_insert_with(HashSet::new)
                         .insert(name.to_owned());
                 }
@@ -19437,10 +19545,80 @@ fn record(
     // A directory the build did not make, in which a script that ran
     // again wrote where it had written before, is explained in the same
     // way wherever the script alone does not account for the listing.
+    let recreated_set: HashSet<&Path> = recreated_dirs.iter().map(PathBuf::as_path).collect();
     let mut listed_in_place: HashSet<Place> = HashSet::new();
+    let mut script_compiler_listings: HashSet<Place> = HashSet::new();
+    let mut recreated_compiler_listings: HashSet<Place> = HashSet::new();
     if let Some(parts) = parts {
         for input in &manifest.inputs {
             let place = (input.root, input.path.clone());
+            if input.root == roots::TARGET
+                && input.link.is_none()
+                && let State::Dir(None, dir) = input.state
+                && recreated_set.contains(place.1.as_path())
+                && listed_after_creation.contains(&place)
+                && listings.contains_key(&place)
+                && let Some((at, (None, State::Dir(Some(c_digest), c_dir)))) =
+                    parts.inputs.get_key_value(&place)
+                && c_dir.mode == dir.mode
+                && !compiler_listings.contains_key(at)
+                && let Some(&number) = parts.numbers.get(&place)
+                && parts.directory_readers.contains_key(&number)
+                && !parts.other_listings.contains(&number)
+                && !parts.differing.contains_key(&place)
+                && !parts.removed.contains(&place)
+                && !parts.loose.contains(&number)
+                && let Some(&before) = parts.compiler_reads.get(&number)
+                && roots
+                    .join(place.0, &place.1)
+                    .and_then(|path| report.paths.get(&path))
+                    .is_some_and(|a| a.made != 0 && a.made < before)
+            {
+                listed_after_creation.remove(&place);
+                compiler_listings.insert(at, (number, *c_digest));
+                recreated_compiler_listings.insert(place);
+                continue;
+            }
+            if input.root == roots::TARGET
+                && input.link.is_none()
+                && let State::Dir(Some(digest), dir) = input.state
+                && digest == nothing_found
+                && !listed_earlier.contains(&place)
+                && !listed_after_creation.contains(&place)
+                && !listings.contains_key(&place)
+                && direct_out_parents.contains(&(place.0, place.1.as_path()))
+                && let Some((at, (None, state))) = parts.inputs.get_key_value(&place)
+                && state == &input.state
+                && !compiler_listings.contains_key(at)
+                && let Some(&number) = parts.numbers.get(&place)
+                && parts.directory_readers.contains_key(&number)
+                && !parts.differing.contains_key(&place)
+                && !parts.removed.contains(&place)
+                && let Some(names) = dir_own.get(&(place.0, place.1.as_path()))
+                && parts.script_listing_holds(&place, names)
+                && let Some(script_window) = parts.script_listing_window(&place)
+                && let Some(Ok((c_digest, c_dir, earliest_before))) =
+                    parts.compiler_script_listings.get(&place)
+                && c_dir.mode == dir.mode
+                && *earliest_before > script_window.after
+                && roots
+                    .join(place.0, &place.1)
+                    .and_then(|path| report.paths.get(&path))
+                    .is_none_or(|a| {
+                        a.kind == Kind::Dir
+                            && !a.written
+                            && !a.created
+                            && !a.removed
+                            && !a.appeared
+                            && a.link.is_none()
+                            && a.origin.is_none()
+                            && a.listing.is_none()
+                    })
+            {
+                compiler_listings.insert(at, (number, *c_digest));
+                script_compiler_listings.insert(place);
+                continue;
+            }
             if input.root == roots::TARGET
                 && input.link.is_none()
                 && let Some(digest) = input.state.observed_listing()
@@ -19477,6 +19655,21 @@ fn record(
                 listed_in_place.insert(place);
             }
         }
+        for input in &manifest.inputs {
+            let place = (input.root, input.path.clone());
+            if input.root == roots::TARGET
+                && let Some(&number) = parts.numbers.get(&place)
+                && parts.directory_readers.contains_key(&number)
+                && parts.script_listings.contains_key(&place)
+                && !listed_earlier.contains(&place)
+                && !compiler_listings.contains_key(&place)
+            {
+                return Err(format!(
+                    "could not verify compiler listing of recreated script directory {}",
+                    place.1.display()
+                ));
+            }
+        }
     }
     let listed = if let Some(parts) = parts {
         // The files in a listed directory that the build examined as it
@@ -19506,6 +19699,17 @@ fn record(
         dependencies: mut listing_dependencies,
         found: found_listings,
     } = listed;
+    for place in script_compiler_listings
+        .iter()
+        .chain(&recreated_compiler_listings)
+    {
+        if found_listings.contains_key(place) {
+            return Err(format!(
+                "a compiler listed extra entries in recreated directory {}",
+                place.1.display()
+            ));
+        }
+    }
     let mut prior_names = None;
     let mut directory_producers = None;
     let target_root = roots.path(roots::TARGET);
@@ -23688,6 +23892,196 @@ mod tests {
         // Even the same digest can exclude different outputs.
         add(&mut parts, false, Some([3; 32]));
         assert!(parts.other_listings.contains(&0));
+    }
+
+    #[test]
+    fn restored_script_and_compiler_listings_merge_in_either_order_and_reject_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            work: Some(roots::Root::at(tmp.path().to_owned())),
+            target: Some(roots::Root::at(tmp.path().join("target"))),
+        };
+        let dir = PathBuf::from("debug/build/mlua/tag/out/lua-build/lib");
+        let file = dir.join("liblua.a");
+        let place = (roots::TARGET, dir.clone());
+        let empty = observe::listing_digest(Vec::new());
+        let filled = observe::listing_digest(vec![observe::ListedEntry {
+            name: "liblua.a".into(),
+            kind: libc::DT_REG,
+        }]);
+        let other = observe::listing_digest(vec![observe::ListedEntry {
+            name: "other.a".into(),
+            kind: libc::DT_REG,
+        }]);
+
+        let script_manifest = || {
+            let mut m = Manifest::default();
+            m.inputs.push(Input {
+                root: roots::TARGET,
+                path: dir.clone(),
+                link: None,
+                state: State::directory(Some(empty), 0o755),
+            });
+            m.inputs.push(Input {
+                root: roots::TARGET,
+                path: file.clone(),
+                link: None,
+                state: State::File([1; 32], 0o644, 1),
+            });
+            let mut out = Output {
+                root: roots::TARGET,
+                path: file.clone(),
+                digest: [2; 32],
+                size: 8,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            };
+            out.require_single_link();
+            m.outputs.push(out);
+            m
+        };
+        let compiler_manifest = |digest: Digest, out: &str| {
+            let mut m = Manifest::default();
+            m.inputs.push(Input {
+                root: roots::TARGET,
+                path: dir.clone(),
+                link: None,
+                state: State::directory(Some(digest), 0o755),
+            });
+            m.outputs.push(Output {
+                root: roots::TARGET,
+                path: PathBuf::from(out),
+                digest: [3; 32],
+                size: 4,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            });
+            m
+        };
+        let add_script = |parts: &mut Parts, window| {
+            parts.add(
+                &script_manifest(),
+                &roots,
+                &roots,
+                Contributor {
+                    child: None,
+                    name: "script:mlua",
+                    cargo: false,
+                    under: 1,
+                    window,
+                    outside: false,
+                    described: false,
+                    package: None,
+                },
+            );
+        };
+        let add_compiler = |parts: &mut Parts, digest, out, window| {
+            parts.add(
+                &compiler_manifest(digest, out),
+                &roots,
+                &roots,
+                Contributor {
+                    child: None,
+                    name: "mlua",
+                    cargo: true,
+                    under: 0,
+                    window,
+                    outside: false,
+                    described: false,
+                    package: None,
+                },
+            );
+        };
+
+        let expected: HashSet<&OsStr> = [OsStr::new("liblua.a")].into_iter().collect();
+
+        // Both recorder finish orders (script first, or compiler first) keep the
+        // script's empty listing without disagreement when compiler ran after script.
+        for compiler_first in [false, true] {
+            let mut parts = Parts::default();
+            let sw = observe::ToolWindow {
+                before: 10,
+                after: 20,
+            };
+            let cw = observe::ToolWindow {
+                before: 30,
+                after: 40,
+            };
+            if compiler_first {
+                add_compiler(&mut parts, filled, "debug/libmlua.rlib", cw);
+                add_script(&mut parts, sw);
+            } else {
+                add_script(&mut parts, sw);
+                add_compiler(&mut parts, filled, "debug/libmlua.rlib", cw);
+            }
+            assert!(parts.differing.is_empty(), "order={compiler_first}");
+            assert!(parts.script_listing_holds(&place, &expected));
+            assert_eq!(parts.inputs[&place].1, State::directory(Some(empty), 0o755));
+            assert!(matches!(
+                parts.compiler_script_listings.get(&place),
+                Some(Ok((d, _, 30))) if *d == filled
+            ));
+            // A second compiler seeing the same listing after the script also merges.
+            add_compiler(
+                &mut parts,
+                filled,
+                "debug/app",
+                observe::ToolWindow {
+                    before: 35,
+                    after: 45,
+                },
+            );
+            assert!(parts.differing.is_empty());
+            // A compiler seeing a different listing must record a disagreement.
+            add_compiler(
+                &mut parts,
+                other,
+                "debug/other",
+                observe::ToolWindow {
+                    before: 50,
+                    after: 60,
+                },
+            );
+            assert!(parts.differing.contains_key(&place));
+        }
+
+        // A compiler that started before the script finished must disagree.
+        let mut early = Parts::default();
+        add_script(
+            &mut early,
+            observe::ToolWindow {
+                before: 10,
+                after: 25,
+            },
+        );
+        add_compiler(
+            &mut early,
+            filled,
+            "debug/libmlua.rlib",
+            observe::ToolWindow {
+                before: 20,
+                after: 40,
+            },
+        );
+        assert!(early.differing.contains_key(&place));
+
+        // A second non-compiler listing must poison script_listing_holds.
+        let mut two_scripts = Parts::default();
+        add_script(
+            &mut two_scripts,
+            observe::ToolWindow {
+                before: 10,
+                after: 20,
+            },
+        );
+        add_script(
+            &mut two_scripts,
+            observe::ToolWindow {
+                before: 21,
+                after: 25,
+            },
+        );
+        assert!(!two_scripts.script_listing_holds(&place, &expected));
     }
 
     #[test]

@@ -599,6 +599,13 @@ impl Drop for WriterTiming {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SyncPolicy<'a> {
+    Inline,
+    Worker(&'a SyncWorker),
+    DeferSteady,
+}
+
 impl<'env> WriteGuard<'env> {
     pub fn begin(env: &'env Env, dir: &Path, operation: &'static str) -> Result<Self> {
         let requested = Instant::now();
@@ -731,6 +738,14 @@ impl<'env> WriteGuard<'env> {
         self.finish(env, stamps, false, || {})
     }
 
+    pub(crate) fn commit_deferred(
+        self,
+        env: &Env,
+        stamps: &crate::stamps::StampCache,
+    ) -> Result<()> {
+        self.finish_with_policy(env, stamps, false, SyncPolicy::DeferSteady, || {})
+    }
+
     pub fn commit_and_sync_now(self, env: &Env, stamps: &crate::stamps::StampCache) -> Result<()> {
         self.finish(env, stamps, true, || {})
     }
@@ -744,7 +759,7 @@ impl<'env> WriteGuard<'env> {
         force: bool,
         on_commit: impl FnOnce(),
     ) -> Result<()> {
-        self.finish_unit(env, stamps, force, None, on_commit)
+        self.finish_with_policy(env, stamps, force, SyncPolicy::Inline, on_commit)
     }
 
     pub(crate) fn finish_unit(
@@ -753,6 +768,21 @@ impl<'env> WriteGuard<'env> {
         stamps: &crate::stamps::StampCache,
         force: bool,
         worker: Option<&SyncWorker>,
+        on_commit: impl FnOnce(),
+    ) -> Result<()> {
+        let policy = match worker {
+            Some(worker) => SyncPolicy::Worker(worker),
+            None => SyncPolicy::Inline,
+        };
+        self.finish_with_policy(env, stamps, force, policy, on_commit)
+    }
+
+    pub(crate) fn finish_with_policy(
+        self,
+        env: &Env,
+        stamps: &crate::stamps::StampCache,
+        force: bool,
+        policy: SyncPolicy<'_>,
         on_commit: impl FnOnce(),
     ) -> Result<()> {
         let Self {
@@ -772,8 +802,12 @@ impl<'env> WriteGuard<'env> {
             if let Some(check) = BEFORE_SYNC.take() {
                 check();
             }
-            if let Some(reason) = stamps.sync_due(force) {
-                if let Some(worker) = worker
+            let due = match policy {
+                SyncPolicy::DeferSteady => stamps.sync_due_deferred(force),
+                SyncPolicy::Inline | SyncPolicy::Worker(_) => stamps.sync_due(force),
+            };
+            if let Some(reason) = due {
+                if let SyncPolicy::Worker(worker) = policy
                     && matches!(reason, "commits" | "elapsed")
                     && timing.can_sync_on_worker()
                 {
@@ -3266,6 +3300,43 @@ mod tests {
         let counts = stamps.read_counters();
         assert!(counts.contains(&("index_worker_syncs", 3)));
         assert!(counts.contains(&("index_elapsed_syncs", 3)));
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_build_commit_is_visible_without_steady_sync_and_honors_force() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        // Make a steady sync immediately due via elapsed time.
+        stamps.sync_at(true, || Duration::ZERO, |_| true);
+        let mut wg = WriteGuard::begin(&env, dir, "publish")?;
+        wg.tx.put(tables.settings, b"deferred-key", b"visible")?;
+        wg.commit_deferred(&env, &stamps)?;
+        // Visible immediately in a fresh read transaction with zero syncs.
+        let ro = env.begin_ro()?;
+        assert_eq!(
+            ro.get(tables.settings, b"deferred-key")?,
+            Some(b"visible".as_slice())
+        );
+        drop(ro);
+        let counts = stamps.read_counters();
+        assert!(!counts.iter().any(|(k, _)| *k == "index_elapsed_syncs"));
+        assert!(!counts.iter().any(|(k, _)| *k == "index_forced_syncs"));
+        // A subsequent regular unit commit picks up the overdue sync on its worker.
+        let worker = SyncWorker::default();
+        let wg = WriteGuard::begin(&env, dir, "publish")?;
+        wg.finish_unit(&env, &stamps, false, Some(&worker), || {})?;
+        worker.close();
+        let counts = stamps.read_counters();
+        assert!(counts.contains(&("index_worker_syncs", 1)));
+        assert!(counts.contains(&("index_elapsed_syncs", 1)));
+        // Force still syncs immediately under DeferSteady.
+        let wg = WriteGuard::begin(&env, dir, "publish")?;
+        wg.finish_with_policy(&env, &stamps, true, SyncPolicy::DeferSteady, || {})?;
+        let counts = stamps.read_counters();
+        assert!(counts.contains(&("index_forced_syncs", 1)));
         Ok(())
     }
 

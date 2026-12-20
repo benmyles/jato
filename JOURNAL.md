@@ -1,5 +1,37 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.310
+
+Measured on the shared host from 2 hours of harvested `jato why` logs (`08:00Z`–`10:00Z`, 143 builds):
+
+1. **Confirmed bug blocking `olo` whole-build storage**: 34 whole builds failed to store in 2 hours with `not stored: .../target/debug/build/mlua-sys/<hash>/out/lua-build/lib changed while the build ran (first recorded by "script:mlua-sys", conflict from "mlua_sys", listing -> listing)`. `lua-src` runs `if lib_dir.exists() { remove_dir_all(&lib_dir); } create_dir_all(&lib_dir);` before compiling `liblua5.4.a`, and `rustc` then lists `-L native=.../out/lua-build/lib`. On a cached script hit, `Parts::add` poisoned `script_listings` on the compiler's listing and recorded a `listing -> listing` disagreement; on a live script run in a populated target, `listed_after_creation` only accepted `State::RequiresAbsence` and rejected `recreated_dirs`'s `State::Dir(None, _)`.
+2. **Post-Cargo `fdatasync` stalls (`TODO.md:53`)**: across 143 builds, `post_cargo_ms` totaled **1,107.5 s** (`med = 4.83 s`, `p90 = 20.33 s`), with `publish_build_ms` alone totaling **469.0 s** (`med = 1.87 s`, `p90 = 9.96 s`). Whole-build publication (`RecordIndex::Build`) and post-Cargo flushes (`HitPlans::flush`, `Store::flush_batch`, `Store::settle_build`) called `flush_ahead_of_sync()` and synchronous `mdbx_env_sync_ex` (`fdatasync`) after Cargo had already exited.
+
+What changed:
+
+- Updated `Parts` and `record()` (`src/command.rs`) to track `ScriptListing { window, guarded }` separately from Cargo compiler listings (`compiler_script_listings`), merging a single restored script's pre-script empty listing with later compiler listings in either recorder finish order without poisoning `script_listings` or `differing`. In `record()`, both cached script hits and live `recreated_dirs` runs feed the compiler's listing digest through `parts.listing_dependencies()`, proving every listed name and file kind against the script's outputs with zero unexplained entries, wiring compiler dependency edges to the script outputs, and rejecting pre-script compiler starts, conflicting compiler listings, or second non-compiler listings.
+- Added `DEFER_SYNC_CEILING = 4 * SYNC_COMMITS` and `StampCache::sync_due_deferred` (`src/stamps.rs`), plus `SyncPolicy::{Inline, Worker, DeferSteady}` and `WriteGuard::commit_deferred` / `finish_with_policy` (`src/index.rs`). Wired whole-build publications (`RecordIndex::Build`), post-Cargo `HitPlans::flush`, `Store::flush_batch`, and `Store::settle_build` (`src/cas.rs`) to skip `flush_ahead_of_sync()` and use `SyncPolicy::DeferSteady`, keeping forced trims synced immediately and leaving periodic steady syncs to the next overlapped unit commit on `SyncWorker`.
+
+Real-workspace A/B check (release binaries, isolated caches):
+
+| check | 0.22.308 | 0.22.310 |
+|---|---|---|
+| 12-crate `mlua-sys`-style workspace: live `remove_dir_all` + `create_dir_all` on populated target | not stored (`a compiler listed ...`) | stored (`build_stored = 2`) |
+| 12-crate `mlua-sys`-style workspace: cached script hit (`script_hit = +1`) + `rustc` listing `-L native=` | not stored (`listing -> listing`) | stored (`build_stored = +1`) |
+| 12-crate `mlua-sys`-style workspace: repeat `jato build` (wall / `build_hit`) | `2,062.2 ms` / `0` | `28.9 ms` (`71.4x` faster) / `1` |
+| Same-path target byte comparison (`fresh` vs `0.22.310` recreated-dir whole-build hit) | — | `29 / 29` real target files byte-identical (`0` differing; only `.jato-builds-v61` differs) |
+| 11-crate private-cache whole-build publish after 5.2 s idle pause (wall / `elapsed_syncs` / `flushes` / `sync_us`) | `4,509.5 ms` / `+1` / `+1` / `+98,608 us` | `76.2 ms` (`59.2x` faster) / `+0` / `+0` / `+0 us` |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `stamps::tests::deferred_sync_skips_steady_deadlines_until_ceiling_or_force` | no deferred steady sync policy | defers elapsed and commit deadlines up to `DEFER_SYNC_CEILING`, leaves next regular writer due, honors `force = true` |
+| `index::tests::deferred_build_commit_is_visible_without_steady_sync_and_honors_force` | build commits sync inline on elapsed deadline | deferred commit is visible immediately to fresh `RoTxn` with `0` syncs, next `SyncWorker` commit picks up overdue sync, `force = true` still syncs |
+| `command::tests::restored_script_and_compiler_listings_merge_in_either_order_and_reject_conflicts` | compiler listing poisons `script_listings` and sets `differing` | merges in both script-first and compiler-first finish orders, accepts multiple agreeing compilers, rejects differing compilers, pre-script compilers, and second scripts |
+| `a_build_script_that_recreates_a_native_dir_records_whole_builds_when_listed` | both live recreate and cached script hit fail to store whole build | both store whole builds, repeat build gets `build_hit`, stray file invalidates, and changing script input reruns script and recompiles crate (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+| `a_whole_build_publishes_without_waiting_for_a_steady_index_sync` | whole-build publish after 5.2 s pause runs `flush_ahead_of_sync` and elapsed sync | stores with `0` elapsed syncs and `0` flushes, hits immediately in a fresh process, and next unit compile picks up overdue sync (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+
 ## 2026-12-20 · Jato 0.22.309
 
 Measured on the shared host from 4 hours of harvested `jato why` logs (`04:00Z`–`08:00Z`) and live `jato stats --json` deltas on `0.22.307`:

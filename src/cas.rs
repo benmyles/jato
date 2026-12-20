@@ -1312,7 +1312,7 @@ impl HitPlans {
             let earlier = pending.take();
             drop(pending);
             if let Some(batch) = earlier {
-                Self::publish(store, batch, None);
+                Self::publish(store, batch, None, false);
             }
             store.put_unit_plans(&plans);
             drop(order);
@@ -1337,10 +1337,10 @@ impl HitPlans {
         drop(pending);
         if let Some((batch, _order)) = full {
             if let Ok(Some(writer)) = WriteGuard::try_begin(&store.env, &store.dir, "check_plans") {
-                Self::publish(store, batch, Some(writer));
+                Self::publish(store, batch, Some(writer), false);
             } else {
                 let result = reply();
-                Self::publish(store, batch, None);
+                Self::publish(store, batch, None, false);
                 return result;
             }
         }
@@ -1356,7 +1356,7 @@ impl HitPlans {
         {
             let batch = pending.take().unwrap();
             drop(pending);
-            Self::publish(store, batch, None);
+            Self::publish(store, batch, None, true);
         }
     }
 
@@ -1404,12 +1404,12 @@ impl HitPlans {
         Some((batch, order))
     }
 
-    fn publish(store: &Store, batch: HitBatch, writer: Option<WriteGuard<'_>>) {
+    fn publish(store: &Store, batch: HitBatch, writer: Option<WriteGuard<'_>>, defer_sync: bool) {
         let count = batch.joined.len();
         let plans = batch.joined.as_flattened();
         let result = match writer {
-            Some(writer) => store.commit_unit_plans(writer, plans),
-            None => store.try_put_unit_plans(plans),
+            Some(writer) => store.commit_unit_plans(writer, plans, defer_sync),
+            None => store.try_put_unit_plans_with(plans, defer_sync),
         };
         match result {
             Ok(()) => crate::command::log(
@@ -1425,7 +1425,11 @@ impl HitPlans {
                 // publishing. Keep each compiler's two families atomic.
                 if count > 1 {
                     for plans in batch.joined {
-                        store.put_unit_plans(&plans);
+                        if defer_sync {
+                            let _ = store.try_put_unit_plans_with(&plans, true);
+                        } else {
+                            store.put_unit_plans(&plans);
+                        }
                     }
                 }
             }
@@ -3306,23 +3310,41 @@ impl Store {
 
     #[cfg(target_os = "linux")]
     fn try_put_unit_plans(&self, plans: &[PlanWrite]) -> Result<()> {
+        self.try_put_unit_plans_with(plans, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_put_unit_plans_with(&self, plans: &[PlanWrite], defer_sync: bool) -> Result<()> {
         if plans
             .iter()
             .all(|p| p.keys.is_empty() && p.deletes.is_empty())
         {
             return Ok(());
         }
-        self.flush_ahead_of_sync();
+        if !defer_sync {
+            self.flush_ahead_of_sync();
+        }
         let seen = self.look_at_plans();
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
         self.tend_plans(&mut wg.tx, seen, crate::plans::WRITER_TRIM)?;
-        self.commit_unit_plans(wg, plans)
+        self.commit_unit_plans(wg, plans, defer_sync)
     }
 
     #[cfg(target_os = "linux")]
-    fn commit_unit_plans(&self, mut wg: WriteGuard<'_>, plans: &[PlanWrite]) -> Result<()> {
+    fn commit_unit_plans(
+        &self,
+        mut wg: WriteGuard<'_>,
+        plans: &[PlanWrite],
+        defer_sync: bool,
+    ) -> Result<()> {
         self.write_plans(&mut wg.tx, plans)?;
-        wg.finish_unit(&self.env, &self.stamps, false, self.sync_worker(), || {})
+        let policy = if defer_sync {
+            index::SyncPolicy::DeferSteady
+        } else {
+            self.sync_worker()
+                .map_or(index::SyncPolicy::Inline, index::SyncPolicy::Worker)
+        };
+        wg.finish_with_policy(&self.env, &self.stamps, false, policy, || {})
     }
 
     /// Fresh artifacts are independent units. A failed transaction
@@ -7379,7 +7401,7 @@ impl Store {
                 {
                     crate::stamps::Counter::index_plan_joined
                 } else {
-                    HitPlans::publish(self, hits, None);
+                    HitPlans::publish(self, hits, None, false);
                     crate::stamps::Counter::index_plan_retry
                 };
                 self.stamps.add_counter(counter as usize, count);
@@ -7396,27 +7418,32 @@ impl Store {
                 }
             }
         }
+        let is_build = matches!(item.secondary, RecordIndex::Build { .. });
         let mut wg = if let Some(wg) = writer {
             wg
         } else if self.standalone_probe {
             WriteGuard::try_begin(&self.env, &self.dir, "publish")?
                 .context("index writer busy during compiler version query")?
         } else {
-            self.flush_ahead_of_sync();
+            if !is_build {
+                self.flush_ahead_of_sync();
+            }
             WriteGuard::begin(&self.env, &self.dir, "publish")?
         };
         let mut guard = CommitGuard::new(&self.objects);
-        // Only unit publishers can leave a periodic sync to the Cargo
-        // supervisor. A script binding or state origin is part of the
-        // same transaction as the result that depends on it.
-        let sync = if matches!(item.secondary, RecordIndex::Build { .. }) {
-            None
+        // Unit publishers overlap steady sync with Cargo on the sync worker.
+        // Whole-build publications happen after Cargo exits: defer non-forced
+        // steady syncs so the command does not stall behind `fdatasync`, while
+        // keeping forced trims synced immediately.
+        let policy = if is_build {
+            index::SyncPolicy::DeferSteady
         } else {
             self.sync_worker()
+                .map_or(index::SyncPolicy::Inline, index::SyncPolicy::Worker)
         };
         let result = self.insert_submission(&mut wg, &mut guard, item)?;
         if !matches!(result, Publication::Declined(_)) {
-            wg.finish_unit(&self.env, &self.stamps, result.force(), sync, move || {
+            wg.finish_with_policy(&self.env, &self.stamps, result.force(), policy, move || {
                 guard.commit();
                 drop(queue.take());
             })?;
@@ -8022,7 +8049,7 @@ impl Store {
                 )?;
                 index::expire_targets(&mut wg.tx, &self.tables, time / 1_000_000)?;
             }
-            wg.commit_synced(&self.env, &self.stamps)?;
+            wg.commit_deferred(&self.env, &self.stamps)?;
             Ok(false)
         })();
         // Never retry an optional update in Drop. Doing so would silently
@@ -8131,7 +8158,7 @@ impl Store {
                 time,
             )?;
         }
-        wg.commit_synced(&first.env, &first.stamps)?;
+        wg.commit_deferred(&first.env, &first.stamps)?;
         for store in stores {
             store.finish_unit_reasons(true);
             store.counts.clear();
@@ -13362,12 +13389,12 @@ mod tests {
         assert_eq!((batch.bytes, batch.joined.len()), (4, 1));
         writer.bytes = 0;
         assert!(hits.take_for(&writer).is_none());
-        HitPlans::publish(&store, batch, None);
+        HitPlans::publish(&store, batch, None, false);
         assert_eq!(store.get_check_plan(&[1]), Some(vec![1]));
         drop(order);
         let (batch, _order) = hits.take_for(&writer).unwrap();
         assert_eq!((batch.bytes, batch.joined.len()), (7, 2));
-        HitPlans::publish(&store, batch, None);
+        HitPlans::publish(&store, batch, None, false);
         assert_eq!(store.get_check_plan(&[0]), Some(vec![2]));
         assert!(store.get_check_plan(&[1]).is_none());
         assert_eq!(store.get_check_plan(&[2]), Some(vec![3]));

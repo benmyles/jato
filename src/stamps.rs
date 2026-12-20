@@ -762,6 +762,9 @@ const _: () = assert!(std::mem::size_of::<Header>() == HEADER_BYTES);
 /// and after how many commits it gets one regardless.
 const SYNC_EVERY: Duration = Duration::from_secs(5);
 const SYNC_COMMITS: u64 = 128;
+/// Upper bound on unsynced commits for post-Cargo and whole-build writes
+/// that defer non-forced steady syncs to a later overlapped commit.
+const DEFER_SYNC_CEILING: u64 = SYNC_COMMITS * 4;
 /// How long before a sync is due a writer writes the pages out first,
 /// holding nothing, and how many commits before.
 const FLUSH_LEAD: Duration = Duration::from_secs(1);
@@ -1266,6 +1269,38 @@ impl StampCache {
     /// another one immediately due for the first writer in the queue.
     pub fn sync_due(&self, force: bool) -> Option<&'static str> {
         self.sync_due_at(force, unix_time)
+    }
+
+    /// Whole-build and post-Cargo commits are already visible to every
+    /// reader in the OS page cache once `tx.commit()` returns. Defer
+    /// non-forced steady syncs so a finished command does not wait behind
+    /// `fdatasync`, while keeping a bounded commit ceiling so retired pages
+    /// are still recycled even across long runs of build-only commits.
+    pub fn sync_due_deferred(&self, force: bool) -> Option<&'static str> {
+        self.sync_due_deferred_at(force, unix_time)
+    }
+
+    fn sync_due_deferred_at(
+        &self,
+        force: bool,
+        clock: impl Fn() -> Duration,
+    ) -> Option<&'static str> {
+        if force {
+            return self.sync_due_at(true, clock);
+        }
+        let hdr = self.header();
+        let previous = hdr.txns_since_sync.load(Ordering::Relaxed);
+        if previous >= DEFER_SYNC_CEILING {
+            let now = clock();
+            if hdr.flush_running(now) {
+                return None;
+            }
+            hdr.txns_since_sync
+                .store(DEFER_SYNC_CEILING, Ordering::Relaxed);
+            return Some("commits");
+        }
+        hdr.txns_since_sync.store(previous + 1, Ordering::Relaxed);
+        None
     }
 
     fn sync_due_at(&self, force: bool, clock: impl Fn() -> Duration) -> Option<&'static str> {
@@ -2038,5 +2073,30 @@ mod tests {
         assert_eq!(counter_slot("index_writer_typo"), None);
         let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), COUNTER_NAMES.len());
+    }
+
+    #[test]
+    fn deferred_sync_skips_steady_deadlines_until_ceiling_or_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamps = StampCache::open(dir.path()).unwrap();
+        let start = Duration::from_secs(100);
+        stamps.sync_at(true, || start, |_| true);
+        let later = start + SYNC_EVERY + Duration::from_secs(10);
+        // Past the elapsed threshold: a deferred commit does not sync,
+        // while leaving the next regular commit immediately due.
+        assert_eq!(stamps.sync_due_deferred_at(false, || later), None);
+        assert_eq!(stamps.sync_due_at(false, || later), Some("elapsed"));
+        stamps.sync_completed_at(later);
+        // Past SYNC_COMMITS: deferred commits keep advancing without syncing
+        // until DEFER_SYNC_CEILING, and still honor `force = true`.
+        for _ in 0..DEFER_SYNC_CEILING {
+            assert_eq!(stamps.sync_due_deferred_at(false, || later), None);
+        }
+        assert_eq!(
+            stamps.sync_due_deferred_at(false, || later),
+            Some("commits")
+        );
+        stamps.sync_completed_at(later);
+        assert_eq!(stamps.sync_due_deferred_at(true, || later), Some("forced"));
     }
 }
