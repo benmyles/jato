@@ -213,16 +213,37 @@ const HEADROOM_MIN_KEEP: u64 = 1 << 30;
 /// unreferenced file under `objects/`, protecting in-flight writers or upgrades.
 const DEFAULT_STRAY_GRACE_SECS: u64 = 600;
 
-/// Results kept for one command line. Older source states of a crate under
-/// edit fall out of the cache first.
+/// Baseline results kept for one command line before learning adjusts it.
+/// Older source states of a crate under edit fall out of the cache first.
 const VARIANTS: usize = 24;
+/// Upper bound on results kept (and read on lookup) for a command line whose
+/// evicted variants are repeatedly made again.
+const MAX_VARIANTS: usize = 96;
+/// Minimum results kept for a command line when learning scales it down.
+const MIN_VARIANTS: usize = 2;
 
-/// Size- and capacity-aware per-recipe variant cap: keep all 24 variants for
-/// compact crates and scale large crates up to ~1% of `cache_limit` (clamped
-/// to `[floor, VARIANTS]`), so large shared build-server caches (e.g. 768 GiB)
-/// retain enough branch variants of heavy workspace crates while small caches
-/// keep the conservative `2 / 3 / 6 / 12 / 24` floors.
-fn variants_for_bytes(stored_bytes: u64, cache_limit: u64) -> usize {
+/// Size-, capacity-, and learning-aware per-recipe variant cap: keep
+/// `VARIANTS` (24) for compact crates at `scale = 1.0` and scale large crates
+/// up to ~1% of `cache_limit`. Learned regret/reuse `scale` in `[0.5, 4.0]`
+/// expands both the variant count (up to `MAX_VARIANTS = 96`) and the
+/// per-recipe byte budget (up to 4% of `cache_limit`) for command lines whose
+/// evicted variants are repeatedly made again, and halves sustained one-off
+/// churn streams down to 0.5x (`MIN_VARIANTS = 2`).
+fn variants_for_bytes_scaled(stored_bytes: u64, cache_limit: u64, scale: f64) -> usize {
+    let scale = if scale.is_finite() {
+        scale.clamp(0.5, (MAX_VARIANTS / VARIANTS) as f64)
+    } else {
+        1.0
+    };
+    let cap = ((VARIANTS as f64) * scale)
+        .round()
+        .clamp(MIN_VARIANTS as f64, MAX_VARIANTS as f64) as usize;
+    let budget = ((cache_limit / 100) as f64 * scale).max(0.0);
+    let by_budget = if stored_bytes == 0 {
+        cap
+    } else {
+        (budget / stored_bytes as f64).min(cap as f64) as usize
+    };
     let floor = if stored_bytes >= 1 << 30 {
         2
     } else if stored_bytes >= 512 << 20 {
@@ -232,11 +253,25 @@ fn variants_for_bytes(stored_bytes: u64, cache_limit: u64) -> usize {
     } else if stored_bytes >= 32 << 20 {
         12
     } else {
-        return VARIANTS;
+        return if scale <= 1.0 {
+            cap
+        } else {
+            by_budget.clamp(VARIANTS, cap)
+        };
     };
-    let budget = cache_limit / 100;
-    let by_budget = (budget / stored_bytes.max(1)).min(VARIANTS as u64) as usize;
-    by_budget.clamp(floor, VARIANTS)
+    let scaled_floor = if scale < 1.0 {
+        ((floor as f64) * scale)
+            .round()
+            .clamp(MIN_VARIANTS as f64, floor as f64) as usize
+    } else {
+        floor
+    };
+    by_budget.clamp(scaled_floor, cap)
+}
+
+#[cfg(test)]
+fn variants_for_bytes(stored_bytes: u64, cache_limit: u64) -> usize {
+    variants_for_bytes_scaled(stored_bytes, cache_limit, 1.0)
 }
 
 /// A whole build pinned to one checkout can share almost all of its
@@ -249,14 +284,21 @@ fn variants_for_record<'a>(
     linked: u64,
     charge: u64,
     limit: u64,
+    scale: f64,
 ) -> usize {
     let record = record.into();
     const PINNED_HISTORY: usize = 16;
-    let ordinary = variants_for_bytes(linked, limit);
+    let ordinary = variants_for_bytes_scaled(linked, limit, scale);
     if ordinary >= PINNED_HISTORY || !record.pinned || !record.build {
         return ordinary;
     }
-    let affordable = (limit / 100 / charge.max(1)).min(PINNED_HISTORY as u64) as usize;
+    let scale = if scale.is_finite() {
+        scale.clamp(0.5, (MAX_VARIANTS / VARIANTS) as f64)
+    } else {
+        1.0
+    };
+    let budget = ((limit / 100) as f64 * scale).max(0.0);
+    let affordable = (budget / charge.max(1) as f64).min(PINNED_HISTORY as f64) as usize;
     ordinary.max(affordable)
 }
 
@@ -3916,7 +3958,7 @@ impl Store {
             cost_ms,
             lru_bytes,
         )?;
-        if crate::retain::enabled() {
+        let scale = if crate::retain::enabled() {
             let named: storage::Record<'_> = record.into();
             crate::retain::published(
                 &mut wg.tx,
@@ -3930,7 +3972,16 @@ impl Store {
                 cost_ms,
                 time,
             )?;
-        }
+            crate::retain::variant_scale(
+                &wg.tx,
+                &self.tables,
+                recipe,
+                crate::retain::kind_of(&linked),
+                time,
+            )?
+        } else {
+            1.0
+        };
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
         storage::note(
             &mut wg.tx,
@@ -3947,7 +3998,7 @@ impl Store {
             &self.tables,
             &dir,
             recipe,
-            variants_for_record(record, entry_stored_bytes, charge, limit),
+            variants_for_record(record, entry_stored_bytes, charge, limit, scale),
             None,
         )?;
         let evicted = evict_with_headroom(
@@ -5096,7 +5147,8 @@ impl Store {
         self.given_up.take()
     }
 
-    /// Earlier results for a command line, most recently used first.
+    /// Earlier results for a command line, most recently used first, reading
+    /// at most as many candidates as this command line keeps.
     pub fn candidates(&self, recipe: &Digest) -> Result<Vec<Candidate>> {
         let ro = self.env.begin_ro()?;
         let mut seek = [0u8; 48];
@@ -5104,8 +5156,28 @@ impl Store {
         let mut cur = ro.cursor(self.tables.entries_by_recipe)?;
         let mut out = Vec::new();
         let mut item = cur.set_range(&seek)?;
+        let mut cap = None;
         while let Some((k, v)) = item {
-            if k.len() != 48 || &k[0..32] != recipe || out.len() >= VARIANTS {
+            if k.len() != 48 || &k[0..32] != recipe {
+                break;
+            }
+            let limit = match cap {
+                Some(limit) => limit,
+                None => {
+                    let computed = crate::retain::candidate_cap(
+                        &ro,
+                        &self.tables,
+                        recipe,
+                        VARIANTS,
+                        MIN_VARIANTS,
+                        MAX_VARIANTS,
+                        now(),
+                    )?;
+                    cap = Some(computed);
+                    computed
+                }
+            };
+            if out.len() >= limit {
                 break;
             }
             if v.len() == 40 {
@@ -5117,6 +5189,16 @@ impl Store {
             item = cur.next()?;
         }
         Ok(out)
+    }
+
+    /// Whether a ghost is still remembered for `recipe`, for an empty lookup
+    /// to say that the cache held a result of this command line until recently.
+    pub fn recipe_ghost(&self, recipe: &Digest) -> Option<crate::retain::RecipeGhost> {
+        if !crate::retain::enabled() {
+            return None;
+        }
+        let ro = self.env.begin_ro().ok()?;
+        crate::retain::recipe_ghost(&ro, &self.tables, recipe, now()).ok()?
     }
 
     /// A candidate's record as it is stored, if it is still kept.
@@ -7808,8 +7890,8 @@ impl Store {
             cost_ms,
             lru_bytes,
         )?;
-        let given_up = if crate::retain::enabled() {
-            crate::retain::published(
+        let (given_up, scale) = if crate::retain::enabled() {
+            let given_up = crate::retain::published(
                 &mut wg.tx,
                 &self.tables,
                 entry_id,
@@ -7820,9 +7902,17 @@ impl Store {
                 &storage::label(record),
                 cost_ms,
                 time,
-            )?
+            )?;
+            let scale = crate::retain::variant_scale(
+                &wg.tx,
+                &self.tables,
+                recipe,
+                crate::retain::kind_of(linked),
+                time,
+            )?;
+            (given_up, scale)
         } else {
-            None
+            (None, 1.0)
         };
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
         storage::note(
@@ -7836,8 +7926,8 @@ impl Store {
             inserted.sizes,
         )?;
         wg.mark(|p| &mut p.storage);
-        // Keep a size-aware bounded history for each command line.
-        let variants = variants_for_record(record, entry_stored_bytes, charge, limit);
+        // Keep a size- and learning-aware bounded history for each command line.
+        let variants = variants_for_record(record, entry_stored_bytes, charge, limit, scale);
         let variants = if producer == crate::incremental::PRODUCER {
             variants.min(crate::incremental::VARIANTS)
         } else {
@@ -14912,7 +15002,7 @@ mod tests {
             .pins
             .push((crate::roots::WORK, PathBuf::from("/work")));
         // A compiler result keeps its normal limit.
-        assert_eq!(variants_for_record(&record, linked, charged, limit), 2);
+        assert_eq!(variants_for_record(&record, linked, charged, limit, 1.0), 2);
         record.inputs.push(crate::manifest::Input {
             root: crate::roots::WORK,
             path: PathBuf::from("missing"),
@@ -14920,13 +15010,25 @@ mod tests {
             state: crate::manifest::State::Absent,
         });
         record.own.push(0);
-        assert_eq!(variants_for_record(&record, linked, linked, limit), 2);
-        assert_eq!(variants_for_record(&record, linked, 20 << 20, limit), 4);
-        assert_eq!(variants_for_record(&record, linked, charged, limit), 16);
-        assert_eq!(variants_for_record(&record, linked, 8 << 20, limit), 10);
-        assert_eq!(variants_for_record(&record, charged, charged, limit), 24);
+        assert_eq!(variants_for_record(&record, linked, linked, limit, 1.0), 2);
+        assert_eq!(
+            variants_for_record(&record, linked, 20 << 20, limit, 1.0),
+            4
+        );
+        assert_eq!(
+            variants_for_record(&record, linked, charged, limit, 1.0),
+            16
+        );
+        assert_eq!(
+            variants_for_record(&record, linked, 8 << 20, limit, 1.0),
+            10
+        );
+        assert_eq!(
+            variants_for_record(&record, charged, charged, limit, 1.0),
+            24
+        );
         record.pins.clear();
-        assert_eq!(variants_for_record(&record, linked, charged, limit), 2);
+        assert_eq!(variants_for_record(&record, linked, charged, limit, 1.0), 2);
     }
 
     #[test]
@@ -16428,5 +16530,117 @@ mod tests {
             wg.record_removals(Default::default(), batch);
             wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
         }
+    }
+
+    #[test]
+    fn adaptive_variant_cap_stops_ring_thrashing_and_matches_lookup_cap() -> Result<()> {
+        // Scaled size/budget math on 450 GiB shared cache and 2 GiB small cache.
+        let shared = 450u64 << 30;
+        assert_eq!(variants_for_bytes_scaled(40 << 10, shared, 1.0), 24);
+        assert_eq!(variants_for_bytes_scaled(40 << 10, shared, 4.0), 96);
+        assert_eq!(variants_for_bytes_scaled(40 << 10, shared, 0.5), 12);
+        assert_eq!(variants_for_bytes_scaled(446 << 20, shared, 1.0), 10);
+        assert_eq!(variants_for_bytes_scaled(446 << 20, shared, 4.0), 41);
+        assert_eq!(variants_for_bytes_scaled(1148 << 20, shared, 1.0), 4);
+        assert_eq!(variants_for_bytes_scaled(1148 << 20, shared, 4.0), 16);
+        assert_eq!(variants_for_bytes_scaled(200 << 20, shared, 1.0), 23);
+        assert_eq!(variants_for_bytes_scaled(200 << 20, shared, 0.5), 11);
+        assert_eq!(variants_for_bytes_scaled(1 << 30, shared, 0.5), 2);
+        // Small cache (2 GiB): a 20 MiB crate must not grow past VARIANTS when
+        // 4% of the cache (80 MiB) cannot hold > 24 copies.
+        let tiny = 2u64 << 30;
+        assert_eq!(variants_for_bytes_scaled(20 << 20, tiny, 4.0), 24);
+
+        if !crate::retain::enabled() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let recipe = [77; 32];
+        let publish = |store: &mut Store, input: u8| -> Result<Digest> {
+            let detail = crate::command::encode_detail(0, &[input; 8], b"");
+            let manifest = Manifest {
+                env: vec![(b"BRANCH".to_vec(), Some(vec![input]))],
+                detail: *blake3::hash(&detail).as_bytes(),
+                ..Default::default()
+            };
+            Ok(store
+                .commit("Rust compiler", &recipe, &manifest, &detail, 1200, &mut [])?
+                .unwrap())
+        };
+        // 30 distinct worktree states push past VARIANTS (24), evicting 0..6.
+        let mut keys = Vec::new();
+        for input in 0..30u8 {
+            keys.push(publish(&mut store, input)?);
+        }
+        assert_eq!(store.candidates(&recipe)?.len(), VARIANTS);
+        assert!(!store.entry_still_present(&keys[0]));
+        assert!(!store.entry_still_present(&keys[1]));
+
+        // First regret (0) keeps baseline cap (24). Second regret (1) expands
+        // the recipe's cap and lookup limit so the remaining 4 evicted states
+        // are retained without further ring thrashing.
+        assert_eq!(publish(&mut store, 0)?, keys[0]);
+        assert_eq!(store.candidates(&recipe)?.len(), VARIANTS);
+        assert_eq!(publish(&mut store, 1)?, keys[1]);
+        for input in 2..8u8 {
+            publish(&mut store, input)?;
+        }
+        let cands = store.candidates(&recipe)?;
+        assert!(
+            cands.len() >= 30 && cands.len() <= MAX_VARIANTS,
+            "expected expanded lookup candidates >= 30, got {}",
+            cands.len()
+        );
+        for key in &keys {
+            assert!(
+                store.entry_still_present(key),
+                "all 30 ring variants should now stay cached"
+            );
+        }
+        // An empty lookup after capacity eviction reports a recipe ghost.
+        let ghost_recipe = [78; 32];
+        let detail = crate::command::encode_detail(0, b"ok", b"");
+        let manifest = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let evicted_key = store
+            .commit(
+                "Rust compiler",
+                &ghost_recipe,
+                &manifest,
+                &detail,
+                500,
+                &mut [],
+            )?
+            .unwrap();
+        assert_eq!(store.recipe_ghost(&ghost_recipe), None);
+        {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "evict-for-ghost")?;
+            let evicted = index::evict_entries(
+                &mut wg.tx,
+                &store.tables,
+                &store.dir,
+                0,
+                0,
+                now() + 120_000_000,
+                false,
+            )?;
+            assert!(evicted.entries >= 1);
+            wg.record_removals(Default::default(), evicted);
+            wg.commit_and_sync_now(&store.env, &store.stamps)?;
+        }
+        assert!(!store.entry_still_present(&evicted_key));
+        let ghost = store
+            .recipe_ghost(&ghost_recipe)
+            .expect("empty lookup should see recipe ghost after eviction");
+        assert!(!ghost.newer);
+        assert!(
+            ghost.says().contains("given up for room"),
+            "{}",
+            ghost.says()
+        );
+        Ok(())
     }
 }

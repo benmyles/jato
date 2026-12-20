@@ -1,5 +1,38 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.307
+
+Measured on the shared 450 GiB host from live `jato stats --retention`, `jato stats --victims=all`, and harvested `jato why` logs (`0.22.305`–`0.22.306`):
+
+1. `_regrets_newer` reached 754 regrets costing `12,494,450 ms` (`3.47 CPU hours`, `27.3%` of all regret CPU time overall and `51.6%` — `337.3 s` across 25 regrets — during the first 17 minutes of `0.22.306`). Two distinct groups were thrashing against static per-recipe limits:
+   - Compact Clippy targets (`evals.d`, `shiftup.d`, `bdd.d`, `shiftup_devtui.d`, `libshiftup_evalstats.rmeta`, 10–40 KiB each, 0.7–5.1 s compile cost, `keep = 4.35–5.85`, 66%–96% regret rates) were ring-thrashing directly against the hard `VARIANTS = 24` ceiling across 14–26 active worktrees.
+   - Heavy workspace `.rlib`s (`libshiftup_domain.rlib` up to `1,148 MiB` / `86.3 s`, `libshiftup_db.rlib` up to `446 MiB` / `29.0 s`, `keep = 2.45–3.32`) were pinned to 4–10 variants by the static `1%` (`4.5 GiB`) per-recipe byte budget.
+2. When an empty lookup (`candidates.is_empty()`) found no live candidate and the hash-bucketed `tables.reasons` slot had been overwritten or the subsequent compilation failed without storing, `jato why` printed only `miss: no matching result in this cache` (50,380 harvested lines), hiding that a ghost of that command line was still in `tables.ghosts`.
+3. Confirmed live `0.22.306` telemetry over its first 17 minutes (`24,519` hits, `527` misses): `check_plans` dropped to 367 writes holding the write lock for `6.2 s` total (`0.36 s/min` vs `1.0 s/min` before `0.22.306`).
+
+What changed:
+
+- Added `retain::variant_scale` and `retain::candidate_cap` in `src/retain.rs` plus `cas::variants_for_bytes_scaled` in `src/cas.rs`, wired into both local publish and remote adoption (`trim_recipe_variants`) and lock-free `Store::candidates` lookups. Per-recipe `Gone::Newer` evictions and regrets are tracked under a 33-byte `[b'n', ..recipe]` key in `tables.learned` using the existing `Learned` row format (ignored by `summary` and retired after `LEARNED_TTL_US` by `sweep`, compatible with older Jatos). Repeated regrets (`>= 1.5`) or high reuse (`>= 4.0` with `keep > 1.0`) scale both variant count (up to `MAX_VARIANTS = 96`) and per-recipe byte budget (up to `4%` of cache limit) up to 4x; sustained one-off turnover with zero reuse and zero regrets (`own.stored >= 48`, `newer.evicted >= 24`) halves the cap down to `0.5x` and self-heals on 2 regrets. Saved state remains capped at `incremental::VARIANTS = 3`, and `JATO_RETAIN=0` keeps baseline `VARIANTS = 24`.
+- Added `recipe_key(recipe)` indexing in `tables.ghosts` (`retain::ghost`, conditional cleanup in `Ghost::remove`) and lock-free `retain::recipe_ghost` / `Store::recipe_ghost` reads over `&impl Reads`. Empty-candidate misses in `src/command.rs` (across own, shared-umask, and legacy unit recipes) and `src/tests_cache.rs` now append `(a result of this command line was held until … ago and given up …)` directly on the miss line even when the command fails and never stores.
+
+Real-Cargo A/B check (30 variants × 3 passes = 90 `check` runs in an isolated cache, release binary, `JATO_WHOLE_BUILDS=0`):
+
+| check | 0.22.306 | 0.22.307 |
+|---|---|---|
+| 30-variant ring (`90` checks: wall / hits / misses) | `13.32 s` / `0` hits / `90` misses | `6.37 s` (2.09x faster) / `53` hits / `37` misses |
+| `_regrets_newer` / `_regret_newer_ms` / `superseded` | `60` / `3,044 ms` / `66` | `7` (-88.3%) / `178 ms` (-94.2%) / `7` (-89.4%) |
+| Failing build after `gc 0` (`jato why` miss line) | `a prior result was evicted for cache capacity` | adds `(a result of this command line was held until 0 min ago and given up for room)` |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `retain::tests::variant_scale_expands_on_newer_regrets_and_shrinks_unregretted_churn` | fixed 1.0x / 24 cap | expands up to 4x on >= 2 regrets, halves sustained zero-reuse churn after 48 stores / 24 drops, self-heals, respects saved state and `JATO_RETAIN=0` |
+| `retain::tests::recipe_ghost_reports_evicted_and_superseded_and_clears_on_republish` | no per-recipe ghost lookup | reports room and newer ghosts via `RoTxn`, preserves newer pointer across older removal, hides expired ghosts, clears on republish |
+| `cas::tests::adaptive_variant_cap_stops_ring_thrashing_and_matches_lookup_cap` | capped at 24 variants and 24 lookup candidates | scales compact and large budgets cleanly, retains all 30 ring variants after 2 regrets, reads all 30 on lookup, reports `recipe_ghost` after eviction |
+| `empty_lookup_miss_reports_recipe_ghost_even_when_command_fails` | miss line omits ghost when compile fails | miss line reports ghost age and reason on failing and succeeding builds (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+| `adaptive_variant_cap_stops_thrashing_past_baseline_limit` | 28-variant cycle thrashes at 24 | expands past 24 after 2 newer regrets and hits cleanly across all 28 variants |
+
 ## 2026-12-20 · Jato 0.22.306
 
 Measured on the shared host from live `jato stats --json` (`0.22.304`–`0.22.305`):

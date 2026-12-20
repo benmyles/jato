@@ -713,6 +713,12 @@ fn lookup_test(
             let candidates = store.candidates(recipe)?;
             if attempt == 0 && candidates.is_empty() {
                 store.miss_reason(recipe, "test run");
+                if let Some(ghost) = store.recipe_ghost(recipe) {
+                    crate::why::event(
+                        &test_label(&req.binary),
+                        &format!("no matching result ({})", ghost.says()),
+                    );
+                }
             }
             let mut here = Here::new(roots, &req.env, &path, None, false);
             for candidate in &candidates {

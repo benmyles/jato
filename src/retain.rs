@@ -268,6 +268,17 @@ fn kind_class(kind: u8) -> [u8; 2] {
     [b'k', kind]
 }
 
+/// Per-recipe counter of records dropped for a newer result of the same
+/// command line and how many of those were made again. Uses the standard
+/// `Learned` row layout under a 33-byte key so `summary` skips it and
+/// `sweep` retires it after `LEARNED_TTL_US`, including on older Jatos.
+fn newer_class(recipe: &Digest) -> [u8; 33] {
+    let mut out = [0; 33];
+    out[0] = b'n';
+    out[1..].copy_from_slice(recipe);
+    out
+}
+
 fn bump(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
@@ -388,6 +399,109 @@ impl<'a, R: Reads> Outlook<'a, R> {
     }
 }
 
+/// Multiplier in `[0.5, 4.0]` applied to a command line's baseline variant
+/// cap and per-recipe byte budget.
+///
+/// Repeated regrets — especially from records dropped for a newer result of
+/// the same command line — expand the cap up to 4x so multi-worktree command
+/// lines stop thrashing. Sustained newer-variant turnover with zero reuse and
+/// zero regrets (at least a full generation dropped) halves the cap to 0.5x,
+/// and self-heals as soon as evicted variants are made again.
+pub fn variant_scale(
+    rw: &impl Reads,
+    tables: &Tables,
+    recipe: &Digest,
+    kind: u8,
+    now: i64,
+) -> Result<f64> {
+    if !enabled() || kind == crate::stamps::producer_code("saved state") {
+        return Ok(1.0);
+    }
+    let own = Learned::read(rw, tables, recipe, now)?;
+    let newer = Learned::read(rw, tables, &newer_class(recipe), now)?;
+    variant_scale_for(rw, tables, kind, own.as_ref(), newer.as_ref(), now)
+}
+
+/// Maximum number of candidates a lookup should read for `recipe`, matching
+/// the variant cap this command line is allowed to keep.
+pub fn candidate_cap(
+    ro: &impl Reads,
+    tables: &Tables,
+    recipe: &Digest,
+    default_variants: usize,
+    min_variants: usize,
+    max_variants: usize,
+    now: i64,
+) -> Result<usize> {
+    if !enabled() {
+        return Ok(default_variants);
+    }
+    let own = Learned::read(ro, tables, recipe, now)?;
+    let newer = Learned::read(ro, tables, &newer_class(recipe), now)?;
+    if own.is_none() && newer.is_none() {
+        return Ok(default_variants);
+    }
+    let kind = own.as_ref().or(newer.as_ref()).map_or(0, |row| row.kind);
+    if kind == crate::stamps::producer_code("saved state") {
+        return Ok(crate::incremental::VARIANTS);
+    }
+    let scale = variant_scale_for(ro, tables, kind, own.as_ref(), newer.as_ref(), now)?;
+    Ok(((default_variants as f64) * scale)
+        .round()
+        .clamp(min_variants as f64, max_variants as f64) as usize)
+}
+
+fn variant_scale_for(
+    rw: &impl Reads,
+    tables: &Tables,
+    kind: u8,
+    own: Option<&Learned>,
+    newer: Option<&Learned>,
+    now: i64,
+) -> Result<f64> {
+    let regret_boost = |row: Option<&Learned>| -> f64 {
+        row.filter(|row| row.regrets >= 1.5).map_or(1.0, |row| {
+            let rate = f64::from(row.regrets) / (f64::from(row.evicted) + PRIOR);
+            (1.0 + 6.0 * rate).clamp(1.0, 4.0)
+        })
+    };
+    let newer_boost = regret_boost(newer);
+    if kind == build_code() {
+        let own_boost = own.filter(|row| row.regrets >= 1.5).map_or(1.0, |row| {
+            let rate = row.wanted() / (f64::from(row.stored) + PRIOR);
+            (1.0 + 16.0 * rate).clamp(1.0, 4.0)
+        });
+        return Ok(own_boost.max(newer_boost).clamp(1.0, 4.0));
+    }
+    let boost = newer_boost.max(regret_boost(own));
+    if boost > 1.0 {
+        return Ok(boost);
+    }
+    let Some(own) = own else {
+        return Ok(1.0);
+    };
+    let Some(all) = Baseline::of(Learned::read(rw, tables, ALL, now)?) else {
+        return Ok(1.0);
+    };
+    let of_kind = Learned::read(rw, tables, &kind_class(kind), now)?;
+    let keep = all.keep(Some(own), of_kind.as_ref());
+    if keep > 1.0 && (own.reused >= 4.0 || own.regrets >= 1.5) {
+        return Ok(keep.clamp(1.0, 4.0));
+    }
+    // Shrink gently (at most in half) only after a full generation of newer
+    // variants was shed with zero reuse and zero regrets, so warming up a
+    // multi-worktree ring never prematurely evicts active variants.
+    if keep < 1.0
+        && own.stored >= 48.0
+        && own.reused < 0.5
+        && own.regrets < 0.5
+        && newer.is_some_and(|row| row.evicted >= 24.0 && row.regrets < 0.5)
+    {
+        return Ok(keep.clamp(0.5, 1.0));
+    }
+    Ok(1.0)
+}
+
 // ---- events ---------------------------------------------------------------
 
 /// A record given up and made again.
@@ -401,15 +515,19 @@ pub struct Regret {
     pub newer: bool,
 }
 
+fn format_ago(after_us: i64) -> String {
+    let minutes = after_us.max(0) / 60_000_000;
+    if minutes >= 120 {
+        format!("{} h", minutes / 60)
+    } else {
+        format!("{minutes} min")
+    }
+}
+
 impl Regret {
     /// For a person who asks why a command ran.
     pub fn says(&self) -> String {
-        let minutes = self.after_us.max(0) / 60_000_000;
-        let ago = if minutes >= 120 {
-            format!("{} h", minutes / 60)
-        } else {
-            format!("{minutes} min")
-        };
+        let ago = format_ago(self.after_us);
         format!(
             "the cache held this result until {ago} ago and gave it up {}: it was made again from the same inputs, {}",
             if self.newer {
@@ -421,6 +539,29 @@ impl Regret {
                 "with the same bytes"
             } else {
                 "with other bytes"
+            }
+        )
+    }
+}
+
+/// A ghost remembered for a command line whose lookup found no live result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecipeGhost {
+    pub after_us: i64,
+    /// It had gone for a newer record of its command line, not for room.
+    pub newer: bool,
+}
+
+impl RecipeGhost {
+    /// For a person who asks why an empty lookup ran.
+    pub fn says(&self) -> String {
+        let ago = format_ago(self.after_us);
+        format!(
+            "a result of this command line was held until {ago} ago and given up {}",
+            if self.newer {
+                "for a newer result of the same command line"
+            } else {
+                "for room"
             }
         )
     }
@@ -519,6 +660,15 @@ fn inputs_key(recipe: &Digest, inputs: &[u8; 16]) -> Digest {
     *hasher.finalize().as_bytes()
 }
 
+/// The most recent ghost remembered for a command line, so an empty lookup
+/// can report that a result was held and given up before a new store runs.
+fn recipe_key(recipe: &Digest) -> Digest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"jato ghost by recipe");
+    hasher.update(recipe);
+    *hasher.finalize().as_bytes()
+}
+
 struct Ghost {
     at: i64,
     recipe: Digest,
@@ -529,9 +679,9 @@ struct Ghost {
 }
 
 impl Ghost {
-    fn read(rw: &RwTxn<'_>, tables: &Tables, key: &[u8]) -> Result<Option<Self>> {
+    fn read(rw: &impl Reads, tables: &Tables, key: &[u8]) -> Result<Option<Self>> {
         Ok(rw
-            .get(tables.ghosts, key)?
+            .read(tables.ghosts, key)?
             .filter(|raw| raw.len() == GHOST_LEN)
             .map(|raw| Self {
                 at: i64::from_le_bytes(raw[..8].try_into().unwrap()),
@@ -544,9 +694,9 @@ impl Ghost {
     }
 
     /// The ghost another name leads to, if that name is still its own.
-    fn named(rw: &RwTxn<'_>, tables: &Tables, name: &Digest) -> Result<Option<(Digest, Self)>> {
+    fn named(rw: &impl Reads, tables: &Tables, name: &Digest) -> Result<Option<(Digest, Self)>> {
         let Some((old, at)) = rw
-            .get(tables.ghosts, name)?
+            .read(tables.ghosts, name)?
             .filter(|raw| raw.len() == NAMED_LEN)
             .map(|raw| {
                 let old: Digest = raw[..32].try_into().unwrap();
@@ -560,7 +710,7 @@ impl Ghost {
             .map(|ghost| (old, ghost)))
     }
 
-    /// Forget the ghost of `key` and the name its bytes went by.
+    /// Forget the ghost of `key` and the names it went by.
     fn remove(&self, rw: &mut RwTxn<'_>, tables: &Tables, key: &[u8]) -> Result<()> {
         if rw.del(tables.ghosts, key)? {
             index::add_counter(rw, tables, GHOSTS, -1)?;
@@ -568,6 +718,7 @@ impl Ghost {
         for name in [
             bytes_key(&self.recipe, &self.mark),
             inputs_key(&self.recipe, &self.inputs),
+            recipe_key(&self.recipe),
         ] {
             let ours = rw
                 .get(tables.ghosts, &name)?
@@ -578,6 +729,30 @@ impl Ghost {
         }
         Ok(())
     }
+}
+
+/// Whether the cache still remembers a ghost for `recipe`, lock-free for
+/// lookup diagnostics when no live candidate exists.
+pub fn recipe_ghost(
+    ro: &impl Reads,
+    tables: &Tables,
+    recipe: &Digest,
+    now: i64,
+) -> Result<Option<RecipeGhost>> {
+    if !enabled() {
+        return Ok(None);
+    }
+    let Some((_, ghost)) = Ghost::named(ro, tables, &recipe_key(recipe))? else {
+        return Ok(None);
+    };
+    let after_us = now.saturating_sub(ghost.at).max(0);
+    if after_us >= GHOST_TTL_US {
+        return Ok(None);
+    }
+    Ok(Some(RecipeGhost {
+        after_us,
+        newer: ghost.newer,
+    }))
 }
 
 /// A new record. Returns the mistake it corrects: a record given up for
@@ -655,6 +830,11 @@ pub fn published(
             row.regrets += 1.0;
         }
     })?;
+    if regret.is_some_and(|r| r.newer) {
+        bump(rw, tables, &newer_class(recipe), kind, b"", now, |row| {
+            row.regrets += 1.0;
+        })?;
+    }
     Ok(regret)
 }
 
@@ -760,9 +940,23 @@ pub fn ghost(
             &named,
         )?;
     }
+    rw.put(tables.ghosts, &recipe_key(&row.recipe), &named)?;
     bump_all(rw, tables, &row.recipe, kind, b"", now, |learned| {
         learned.evicted += 1.0;
     })?;
+    if gone == Gone::Newer {
+        bump(
+            rw,
+            tables,
+            &newer_class(&row.recipe),
+            kind,
+            b"",
+            now,
+            |learned| {
+                learned.evicted += 1.0;
+            },
+        )?;
+    }
     // Two old ghosts go for each new one, so the table shrinks to its
     // bounds however far a busier day took it past them.
     for _ in 0..2 {
@@ -2253,6 +2447,300 @@ mod tests {
                 .unwrap()
                 .evicted,
             0.0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn variant_scale_expands_on_newer_regrets_and_shrinks_unregretted_churn() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let dir = tmp.path();
+        let kind = "Rust compiler";
+        let code = crate::stamps::producer_code(kind);
+        let thrashing = 900u64;
+        let churn = 901u64;
+        let steady = 902u64;
+
+        // Fresh recipes start at baseline scale (1.0) and baseline lookup cap (24).
+        assert_eq!(
+            variant_scale(&rw, &tables, &digest(thrashing), code, HOUR)?,
+            1.0
+        );
+        assert_eq!(
+            candidate_cap(&rw, &tables, &digest(thrashing), 24, 2, 96, HOUR)?,
+            24
+        );
+
+        // Store 5 variants keeping 3 -> 2 evicted for newer.
+        for n in 1..=5u64 {
+            store_keeping(
+                &mut rw,
+                &tables,
+                dir,
+                n,
+                thrashing,
+                kind,
+                HOUR + n as i64,
+                4000,
+                &[(9000 + n, MIB)],
+                3,
+                Some(HOUR + n as i64),
+            )?;
+        }
+        // Single newer regret does not immediately jump past baseline.
+        store_keeping(
+            &mut rw,
+            &tables,
+            dir,
+            1,
+            thrashing,
+            kind,
+            HOUR + 10,
+            4000,
+            &[(9001, MIB)],
+            3,
+            Some(HOUR + 10),
+        )?;
+        assert_eq!(
+            variant_scale(&rw, &tables, &digest(thrashing), code, HOUR + 10)?,
+            1.0
+        );
+
+        // Second newer regret expands scale and lookup candidate cap even on a
+        // fresh cache before global baseline evictions reach 16.
+        store_keeping(
+            &mut rw,
+            &tables,
+            dir,
+            2,
+            thrashing,
+            kind,
+            HOUR + 20,
+            4000,
+            &[(9002, MIB)],
+            3,
+            Some(HOUR + 20),
+        )?;
+        let scale = variant_scale(&rw, &tables, &digest(thrashing), code, HOUR + 20)?;
+        let cap = candidate_cap(&rw, &tables, &digest(thrashing), 24, 2, 96, HOUR + 20)?;
+        assert!(scale > 2.0 && scale <= 4.0, "scale={scale}");
+        assert!(cap > 48 && cap <= 96, "cap={cap}");
+
+        // Saved state always keeps its fixed small cap.
+        let state_code = crate::stamps::producer_code("saved state");
+        store_keeping(
+            &mut rw,
+            &tables,
+            dir,
+            50,
+            903,
+            "saved state",
+            HOUR + 25,
+            100,
+            &[(9050, MIB)],
+            1,
+            Some(HOUR + 25),
+        )?;
+        assert_eq!(
+            variant_scale(&rw, &tables, &digest(903), state_code, HOUR + 25)?,
+            1.0
+        );
+        assert_eq!(
+            candidate_cap(&rw, &tables, &digest(903), 24, 2, 96, HOUR + 25)?,
+            crate::incremental::VARIANTS
+        );
+
+        // Establish a reused steady recipe so Baseline::of(ALL) is warm.
+        for n in 100..120u64 {
+            let key = store(
+                &mut rw,
+                &tables,
+                dir,
+                n,
+                steady,
+                kind,
+                2 * HOUR + n as i64,
+                1000,
+                &[(9100 + n, MIB)],
+            )?;
+            used(&mut rw, &tables, &key, 2 * HOUR + 500 + n as i64)?;
+        }
+        // Unregretted sustained churn (>= 48 stored, >= 24 dropped for newer)
+        // with zero reuse shrinks cleanly toward 0.5x (12 variants).
+        for n in 200..252u64 {
+            store_keeping(
+                &mut rw,
+                &tables,
+                dir,
+                n,
+                churn,
+                kind,
+                2 * HOUR + 1000 + n as i64,
+                1000,
+                &[(9200 + n, MIB)],
+                3,
+                Some(2 * HOUR + 1000 + n as i64),
+            )?;
+        }
+        let churn_scale = variant_scale(&rw, &tables, &digest(churn), code, 3 * HOUR)?;
+        let churn_cap = candidate_cap(&rw, &tables, &digest(churn), 24, 2, 96, 3 * HOUR)?;
+        assert!(
+            (0.5..0.75).contains(&churn_scale),
+            "churn_scale={churn_scale}"
+        );
+        assert!((12..18).contains(&churn_cap), "churn_cap={churn_cap}");
+
+        // Self-healing: if two evicted churn variants are made again, scale rebounds.
+        for (i, n) in [200u64, 201].into_iter().enumerate() {
+            store_keeping(
+                &mut rw,
+                &tables,
+                dir,
+                n,
+                churn,
+                kind,
+                3 * HOUR + 10 + i as i64,
+                1000,
+                &[(9200 + n, MIB)],
+                3,
+                Some(3 * HOUR + 10 + i as i64),
+            )?;
+        }
+        let healed = variant_scale(&rw, &tables, &digest(churn), code, 3 * HOUR + 20)?;
+        assert!(
+            healed > 1.0,
+            "expected self-healing scale > 1.0, got {healed}"
+        );
+
+        // Turning retention off restores baseline scale and lookup cap.
+        OFF.with(|flag| flag.set(true));
+        let off_scale = variant_scale(&rw, &tables, &digest(thrashing), code, 3 * HOUR + 20)?;
+        let off_cap = candidate_cap(&rw, &tables, &digest(thrashing), 24, 2, 96, 3 * HOUR + 20)?;
+        OFF.with(|flag| flag.set(false));
+        assert_eq!((off_scale, off_cap), (1.0, 24));
+
+        // 33-byte newer rows are invisible to summary() and retired by sweep() after TTL.
+        rw.commit()?;
+        let ro = env.begin_ro()?;
+        let sum = summary(&ro, &tables, 3 * HOUR + 20)?;
+        assert!(sum.regretted.iter().all(|c| !c.name.is_empty()));
+        drop(ro);
+        let mut rw = env.begin_rw()?;
+        assert!(rw.exists(tables.learned, &newer_class(&digest(thrashing)))?);
+        sweep(&mut rw, &tables, 3 * HOUR + LEARNED_TTL_US + HOUR)?;
+        assert!(!rw.exists(tables.learned, &newer_class(&digest(thrashing)))?);
+        Ok(())
+    }
+
+    #[test]
+    fn recipe_ghost_reports_evicted_and_superseded_and_clears_on_republish() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let dir = tmp.path();
+        let kind = "Rust compiler";
+        let recipe = 950u64;
+        let recipe_digest = digest(recipe);
+
+        assert_eq!(recipe_ghost(&rw, &tables, &recipe_digest, HOUR)?, None);
+
+        // Eviction for room records a lookup ghost.
+        let k1 = store(
+            &mut rw,
+            &tables,
+            dir,
+            1,
+            recipe,
+            kind,
+            HOUR,
+            2000,
+            &[(9501, MIB)],
+        )?;
+        ghost(&mut rw, &tables, &k1, HOUR + 60_000_000, None, Gone::Room)?;
+        assert!(remove_entry_with(&mut rw, &tables, &k1, |_, _| Ok(()))?);
+        let g1 = recipe_ghost(&rw, &tables, &recipe_digest, HOUR + 11 * 60_000_000)?
+            .expect("room ghost should be visible");
+        assert!(!g1.newer && g1.after_us == 10 * 60_000_000, "{g1:?}");
+        assert!(
+            g1.says().contains("10 min ago") && g1.says().contains("given up for room"),
+            "{}",
+            g1.says()
+        );
+
+        // A second, newer eviction for a newer result updates the recipe pointer,
+        // and removing the older ghost does not clobber the newer pointer.
+        let k2 = store(
+            &mut rw,
+            &tables,
+            dir,
+            2,
+            recipe,
+            kind,
+            2 * HOUR,
+            2000,
+            &[(9502, MIB)],
+        )?;
+        ghost(
+            &mut rw,
+            &tables,
+            &k2,
+            2 * HOUR + 5 * 60_000_000,
+            None,
+            Gone::Newer,
+        )?;
+        assert!(remove_entry_with(&mut rw, &tables, &k2, |_, _| Ok(()))?);
+        let older = Ghost::read(&rw, &tables, &k1)?.unwrap();
+        older.remove(&mut rw, &tables, &k1)?;
+        let g2 = recipe_ghost(&rw, &tables, &recipe_digest, 2 * HOUR + 8 * 60_000_000)?
+            .expect("newer ghost should survive older ghost removal");
+        assert!(g2.newer && g2.after_us == 3 * 60_000_000, "{g2:?}");
+        assert!(
+            g2.says()
+                .contains("given up for a newer result of the same command line"),
+            "{}",
+            g2.says()
+        );
+
+        // Expired ghosts are ignored on read even before sweep runs.
+        assert_eq!(
+            recipe_ghost(
+                &rw,
+                &tables,
+                &recipe_digest,
+                2 * HOUR + 5 * 60_000_000 + GHOST_TTL_US
+            )?,
+            None
+        );
+
+        // Reading via RoTxn works lock-free; republishing clears the recipe ghost.
+        rw.commit()?;
+        {
+            let ro = env.begin_ro()?;
+            assert!(
+                recipe_ghost(&ro, &tables, &recipe_digest, 2 * HOUR + 9 * 60_000_000)?.is_some()
+            );
+            OFF.with(|flag| flag.set(true));
+            let disabled = recipe_ghost(&ro, &tables, &recipe_digest, 2 * HOUR + 9 * 60_000_000)?;
+            OFF.with(|flag| flag.set(false));
+            assert_eq!(disabled, None);
+        }
+        let mut rw = env.begin_rw()?;
+        store(
+            &mut rw,
+            &tables,
+            dir,
+            2,
+            recipe,
+            kind,
+            3 * HOUR,
+            2000,
+            &[(9502, MIB)],
+        )?;
+        assert_eq!(
+            recipe_ghost(&rw, &tables, &recipe_digest, 3 * HOUR + 10)?,
+            None
         );
         Ok(())
     }

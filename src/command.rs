@@ -4111,7 +4111,12 @@ fn search(
         } else {
             Vec::new()
         };
-        let why = store
+        let legacy_recipes = if !tree {
+            job.legacy_unit_recipes(own_mask, &other_masks)
+        } else {
+            Vec::new()
+        };
+        let base = store
             .miss_reason(recipe, job.producer())
             .or_else(|| {
                 other_masks.iter().find_map(|&mask| {
@@ -4119,15 +4124,27 @@ fn search(
                 })
             })
             .or_else(|| {
-                (!tree).then(|| {
-                    job.legacy_unit_recipes(own_mask, &other_masks)
-                        .into_iter()
-                        .find_map(|(_, legacy_recipe)| {
-                            store.miss_reason(&legacy_recipe, job.producer())
-                        })
-                })?
+                legacy_recipes
+                    .iter()
+                    .find_map(|(_, legacy_recipe)| store.miss_reason(legacy_recipe, job.producer()))
             })
             .unwrap_or_else(|| "no matching result in this cache".into());
+        let ghost = store
+            .recipe_ghost(recipe)
+            .or_else(|| {
+                other_masks
+                    .iter()
+                    .find_map(|&mask| store.recipe_ghost(&job.recipe_with_umask(mask)))
+            })
+            .or_else(|| {
+                legacy_recipes
+                    .iter()
+                    .find_map(|(_, legacy_recipe)| store.recipe_ghost(legacy_recipe))
+            });
+        let why = match ghost {
+            Some(ghost) => format!("{base} ({})", ghost.says()),
+            None => base,
+        };
         job.explain(&format!("miss: {why}"));
         log(job.name(), format_args!("miss: {why}"));
         if job.tool && env::var_os("JATO_LOG").is_some() {

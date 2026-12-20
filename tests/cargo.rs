@@ -61470,3 +61470,102 @@ fn diag_falls_back_before_compiling_waves_when_opaque_upstream_would_reject() {
         assert_eq!(report["source"], "rustc-direct", "{report}");
     }
 }
+
+#[test]
+fn empty_lookup_miss_reports_recipe_ghost_even_when_command_fails() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    p.run(&["build", "-q"]);
+    // Evict everything for cache capacity so leaf leaves a ghost and has
+    // zero live candidates.
+    p.run(&["gc", "0"]);
+    p.clean();
+
+    // Break leaf so rustc fails and never commits a new record (so the
+    // post-store `take_given_up` note never runs). The lookup miss itself
+    // must still report the command line's ghost in `jato why`.
+    let lib = p.root.join("leaf/src/lib.rs");
+    let original = fs::read_to_string(&lib).unwrap();
+    write(&lib, "pub fn broken( -> {}\n");
+    let failed = p.command().args(["build", "-q"]).output().unwrap();
+    assert!(!failed.status.success(), "expected compile failure");
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert!(
+        why.lines().any(|line| {
+            line.contains("[leaf] miss:")
+                && line.contains("a result of this command line was held until")
+                && line.contains("given up for room")
+        }),
+        "expected lookup miss ghost hint on failing build:\n{why}"
+    );
+
+    // Restore valid source: rebuild succeeds, lookup reports the ghost on
+    // the miss and the store reports the exact regret; a clean repeat hits.
+    write(&lib, &original);
+    p.run(&["build", "-q"]);
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert!(
+        why.lines().any(|line| {
+            line.contains("[leaf] miss:")
+                && line.contains("a result of this command line was held until")
+                && line.contains("given up for room")
+        }),
+        "expected lookup miss ghost hint before store:\n{why}"
+    );
+    assert!(
+        why.lines().any(|line| {
+            line.contains("[leaf] the cache held this result until")
+                && line.contains("gave it up for room")
+        }),
+        "expected post-store regret note:\n{why}"
+    );
+    p.clean();
+    let (_, misses) = p.during(|| drop(p.run(&["build", "-q"])));
+    assert_eq!(misses, 0, "{}", p.stats());
+}
+
+#[test]
+fn adaptive_variant_cap_stops_thrashing_past_baseline_limit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let text = p.root.join("leaf/src/text file");
+    // Cycle 28 distinct source states through `leaf` (> baseline 24 cap).
+    for i in 0..28u32 {
+        write(&text, &format!("variant-{i}\n"));
+        p.run(&["check", "-p", "leaf", "-q"]);
+    }
+    // Revisiting evicted states 0 and 1 triggers two newer-eviction regrets,
+    // expanding leaf's variant cap and lookup limit past 24.
+    for i in 0..6u32 {
+        write(&text, &format!("variant-{i}\n"));
+        p.run(&["check", "-p", "leaf", "-q"]);
+    }
+    let stats = p.stats();
+    assert!(
+        stats["counters"]["_regrets_newer"].as_u64().unwrap_or(0) >= 2,
+        "expected >= 2 newer regrets to trigger expansion: {stats}"
+    );
+    // Now all 28 variants fit in the expanded cap and hit without misses
+    // even from a clean target directory.
+    for i in 0..28u32 {
+        write(&text, &format!("variant-{i}\n"));
+        p.run(&["check", "-p", "leaf", "-q"]);
+    }
+    let (_, misses) = p.during(|| {
+        for i in [0u32, 1, 13, 27] {
+            p.clean();
+            write(&text, &format!("variant-{i}\n"));
+            p.run(&["check", "-p", "leaf", "-q"]);
+        }
+    });
+    assert_eq!(
+        misses,
+        0,
+        "expected zero misses across all 28 variants after cap expansion: {}",
+        p.stats()
+    );
+}
