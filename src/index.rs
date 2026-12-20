@@ -73,6 +73,11 @@ pub struct Tables {
     pub ghosts_by_at: Dbi,
     /// When each plan was last written, by plan and by time (`plans.rs`).
     pub plan_times: Dbi,
+    /// Large entries (`stored_bytes >= LARGE_ENTRY_BYTES`), ordered largest
+    /// first (`(!stored_bytes, id) -> key`), so retention sampling always
+    /// considers multi-megabyte records and whole builds even in caches with
+    /// tens of thousands of tiny entries (`retain.rs`).
+    pub entries_by_bytes: Dbi,
 }
 
 impl Tables {
@@ -102,6 +107,7 @@ impl Tables {
             ghosts: ro.open_db("ghosts")?,
             ghosts_by_at: ro.open_db("ghosts_by_at")?,
             plan_times: ro.open_db("plan_times")?,
+            entries_by_bytes: ro.open_db("entries_by_bytes")?,
         })
     }
 
@@ -131,6 +137,7 @@ impl Tables {
             ghosts: rw.open_or_create_db("ghosts")?,
             ghosts_by_at: rw.open_or_create_db("ghosts_by_at")?,
             plan_times: rw.open_or_create_db("plan_times")?,
+            entries_by_bytes: rw.open_or_create_db("entries_by_bytes")?,
         })
     }
 }
@@ -159,6 +166,16 @@ pub fn open_index(dir: &Path) -> Result<(Env, Tables)> {
         b"storage_tracking_since",
         &now_secs.to_le_bytes(),
     )?;
+    // A brand-new index has no earlier entries to backfill into
+    // `entries_by_bytes`. An upgraded index from before this table already
+    // holds `entries_by_lru` rows, so leave backfill pending for `retain`.
+    if rw.scan(tables.entries_by_lru)?.first()?.is_none() {
+        let _ = rw.put_if_absent(
+            tables.settings,
+            crate::retain::LARGE_BACKFILL,
+            crate::retain::LARGE_BACKFILL_DONE,
+        )?;
+    }
     rw.commit()?;
     Ok((env, tables))
 }
@@ -1134,6 +1151,15 @@ pub fn recipe_idx_val(key: &Digest, used: i64) -> [u8; 40] {
     v
 }
 
+pub const LARGE_ENTRY_BYTES: u64 = 1 << 20;
+
+pub fn bytes_idx_key(stored_bytes: u64, id: u64) -> [u8; 16] {
+    let mut k = [0u8; 16];
+    k[0..8].copy_from_slice(&(!stored_bytes).to_be_bytes());
+    k[8..16].copy_from_slice(&id.to_be_bytes());
+    k
+}
+
 pub fn lru_idx_key(used: i64, id: u64) -> [u8; 16] {
     let mut k = [0u8; 16];
     k[0..8].copy_from_slice(&(used.max(0) as u64).to_be_bytes());
@@ -1405,13 +1431,16 @@ pub(crate) fn refresh_record(
         return Ok(());
     }
     let lru = lru_idx_key(row.used, row.id);
-    let bytes = if build {
-        ENTRY_OVERHEAD + meta_len
-    } else if let Some(value) = rw
+    let prev = rw
         .get(tables.entries_by_lru, &lru)?
         .filter(|v| v.len() == 80)
-    {
-        u64::from_le_bytes(value[72..80].try_into().unwrap())
+        .map(|v| u64::from_le_bytes(v[72..80].try_into().unwrap()));
+    let bytes = if build && !crate::retain::enabled() {
+        ENTRY_OVERHEAD + meta_len
+    } else if build {
+        prev.unwrap_or(0).max(ENTRY_OVERHEAD + meta_len)
+    } else if let Some(stored) = prev {
+        stored
     } else {
         entry_stored_bytes(rw, tables, row.id)?
     };
@@ -1424,6 +1453,15 @@ pub(crate) fn refresh_record(
         check_compact_prefix(rw, tables, &lru, bytes)?;
     }
     rw.put(tables.entries, key, &row.encode())?;
+    if let Some(old) = prev
+        && old >= LARGE_ENTRY_BYTES
+        && old != bytes
+    {
+        let _ = rw.del(tables.entries_by_bytes, &bytes_idx_key(old, row.id))?;
+    }
+    if bytes >= LARGE_ENTRY_BYTES {
+        rw.put(tables.entries_by_bytes, &bytes_idx_key(bytes, row.id), key)?;
+    }
     rw.put(
         tables.entries_by_lru,
         &lru,
@@ -1773,12 +1811,28 @@ pub fn set_entry_lru_bytes(
     stored_bytes: u64,
 ) -> Result<()> {
     let lru = lru_idx_key(used, entry_id);
+    if let Some(old) = rw.get(tables.entries_by_lru, &lru)?
+        && old.len() == 80
+    {
+        let prev = u64::from_le_bytes(old[72..80].try_into().unwrap());
+        if prev >= LARGE_ENTRY_BYTES && prev != stored_bytes {
+            let _ = rw.del(tables.entries_by_bytes, &bytes_idx_key(prev, entry_id))?;
+        }
+    }
     check_compact_prefix(rw, tables, &lru, stored_bytes)?;
     rw.put(
         tables.entries_by_lru,
         &lru,
         &lru_idx_val(key, recipe, cost_ms as i64, stored_bytes),
-    )
+    )?;
+    if stored_bytes >= LARGE_ENTRY_BYTES {
+        rw.put(
+            tables.entries_by_bytes,
+            &bytes_idx_key(stored_bytes, entry_id),
+            key,
+        )?;
+    }
+    Ok(())
 }
 
 /// The caller owns cleanup of orphaned files after committing the rows.
@@ -1809,7 +1863,19 @@ fn remove_entry(
         tables.entries_by_recipe,
         &recipe_idx_key(&row.recipe, row.used, row.id),
     )?;
-    let _ = rw.del(tables.entries_by_lru, &lru_idx_key(row.used, row.id))?;
+    let lru = lru_idx_key(row.used, row.id);
+    if let Some(old) = rw.get(tables.entries_by_lru, &lru)?
+        && old.len() == 80
+    {
+        let stored_bytes = u64::from_le_bytes(old[72..80].try_into().unwrap());
+        if stored_bytes >= LARGE_ENTRY_BYTES {
+            let _ = rw.del(
+                tables.entries_by_bytes,
+                &bytes_idx_key(stored_bytes, row.id),
+            )?;
+        }
+    }
+    let _ = rw.del(tables.entries_by_lru, &lru)?;
     crate::retain::forget(rw, tables, row.id)?;
     remove_builds_for_key(rw, tables, key)?;
 
@@ -2389,7 +2455,7 @@ impl PendingLinks {
 
 const EVICT_BATCH: usize = 64;
 const EVICT_UNLINKS: u64 = 64;
-const COMPACT: u64 = 64 << 10;
+pub(crate) const COMPACT: u64 = 64 << 10;
 const COMPACT_PREFIX: &[u8] = b"capacity_compact_prefix";
 const PREFIX_LIFETIME_US: i64 = 86_400_000_000;
 
@@ -4073,7 +4139,23 @@ mod tests {
         );
         let stats = store.stats(false)?;
         assert!(stats.stored_bytes <= 1 << 30);
-        assert!(stats.object_stored_bytes >= 31 * (32 << 20));
+        // Reaching `trim_target(1 GiB)` (`921.6 MiB`) with `32 MiB` objects
+        // leaves at least `28 * 32 MiB` (`896 MiB`) while keeping all 10,000
+        // compact rows intact under retention scoring instead of burning the
+        // 64-entry batch limit on compact rows.
+        assert!(
+            stats.object_stored_bytes >= 28 * (32 << 20),
+            "over-evicted below trim_target: {} bytes ({} entries left)",
+            stats.object_stored_bytes,
+            stats.entries
+        );
+        if crate::retain::enabled() {
+            assert!(
+                stats.entries >= 10_000,
+                "compact entries should survive when large entries satisfy trim: {}",
+                stats.entries
+            );
+        }
         Ok(())
     }
 

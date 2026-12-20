@@ -27144,7 +27144,7 @@ fn diagnostic_timeout_includes_git_file_discovery() {
         &git,
         r#"#!/bin/sh
 case "$*" in
- *"$DELAY"*) echo "$DELAY" >"called-$DELAY"; exec sleep 12 ;;
+ *"${DELAY}"*) printf '%s\n' "$DELAY" >"called-$DELAY.tmp.$$" && mv "called-$DELAY.tmp.$$" "called-$DELAY"; exec sleep 12 ;;
  *status*) printf ' M src/main.rs\000' ;;
  *show-toplevel*) pwd ;;
 esac
@@ -63428,5 +63428,77 @@ clean-pm = {{ path = {:?} }}
     assert_eq!(
         String::from_utf8_lossy(&run_mode(&e4, "full", &[]).stdout).trim(),
         "1"
+    );
+}
+
+#[test]
+fn size_indexed_eviction_surfaces_large_artifacts_and_cleans_on_gc() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    // Build a workspace with a small library and a binary carrying a >2 MiB
+    // incompressible static payload so the binary crosses `LARGE_ENTRY_BYTES`.
+    let payload = |seed: u64| {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut out = String::with_capacity(2 << 20);
+        while out.len() < 2 << 20 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push_str(&format!("{state:016x}"));
+        }
+        out
+    };
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname = \"bigbin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        p.root.join("src/lib.rs"),
+        "pub fn small_tag() -> u32 { 42 }\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        &format!(
+            "static BLOB: &str = \"{}\";\nfn main() {{ println!(\"{{}}:{{}}\", bigbin::small_tag(), BLOB.len()); }}\n",
+            payload(1)
+        ),
+    );
+    p.run(&["build", "-q"]);
+    let before = p.stats();
+    assert!(
+        before["stored_bytes"].as_u64().unwrap() >= (1 << 20),
+        "expected >= 1 MiB stored bytes for large binary: {before}"
+    );
+    // `jato stats --victims` and `--victims=all` succeed on the size-indexed cache.
+    for flag in ["--victims", "--victims=all"] {
+        let out = p.run(&["stats", flag]);
+        let parsed: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON from stats {flag}: {e}"));
+        assert!(parsed.is_array(), "{flag}: {parsed}");
+    }
+    // `jato gc 0` removes every entry cleanly from `entries_by_bytes` too,
+    // and a clean rebuild + repeat build succeeds and hits again.
+    let gc = p.run(&["gc", "0"]);
+    assert!(gc.stdout.starts_with(b"Evicted "), "{gc:?}");
+    let after_gc = p.stats();
+    assert_eq!(after_gc["entries"], 0, "{after_gc}");
+    assert_eq!(after_gc["stored_bytes"], 0, "{after_gc}");
+    p.clean();
+    assert_eq!(
+        String::from_utf8_lossy(&p.run(&["run", "-q"]).stdout).trim(),
+        format!("42:{}", 2 << 20)
+    );
+    let hits_before = p.stats()["counters"]["hit"].as_u64().unwrap_or(0);
+    p.clean();
+    assert_eq!(
+        String::from_utf8_lossy(&p.run(&["run", "-q"]).stdout).trim(),
+        format!("42:{}", 2 << 20)
+    );
+    let hits_after = p.stats()["counters"]["hit"].as_u64().unwrap_or(0);
+    assert!(
+        hits_after > hits_before,
+        "expected cache hit after rebuild: before={hits_before} after={hits_after}"
     );
 }

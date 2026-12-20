@@ -70,6 +70,19 @@ pub const STATE_PROBE_EVERY: u64 = 8;
 const ALL: &[u8] = b"*";
 const SWEEP_LEARNED: &[u8] = b"retain_sweep_learned";
 const SWEEP_NOTES: &[u8] = b"retain_sweep_notes";
+const SWEEP_LARGE: &[u8] = b"retain_sweep_large";
+/// Cursor walking `tables.entries_by_lru` once to populate `entries_by_bytes`
+/// for caches created by earlier Jatos (`<= 0.22.314`).
+pub(crate) const LARGE_BACKFILL: &[u8] = b"retain_large_backfill";
+pub(crate) const LARGE_BACKFILL_DONE: &[u8] = b"done";
+const LARGE_BACKFILL_STEP: usize = 4096;
+/// Rotating cursor over `tables.entries_by_bytes` so consecutive batches sweep
+/// every `>= LARGE_ENTRY_BYTES` entry instead of only the largest head.
+const LARGE_CURSOR: &[u8] = b"retain_large_cursor";
+const LARGE_HEAD: usize = 64;
+const LARGE_ROTATE: usize = 192;
+const LRU_HEAD: usize = 64;
+const RANDOM_DRAWS: usize = 256;
 /// The worst records that samples have come across and not given up,
 /// worst first. A sample sees a seventieth of a large cache: its worst
 /// few are poor, but the poorest of the cache are mostly elsewhere, and
@@ -1120,6 +1133,11 @@ pub struct Batch {
     pub explained: Vec<Victim>,
     /// These and the next worst that were scored, for the next sample.
     pool: Vec<Digest>,
+    /// Next rotating position in `tables.entries_by_bytes`.
+    large_cursor: Option<Vec<u8>>,
+    /// Stale `entries_by_bytes` keys whose entries were removed by an earlier
+    /// Jato without updating this table.
+    stale_large: Vec<[u8; 16]>,
 }
 
 impl Batch {
@@ -1147,10 +1165,56 @@ pub struct Victim {
     pub keep: f64,
 }
 
+/// Incrementally populate `tables.entries_by_bytes` from `tables.entries_by_lru`
+/// on caches upgraded from earlier Jatos (`<= 0.22.314`). Scans at most
+/// `LARGE_BACKFILL_STEP` rows per call from the oldest end first so even the
+/// first trim surfaces the oldest multi-megabyte entries without blocking.
+fn backfill_large(rw: &mut RwTxn<'_>, tables: &Tables) -> Result<()> {
+    let saved = rw.get(tables.settings, LARGE_BACKFILL)?;
+    if saved == Some(LARGE_BACKFILL_DONE) {
+        return Ok(());
+    }
+    let from = saved.map(<[u8]>::to_vec);
+    let mut found = Vec::new();
+    let mut next_cursor: Option<Vec<u8>> = None;
+    {
+        let mut cursor = rw.scan(tables.entries_by_lru)?;
+        let mut item = match &from {
+            Some(key) => cursor.set_range(key)?,
+            None => cursor.first()?,
+        };
+        for _ in 0..LARGE_BACKFILL_STEP {
+            let Some((k, v)) = item else {
+                next_cursor = None;
+                break;
+            };
+            if k.len() == 16 && v.len() == 80 {
+                let stored_bytes = u64::from_le_bytes(v[72..80].try_into().unwrap());
+                if stored_bytes >= index::LARGE_ENTRY_BYTES {
+                    let id = u64::from_be_bytes(k[8..16].try_into().unwrap());
+                    let key: Digest = v[0..32].try_into().unwrap();
+                    found.push((index::bytes_idx_key(stored_bytes, id), key));
+                }
+            }
+            item = cursor.next()?;
+            next_cursor = item.map(|(nk, _)| nk.to_vec());
+        }
+    }
+    for (idx_key, key) in found {
+        rw.put(tables.entries_by_bytes, &idx_key, &key)?;
+    }
+    match next_cursor {
+        Some(next) => rw.put(tables.settings, LARGE_BACKFILL, &next)?,
+        None => rw.put(tables.settings, LARGE_BACKFILL, LARGE_BACKFILL_DONE)?,
+    }
+    Ok(())
+}
+
 /// The records to give up next, worst first: up to `want` of them, and in
 /// a cache too large to score whole only the worst few of a sample.
 /// None where everything scored was used within the last minute.
-pub fn candidates(rw: &RwTxn<'_>, tables: &Tables, now: i64, want: usize) -> Result<Batch> {
+pub fn candidates(rw: &mut RwTxn<'_>, tables: &Tables, now: i64, want: usize) -> Result<Batch> {
+    backfill_large(rw, tables)?;
     choose(rw, tables, now, want, false)
 }
 
@@ -1180,18 +1244,124 @@ fn choose(rw: &impl Reads, tables: &Tables, now: i64, want: usize, all: bool) ->
     let most = match (all, whole) {
         (true, _) => usize::MAX,
         (false, true) => 2 * SAMPLE,
-        (false, false) => SAMPLE,
+        (false, false) => RANDOM_DRAWS,
     };
     let mut held = Vec::new();
-    if !whole && let Some(keys) = rw.read(tables.settings, POOL_KEYS)? {
-        for key in keys.as_chunks::<32>().0.iter().take(POOL) {
-            if let Some(row) = rw.read(tables.entries, key)?.and_then(EntryRow::decode) {
-                held.push((*key, row));
+    let mut pool_live = 0usize;
+    let mut large_cursor: Option<Vec<u8>> = None;
+    let mut stale_large: Vec<[u8; 16]> = Vec::new();
+    if !whole {
+        let mut held_ids =
+            HashSet::<u64>::with_capacity(POOL + LARGE_HEAD + LARGE_ROTATE + LRU_HEAD);
+        if let Some(keys) = rw.read(tables.settings, POOL_KEYS)? {
+            for key in keys.as_chunks::<32>().0.iter().take(POOL) {
+                if let Some(row) = rw.read(tables.entries, key)?.and_then(EntryRow::decode) {
+                    pool_live += 1;
+                    if held_ids.insert(row.id) {
+                        held.push((*key, row));
+                    }
+                }
             }
+        }
+        // Always inspect the largest entries in the cache (`entries_by_bytes`
+        // head) plus a rotating window across the rest of `entries_by_bytes`,
+        // because multi-megabyte entries and whole builds are <2% of rows by
+        // count yet hold almost all eviction-worthy bytes.
+        let mut large_cur = rw.walk(tables.entries_by_bytes)?;
+        let mut head_taken = 0usize;
+        let mut head_steps = 0usize;
+        let mut litem = large_cur.first()?;
+        while head_taken < LARGE_HEAD && head_steps < LARGE_HEAD * 2 {
+            let Some((k, v)) = litem else {
+                break;
+            };
+            head_steps += 1;
+            if let (Ok(idx_key), Ok(key)) = (<[u8; 16]>::try_from(k), Digest::try_from(v)) {
+                let id = u64::from_be_bytes(idx_key[8..16].try_into().unwrap());
+                match rw.read(tables.entries, &key)?.and_then(EntryRow::decode) {
+                    Some(row) if row.id == id => {
+                        if now.saturating_sub(row.used) >= FRESH_US && held_ids.insert(row.id) {
+                            held.push((key, row));
+                            head_taken += 1;
+                        }
+                    }
+                    _ => stale_large.push(idx_key),
+                }
+            }
+            litem = large_cur.next()?;
+        }
+        let saved_rot = rw.read(tables.settings, LARGE_CURSOR)?.map(<[u8]>::to_vec);
+        let mut rot_item = match &saved_rot {
+            Some(k) => match large_cur.set_range(k)? {
+                Some(found) => Some(found),
+                None => large_cur.first()?,
+            },
+            None => large_cur.first()?,
+        };
+        let mut start_key: Option<Vec<u8>> = None;
+        let mut rot_taken = 0usize;
+        let mut rot_steps = 0usize;
+        let mut wrapped = false;
+        while rot_taken < LARGE_ROTATE && rot_steps < LARGE_ROTATE * 2 {
+            let Some((k, v)) = rot_item else {
+                if wrapped {
+                    break;
+                }
+                wrapped = true;
+                rot_item = large_cur.first()?;
+                continue;
+            };
+            if let Some(ref start) = start_key {
+                if wrapped && k >= start.as_slice() {
+                    large_cursor = None;
+                    break;
+                }
+            } else {
+                start_key = Some(k.to_vec());
+            }
+            rot_steps += 1;
+            if let (Ok(idx_key), Ok(key)) = (<[u8; 16]>::try_from(k), Digest::try_from(v)) {
+                let id = u64::from_be_bytes(idx_key[8..16].try_into().unwrap());
+                match rw.read(tables.entries, &key)?.and_then(EntryRow::decode) {
+                    Some(row) if row.id == id => {
+                        if now.saturating_sub(row.used) >= FRESH_US && held_ids.insert(row.id) {
+                            held.push((key, row));
+                            rot_taken += 1;
+                        }
+                    }
+                    _ => stale_large.push(idx_key),
+                }
+            }
+            rot_item = large_cur.next()?;
+            large_cursor = rot_item.map(|(nk, _)| nk.to_vec());
+        }
+        // Also inspect the oldest idle entries at the head of `entries_by_lru`
+        // so genuinely ancient small entries are never invisible either.
+        let mut lru_cur = rw.walk(tables.entries_by_lru)?;
+        let mut lru_taken = 0usize;
+        let mut lru_item = lru_cur.first()?;
+        while lru_taken < LRU_HEAD {
+            let Some((k, v)) = lru_item else {
+                break;
+            };
+            if k.len() == 16 && v.len() >= 32 {
+                let used = u64::from_be_bytes(k[0..8].try_into().unwrap()) as i64;
+                if now.saturating_sub(used) < FRESH_US {
+                    break;
+                }
+                let key: Digest = v[0..32].try_into().unwrap();
+                if let Some(row) = rw.read(tables.entries, &key)?.and_then(EntryRow::decode)
+                    && held_ids.insert(row.id)
+                {
+                    held.push((key, row));
+                    lru_taken += 1;
+                }
+            }
+            lru_item = lru_cur.next()?;
         }
     }
     // A first sample knows little, and takes only its very worst.
-    let warm = held.len() >= POOL / 2;
+    let warm = pool_live >= POOL / 2;
     let mut held = held.into_iter();
     let mut drawn = 0;
     loop {
@@ -1282,10 +1452,28 @@ fn choose(rw: &impl Reads, tables: &Tables, now: i64, want: usize, all: bool) ->
     };
     let mut victims = Vec::with_capacity(limit.min(SAMPLE));
     let mut explained = Vec::with_capacity(limit.min(SAMPLE));
+    let mut top_score: Option<f64> = None;
+    let mut victims_bytes = 0u64;
     while victims.len() < limit
         && let Some(mut worst) = heap.pop()
     {
         if worst.exact {
+            let score = f64::from_bits(worst.worse);
+            // Once this batch already holds at least one multi-megabyte victim,
+            // do not drain tiny `< COMPACT` entries (such as metadata-only
+            // compiler records whose files a live whole build still holds)
+            // whose score is far below the batch's worst; let the next sample
+            // advance through `entries_by_bytes` instead.
+            if !whole
+                && !victims.is_empty()
+                && worst.weight < index::COMPACT
+                && victims_bytes >= index::LARGE_ENTRY_BYTES
+                && top_score.is_some_and(|top| score * 64.0 < top)
+            {
+                break;
+            }
+            top_score.get_or_insert(score);
+            victims_bytes = victims_bytes.saturating_add(worst.weight);
             victims.push((worst.key, worst.row.recipe));
             let names = crate::stamps::producer_names();
             explained.push(Victim {
@@ -1326,6 +1514,8 @@ fn choose(rw: &impl Reads, tables: &Tables, now: i64, want: usize, all: bool) ->
         weighed,
         explained,
         pool,
+        large_cursor,
+        stale_large,
     })
 }
 
@@ -1340,6 +1530,15 @@ pub fn settle(rw: &mut RwTxn<'_>, tables: &Tables, batch: &Batch, now: i64) -> R
         note.weight = weight;
         note.weighed_at = now.max(1);
         rw.put(tables.entry_notes, &id.to_be_bytes(), &note.encode())?;
+    }
+    for key in &batch.stale_large {
+        let _ = rw.del(tables.entries_by_bytes, key)?;
+    }
+    match &batch.large_cursor {
+        Some(next) => rw.put(tables.settings, LARGE_CURSOR, next)?,
+        None => {
+            let _ = rw.del(tables.settings, LARGE_CURSOR)?;
+        }
     }
     if !batch.pool.is_empty() {
         let mut keys = Vec::with_capacity(POOL * 32);
@@ -1360,6 +1559,7 @@ fn sweep(rw: &mut RwTxn<'_>, tables: &Tables, now: i64) -> Result<()> {
     for (table, setting) in [
         (tables.entry_notes, SWEEP_NOTES),
         (tables.learned, SWEEP_LEARNED),
+        (tables.entries_by_bytes, SWEEP_LARGE),
     ] {
         let from = rw.get(tables.settings, setting)?.map(<[u8]>::to_vec);
         let mut gone = Vec::new();
@@ -1378,6 +1578,16 @@ fn sweep(rw: &mut RwTxn<'_>, tables: &Tables, now: i64) -> Result<()> {
                 let stale = if table == tables.entry_notes {
                     // Every published record has its list of outputs.
                     !rw.exists(tables.entry_outputs, k)?
+                } else if table == tables.entries_by_bytes {
+                    let live = k.len() == 16
+                        && v.len() == 32
+                        && rw
+                            .get(tables.entries, v)?
+                            .and_then(EntryRow::decode)
+                            .is_some_and(|row| {
+                                row.id == u64::from_be_bytes(k[8..16].try_into().unwrap())
+                            });
+                    !live
                 } else {
                     Learned::decode(v).is_none_or(|row| now.saturating_sub(row.at) > LEARNED_TTL_US)
                 };
@@ -1633,7 +1843,7 @@ mod tests {
     }
 
     fn order(rw: &RwTxn<'_>, tables: &Tables, now: i64, want: usize) -> Result<Vec<Digest>> {
-        Ok(candidates(rw, tables, now, want)?
+        Ok(choose(rw, tables, now, want, false)?
             .victims
             .into_iter()
             .map(|(key, _)| key)
@@ -1768,7 +1978,7 @@ mod tests {
         let builds = order(&rw, &tables, 2 * HOUR, 3)?;
         assert_eq!(builds, [own, first, second]);
         // The weight is kept for the next batch and goes with the record.
-        let batch = candidates(&rw, &tables, 2 * HOUR, 3)?;
+        let batch = candidates(&mut rw, &tables, 2 * HOUR, 3)?;
         assert_eq!(batch.weighed.len(), 3);
         settle(&mut rw, &tables, &batch, 2 * HOUR)?;
         let id = EntryRow::decode(rw.get(tables.entries, &own)?.unwrap())
@@ -1779,7 +1989,11 @@ mod tests {
             (note.weight, note.weighed_at),
             (index::ENTRY_OVERHEAD + 80 * MIB, 2 * HOUR)
         );
-        assert!(candidates(&rw, &tables, 2 * HOUR, 3)?.weighed.is_empty());
+        assert!(
+            candidates(&mut rw, &tables, 2 * HOUR, 3)?
+                .weighed
+                .is_empty()
+        );
         assert!(remove_entry_with(&mut rw, &tables, &own, |_, _| Ok(()))?);
         assert_eq!(Note::get(&rw, &tables, id)?, Note::default());
         Ok(())
@@ -2084,7 +2298,7 @@ mod tests {
         let mut worst = 0.0;
         let mut last = Vec::new();
         for round in 0..40 {
-            let batch = candidates(&rw, &tables, now, 64)?;
+            let batch = candidates(&mut rw, &tables, now, 64)?;
             let found: Vec<f64> = batch.victims.iter().map(|(key, _)| rank[key]).collect();
             assert!(found.windows(2).all(|pair| pair[0] >= pair[1]), "{found:?}");
             assert!(
@@ -2099,7 +2313,7 @@ mod tests {
             settle(&mut rw, &tables, &batch, now)?;
         }
         // What a batch weighed goes into the ghost of what it gave up.
-        let batch = candidates(&rw, &tables, now, 64)?;
+        let batch = candidates(&mut rw, &tables, now, 64)?;
         let (weights, taken) = (batch.weights(), batch.victims[0].0);
         assert_eq!(weights.len(), batch.victims.len());
         ghost(
@@ -2116,7 +2330,7 @@ mod tests {
         // Give one up. It leaves the pool, and the rest stay in order.
         let gone = last[0];
         assert!(remove_entry_with(&mut rw, &tables, &gone, |_, _| Ok(()))?);
-        let batch = candidates(&rw, &tables, now, 64)?;
+        let batch = candidates(&mut rw, &tables, now, 64)?;
         assert!(batch.victims.iter().all(|(key, _)| *key != gone));
         // The next worst is still known, whatever this sample found.
         assert!(rank[&batch.victims[0].0] >= rank[&last[1]]);
@@ -2142,7 +2356,7 @@ mod tests {
                 &[(n, MIB)],
             )?;
         }
-        let batch = candidates(&rw, &tables, now, 64)?;
+        let batch = candidates(&mut rw, &tables, now, 64)?;
         assert_eq!(batch.victims.len(), 20);
         settle(&mut rw, &tables, &batch, now)?;
         assert!(rw.get(tables.settings, POOL_KEYS)?.is_none());
@@ -2932,6 +3146,201 @@ mod tests {
         assert!(
             state_never_given(&rw, &tables, &plain_recipe, later + 10_000_000)?.is_some(),
             "plain recipe should decline again once old reuse decays"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn large_entries_are_evicted_ahead_of_tiny_entries_and_removed_from_size_index() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let dir = tmp.path();
+        let now = 20 * HOUR;
+        let mut tiny = HashSet::new();
+        for n in 0..700u64 {
+            let key = store(
+                &mut rw,
+                &tables,
+                dir,
+                n,
+                1000 + n,
+                "Rust compiler",
+                now - 2 * HOUR - (n as i64) * 1_000_000,
+                1000,
+                &[(10_000 + n, 4096)],
+            )?;
+            tiny.insert(key);
+        }
+        let mut large = HashSet::new();
+        for n in 0..12u64 {
+            let key = store(
+                &mut rw,
+                &tables,
+                dir,
+                2000 + n,
+                5000 + n,
+                "Rust compiler",
+                now - 2 * HOUR - (n as i64) * 1_000_000,
+                1000,
+                &[(20_000 + n, 4 * MIB)],
+            )?;
+            large.insert(key);
+        }
+        let before = index::usage_rw(&rw, &tables)?;
+        let limit = before - 12 * MIB;
+        let trim = index::evict_entries(&mut rw, &tables, dir, limit, limit, now, false)?;
+        assert!(
+            trim.entries <= 4,
+            "should free 12 MiB by evicting only 3-4 large entries, evicted {}",
+            trim.entries
+        );
+        for key in &tiny {
+            assert!(
+                rw.exists(tables.entries, key)?,
+                "tiny entry must not be evicted while large idle entries exist"
+            );
+        }
+        let remaining_large: usize = large
+            .iter()
+            .filter(|key| rw.exists(tables.entries, *key).unwrap())
+            .count();
+        assert_eq!(remaining_large, 12 - trim.entries as usize);
+        // `entries_by_bytes` must stay in exact sync with surviving large entries.
+        let mut indexed = 0usize;
+        {
+            let mut cur = rw.scan(tables.entries_by_bytes)?;
+            let mut item = cur.first()?;
+            while item.is_some() {
+                indexed += 1;
+                item = cur.next()?;
+            }
+        }
+        assert_eq!(indexed, remaining_large);
+        Ok(())
+    }
+
+    #[test]
+    fn tiny_entries_are_not_drained_behind_large_victims_but_tiny_caches_still_evict() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let dir = tmp.path();
+        let now = 20 * HOUR;
+        let mut tiny = HashSet::new();
+        for n in 0..600u64 {
+            let key = store(
+                &mut rw,
+                &tables,
+                dir,
+                n,
+                1000 + n,
+                "Rust compiler",
+                now - HOUR - (n as i64) * 1_000_000,
+                1000,
+                &[(10_000 + n, 4096)],
+            )?;
+            tiny.insert(key);
+        }
+        let mut large = HashSet::new();
+        for n in 0..3u64 {
+            let key = store(
+                &mut rw,
+                &tables,
+                dir,
+                2000 + n,
+                5000 + n,
+                "Rust compiler",
+                now - HOUR - (n as i64) * 1_000_000,
+                1000,
+                &[(20_000 + n, 8 * MIB)],
+            )?;
+            large.insert(key);
+        }
+        // Warm the pool first without deleting large entries, then inspect:
+        // with only 3 large victims and 600 tiny entries, candidates must stop
+        // after the 3 large victims rather than filling the rest of the 16-slot
+        // batch with tiny entries.
+        let cold = candidates(&mut rw, &tables, now, 64)?;
+        assert_eq!(cold.victims.len(), 3);
+        assert!(cold.victims.iter().all(|(k, _)| large.contains(k)));
+        settle(&mut rw, &tables, &cold, now)?;
+        let warm = candidates(&mut rw, &tables, now, 64)?;
+        assert_eq!(warm.victims.len(), 3);
+        assert!(warm.victims.iter().all(|(k, _)| large.contains(k)));
+        // Once all large entries are gone, tiny entries evict normally without starving.
+        for key in &large {
+            assert!(remove_entry_with(&mut rw, &tables, key, |_, _| Ok(()))?);
+        }
+        let after = candidates(&mut rw, &tables, now, 64)?;
+        assert!(!after.victims.is_empty());
+        assert!(after.victims.iter().all(|(k, _)| tiny.contains(k)));
+        Ok(())
+    }
+
+    #[test]
+    fn large_entries_from_earlier_jato_are_backfilled_and_stale_rows_cleaned() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let dir = tmp.path();
+        let now = 20 * HOUR;
+        for n in 0..600u64 {
+            store(
+                &mut rw,
+                &tables,
+                dir,
+                n,
+                1000 + n,
+                "Rust compiler",
+                now - 2 * HOUR - (n as i64) * 1_000_000,
+                1000,
+                &[(10_000 + n, 4096)],
+            )?;
+        }
+        let mut large = HashSet::new();
+        for n in 0..6u64 {
+            let key = store(
+                &mut rw,
+                &tables,
+                dir,
+                2000 + n,
+                5000 + n,
+                "Rust compiler",
+                now - 2 * HOUR - (n as i64) * 1_000_000,
+                1000,
+                &[(20_000 + n, 4 * MIB)],
+            )?;
+            large.insert(key);
+        }
+        // Simulate an index upgraded from `<= 0.22.314`: clear `entries_by_bytes`,
+        // delete `LARGE_BACKFILL`, and add a stale row pointing to a removed key.
+        let mut to_clear = Vec::new();
+        {
+            let mut cur = rw.scan(tables.entries_by_bytes)?;
+            let mut item = cur.first()?;
+            while let Some((k, _)) = item {
+                to_clear.push(k.to_vec());
+                item = cur.next()?;
+            }
+        }
+        for k in to_clear {
+            rw.del(tables.entries_by_bytes, &k)?;
+        }
+        rw.del(tables.settings, LARGE_BACKFILL)?;
+        let stale_key = index::bytes_idx_key(100 * MIB, 999_999);
+        rw.put(tables.entries_by_bytes, &stale_key, &digest(999_999))?;
+
+        let batch = candidates(&mut rw, &tables, now, 64)?;
+        assert_eq!(batch.victims.len(), 4);
+        assert!(batch.victims.iter().all(|(k, _)| large.contains(k)));
+        assert!(batch.stale_large.contains(&stale_key));
+        settle(&mut rw, &tables, &batch, now)?;
+        assert!(!rw.exists(tables.entries_by_bytes, &stale_key)?);
+        assert_eq!(
+            rw.get(tables.settings, LARGE_BACKFILL)?,
+            Some(LARGE_BACKFILL_DONE)
         );
         Ok(())
     }

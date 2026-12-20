@@ -1,5 +1,36 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.315
+
+Measured live on the 220 GiB shared host cache (`67,828` entries on `0.22.309`, `12:19Z`–`13:27Z`):
+
+- Capacity eviction (`evicted/given up (room)`) was the largest avoidable miss source on the host (`1,342` deduplicated misses / `4,503.2 s` CPU in 1 hour, `14,127` entries evicted, `164,802` unlinks, `whole build` sole bytes climbing from `34.9 GB` to `42.1 GB` in 5 minutes).
+- Comparing `jato stats --victims` against `jato stats --victims=all` caught the root cause immediately:
+  - In the full cache (`67,828` entries), `100/100` of the true top-100 worst entries (`26.07 GB`, scores `636M`–`31.1B`) and `480/500` of the top-500 (`87.26 GB`) lived in the `1,293` entries with `weight >= 1 MiB` (`1.9%` of rows). Freeing `5.51 GB` optimally needed only `10` zero-use `6h`–`37h`-idle entries (`3.91 GB` whole build, `466 MB` `.rlib`, `327 MB` test harness, etc.).
+  - Uniform 512-entry sampling over `tables.entries` missed those `1.9%` large entries almost every batch, and `limit = 16` drained every large entry found so `retain_pool` (`#17..#80`) filled exclusively with `< 64 KiB` entries. As a result, `jato stats --victims` returned `16/16` `< 64 KiB` entries (`0.20 MB` total, scores `34K`–`274K`, rank `#4,934` below `168 GB` of worse entries), evicting multi-hit `.rmeta`/build-script records (`libproc_macro2.rmeta`, `libzvariant.rmeta`) and build-shared test harnesses (`close_seen.d`) for a few kilobytes of metadata while orphaning their megabytes inside live whole builds.
+
+What changed:
+
+- Added `tables.entries_by_bytes` (`src/index.rs`, `LARGE_ENTRY_BYTES = 1 MiB`, key `(!stored_bytes, id) -> key`, zero `EPOCH` bump, 25th of 32 MDBX DBIs so earlier Jatos ignore it), maintained inline by `set_entry_lru_bytes`, `refresh_record` (preserving `retain`-mode whole-build stored bytes), and `remove_entry`. Fresh indexes mark `retain_large_backfill = "done"` on `open_index`; upgraded `<= 0.22.314` indexes backfill lazily in `LARGE_BACKFILL_STEP = 4096`-row chunks from the oldest end of `entries_by_lru` at the start of `retain::candidates`, and stale rows from earlier-Jato removals are cleaned in `retain::settle` and `retain::sweep`.
+- Stratified `retain::choose` (`src/retain.rs`) on large caches (`count > SAMPLE`) across `POOL` (64), `LARGE_HEAD` (64 largest in `entries_by_bytes`), `LARGE_ROTATE` (192 rotating across `entries_by_bytes` via `retain_large_cursor`), `LRU_HEAD` (64 oldest non-fresh in `entries_by_lru`), and `RANDOM_DRAWS` (256 random probes in `tables.entries`). Added a tiny-victim cutoff: once a batch already holds `>= 1 MiB` of victims, stop before draining `< 64 KiB` entries whose score is `< 1/64` of the batch's worst (while tiny-only caches keep evicting normally).
+- Fixed a load-induced race in `tests/cargo.rs` (`diagnostic_timeout_includes_git_file_discovery`) by writing `called-$DELAY` via temp-file + atomic `mv` so killing the delayed fake `git` mid-write cannot leave an empty `called-$DELAY` file.
+
+Simulation on the live `67,828`-entry shared-host snapshot (`jato stats --victims=all`):
+
+| trim goal | old uniform sampling | 0.22.315 stratified sampling |
+|---|---|---|
+| free `5 GB` | `9` batches, `120` entries (`46` `< 64 KiB`, `41` reused), `828.1 s` rebuild cost | **`2` batches, `7` entries (`0` `< 64 KiB`, `0` reused), `51.3 s` rebuild cost** (`17x` fewer evictions, `16x` less rebuild cost) |
+| free `20 GB` | `25` batches, `379` entries (`169` `< 64 KiB`, `115` reused), `2,991.7 s` rebuild cost | **`5` batches, `67` entries (`0` `< 64 KiB`, `6` reused), `863.5 s` rebuild cost** (`5.7x` fewer evictions, `19x` fewer reused evicted) |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `retain::tests::large_entries_are_evicted_ahead_of_tiny_entries_and_removed_from_size_index` | uniform 512-sample evicts tiny `4 KiB` entries alongside or instead of `4 MiB` entries | frees `12 MiB` by evicting `<= 4` large entries, leaves all `700` tiny entries intact, and keeps `entries_by_bytes` in exact sync |
+| `retain::tests::tiny_entries_are_not_drained_behind_large_victims_but_tiny_caches_still_evict` | warm `16`-victim batch drains `13` tiny entries behind `3` large victims | stops at the `3` large victims in both cold and warm samples, then evicts tiny entries normally once no large entries remain |
+| `retain::tests::large_entries_from_earlier_jato_are_backfilled_and_stale_rows_cleaned` | no `entries_by_bytes` backfill or stale-row cleanup | backfills upgraded `<= 0.22.314` indexes from `entries_by_lru`, picks large entries on the first batch, and removes stale rows in `settle` |
+| `size_indexed_eviction_surfaces_large_artifacts_and_cleans_on_gc` | no end-to-end Cargo coverage for `entries_by_bytes` + `--victims` + `gc 0` | builds a real Cargo workspace with a `> 2 MiB` binary and small library, verifies `--victims` / `--victims=all`, `gc 0`, rebuild, and repeat hit across `default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89 |
+
 ## 2026-12-20 · Jato 0.22.314
 
 Measured on the shared host from 2.7 hours of harvested `jato why` logs (`09:37Z`–`12:19Z` on `0.22.308`):

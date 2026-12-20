@@ -73,6 +73,7 @@
 - [ ] Only one counter slot is left in the shared stamp file before the miss counters. Plan the next layout before adding another counter.
 
 - [x] Score records for eviction by idle time and returned bytes over rebuild cost and expected use. Weigh a recorded build by the files only it holds and keep a compiler result whose files a build holds.
+- [x] Index large cache entries (`>= 1 MiB`) largest-first in `entries_by_bytes` and stratify retention sampling across `entries_by_bytes` (largest head + rotating slice), the oldest `entries_by_lru` head, and random probes while stopping a batch before draining tiny `< 64 KiB` entries far below a multi-megabyte victim: on a 67,828-entry shared cache, 100% of the top 100 worst entries (`26.07 GB`) sat among the 1,293 `>= 1 MiB` entries (1.9% of rows) that uniform 512-entry sampling missed, causing batches to evict 16/16 `< 64 KiB` metadata-only/reused compiler entries (`0.20 MB` total) instead of multi-gigabyte idle builds and `.rlib`s (0.22.315).
 - [x] Learn expected use per record, recipe and kind. Leave a ghost for each capacity eviction and count a republication with the same key, output bytes or files read as a mistake.
 - [x] Report mistakes, learned classes, the next victims and holdings by kind in `jato stats`.
 - [ ] Compare regrets per thousand evictions and the hit rate by kind over a full day at a fixed cache size, before and after scoring by worth.
