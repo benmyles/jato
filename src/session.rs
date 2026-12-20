@@ -1277,11 +1277,11 @@ impl Server {
             };
         let mut lock = None;
         if found.is_none() {
-            let proof = checked.take_proof();
             (lock, found) =
-                command::before_running(&job, &mut store, &recipe, checked, pending.as_mut());
+                command::before_running(&job, &mut store, &recipe, &mut checked, pending.as_mut());
             if found.is_none() {
-                job.settle_proof(proof);
+                job.settle_proof(checked.take_proof());
+                job.settle_primary_proof(checked.take_primary_proof());
             }
         }
         let run = UnitRun {

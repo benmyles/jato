@@ -311,6 +311,9 @@ Environment
                       0.22.299
   JATO_SHARE_UMASK=0  Keep compiler results apart by process umask, as before
                       0.22.302
+  JATO_SHARE_PRIMARY=0
+                      Keep compiler results apart by CARGO_PRIMARY_PACKAGE, as
+                      before 0.22.303
   JATO_STORAGE=packed Keep compressed copies even where files can be cloned
   JATO_VERIFY=1       Check restored bytes on filesystems that checksum them
   JATO_REMOTE         Shared/remote cache URL (file:///path or http://host[:port][/prefix])

@@ -510,6 +510,20 @@ pub const MOUNT_AT: &[u8] = b"JATO_MOUNT_AT";
 
 const TARGET_DIR: &[u8] = b"CARGO_TARGET_DIR";
 
+pub(crate) const PRIMARY_PACKAGE: &[u8] = b"CARGO_PRIMARY_PACKAGE";
+
+/// Among a result's variables: its compiler came out the same whether Cargo
+/// set `CARGO_PRIMARY_PACKAGE=1` or left it unset, in both its outputs and its
+/// diagnostics. An earlier Jato is given no such variable and misses the
+/// result.
+pub const PRIMARY_ALIKE: &[u8] = b"JATO_PRIMARY_ALIKE";
+
+/// Whether a `CARGO_PRIMARY_PACKAGE` value is one Cargo itself sets (`"1"` or
+/// unset). Any custom value is matched literally.
+pub(crate) fn standard_primary(value: Option<&[u8]>) -> bool {
+    matches!(value, None | Some(b"1"))
+}
+
 /// Among a result's variables: its compiler came out the same as one
 /// that was told where its target directory is, in another checkout,
 /// where `CARGO_TARGET_DIR` was set for one of the two and not for the
@@ -2070,10 +2084,16 @@ pub struct Here<'a> {
     /// Earlier compiler records always pinned paths read by env!, but
     /// omitted pins for the loader's own search list.
     pub compiler: bool,
+    /// Whether this plain rustc compilation may share results across standard
+    /// `CARGO_PRIMARY_PACKAGE` values (`"1"` vs unset) when proved identical.
+    pub primary_alike: bool,
     /// The result is looked at as one made somewhere else, to measure
     /// another by: a variable that names where it was made is not held
     /// to that place, nor a file to the number of names it had.
     elsewhere: bool,
+    /// The result is looked at as one made with the opposite standard
+    /// `CARGO_PRIMARY_PACKAGE`, to measure this compilation by.
+    primary_elsewhere: bool,
     /// The `CARGO_TARGET_DIR` the build was started with, as a record
     /// keeps one, where the compiler here is given the variable naming
     /// the place its target directory is shown at instead
@@ -2223,7 +2243,9 @@ impl<'a> Here<'a> {
             width,
             ansi,
             compiler: false,
+            primary_alike: false,
             elsewhere: false,
+            primary_elsewhere: false,
             target_dir_said: None,
             seen: HashMap::new(),
         }
@@ -2244,7 +2266,9 @@ impl<'a> Here<'a> {
             width,
             ansi,
             compiler: false,
+            primary_alike: false,
             elsewhere: false,
+            primary_elsewhere: false,
             target_dir_said: None,
             seen: seen.0,
         }
@@ -4415,6 +4439,46 @@ impl Manifest {
         Some(held)
     }
 
+    /// Whether this result would hold here except for having the opposite
+    /// standard `CARGO_PRIMARY_PACKAGE` (`"1"` vs unset). Used to prove that
+    /// a compiler with proc macros produces identical outputs and diagnostics
+    /// regardless of whether Cargo marked its package primary.
+    pub(crate) fn holds_but_for_primary(
+        &self,
+        here: &mut Here<'_>,
+        store: &mut Store,
+    ) -> Option<Result<(), String>> {
+        if !here.primary_alike
+            || self.placed(here.roots).is_err()
+            || self.env.iter().any(|(name, _)| name == PRIMARY_ALIKE)
+        {
+            return None;
+        }
+        let recorded = self
+            .env
+            .iter()
+            .find(|(name, _)| name == PRIMARY_PACKAGE)
+            .map(|(_, value)| value.as_deref())?;
+        let current = here
+            .env
+            .get(OsStr::from_bytes(PRIMARY_PACKAGE))
+            .map(|v| v.as_bytes());
+        if !standard_primary(recorded) || !standard_primary(current) || recorded == current {
+            return None;
+        }
+        here.primary_elsewhere = true;
+        let held = self
+            .settled_anywhere(here)
+            .map_err(|e| e.why)
+            .and_then(|()| {
+                self.inputs.iter().try_for_each(|input| {
+                    self.as_recorded(input, here, store).map_err(|(why, _)| why)
+                })
+            });
+        here.primary_elsewhere = false;
+        Some(held)
+    }
+
     /// The inputs of this result that say a second time, by the name it
     /// had where the result was made, what another input says of the same
     /// file by its place in the workspace or the target directory: the
@@ -4553,7 +4617,26 @@ impl Manifest {
         }
         for (name, recorded) in &self.env {
             let variable = OsStr::from_bytes(name);
+            if name == PRIMARY_ALIKE && !here.primary_alike {
+                return Err(CheckFailure::new(
+                    "env",
+                    format!(
+                        "the environment variable {} changed",
+                        variable.to_string_lossy()
+                    ),
+                ));
+            }
             let mut current = here.env.get(variable).map(|v| here.roots.mark_os(v));
+            if name == PRIMARY_PACKAGE
+                && here.primary_alike
+                && standard_primary(recorded.as_deref())
+                && standard_primary(current.as_deref())
+                && (here.elsewhere
+                    || here.primary_elsewhere
+                    || self.env.iter().any(|(entry, _)| entry == PRIMARY_ALIKE))
+            {
+                current = recorded.as_deref().map(std::borrow::Cow::Borrowed);
+            }
             // The compiler here is kept from its target directory, in a
             // build whose `CARGO_TARGET_DIR` says no more than which
             // directory Cargo uses: not set, the directory's name, or
@@ -8267,5 +8350,131 @@ mod tests {
         fs::write(&out_abs, b"int main(void) { return 1; }").unwrap();
         let mut here3 = Here::new(&roots, &env, &[], None, false);
         assert!(m.holds(&mut here3, &mut store).is_err());
+    }
+
+    #[test]
+    fn a_primary_package_result_is_shared_only_when_proved_alike() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("one");
+        let target = work.join("target");
+        let other_work = tmp.path().join("two");
+        let other_target = other_work.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&other_target).unwrap();
+        let roots = Roots {
+            work: Some(crate::roots::Root::at(work.clone())),
+            target: Some(crate::roots::Root::at(target.clone())),
+        };
+        let mut store = Store::open_at(tmp.path().join("cache")).unwrap();
+
+        let make_env = |primary: Option<&str>, with_marker: bool| -> Env {
+            let mut env = Env::new();
+            if let Some(v) = primary {
+                env.insert(OsStr::from_bytes(PRIMARY_PACKAGE).to_owned(), v.into());
+            }
+            if with_marker {
+                env.insert(OsStr::from_bytes(PRIMARY_ALIKE).to_owned(), "either".into());
+            }
+            env
+        };
+        let make_manifest = |primary: Option<&[u8]>, alike: bool, pin_other: bool| -> Manifest {
+            let mut env = vec![(PRIMARY_PACKAGE.to_vec(), primary.map(<[u8]>::to_vec))];
+            if alike {
+                env.push((PRIMARY_ALIKE.to_vec(), Some(b"either".to_vec())));
+            }
+            let pins = if pin_other {
+                vec![
+                    (WORK, other_work.clone()),
+                    (crate::roots::TARGET, other_target.clone()),
+                ]
+            } else {
+                vec![(WORK, work.clone()), (crate::roots::TARGET, target.clone())]
+            };
+            Manifest {
+                env,
+                pins,
+                ..Manifest::default()
+            }
+        };
+
+        // Without PRIMARY_ALIKE, opposite standard primary values stay separate
+        // under holds(), but holds_but_for_primary() recognizes the match.
+        let unproved = make_manifest(Some(b"1"), false, false);
+        let env_none = make_env(None, true);
+        let mut here = Here::new(&roots, &env_none, &[], None, false);
+        here.compiler = true;
+        here.primary_alike = true;
+        assert!(unproved.holds(&mut here, &mut store).is_err());
+        assert_eq!(
+            unproved.holds_but_for_primary(&mut here, &mut store),
+            Some(Ok(()))
+        );
+        // Same primary value does not trigger holds_but_for_primary.
+        let env_one = make_env(Some("1"), true);
+        let mut here_one = Here::new(&roots, &env_one, &[], None, false);
+        here_one.compiler = true;
+        here_one.primary_alike = true;
+        assert_eq!(unproved.holds(&mut here_one, &mut store), Ok(()));
+        assert!(
+            unproved
+                .holds_but_for_primary(&mut here_one, &mut store)
+                .is_none()
+        );
+
+        // With PRIMARY_ALIKE, both standard values hold when enabled + marker present.
+        let proved = make_manifest(Some(b"1"), true, false);
+        assert_eq!(proved.holds(&mut here, &mut store), Ok(()));
+        assert_eq!(proved.holds(&mut here_one, &mut store), Ok(()));
+        assert!(
+            proved
+                .holds_but_for_primary(&mut here, &mut store)
+                .is_none()
+        );
+
+        // Opt-out (primary_alike = false) rejects PRIMARY_ALIKE even if caller
+        // injected JATO_PRIMARY_ALIKE=either into the environment.
+        let mut opt_out = Here::new(&roots, &env_none, &[], None, false);
+        opt_out.compiler = true;
+        opt_out.primary_alike = false;
+        assert!(proved.holds(&mut opt_out, &mut store).is_err());
+        assert!(
+            unproved
+                .holds_but_for_primary(&mut opt_out, &mut store)
+                .is_none()
+        );
+
+        // Earlier Jato without JATO_PRIMARY_ALIKE in env rejects PRIMARY_ALIKE.
+        let env_old = make_env(None, false);
+        let mut old = Here::new(&roots, &env_old, &[], None, false);
+        old.compiler = true;
+        old.primary_alike = true;
+        assert!(proved.holds(&mut old, &mut store).is_err());
+
+        // Non-standard CARGO_PRIMARY_PACKAGE values never share.
+        let env_custom = make_env(Some("custom"), true);
+        let mut custom = Here::new(&roots, &env_custom, &[], None, false);
+        custom.compiler = true;
+        custom.primary_alike = true;
+        assert!(proved.holds(&mut custom, &mut store).is_err());
+        assert!(
+            unproved
+                .holds_but_for_primary(&mut custom, &mut store)
+                .is_none()
+        );
+
+        // Cross-checkout told result with opposite standard CARGO_PRIMARY_PACKAGE
+        // is accepted by holds_but_for_its_place when primary_alike is enabled,
+        // and rejected when disabled.
+        let other = make_manifest(Some(b"1"), false, true);
+        assert_eq!(
+            other.holds_but_for_its_place(&mut here, &mut store),
+            Some(Ok(()))
+        );
+        assert!(
+            other
+                .holds_but_for_its_place(&mut opt_out, &mut store)
+                .is_some_and(|r| r.is_err())
+        );
+        assert!(other.holds_but_for_primary(&mut here, &mut store).is_none());
     }
 }

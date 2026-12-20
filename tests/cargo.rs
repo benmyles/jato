@@ -59581,3 +59581,778 @@ fn a_selection_that_differs_has_its_compilers_told_again() {
         );
     }
 }
+
+/// Compilers and linkers create and unlink temporary files in `TMPDIR`. Once
+/// an ephemeral agent or session `TMPDIR` is deleted, later builds with a new
+/// `TMPDIR` must still hit the cached compiler, linker, and whole-build
+/// results.
+#[test]
+fn ephemeral_tmpdir_removal_does_not_cause_compiler_misses() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let root = p.temp.path().join("ws");
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['macros','app']\nresolver='2'\n",
+    );
+    write(
+        root.join("macros/Cargo.toml"),
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        root.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    "42".parse().unwrap()
+}
+"#,
+    );
+    write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+    );
+    write(
+        root.join("app/native.c"),
+        "int native_add(int x) { return x + 1; }\n",
+    );
+    write(
+        root.join("app/build.rs"),
+        r#"use std::{env, path::PathBuf, process::Command};
+fn main() {
+    println!("cargo:rerun-if-changed=native.c");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj = out.join("native.o");
+    let lib = out.join("libnative.a");
+    assert!(Command::new("cc")
+        .args(["-c", "native.c", "-o"])
+        .arg(&obj)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("ar")
+        .args(["rcsD"])
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .unwrap()
+        .success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=native");
+}
+"#,
+    );
+    write(
+        root.join("app/src/main.rs"),
+        r#"extern "C" { fn native_add(x: i32) -> i32; }
+fn main() {
+    let base: i32 = macros::answer!();
+    print!("{}", unsafe { native_add(base) });
+}
+"#,
+    );
+
+    let tmp1 = p.temp.path().join("agent1-tmp/deep");
+    let tmp2 = p.temp.path().join("agent2-tmp/deep");
+    fs::create_dir_all(&tmp1).unwrap();
+    fs::create_dir_all(&tmp2).unwrap();
+
+    // 1. Unit builds under TMPDIR=agent1-tmp, then delete agent1-tmp completely.
+    let target1 = p.temp.path().join("t1");
+    let log1 = p.temp.path().join("tmp1.log");
+    success(
+        p.command_in(&root)
+            .env("TMPDIR", &tmp1)
+            .env("CARGO_TARGET_DIR", &target1)
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_LOG", &log1)
+            .args(["build", "-p", "app"]),
+    );
+    assert_eq!(
+        success(&mut Command::new(target1.join("debug/app"))).stdout,
+        b"43"
+    );
+
+    // Also record a whole build while agent1-tmp still exists.
+    let target_whole1 = p.temp.path().join("tw1");
+    success(
+        p.command_in(&root)
+            .env("TMPDIR", &tmp1)
+            .env("CARGO_TARGET_DIR", &target_whole1)
+            .env("JATO_WHOLE_BUILDS", "1")
+            .args(["build", "-p", "app"]),
+    );
+    assert_eq!(p.count("build_stored"), 1);
+
+    // Retire agent1's temporary directory tree and clean t1 so every unit
+    // must come from the cache (app uses a proc-macro so its first result is
+    // tied to t1, while cc/build_script_build/macros are portable).
+    fs::remove_dir_all(p.temp.path().join("agent1-tmp")).unwrap();
+    fs::remove_dir_all(&target1).unwrap();
+
+    // 2. Clean target with TMPDIR=agent2-tmp: all compilers (cc, build_script_build,
+    // macros, app) must hit without missing on agent1-tmp.
+    let log2 = p.temp.path().join("tmp2.log");
+    success(
+        p.command_in(&root)
+            .env("TMPDIR", &tmp2)
+            .env("CARGO_TARGET_DIR", &target1)
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_LOG", &log2)
+            .args(["build", "-p", "app"]),
+    );
+    let text2 = fs::read_to_string(&log2).unwrap();
+    assert!(
+        !text2.contains("agent1-tmp"),
+        "stale TMPDIR hit log:\n{text2}"
+    );
+    for unit in ["cc native.c", "build_script_build", "macros", "app"] {
+        assert!(
+            logged(&text2, unit).iter().any(|line| line == "hit"),
+            "expected {unit} hit after retiring TMPDIR:\n{text2}"
+        );
+    }
+    assert_eq!(
+        success(&mut Command::new(target1.join("debug/app"))).stdout,
+        b"43"
+    );
+
+    // 3. Whole build in a clean target with TMPDIR=agent2-tmp also hits cleanly.
+    fs::remove_dir_all(&target_whole1).unwrap();
+    let hits_before = p.count("build_hit");
+    success(
+        p.command_in(&root)
+            .env("TMPDIR", &tmp2)
+            .env("CARGO_TARGET_DIR", &target_whole1)
+            .env("JATO_WHOLE_BUILDS", "1")
+            .args(["build", "-p", "app"]),
+    );
+    assert_eq!(p.count("build_hit"), hits_before + 1);
+    assert_eq!(
+        success(&mut Command::new(target_whole1.join("debug/app"))).stdout,
+        b"43"
+    );
+}
+
+/// `TMPDIR` must remain a normal cache input whenever a compiler or macro
+/// actually reads a file inside it, lists it, probes it without creating temp
+/// files, takes it on the command line, or reads `option_env!("TMPDIR")`.
+#[test]
+fn tmpdir_inputs_still_miss_when_read_listed_or_watched() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let root = p.temp.path().join("ws");
+    let tmp1 = p.temp.path().join("agent1-tmp");
+    let tmp2 = p.temp.path().join("agent2-tmp");
+    fs::create_dir_all(&tmp1).unwrap();
+    fs::create_dir_all(&tmp2).unwrap();
+
+    // Case 1: cc -I $TMPDIR reads a header from TMPDIR.
+    write(tmp1.join("val.h"), "#define VAL 10\n");
+    write(tmp2.join("val.h"), "#define VAL 20\n");
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['cdep','envread','probed']\nresolver='2'\n",
+    );
+    write(
+        root.join("cdep/Cargo.toml"),
+        "[package]\nname='cdep'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        root.join("cdep/native.c"),
+        "#include \"val.h\"\nint native_val(void) { return VAL; }\n",
+    );
+    write(
+        root.join("cdep/build.rs"),
+        r#"use std::{env, path::PathBuf, process::Command};
+fn main() {
+    let tmp = env::var("TMPDIR").unwrap();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj = out.join("native.o");
+    let lib = out.join("libnative.a");
+    assert!(Command::new("cc")
+        .args(["-I", &tmp, "-c", "native.c", "-o"])
+        .arg(&obj)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("ar")
+        .args(["rcsD"])
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .unwrap()
+        .success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=native");
+}
+"#,
+    );
+    write(
+        root.join("cdep/src/main.rs"),
+        r#"extern "C" { fn native_val() -> i32; }
+fn main() { print!("{}", unsafe { native_val() }); }
+"#,
+    );
+
+    // Case 2: Rust source reads option_env!("TMPDIR").
+    write(
+        root.join("envread/Cargo.toml"),
+        "[package]\nname='envread'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        root.join("envread/src/main.rs"),
+        r#"fn main() { print!("{}", option_env!("TMPDIR").unwrap_or("none")); }"#,
+    );
+
+    // Case 3: Proc macro probes/lists TMPDIR without creating temp files.
+    write(
+        root.join("probed/Cargo.toml"),
+        "[package]\nname='probed'\nversion='0.1.0'\nedition='2021'\n[dependencies]\npm={path='../pm'}\n",
+    );
+    write(
+        root.join("pm/Cargo.toml"),
+        "[package]\nname='pm'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        root.join("pm/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn check_tmp(_: TokenStream) -> TokenStream {
+    let dir = std::env::var("TMPDIR").unwrap();
+    let ok = std::path::Path::new(&dir).is_dir() && std::fs::read_dir(&dir).is_ok();
+    ok.to_string().parse().unwrap()
+}
+"#,
+    );
+    write(
+        root.join("probed/src/lib.rs"),
+        "pub const OK: bool = pm::check_tmp!();\n",
+    );
+
+    let t1 = p.temp.path().join("t1");
+    success(
+        p.command_in(&root)
+            .env("TMPDIR", &tmp1)
+            .env("CARGO_TARGET_DIR", &t1)
+            .args(["build", "-p", "cdep", "-p", "envread", "-p", "probed"]),
+    );
+    assert_eq!(
+        success(&mut Command::new(t1.join("debug/cdep"))).stdout,
+        b"10"
+    );
+    assert_eq!(
+        success(&mut Command::new(t1.join("debug/envread"))).stdout,
+        tmp1.as_os_str().as_encoded_bytes()
+    );
+
+    // Remove tmp1, switch to tmp2, and verify every one of the 3 negative cases misses.
+    fs::remove_dir_all(&tmp1).unwrap();
+    let t2 = p.temp.path().join("t2");
+    let log2 = p.temp.path().join("neg.log");
+    success(
+        p.command_in(&root)
+            .env("TMPDIR", &tmp2)
+            .env("CARGO_TARGET_DIR", &t2)
+            .env("JATO_LOG", &log2)
+            .args(["build", "-p", "cdep", "-p", "envread", "-p", "probed"]),
+    );
+    let text2 = fs::read_to_string(&log2).unwrap();
+    assert_eq!(
+        success(&mut Command::new(t2.join("debug/cdep"))).stdout,
+        b"20"
+    );
+    assert_eq!(
+        success(&mut Command::new(t2.join("debug/envread"))).stdout,
+        tmp2.as_os_str().as_encoded_bytes()
+    );
+    for unit in ["cc native.c", "envread", "probed"] {
+        assert!(
+            logged(&text2, unit).iter().any(|l| l.starts_with("miss")),
+            "expected {unit} to miss when TMPDIR is a real input:\n{text2}"
+        );
+    }
+}
+
+/// Helper workspace whose proc macro ignores `CARGO_PRIMARY_PACKAGE`, so `leaf`
+/// compiles identically whether requested directly or built as a dependency of
+/// `app`.
+fn checkout_primary_invariant(root: &Path, kept: &Path) {
+    let manifest = |name: &str, more: &str| {
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{more}")
+    };
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf','app']\nresolver='2'\n",
+    );
+    write(
+        kept.join("noop-macro-0.1.0/Cargo.toml"),
+        &manifest("noop-macro", "[lib]\nproc-macro=true\n"),
+    );
+    write(
+        kept.join("noop-macro-0.1.0/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value(_: TokenStream) -> TokenStream {
+    "7".parse().unwrap()
+}
+"#,
+    );
+    write(
+        root.join("leaf/Cargo.toml"),
+        &manifest(
+            "leaf",
+            &format!(
+                "[dependencies]\nnoop-macro={{path='{}'}}\n",
+                kept.join("noop-macro-0.1.0").display()
+            ),
+        ),
+    );
+    write(
+        root.join("leaf/src/lib.rs"),
+        "pub fn value() -> u32 { noop_macro::value!() }\n",
+    );
+    write(
+        root.join("app/Cargo.toml"),
+        &manifest(
+            "app",
+            &format!(
+                "[dependencies]\nleaf={{path='../leaf'}}\nnoop-macro={{path='{}'}}\n",
+                kept.join("noop-macro-0.1.0").display()
+            ),
+        ),
+    );
+    write(
+        root.join("app/src/main.rs"),
+        "fn main() { print!(\"{}\", leaf::value() + noop_macro::value!()); }\n",
+    );
+}
+
+/// Plain rustc compilations that use proc macros prove `CARGO_PRIMARY_PACKAGE`
+/// invariance on the first opposite-primary run and share the proved result
+/// across primary/non-primary builds, plain `RUSTC_WRAPPER=jato`, whole builds,
+/// cross-checkout `WORK_AT` proofs, and portable record promotions.
+#[test]
+fn proc_macro_crates_prove_and_share_results_across_primary_package() {
+    if !observes() {
+        return;
+    }
+    // Flow 1: Same checkout (units, plain RUSTC_WRAPPER, whole builds, opt-out).
+    let p = Project::new();
+    let kept = kept_crates(&p);
+    let ws = p.temp.path().join("a/first");
+    checkout_primary_invariant(&ws, &kept);
+    let run_unit = |root: &Path, target: &Path, args: &[&str], extra: &[(&str, &str)]| {
+        let log = p.temp.path().join("primary.log");
+        let _ = fs::remove_file(&log);
+        let mut cmd = p.command_in(root);
+        cmd.env("CARGO_TARGET_DIR", target)
+            .env("JATO_LOG", &log)
+            .env("GIT_CEILING_DIRECTORIES", p.temp.path())
+            .env_remove("CARGO_PRIMARY_PACKAGE")
+            .args(args);
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        success(&mut cmd);
+        fs::read_to_string(&log).unwrap_or_default()
+    };
+
+    // Build leaf as primary (CARGO_PRIMARY_PACKAGE=1).
+    let log1 = run_unit(
+        &ws,
+        &p.temp.path().join("u1"),
+        &["build", "-p", "leaf"],
+        &[],
+    );
+    assert!(
+        logged(&log1, "leaf").iter().any(|l| l.starts_with("miss")),
+        "{log1}"
+    );
+    // Build app -> leaf is non-primary; misses once, proves PRIMARY_ALIKE.
+    let t2 = p.temp.path().join("u2");
+    let log2 = run_unit(&ws, &t2, &["build", "-p", "app"], &[]);
+    assert!(
+        logged(&log2, "leaf")
+            .iter()
+            .any(|l| l.contains("whether CARGO_PRIMARY_PACKAGE was set or not")),
+        "{log2}"
+    );
+    assert_eq!(
+        success(&mut Command::new(t2.join("debug/app"))).stdout,
+        b"14"
+    );
+
+    // Fresh target: build leaf as primary -> HITS the PRIMARY_ALIKE record!
+    let log3 = run_unit(
+        &ws,
+        &p.temp.path().join("u3"),
+        &["build", "-p", "leaf"],
+        &[],
+    );
+    assert!(
+        logged(&log3, "leaf").iter().any(|l| l == "hit"),
+        "expected leaf hit as primary:\n{log3}"
+    );
+
+    // Fresh target under plain RUSTC_WRAPPER=jato cargo -> HITS!
+    let t4 = p.temp.path().join("u4");
+    let log4 = p.temp.path().join("wrapper.log");
+    success(
+        p.command_with(env!("CARGO").as_ref(), &ws)
+            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"))
+            .env("CARGO_TARGET_DIR", &t4)
+            .env("JATO_LOG", &log4)
+            .env("GIT_CEILING_DIRECTORIES", p.temp.path())
+            .env_remove("CARGO_PRIMARY_PACKAGE")
+            .args(["build", "-p", "app"]),
+    );
+    let text4 = fs::read_to_string(&log4).unwrap();
+    assert!(
+        logged(&text4, "leaf").iter().any(|l| l == "hit"),
+        "expected leaf hit under RUSTC_WRAPPER=jato:\n{text4}"
+    );
+    assert_eq!(
+        success(&mut Command::new(t4.join("debug/app"))).stdout,
+        b"14"
+    );
+
+    // Opt-out JATO_SHARE_PRIMARY=0 skips PRIMARY_ALIKE records when opposite primary.
+    // Remove u1's original primary=1 record by using a fresh cache for opt-out check.
+    let p_opt = Project::new();
+    let kept_opt = kept_crates(&p_opt);
+    let ws_opt = p_opt.temp.path().join("opt");
+    checkout_primary_invariant(&ws_opt, &kept_opt);
+    let run_opt = |target: &Path, args: &[&str], extra: &[(&str, &str)]| {
+        let log = p_opt.temp.path().join("opt.log");
+        let _ = fs::remove_file(&log);
+        let mut cmd = p_opt.command_in(&ws_opt);
+        cmd.env("CARGO_TARGET_DIR", target)
+            .env("JATO_LOG", &log)
+            .env("GIT_CEILING_DIRECTORIES", p_opt.temp.path())
+            .env_remove("CARGO_PRIMARY_PACKAGE")
+            .args(args);
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        success(&mut cmd);
+        fs::read_to_string(&log).unwrap_or_default()
+    };
+    run_opt(&p_opt.temp.path().join("o1"), &["build", "-p", "leaf"], &[]);
+    run_opt(&p_opt.temp.path().join("o2"), &["build", "-p", "app"], &[]);
+    // With JATO_SHARE_PRIMARY=0, leaf as non-primary still hits the non-primary
+    // record ONLY if one without PRIMARY_ALIKE exists; since o2 has PRIMARY_ALIKE,
+    // JATO_SHARE_PRIMARY=0 must miss it!
+    let opt_log = run_opt(
+        &p_opt.temp.path().join("o3"),
+        &["build", "-p", "app"],
+        &[("JATO_SHARE_PRIMARY", "0")],
+    );
+    assert!(
+        logged(&opt_log, "leaf")
+            .iter()
+            .any(|l| l.starts_with("miss")),
+        "JATO_SHARE_PRIMARY=0 must not hit PRIMARY_ALIKE record:\n{opt_log}"
+    );
+
+    // Whole builds stay clean: JATO_PRIMARY_ALIKE never leaks into whole-build env,
+    // and both primary (leaf) and non-primary (app) whole builds replay cleanly.
+    let p_whole = Project::whole();
+    let kept_w = kept_crates(&p_whole);
+    let ws_w = p_whole.temp.path().join("whole");
+    checkout_primary_invariant(&ws_w, &kept_w);
+    let tw1 = p_whole.temp.path().join("tw1");
+    let tw2 = p_whole.temp.path().join("tw2");
+    for (target, args) in [
+        (&tw1, &["build", "-p", "leaf"][..]),
+        (&tw2, &["build", "-p", "app"][..]),
+    ] {
+        success(
+            p_whole
+                .command_in(&ws_w)
+                .env("CARGO_TARGET_DIR", target)
+                .env("GIT_CEILING_DIRECTORIES", p_whole.temp.path())
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(args),
+        );
+    }
+    fs::remove_dir_all(&tw1).unwrap();
+    fs::remove_dir_all(&tw2).unwrap();
+    for (target, args) in [
+        (&tw1, &["build", "-p", "leaf"][..]),
+        (&tw2, &["build", "-p", "app"][..]),
+    ] {
+        success(
+            p_whole
+                .command_in(&ws_w)
+                .env("CARGO_TARGET_DIR", target)
+                .env("GIT_CEILING_DIRECTORIES", p_whole.temp.path())
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(args),
+        );
+    }
+    assert_eq!(p_whole.count("build_hit"), 2);
+
+    // Flow 2: Cross-checkout combined WORK_AT + PRIMARY_ALIKE proof.
+    let p_cross = Project::new();
+    let kept_c = kept_crates(&p_cross);
+    let c1 = p_cross.temp.path().join("a/one");
+    let c2 = p_cross.temp.path().join("bb/two/ws");
+    let c3 = p_cross.temp.path().join("ccc/three/extra/ws");
+    for dir in [&c1, &c2, &c3] {
+        checkout_primary_invariant(dir, &kept_c);
+    }
+    let run_c = |root: &Path, args: &[&str]| {
+        let log = p_cross.temp.path().join("cross.log");
+        let _ = fs::remove_file(&log);
+        success(
+            p_cross
+                .command_in(root)
+                .env("JATO_LOG", &log)
+                .env("GIT_CEILING_DIRECTORIES", p_cross.temp.path())
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(args),
+        );
+        fs::read_to_string(&log).unwrap_or_default()
+    };
+    let _ = run_c(&c1, &["check", "-p", "leaf"]);
+    let log_c2 = run_c(&c2, &["check", "-p", "app"]);
+    let hid = hid_the_workspace(&log_c2);
+    assert!(
+        hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+        "{log_c2}"
+    );
+    if !hid {
+        return;
+    }
+    assert!(
+        logged(&log_c2, "leaf")
+            .iter()
+            .any(|l| l.contains("whether CARGO_PRIMARY_PACKAGE was set or not")),
+        "expected cross-checkout WORK_AT + PRIMARY_ALIKE proof:\n{log_c2}"
+    );
+    let log_c3_primary = run_c(&c3, &["check", "-p", "leaf"]);
+    assert!(
+        logged(&log_c3_primary, "leaf").iter().any(|l| l == "hit"),
+        "expected c3 primary hit:\n{log_c3_primary}"
+    );
+    fs::remove_dir_all(c3.join("target")).unwrap();
+    let log_c3_dep = run_c(&c3, &["check", "-p", "app"]);
+    assert!(
+        logged(&log_c3_dep, "leaf").iter().any(|l| l == "hit"),
+        "expected c3 dep hit:\n{log_c3_dep}"
+    );
+
+    // Flow 3: Promoting an existing portable WORK_AT record via commit_beside.
+    let p_prom = Project::new();
+    let kept_p = kept_crates(&p_prom);
+    let d1 = p_prom.temp.path().join("a/one");
+    let d2 = p_prom.temp.path().join("bb/two/ws");
+    let d3 = p_prom.temp.path().join("ccc/three/extra/ws");
+    for dir in [&d1, &d2, &d3] {
+        checkout_primary_invariant(dir, &kept_p);
+    }
+    let run_p = |root: &Path, args: &[&str]| {
+        let log = p_prom.temp.path().join("prom.log");
+        let _ = fs::remove_file(&log);
+        success(
+            p_prom
+                .command_in(root)
+                .env("JATO_LOG", &log)
+                .env("GIT_CEILING_DIRECTORIES", p_prom.temp.path())
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(args),
+        );
+        fs::read_to_string(&log).unwrap_or_default()
+    };
+    // d1 told (primary=1) -> d2 proves portable WORK_AT (primary=1, no PRIMARY_ALIKE).
+    let _ = run_p(&d1, &["check", "-p", "leaf"]);
+    let log_d2 = run_p(&d2, &["check", "-p", "leaf"]);
+    assert!(hid_the_workspace(&log_d2), "{log_d2}");
+    // d1 runs dep (primary=None): hits holds_but_for_primary on d2's portable
+    // WORK_AT record and promotes it via commit_beside.
+    fs::remove_dir_all(d1.join("target")).unwrap();
+    let log_d1_dep = run_p(&d1, &["check", "-p", "app"]);
+    assert!(
+        logged(&log_d1_dep, "leaf")
+            .iter()
+            .any(|l| l
+                .contains("promoted another checkout's result for either CARGO_PRIMARY_PACKAGE")),
+        "expected portable WORK_AT promotion:\n{log_d1_dep}"
+    );
+    // d3 now immediately hits the promoted portable record as non-primary!
+    let log_d3_dep = run_p(&d3, &["check", "-p", "app"]);
+    assert!(
+        logged(&log_d3_dep, "leaf").iter().any(|l| l == "hit"),
+        "expected d3 hit on promoted portable record:\n{log_d3_dep}"
+    );
+}
+
+/// `CARGO_PRIMARY_PACKAGE` results must stay separate whenever a proc macro
+/// changes its output, changes its stderr/warnings, the crate explicitly reads
+/// `option_env!("CARGO_PRIMARY_PACKAGE")`, or Clippy runs with `--no-deps`.
+#[test]
+fn primary_package_sharing_stays_separate_when_outputs_warnings_or_env_differ() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let ws = p.temp.path().join("ws");
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers=['macros','code_diff','warn_diff','env_read','app']\nresolver='2'\n",
+    );
+    write(
+        ws.join("macros/Cargo.toml"),
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        ws.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn primary_bool(_: TokenStream) -> TokenStream {
+    std::env::var_os("CARGO_PRIMARY_PACKAGE")
+        .is_some()
+        .to_string()
+        .parse()
+        .unwrap()
+}
+#[proc_macro]
+pub fn warn_when_primary(_: TokenStream) -> TokenStream {
+    if std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some() {
+        eprintln!("PRIMARY_WARNING_SENTINEL");
+    }
+    "1".parse().unwrap()
+}
+#[proc_macro]
+pub fn noop(_: TokenStream) -> TokenStream {
+    "1".parse().unwrap()
+}
+"#,
+    );
+    write(
+        ws.join("code_diff/Cargo.toml"),
+        "[package]\nname='code_diff'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+    );
+    write(
+        ws.join("code_diff/src/lib.rs"),
+        "pub const IS_PRIMARY: bool = macros::primary_bool!();\n",
+    );
+    write(
+        ws.join("warn_diff/Cargo.toml"),
+        "[package]\nname='warn_diff'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+    );
+    write(
+        ws.join("warn_diff/src/lib.rs"),
+        "pub const VAL: u32 = macros::warn_when_primary!();\n",
+    );
+    write(
+        ws.join("env_read/Cargo.toml"),
+        "[package]\nname='env_read'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+    );
+    write(
+        ws.join("env_read/src/lib.rs"),
+        r#"pub const _DECLARED: Option<&str> = option_env!("CARGO_PRIMARY_PACKAGE");
+pub const VAL: u32 = macros::noop!();
+pub fn lint_me(x: u32) -> u32 { x + 0 }
+"#,
+    );
+    write(
+        ws.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncode_diff={path='../code_diff'}\nwarn_diff={path='../warn_diff'}\nenv_read={path='../env_read'}\n",
+    );
+    write(
+        ws.join("app/src/main.rs"),
+        "fn main() { print!(\"{} {} {}\", code_diff::IS_PRIMARY, warn_diff::VAL, env_read::VAL); }\n",
+    );
+
+    let run = |target: &Path, args: &[&str]| -> (Output, String) {
+        let log = p.temp.path().join("sep.log");
+        let _ = fs::remove_file(&log);
+        let out = success(
+            p.command_in(&ws)
+                .env("CARGO_TARGET_DIR", target)
+                .env("JATO_LOG", &log)
+                .env("GIT_CEILING_DIRECTORIES", p.temp.path())
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(args),
+        );
+        (out, fs::read_to_string(&log).unwrap_or_default())
+    };
+
+    // Build all three libraries as primary first.
+    let (out1, _) = run(
+        &p.temp.path().join("t1"),
+        &[
+            "build",
+            "-p",
+            "code_diff",
+            "-p",
+            "warn_diff",
+            "-p",
+            "env_read",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&out1.stderr).contains("PRIMARY_WARNING_SENTINEL"),
+        "expected warning when warn_diff is primary"
+    );
+
+    // Build app: all three libraries are now non-primary. None may be marked PRIMARY_ALIKE!
+    let t2 = p.temp.path().join("t2");
+    let (out2, log2) = run(&t2, &["build", "-p", "app"]);
+    assert!(
+        !String::from_utf8_lossy(&out2.stderr).contains("PRIMARY_WARNING_SENTINEL"),
+        "unexpected primary warning when warn_diff is a dependency"
+    );
+    assert_eq!(
+        success(&mut Command::new(t2.join("debug/app"))).stdout,
+        b"false 1 1"
+    );
+    for unit in ["code_diff", "warn_diff", "env_read"] {
+        assert!(
+            !logged(&log2, unit)
+                .iter()
+                .any(|l| l.contains("whether CARGO_PRIMARY_PACKAGE was set or not")),
+            "{unit} must NOT be proved PRIMARY_ALIKE:\n{log2}"
+        );
+    }
+
+    // Rebuilding as primary must still reproduce the primary warning and true output!
+    let (out3, _) = run(&p.temp.path().join("t3"), &["build", "-p", "warn_diff"]);
+    assert!(
+        String::from_utf8_lossy(&out3.stderr).contains("PRIMARY_WARNING_SENTINEL"),
+        "primary warning lost on replay!"
+    );
+    let t4 = p.temp.path().join("t4");
+    let _ = run(&t4, &["build", "--workspace"]);
+    assert_eq!(
+        success(&mut Command::new(t4.join("debug/app"))).stdout,
+        b"true 1 1"
+    );
+
+    // Clippy --no-deps keeps primary and non-primary separate too.
+    if has_matching_clippy() {
+        let (c_dep, _) = run(
+            &p.temp.path().join("c1"),
+            &["clippy", "--no-deps", "-p", "app"],
+        );
+        assert!(
+            !String::from_utf8_lossy(&c_dep.stderr).contains("identity_op"),
+            "clippy --no-deps -p app should not lint dep env_read"
+        );
+        let (c_pri, _) = run(
+            &p.temp.path().join("c2"),
+            &["clippy", "--no-deps", "-p", "env_read"],
+        );
+        assert!(
+            String::from_utf8_lossy(&c_pri.stderr).contains("identity_op"),
+            "clippy --no-deps -p env_read must still lint env_read:\n{}",
+            String::from_utf8_lossy(&c_pri.stderr)
+        );
+    }
+}

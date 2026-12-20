@@ -795,6 +795,7 @@ pub(crate) fn watched_env(
                 && k != crate::manifest::MOUNT_AT
                 && k != crate::manifest::WORK_AT
                 && k != crate::manifest::SAID_ALIKE
+                && k != crate::manifest::PRIMARY_ALIKE
         })
         // Compiler records store marked paths. Direct plans check the
         // literal caller environment, even at the original location.

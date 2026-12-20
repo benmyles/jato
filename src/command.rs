@@ -361,6 +361,15 @@ pub(crate) fn declares_env(env: &Env) -> bool {
         .is_some_and(|list| list.as_bytes().iter().any(|&b| b != b','))
 }
 
+fn declares_env_name(env: &Env, target: &[u8]) -> bool {
+    env.get(OsStr::new("JATO_KEY_ENV")).is_some_and(|extra| {
+        extra
+            .as_bytes()
+            .split(|b| *b == b',')
+            .any(|name| name == target)
+    })
+}
+
 /// Extra variables can be read by a proc macro without appearing in
 /// dep-info. A program can turn even a path into a number. Do not mark
 /// these values with roots, or include them in the recipe comparison log.
@@ -1144,6 +1153,13 @@ pub struct Job {
     /// Whether the result this compiler is measured by says that
     /// `CARGO_TARGET_DIR` was set for its compiler: 1 not set, 2 set.
     measure_said: std::sync::atomic::AtomicU8,
+    /// Detail digest of a told result from another checkout used as `proof`
+    /// when that result carried the opposite standard `CARGO_PRIMARY_PACKAGE`.
+    measure_primary: std::sync::Mutex<Option<Digest>>,
+    /// Opposite-primary result at this checkout (or a portable `WORK_AT`
+    /// result) whose outputs and diagnostics are compared with this run to
+    /// prove `CARGO_PRIMARY_PACKAGE` invariance.
+    primary_proof: std::sync::Mutex<Option<PrimaryProof>>,
     /// Where the compiler is shown its workspace, if it is not to learn
     /// where that is either: a crate of a checkout that may run code not
     /// its own. Decided with `hidden`, and of no account without it.
@@ -1268,6 +1284,8 @@ impl Job {
             hidden: Default::default(),
             unsaid: Default::default(),
             measure_said: Default::default(),
+            measure_primary: Default::default(),
+            primary_proof: Default::default(),
             shown: None,
             signs: Default::default(),
             remembered: Default::default(),
@@ -1383,6 +1401,8 @@ impl Job {
             hidden: Default::default(),
             unsaid: Default::default(),
             measure_said: Default::default(),
+            measure_primary: Default::default(),
+            primary_proof: Default::default(),
             shown: None,
             signs: Default::default(),
             remembered: Default::default(),
@@ -1419,6 +1439,8 @@ impl Job {
             hidden: Default::default(),
             unsaid: Default::default(),
             measure_said: Default::default(),
+            measure_primary: Default::default(),
+            primary_proof: Default::default(),
             shown: None,
             signs: Default::default(),
             remembered: Default::default(),
@@ -1719,7 +1741,14 @@ impl Job {
         }
         field(&mut hash, b"environment");
         for (name, value) in &self.request.env {
-            if self.keyed(name.as_bytes()) {
+            // Cargo 1.89 exports an empty `CARGO_SBOM_PATH` only for primary
+            // packages; omit the empty value from unit recipes so primary and
+            // dependency compilations share one recipe on Rust 1.89 too.
+            if self.keyed(name.as_bytes())
+                && !(self.scope == Scope::Unit
+                    && name.as_bytes() == b"CARGO_SBOM_PATH"
+                    && value.is_empty())
+            {
                 field(&mut hash, name.as_bytes());
                 field(&mut hash, &roots.mark_os(value));
             }
@@ -2286,6 +2315,77 @@ impl Job {
             }
     }
 
+    /// Whether this plain rustc compilation may share or prove results across
+    /// standard `CARGO_PRIMARY_PACKAGE` values (`"1"` vs unset).
+    pub(crate) fn primary_alike_enabled(&self) -> bool {
+        self.scope == Scope::Unit
+            && !self.tool
+            && self.facts.compiles()
+            && !is_clippy_program(Path::new(&self.request.program))
+            && env::var_os("JATO_SHARE_PRIMARY").is_none_or(|v| v != "0")
+            && !declares_env_name(&self.request.env, crate::manifest::PRIMARY_PACKAGE)
+            && crate::manifest::standard_primary(
+                self.request
+                    .env
+                    .get(OsStr::from_bytes(crate::manifest::PRIMARY_PACKAGE))
+                    .map(|v| v.as_bytes()),
+            )
+    }
+
+    /// Record the detail digest of a cross-checkout told result used as
+    /// `proof` when that result carried the opposite standard
+    /// `CARGO_PRIMARY_PACKAGE`.
+    pub fn measured_primary(&self, detail: Option<Digest>) {
+        if let Ok(mut slot) = self.measure_primary.lock() {
+            *slot = detail;
+        }
+    }
+
+    fn measured_other_primary(&self) -> bool {
+        self.measure_primary.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    fn primary_alike_from_place(&self, manifest: &Manifest) -> bool {
+        let Some(proof) = self.proof.get() else {
+            return false;
+        };
+        if self.first_look.load(HIDDEN_ORDER) {
+            return false;
+        }
+        let Ok(slot) = self.measure_primary.lock() else {
+            return false;
+        };
+        let Some(other_detail) = *slot else {
+            return false;
+        };
+        if manifest.detail != other_detail {
+            return false;
+        }
+        let Some(made) = primary_made(manifest) else {
+            return false;
+        };
+        let mut expected: Vec<(PathBuf, u64, Digest)> = proof
+            .iter()
+            .filter(|m| !m.take)
+            .map(|m| (m.path.clone(), m.size, m.digest))
+            .collect();
+        expected.sort_unstable();
+        !expected.is_empty() && made == expected
+    }
+
+    pub fn settle_primary_proof(&self, proof: Option<PrimaryProof>) {
+        if let Ok(mut slot) = self.primary_proof.lock() {
+            *slot = proof;
+        }
+    }
+
+    fn take_primary_proof(&self) -> Option<PrimaryProof> {
+        self.primary_proof
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
     /// Before the compiler runs: a command whose output named the place it
     /// was compiled under is compiled where it is, for as long as that is
     /// remembered.
@@ -2430,10 +2530,25 @@ impl Job {
     /// that went by any of them holds wherever a compiler is shown its
     /// target directory at the same place, and nowhere else.
     pub fn seen_env(&self) -> std::borrow::Cow<'_, Env> {
+        let primary_alike = self.primary_alike_enabled();
         let Some(hide) = self.hide() else {
-            return std::borrow::Cow::Borrowed(&self.request.env);
+            if !primary_alike {
+                return std::borrow::Cow::Borrowed(&self.request.env);
+            }
+            let mut env = self.request.env.clone();
+            env.insert(
+                OsStr::from_bytes(crate::manifest::PRIMARY_ALIKE).to_owned(),
+                "either".into(),
+            );
+            return std::borrow::Cow::Owned(env);
         };
         let mut env = self.request.env.clone();
+        if primary_alike {
+            env.insert(
+                OsStr::from_bytes(crate::manifest::PRIMARY_ALIKE).to_owned(),
+                "either".into(),
+            );
+        }
         env.insert(
             OsStr::from_bytes(crate::manifest::MOUNT_AT).to_owned(),
             hide.mp.into(),
@@ -2496,7 +2611,7 @@ impl Job {
         self.measured_again
             .store(self.proof.get().is_some(), HIDDEN_ORDER);
         self.stay_real();
-        if named && !self.keeps_first() {
+        if named && !self.keeps_first() && !self.measured_other_primary() {
             self.remember_real(store, recipe, why);
         } else {
             // If it goes well this time, it failed for the name it was
@@ -3195,6 +3310,9 @@ pub struct UnitLookup {
     // What a compiler made of the same sources in another checkout, where
     // it was told where its workspace is.
     proof: Option<Vec<Made>>,
+    // Opposite-primary result at this checkout (or a portable WORK_AT result)
+    // to compare this run against for CARGO_PRIMARY_PACKAGE invariance.
+    primary_proof: Option<PrimaryProof>,
 }
 
 impl UnitLookup {
@@ -3204,6 +3322,44 @@ impl UnitLookup {
     pub fn take_proof(&mut self) -> Option<Vec<Made>> {
         self.proof.take()
     }
+
+    pub fn take_primary_proof(&mut self) -> Option<PrimaryProof> {
+        self.primary_proof.take()
+    }
+}
+
+struct PrimaryPromote {
+    recipe: Digest,
+    key: Digest,
+    manifest: Manifest,
+}
+
+/// What an opposite-primary compilation made of the same inputs: its
+/// diagnostic detail digest, deterministic outputs, and an optional portable
+/// `WORK_AT` candidate to promote if this run proves invariance.
+pub struct PrimaryProof {
+    detail: Digest,
+    made: Vec<(PathBuf, u64, Digest)>,
+    promote: Option<PrimaryPromote>,
+}
+
+fn primary_made(manifest: &Manifest) -> Option<Vec<(PathBuf, u64, Digest)>> {
+    if manifest.outputs.iter().any(|out| {
+        out.root != roots::TARGET
+            || (out.path.extension() != Some(OsStr::new("d")) && out.encoding != Encoding::Raw)
+    }) {
+        return None;
+    }
+    let mut made = manifest.made_alike();
+    if made.is_empty() {
+        return None;
+    }
+    let program = made.iter().any(|(path, ..)| path.extension().is_none());
+    if program && manifest.names_a_run() {
+        return None;
+    }
+    made.sort_unstable();
+    Some(made)
 }
 
 /// A file as a compiler made it in another checkout: where it is in the
@@ -3747,6 +3903,10 @@ fn search(
         }
     };
     let tree = cache.is_some();
+    if !tree {
+        job.measured_by(None);
+        job.measured_primary(None);
+    }
     let own_mask = umask();
     let candidates: Vec<(u32, Digest, crate::cas::Candidate)> = if tree {
         let found = if let Some(cached) = cache.as_ref().and_then(|c| c.candidates.as_ref()) {
@@ -3827,6 +3987,7 @@ fn search(
         seen,
     );
     here.compiler = job.scope == Scope::Unit;
+    here.primary_alike = !tree && job.primary_alike_enabled();
     here.target_dir_said = job.target_dir_said();
     let mut nearest = None;
     let mut input_mismatch = None;
@@ -3844,6 +4005,7 @@ fn search(
     let mut skipped_edits = 0;
     let mut edits = crate::manifest::InputEdits::default();
     let mut proof: Option<Vec<Made>> = None;
+    let mut primary_proof: Option<PrimaryProof> = None;
     // What a compiler's results that are tied to other checkouts say of
     // this one: whether one of them is of the same sources, and what
     // differs for the first that is not. A result that is tied elsewhere
@@ -4068,6 +4230,25 @@ fn search(
                                         .find(|(name, _)| name == TARGET_DIR.as_bytes())
                                         .map(|(_, said)| said.is_some()),
                                 );
+                                if proof.is_some()
+                                    && here.primary_alike
+                                    && let Some((_, recorded_primary)) = manifest
+                                        .env
+                                        .iter()
+                                        .find(|(name, _)| name == crate::manifest::PRIMARY_PACKAGE)
+                                    && crate::manifest::standard_primary(
+                                        recorded_primary.as_deref(),
+                                    )
+                                {
+                                    let current_primary = job
+                                        .request
+                                        .env
+                                        .get(OsStr::from_bytes(crate::manifest::PRIMARY_PACKAGE))
+                                        .map(|v| v.as_bytes());
+                                    if recorded_primary.as_deref() != current_primary {
+                                        job.measured_primary(Some(manifest.detail));
+                                    }
+                                }
                                 if proof.is_none() {
                                     elsewhere.no_measure.get_or_insert_with(|| {
                                         "what the other checkout made holds no file a compiler makes the same every time"
@@ -4102,6 +4283,40 @@ fn search(
                         elsewhere.differs.get_or_insert(why);
                     }
                 }
+            }
+            let want_primary = !tree
+                && here.primary_alike
+                && primary_proof.as_ref().is_none_or(|p| {
+                    p.promote.is_none()
+                        && manifest
+                            .env
+                            .iter()
+                            .any(|(name, _)| name == crate::manifest::WORK_AT)
+                });
+            if want_primary
+                && let Some(Ok(())) = manifest.holds_but_for_primary(&mut here, store)
+                && let Some(made) = primary_made(&manifest)
+            {
+                let promote = manifest
+                    .env
+                    .iter()
+                    .any(|(name, _)| name == crate::manifest::WORK_AT)
+                    .then(|| {
+                        let stored = store.record(candidate)?;
+                        let raw =
+                            Manifest::decode_verified(&stored, cand_recipe, &candidate.key).ok()?;
+                        Some(PrimaryPromote {
+                            recipe: *cand_recipe,
+                            key: candidate.key,
+                            manifest: raw,
+                        })
+                    })
+                    .flatten();
+                primary_proof = Some(PrimaryProof {
+                    detail: manifest.detail,
+                    made,
+                    promote,
+                });
             }
             if tree
                 && idx < NEAR
@@ -4190,6 +4405,25 @@ fn search(
         } else {
             log(job.name(), "hit");
         }
+        if !tree
+            && manifest
+                .env
+                .iter()
+                .any(|(name, _)| name == crate::manifest::PRIMARY_ALIKE)
+        {
+            let current = job
+                .request
+                .env
+                .get(OsStr::from_bytes(crate::manifest::PRIMARY_PACKAGE))
+                .map(|v| v.as_bytes().to_vec());
+            if let Some((_, recorded)) = manifest
+                .env
+                .iter_mut()
+                .find(|(name, _)| name == crate::manifest::PRIMARY_PACKAGE)
+            {
+                *recorded = current;
+            }
+        }
         let outcome = Outcome {
             code,
             stdout: stdout.into_owned(),
@@ -4240,6 +4474,7 @@ fn search(
     if let Lookup::Unit(checked) = lookup {
         checked.candidates = candidates.into_iter().map(|(_, _, c)| c).collect();
         checked.proof = proof;
+        checked.primary_proof = primary_proof;
         if job.tool {
             checked.changed_input = input_mismatch.and_then(|m| m.workspace_contents());
         }
@@ -7858,6 +8093,9 @@ impl Parts {
             }
         }
         for (name, value) in &manifest.env {
+            if name == crate::manifest::PRIMARY_ALIKE {
+                continue;
+            }
             let value = match value {
                 Some(value) => match text(value) {
                     Some(value) => Some(value),
@@ -14831,6 +15069,107 @@ fn leads_to(path: &Path, places: &[PathBuf]) -> bool {
         .any(|place| place != path && place.starts_with(path))
 }
 
+/// Whether the compiler or native tool used `TMPDIR` strictly as a scratch
+/// directory for ephemeral temporary files created and removed during this run.
+///
+/// When true, `TMPDIR` itself and its unlisted, non-symlink ancestors were
+/// traversed only to place temporary files for this process; their existence
+/// after an ephemeral agent or session directory is retired is no input of the
+/// result. Any listing of `TMPDIR`, any pre-existing file or directory access
+/// inside it, any leftover file, any mention of `TMPDIR` in the command's
+/// arguments, or any recorded environment dependency on `TMPDIR` keeps it as a
+/// normal input.
+fn scratch_tmpdir(
+    env: &Env,
+    args: &[OsString],
+    roots: &Roots,
+    homes: &[PathBuf],
+    report: &Report,
+    watches_tmpdir: bool,
+) -> Option<PathBuf> {
+    if watches_tmpdir || declares_env_name(env, b"TMPDIR") {
+        return None;
+    }
+    let raw = env.get(OsStr::new("TMPDIR"))?;
+    let path = Path::new(raw);
+    if !path.is_absolute()
+        || !path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        })
+    {
+        return None;
+    }
+    let tmp: PathBuf = path.components().collect();
+    // Never treat the filesystem root as an ephemeral scratch directory.
+    tmp.parent()?;
+    // Keep anything inside the workspace or target directory, and skip when
+    // TMPDIR already leads to WORK/TARGET/Jato (handled by `leads_to`).
+    if [roots::WORK, roots::TARGET]
+        .iter()
+        .filter_map(|id| roots.path(*id))
+        .any(|root| tmp.starts_with(root))
+        || homes.iter().any(|home| home.starts_with(&tmp))
+    {
+        return None;
+    }
+    let tmp_bytes = tmp.as_os_str().as_bytes();
+    if args
+        .iter()
+        .any(|arg| crate::mount::names_root(arg.as_bytes(), tmp_bytes))
+    {
+        return None;
+    }
+    let dir = report.paths.get(&tmp)?;
+    if dir.kind != Kind::Dir
+        || dir.link.is_some()
+        || dir.listing.is_some()
+        || dir.written
+        || dir.removed
+        || dir.executed
+    {
+        return None;
+    }
+    let is_ephemeral_entry = |seen: &Path, access: &observe::Access| {
+        access.kind == Kind::Absent
+            && access.created
+            && access.removed
+            && access.link.is_none()
+            && !access.appeared
+            && !access.probed_before_creation()
+            && fs::symlink_metadata(seen).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    let inside_ephemeral_dir = |seen: &Path| {
+        seen.ancestors().skip(1).any(|anc| {
+            anc != tmp
+                && anc.starts_with(&tmp)
+                && report
+                    .paths
+                    .get(anc)
+                    .is_some_and(|a| is_ephemeral_entry(anc, a))
+        })
+    };
+    let mut had_ephemeral = false;
+    for (seen, access) in &report.paths {
+        if seen == &tmp || !seen.starts_with(&tmp) {
+            continue;
+        }
+        if is_ephemeral_entry(seen, access)
+            || (!access.appeared
+                && access.kind == Kind::Absent
+                && inside_ephemeral_dir(seen)
+                && fs::symlink_metadata(seen).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+        {
+            had_ephemeral = true;
+            continue;
+        }
+        return None;
+    }
+    had_ephemeral.then_some(tmp)
+}
+
 /// Consecutive wall times within a recording, including a final phase
 /// when verification or staging declined to publish. Normally only whole
 /// builds need the breakdown. A private trace includes individual units.
@@ -17078,6 +17417,7 @@ fn record(
             manifest.ansi = Some(job.facts.ansi);
         }
     }
+    let mut explicit_primary = false;
     if plugins && job.facts.compiles() {
         // A procedural macro runs inside rustc. It can branch on the
         // compiler's cwd or Cargo's environment without opening a file,
@@ -17114,6 +17454,10 @@ fn record(
         // --target-dir without exporting the corresponding variable.
         // Cargo also sets a primary marker only for the requested
         // packages. A macro can read it without rustc ever reporting it.
+        explicit_primary = manifest
+            .env
+            .iter()
+            .any(|(known, _)| known == crate::manifest::PRIMARY_PACKAGE);
         for name in [
             b"CARGO_TARGET_DIR".as_slice(),
             b"CARGO_BUILD_TARGET_DIR",
@@ -17185,6 +17529,23 @@ fn record(
         manifest.env.push((at.to_vec(), value));
     }
     drop(seen);
+    if job.scope == Scope::Unit
+        && let Some(tmp) = scratch_tmpdir(
+            &job.request.env,
+            &job.request.args,
+            roots,
+            &homes,
+            report,
+            manifest.env.iter().any(|(known, _)| known == b"TMPDIR"),
+        )
+    {
+        manifest.inputs.retain(|input| {
+            !(input.root == roots::ABSOLUTE
+                && input.link.is_none()
+                && matches!(input.state, State::Dir(None, _))
+                && (input.path == tmp || tmp.starts_with(&input.path)))
+        });
+    }
     if let Some(counted) = job.review_real(store, recipe) {
         store.count(counted, 1);
     }
@@ -18664,6 +19025,39 @@ fn record(
         &roots.mark(&demount(stderr, mounted)),
     );
     manifest.detail = *blake3::hash(&detail).as_bytes();
+    let mut promote_primary: Option<PrimaryPromote> = None;
+    if job.scope == Scope::Unit
+        && plugins
+        && !explicit_primary
+        && job.primary_alike_enabled()
+        && !job.first_look.load(HIDDEN_ORDER)
+        && !manifest
+            .env
+            .iter()
+            .any(|(known, _)| known == crate::manifest::PRIMARY_ALIKE)
+    {
+        let mut proved = shown_work && job.primary_alike_from_place(&manifest);
+        if !proved
+            && let Some(proof) = job.take_primary_proof()
+            && manifest.detail == proof.detail
+            && primary_made(&manifest).is_some_and(|made| made == proof.made)
+        {
+            proved = true;
+            if !shown_work {
+                promote_primary = proof.promote;
+            }
+        }
+        if proved {
+            log(
+                job.name(),
+                "its compiler made the same whether CARGO_PRIMARY_PACKAGE was set or not: the result is one for either",
+            );
+            manifest.env.push((
+                crate::manifest::PRIMARY_ALIKE.to_vec(),
+                Some(b"either".to_vec()),
+            ));
+        }
+    }
     manifest.supplied_in_target(roots, &made);
     manifest.normalize();
     manifest.check_repopulated_files(roots, report, &repopulated)?;
@@ -19389,6 +19783,30 @@ fn record(
     timing.next("cleanup");
     match stored {
         Ok(Some(key)) => {
+            if let Some(promote) = promote_primary {
+                let mut promoted = promote.manifest;
+                if !promoted
+                    .env
+                    .iter()
+                    .any(|(known, _)| known == crate::manifest::PRIMARY_ALIKE)
+                {
+                    promoted.env.push((
+                        crate::manifest::PRIMARY_ALIKE.to_vec(),
+                        Some(b"either".to_vec()),
+                    ));
+                    promoted.verified_key = None;
+                    promoted.normalize();
+                    if matches!(
+                        store.commit_beside(producer, &promote.recipe, &promote.key, &promoted),
+                        Ok(Some(_))
+                    ) {
+                        log(
+                            job.name(),
+                            "promoted another checkout's result for either CARGO_PRIMARY_PACKAGE",
+                        );
+                    }
+                }
+            }
             if job.shares_umask() {
                 remember_umask(store, umask());
             }
@@ -20901,14 +21319,14 @@ pub fn before_running(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    mut checked: UnitLookup,
+    checked: &mut UnitLookup,
     mut pending: Option<&mut [crate::cas::PlanWrite; 2]>,
 ) -> (
     Option<crate::ofd_lock::OfdLock>,
     Option<(Outcome, Manifest)>,
 ) {
     let wait_start = Instant::now();
-    let Some(ticket) = queue(job, store, recipe, &checked) else {
+    let Some(ticket) = queue(job, store, recipe, checked) else {
         return (None, None);
     };
     if ticket.waited {
@@ -20925,7 +21343,7 @@ pub fn before_running(
             })
         });
     let mut lookup = |store: &mut Store| {
-        match reuse_unit(job, store, recipe, &mut checked, pending.as_deref_mut()) {
+        match reuse_unit(job, store, recipe, checked, pending.as_deref_mut()) {
             Ok(Some(found)) => {
                 store.count("coalesced", 1);
                 return Some(found);
@@ -21351,12 +21769,12 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         drop(store);
         return passthrough(original(program, args));
     }
-    let proof = checked.take_proof();
-    let mut lock = match before_running(&job, &mut store, &recipe, checked, None) {
+    let mut lock = match before_running(&job, &mut store, &recipe, &mut checked, None) {
         (_, Some((outcome, _))) => return print(outcome),
         (lock, None) => lock,
     };
-    job.settle_proof(proof);
+    job.settle_proof(checked.take_proof());
+    job.settle_primary_proof(checked.take_primary_proof());
     let run = choose(&job, &mut store, &recipe, false, false);
     // The compiler will run. With other builds going on, wait for a
     // processor to run it on.
@@ -25678,5 +26096,184 @@ mod tests {
         assert!(!mk("/usr/bin/rustc").is_archiver());
         assert!(!mk("/usr/bin/as").is_archiver());
         assert!(!mk("/usr/bin/nasm").is_archiver());
+    }
+
+    #[test]
+    fn ephemeral_tmpdir_is_excluded_only_for_pure_scratch_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let target = work.join("target");
+        let tmp = dir.path().join("agent1-tmp");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        let roots = Roots {
+            work: Some(crate::roots::Root::at(work.clone())),
+            target: Some(crate::roots::Root::at(target.clone())),
+        };
+        let homes = vec![work.clone(), target.clone()];
+        let env_with = |val: &OsStr| -> Env {
+            [(OsString::from("TMPDIR"), val.to_owned())]
+                .into_iter()
+                .collect()
+        };
+        let dir_access = || {
+            let mut a = observe::test_access(1, false);
+            a.kind = Kind::Dir;
+            a.probed = true;
+            a
+        };
+        let scratch_access = || {
+            let mut a = observe::test_access(1, false);
+            a.kind = Kind::Absent;
+            a.written = true;
+            a.created = true;
+            a.removed = true;
+            a.exclusive_create = true;
+            a.first = 1;
+            a.made = 1;
+            a
+        };
+        let base_report = || {
+            let mut report = Report::default();
+            report.paths.insert(tmp.clone(), dir_access());
+            report
+                .paths
+                .insert(tmp.join("ccAbCdEf.s"), scratch_access());
+            report
+        };
+
+        let env = env_with(tmp.as_os_str());
+        assert_eq!(
+            scratch_tmpdir(&env, &[], &roots, &homes, &base_report(), false),
+            Some(tmp.clone())
+        );
+
+        // Trailing slash normalizes cleanly.
+        let mut with_slash = tmp.as_os_str().to_owned();
+        with_slash.push("/");
+        let env_slash = env_with(&with_slash);
+        assert_eq!(
+            scratch_tmpdir(&env_slash, &[], &roots, &homes, &base_report(), false),
+            Some(tmp.clone())
+        );
+
+        // Temporary subdirectory + file + ENOENT probe inside it (as rustc 1.89's
+        // linker probes `rustcXXXXXX/raw-dylibs/lib*.so` inside its temp dir).
+        let mut nested = base_report();
+        nested.paths.insert(tmp.join("rustc123"), scratch_access());
+        nested
+            .paths
+            .insert(tmp.join("rustc123/symbols.o"), scratch_access());
+        let mut raw_probe = observe::test_access(2, false);
+        raw_probe.probed = true;
+        nested
+            .paths
+            .insert(tmp.join("rustc123/raw-dylibs/libgcc_s.so"), raw_probe);
+        assert_eq!(
+            scratch_tmpdir(&env, &[], &roots, &homes, &nested, false),
+            Some(tmp.clone())
+        );
+
+        // Watched TMPDIR or JATO_KEY_ENV=TMPDIR rejects.
+        assert_eq!(
+            scratch_tmpdir(&env, &[], &roots, &homes, &base_report(), true),
+            None
+        );
+        let mut keyed = env.clone();
+        keyed.insert("JATO_KEY_ENV".into(), "FOO,TMPDIR".into());
+        assert_eq!(
+            scratch_tmpdir(&keyed, &[], &roots, &homes, &base_report(), false),
+            None
+        );
+
+        // Relative, parent-dir, root, inside WORK/TARGET, or ancestor of WORK rejects.
+        for bad in [
+            OsString::from("relative/tmp"),
+            OsString::from("/"),
+            OsString::from("/a/../b"),
+            work.join("tmp").into_os_string(),
+            target.join("tmp").into_os_string(),
+            dir.path().as_os_str().to_owned(),
+        ] {
+            let bad_env = env_with(&bad);
+            assert_eq!(
+                scratch_tmpdir(&bad_env, &[], &roots, &homes, &base_report(), false),
+                None,
+                "{bad:?}"
+            );
+        }
+
+        // Mentioned in args (e.g. -I$TMPDIR) rejects.
+        let mut inc = OsString::from("-I");
+        inc.push(&tmp);
+        assert_eq!(
+            scratch_tmpdir(&env, &[inc], &roots, &homes, &base_report(), false),
+            None
+        );
+
+        // Listed TMPDIR or symlink TMPDIR rejects.
+        let mut listed = base_report();
+        listed.paths.get_mut(&tmp).unwrap().listing = Some(Vec::new());
+        assert_eq!(
+            scratch_tmpdir(&env, &[], &roots, &homes, &listed, false),
+            None
+        );
+        let mut symlink = base_report();
+        symlink.paths.get_mut(&tmp).unwrap().link = Some(PathBuf::from("/elsewhere"));
+        assert_eq!(
+            scratch_tmpdir(&env, &[], &roots, &homes, &symlink, false),
+            None
+        );
+
+        // Probing TMPDIR without creating/removing any scratch file rejects.
+        let mut probe_only = Report::default();
+        probe_only.paths.insert(tmp.clone(), dir_access());
+        assert_eq!(
+            scratch_tmpdir(&env, &[], &roots, &homes, &probe_only, false),
+            None
+        );
+
+        // Pre-existing file read, ENOENT probe, probed-before-creation, or leftover file rejects.
+        let mut read_existing = base_report();
+        let mut existing_file = observe::test_access(1, true);
+        existing_file.read = true;
+        read_existing
+            .paths
+            .insert(tmp.join("header.h"), existing_file);
+        assert_eq!(
+            scratch_tmpdir(&env, &[], &roots, &homes, &read_existing, false),
+            None
+        );
+
+        let mut probed_absent = base_report();
+        let mut absent_probe = observe::test_access(1, false);
+        absent_probe.probed = true;
+        probed_absent
+            .paths
+            .insert(tmp.join("maybe.h"), absent_probe);
+        assert_eq!(
+            scratch_tmpdir(&env, &[], &roots, &homes, &probed_absent, false),
+            None
+        );
+
+        let mut probed_first = base_report();
+        let mut pbc = scratch_access();
+        pbc.probed = true;
+        pbc.first = 1;
+        pbc.made = 2;
+        probed_first.paths.insert(tmp.join("fixed.tmp"), pbc);
+        assert_eq!(
+            scratch_tmpdir(&env, &[], &roots, &homes, &probed_first, false),
+            None
+        );
+
+        let leftover_path = tmp.join("leftover.tmp");
+        fs::write(&leftover_path, b"kept").unwrap();
+        let mut leftover = base_report();
+        leftover.paths.insert(leftover_path, scratch_access());
+        assert_eq!(
+            scratch_tmpdir(&env, &[], &roots, &homes, &leftover, false),
+            None
+        );
     }
 }

@@ -1,5 +1,39 @@
 # Work journal
 
+## 2026-12-19 · Jato 0.22.303
+
+Measured on the shared host across 3 hours of decision logs (`18:10` to `21:07 UTC`, plus the first 10 minutes of `0.22.302` after `21:58 UTC`):
+
+1. Compilers and linkers (`cc`, `c++`, and `rustc` invoking `cc` to link binaries, proc-macros, and build scripts) check `TMPDIR`, create and unlink scratch files (`ccXXXXXX.s`, `ccXXXXXX.res`, `ccXXXXXX.cdtor.*`), and `cc1`/`cc1plus` call `readlink` on `TMPDIR` and its ancestors. Every recorded unit therefore depended on the recording agent's ephemeral `TMPDIR` directory existing on disk. Once an agent retired and removed its `TMPDIR`, later builds missed with `<old-tmpdir> is gone`: 507 misses (`~494 s`) in 3 hours and 2,432 misses in a single 10-minute `olo-prepush` / `olo-main` burst after `21:58 UTC`.
+2. Plain `rustc` compilations that load a procedural macro record `CARGO_PRIMARY_PACKAGE` (`"1"` vs unset) speculatively because a macro could read it without rustc emitting it in dep-info. Switching between `-p pkg`, `--workspace`, `check`, and `test` missed on crates whose macros do not read `CARGO_PRIMARY_PACKAGE`: 5,506 s (~1.5 hours of CPU) across 162 misses in 3 hours (108 same-checkout misses for 2,992 s and 54 cross-checkout misses for 2,514 s, concentrated in `shiftup_loops`, `shiftup_server`, `olo_rex_link`, `olo_xdg`, and `olo_protocol`).
+
+What changed:
+
+- Added `scratch_tmpdir` in `src/command.rs` for `Scope::Unit` compilers and native tools. When `TMPDIR` is a clean absolute path outside `WORK` and `TARGET` (and not an ancestor of them), is not named in arguments or in `manifest.env`/`JATO_KEY_ENV`, is an unmodified, unlisted, non-symlink directory, has at least one ephemeral created-and-removed descendant absent at exit, and every observed descendant under it is either an ephemeral created-and-removed entry or an absent path strictly inside an ephemeral created-and-removed scratch directory (as Rust 1.89's linker probes `rustcXXXXXX/raw-dylibs/lib*.so`), Jato drops `TMPDIR` and its strict unlisted non-symlink ancestors from `manifest.inputs` before workspace-twin generation. Any actual read, listing, probe, argument mention, or environment watch keeps `TMPDIR` as a normal input.
+- Added `CARGO_PRIMARY_PACKAGE` invariance proofs for plain `rustc` (`Scope::Unit`, excluding tools, Clippy, `JATO_KEY_ENV=CARGO_PRIMARY_PACKAGE`, non-standard values, and `JATO_SHARE_PRIMARY=0`). Also omitted empty `CARGO_SBOM_PATH=""` from `Scope::Unit` recipes because Cargo 1.89 exports it empty only on primary packages (newer Cargo removed it). When an opposite-primary candidate holds on all other conditions (`Manifest::holds_but_for_primary` at the same location or on a portable `WORK_AT` record, or `Manifest::holds_but_for_its_place` across checkouts) and the new run produces identical `manifest.detail` (exit code plus marked stdout/stderr) and identical `primary_made` (`Raw` outputs in `TARGET` via `made_alike()`, excluding split-debuginfo programs) without `rustc` reporting `CARGO_PRIMARY_PACKAGE` in dep-info (`explicit_primary`), Jato stamps `JATO_PRIMARY_ALIKE="either"` (`PRIMARY_ALIKE`) onto the manifest. If a told run matched an existing portable `WORK_AT` record, it also promotes a copy of that portable record with `PRIMARY_ALIKE` via `Store::commit_beside`. On a cross-primary hit, `search()` restates `CARGO_PRIMARY_PACKAGE` in `manifest.env` to the caller's actual value so `Parts::absorb` and `diag` record the caller's selection accurately, while `Parts::absorb` and `overlay.rs` omit `PRIMARY_ALIKE`. Recipes on modern Cargo are unchanged, earlier Jato versions skip `PRIMARY_ALIKE` records cleanly, and `JATO_SHARE_PRIMARY=0` turns sharing off.
+
+Real-workspace A/B check (`0.22.302` vs `0.22.303`):
+
+| check | 0.22.302 | 0.22.303 |
+|---|---|---|
+| Jato 84-crate workspace (`40` C files), build under `TMPDIR=agent1-tmp`, delete `agent1-tmp`, rebuild in fresh target under `TMPDIR=agent2-tmp` | 60 hits / 64 misses (1 C hit / 39 C misses, 61 `agent1-tmp is gone`), 19.61 s | 121 hits / 3 misses (40 C hits / 0 C misses, 0 `agent1-tmp is gone`), 11.08 s |
+| Proc-macro library `leaf`, same checkout across targets (`build -p leaf` -> `build -p app` -> `build -p leaf`) | `MISS -> MISS -> MISS` | `MISS -> PROVED -> HIT` |
+| Proc-macro library `leaf`, 3 checkouts (`c1 check -p leaf` -> `c2 check -p app` -> `c3 check -p leaf` -> `c3 check -p app`) | `MISS -> MISS -> MISS -> MISS(primary)` | `MISS -> PROVED (WORK_AT + PRIMARY_ALIKE) -> HIT -> HIT` |
+| `bench/same.py` comparing `c3` `build -p app` target (with cross-primary hit) vs fresh build from nothing | — | 28 / 28 files present, 0 missing/extra, 25 byte-identical (3 `.d`/`.rlib` diffs from CGU/path names) |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `command::tests::ephemeral_tmpdir_is_excluded_only_for_pure_scratch_use` | new | passes |
+| `manifest::tests::a_primary_package_result_is_shared_only_when_proved_alike` | new | passes |
+| `ephemeral_tmpdir_removal_does_not_cause_compiler_misses` (`cc`, `build_script_build`, proc-macro, binary, whole build) | misses on `<agent1-tmp> is gone` | passes (default, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+| `tmpdir_inputs_still_miss_when_read_listed_or_watched` (`-I $TMPDIR`, `option_env!("TMPDIR")`, proc-macro probing/listing `TMPDIR`) | new | passes |
+| `proc_macro_crates_prove_and_share_results_across_primary_package` (same checkout, `RUSTC_WRAPPER=jato`, whole builds, `JATO_SHARE_PRIMARY=0`, cross-checkout combined `WORK_AT` + `PRIMARY_ALIKE`, portable `WORK_AT` `commit_beside` promotion) | misses across `CARGO_PRIMARY_PACKAGE` | passes (default, `JATO_NOTES=0`, `JATO_STORAGE=packed`, `JATO_TEST_NIGHTLY`, Rust 1.89) |
+| `primary_package_sharing_stays_separate_when_outputs_warnings_or_env_differ` (code branch, stderr warning branch, `option_env!("CARGO_PRIMARY_PACKAGE")`, `clippy --no-deps`) | new | passes |
+
+Not changed here: `scripts_cache` and `tests_cache` keep `TMPDIR` in their recipes because build scripts and tests are arbitrary executables; `clippy-driver` keeps `CARGO_PRIMARY_PACKAGE` separate; split-debuginfo executables stay unproved for `PRIMARY_ALIKE` until their deterministic comparison is added.
+
 ## 2026-12-19 · Jato 0.22.302
 
 Measured on the shared host across two non-overlapping windows of decision logs (`00:46` to `10:46 UTC` and `18:10` to `21:07 UTC`, roughly 13 hours total):
