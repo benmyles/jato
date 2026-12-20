@@ -39,6 +39,17 @@ impl Directory {
     }
 }
 
+/// What asking about a regular file without opening or executing it
+/// observed: length, permission bits, and hard-link count.
+/// When every observation was `readlink`, none of those were observed,
+/// represented by `State::Probed(None)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbedFile {
+    pub size: u64,
+    pub mode: u16,
+    pub links: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Absent,
@@ -57,6 +68,12 @@ pub enum State {
     /// Digest, permission bits and hard-link count. A count of zero
     /// denotes an old record read only for eviction.
     File(Digest, u16, u64),
+    /// A regular file a compiler only asked about (stat, access, readlink,
+    /// or O_PATH) without opening or executing it. `Some` checks kind,
+    /// length, permissions, and hard-link count; `None` records a
+    /// `readlink`-only check, which observes only existence as a regular
+    /// file and whether it is a symlink.
+    Probed(Option<ProbedFile>),
     /// An executed file needs its original bytes, even under TARGET.
     /// It must also still be executable by this account.
     Program(Digest, u16, u64),
@@ -116,6 +133,15 @@ impl State {
                 ensure!(mode <= 0o7777, "invalid directory permissions");
                 State::SuppliedDirectory(mode)
             }
+            18 => {
+                let mode = u16::try_from(r.number()?)?;
+                ensure!(mode <= 0o7777, "invalid input permissions");
+                let links = r.number()?;
+                ensure!(links > 0, "invalid link count");
+                let size = r.number()?;
+                State::Probed(Some(ProbedFile { size, mode, links }))
+            }
+            19 => State::Probed(None),
             tag @ (5 | 6 | 8 | 9 | 10) => {
                 let mode = u16::try_from(r.number()?)?;
                 ensure!(mode <= 0o7777, "invalid input permissions");
@@ -292,7 +318,10 @@ impl State {
     }
 
     pub fn is_file(&self) -> bool {
-        matches!(self, Self::File(..) | Self::Program(..) | Self::Update(..))
+        matches!(
+            self,
+            Self::File(..) | Self::Probed(..) | Self::Program(..) | Self::Update(..)
+        )
     }
 
     /// An index opened read-write can remain unchanged on a tool cache
@@ -398,6 +427,21 @@ impl State {
                 *left = left.or(*right);
                 true
             }
+            // A `readlink`-only probe on a regular file observed neither
+            // bytes nor length/mode/links; any stronger regular-file
+            // observation supersedes it.
+            (Self::Probed(None), Self::Probed(None)) => true,
+            (
+                Self::Probed(None),
+                Self::Probed(Some(_)) | Self::File(..) | Self::Program(..) | Self::Update(..),
+            ) => {
+                *self = next.clone();
+                true
+            }
+            (
+                Self::Probed(Some(_)) | Self::File(..) | Self::Program(..) | Self::Update(..),
+                Self::Probed(None),
+            ) => true,
             // A read alone never cancels another part's requirement
             // to execute the file or to open it for writing.
             (Self::File(a, x, l), Self::Program(b, y, r) | Self::Update(b, y, r))
@@ -412,6 +456,32 @@ impl State {
                 true
             }
             (left, right) => left == right,
+        }
+    }
+
+    /// Upgrade a `stat`/`access`-probed regular file when another observation
+    /// of the same path read, executed, or updated it with matching permission
+    /// bits and hard-link count. Returns the probed length, which the caller
+    /// must verify matches the file's actual length for that digest.
+    pub fn merge_probed_file(&mut self, next: &Self) -> Option<u64> {
+        match (&*self, next) {
+            (
+                Self::Probed(Some(probed)),
+                Self::File(_, mode, links)
+                | Self::Program(_, mode, links)
+                | Self::Update(_, mode, links),
+            ) if probed.mode == *mode && probed.links == *links => {
+                let size = probed.size;
+                *self = next.clone();
+                Some(size)
+            }
+            (
+                Self::File(_, mode, links)
+                | Self::Program(_, mode, links)
+                | Self::Update(_, mode, links),
+                Self::Probed(Some(probed)),
+            ) if probed.mode == *mode && probed.links == *links => Some(probed.size),
+            _ => None,
         }
     }
 }
@@ -658,6 +728,7 @@ impl Difference {
 enum Changed {
     Contents(Digest),
     Entries,
+    Size,
     Links,
     Permissions,
     LinkTarget,
@@ -837,6 +908,7 @@ impl std::fmt::Display for InputMismatch {
         let change = match self.change {
             Changed::Contents(_) => "contents",
             Changed::Entries => "entries",
+            Changed::Size => "size",
             Changed::Links => "hard_links",
             Changed::Permissions => "permissions",
             Changed::LinkTarget => "symlink",
@@ -1345,6 +1417,13 @@ impl Manifest {
                     w.0.push(15);
                     w.0.extend_from_slice(witness);
                 }
+                State::Probed(Some(file)) => {
+                    w.0.push(18);
+                    w.number(u64::from(file.mode));
+                    w.number(file.links);
+                    w.number(file.size);
+                }
+                State::Probed(None) => w.0.push(19),
                 State::File(digest, mode, links)
                 | State::Program(digest, mode, links)
                 | State::Update(digest, mode, links) => {
@@ -2145,7 +2224,7 @@ fn effective_root(input: &Input, roots: &Roots) -> u8 {
 fn is_target_metadata(input: &Input, roots: &Roots) -> bool {
     effective_root(input, roots) == crate::roots::TARGET
         && input.link.is_none()
-        && matches!(input.state, State::File(_, _, _))
+        && matches!(input.state, State::File(_, _, _) | State::Probed(Some(_)))
         && input.path.extension() == Some(OsStr::new("rmeta"))
 }
 
@@ -2417,6 +2496,7 @@ impl Manifest {
             let (recorded_mode, recorded_links, kind) = match &input.state {
                 State::Dir(_, dir) => (dir.mode, None, Kind::Dir),
                 State::File(_, mode, links) => (*mode, Some(*links), Kind::File),
+                State::Probed(Some(file)) => (file.mode, Some(file.links), Kind::File),
                 State::Program(_, mode, _) | State::Update(_, mode, _) => (*mode, None, Kind::File),
                 _ => continue,
             };
@@ -2449,6 +2529,14 @@ impl Manifest {
                     }
                     if restate_links {
                         *links = seen.links;
+                    }
+                }
+                State::Probed(Some(file)) => {
+                    if restate_mode {
+                        file.mode = seen.mode;
+                    }
+                    if restate_links {
+                        file.links = seen.links;
                     }
                 }
                 State::Program(_, mode, _) | State::Update(_, mode, _) if restate_mode => {
@@ -2997,7 +3085,7 @@ impl Manifest {
                     .components()
                     .any(|c| c == std::path::Component::ParentDir)
                 && (matches!(input.state, State::Dir(None, _))
-                    || matches!(input.state, State::File(..))
+                    || matches!(input.state, State::File(..) | State::Probed(..))
                         && made.contains(&(crate::roots::TARGET, rel.to_owned())))
             {
                 self.origin_targets
@@ -3018,7 +3106,7 @@ impl Manifest {
             return false;
         }
         match &input.state {
-            State::File(..) => true,
+            State::File(..) | State::Probed(..) => true,
             State::Dir(None, _) => {
                 let Ok(rel) = input.path.strip_prefix(target) else {
                     return false;
@@ -3454,6 +3542,34 @@ impl Manifest {
                         Changed::Entries,
                     )),
                     Err(e) => other(format!("{}: {e}", path.display())),
+                }
+            }
+            (State::Probed(None), Kind::File) => {
+                push_seen(seen);
+                Ok(())
+            }
+            (State::Probed(Some(file)), Kind::File) => {
+                if !same_links(file.links, &seen, input, roots, compiler) {
+                    return Err((
+                        format!("the hard-link count of {} changed", path.display()),
+                        Changed::Links,
+                    ));
+                }
+                if !same_mode(file.mode, &seen, effective_root(input, roots), compiler) {
+                    return Err((
+                        format!("the permissions of {} changed", path.display()),
+                        Changed::Permissions,
+                    ));
+                }
+                let matched = seen.stamp.is_some_and(|s| s.size == file.size);
+                push_seen(seen);
+                if matched {
+                    Ok(())
+                } else {
+                    Err((
+                        format!("the length of {} changed", path.display()),
+                        Changed::Size,
+                    ))
                 }
             }
             (
@@ -5048,6 +5164,36 @@ impl Manifest {
                         Changed::Entries,
                     )),
                     Err(e) => other(format!("{}: {e}", path.display())),
+                }
+            }
+            (State::Probed(None), Kind::File) => Ok(()),
+            (State::Probed(Some(file)), Kind::File) => {
+                if !here.elsewhere
+                    && !same_links(file.links, &seen, input, here.roots, here.compiler)
+                {
+                    return Err((
+                        format!("the hard-link count of {} changed", path.display()),
+                        Changed::Links,
+                    ));
+                }
+                if !same_mode(
+                    file.mode,
+                    &seen,
+                    effective_root(input, here.roots),
+                    here.compiler,
+                ) {
+                    return Err((
+                        format!("the permissions of {} changed", path.display()),
+                        Changed::Permissions,
+                    ));
+                }
+                if seen.stamp.is_some_and(|s| s.size == file.size) {
+                    Ok(())
+                } else {
+                    Err((
+                        format!("the length of {} changed", path.display()),
+                        Changed::Size,
+                    ))
                 }
             }
             (
@@ -8678,5 +8824,184 @@ mod tests {
             with_extra.settled_anywhere(&mut here).unwrap_err().check,
             "env_location"
         );
+    }
+
+    #[test]
+    fn probed_file_round_trip_check_and_merge() {
+        use crate::roots::Root;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let stat_path = work.join("stat.bin");
+        let link_path = work.join("link.bin");
+        fs::write(&stat_path, b"abcdef").unwrap();
+        fs::write(&link_path, b"1234").unwrap();
+        fs::set_permissions(&stat_path, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&link_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let roots = Roots {
+            work: Some(Root::new(&work).unwrap()),
+            target: None,
+        };
+        let mut store = Store::open_at(tmp.path().join("cache")).unwrap();
+        let recipe = [0x42; 32];
+        let manifest = Manifest {
+            inputs: vec![
+                Input {
+                    root: WORK,
+                    path: "stat.bin".into(),
+                    link: None,
+                    state: State::Probed(Some(ProbedFile {
+                        size: 6,
+                        mode: 0o640,
+                        links: 1,
+                    })),
+                },
+                Input {
+                    root: WORK,
+                    path: "link.bin".into(),
+                    link: None,
+                    state: State::Probed(None),
+                },
+            ],
+            ..Manifest::default()
+        };
+
+        // Round-trip through full verified decode AND zero-alloc pin scan.
+        let key = manifest.key(&recipe);
+        let raw = manifest.encode().unwrap();
+        let decoded = Manifest::decode_verified(&raw, &recipe, &key).unwrap();
+        assert_eq!(decoded.inputs, manifest.inputs);
+        let pinned = Manifest {
+            pins: vec![(WORK, "/other".into())],
+            ..manifest.clone()
+        };
+        let pinned_key = pinned.key(&recipe);
+        let pinned_raw =
+            crate::wire::decompress_record(&pinned.encode().unwrap(), MAX_MANIFEST).unwrap();
+        assert!(
+            Manifest::check_pins_zero_alloc(&pinned_raw, &recipe, &pinned_key, &roots)
+                .unwrap()
+                .is_some()
+        );
+
+        let check = |m: &Manifest, store: &mut Store, compiler: bool| {
+            let env = Env::new();
+            let mut here = Here::new(&roots, &env, &[], None, false);
+            here.compiler = compiler;
+            m.holds(&mut here, store)
+        };
+        let check_parallel = |m: &Manifest, store: &mut Store, compiler: bool| {
+            let env = Env::new();
+            let mut here = Here::new(&roots, &env, &[], None, false);
+            here.compiler = compiler;
+            m.holds_parallel(&mut here, store).map_err(|(why, _)| why)
+        };
+
+        // Different bytes of the same length/mode/links hold without hashing.
+        fs::write(&stat_path, b"ZYXWVU").unwrap();
+        // Link-only probe holds across bytes, length, mode, and hard-link changes.
+        fs::write(&link_path, b"much longer replacement bytes").unwrap();
+        fs::set_permissions(&link_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let link_alias = tmp.path().join("link_alias");
+        fs::hard_link(&link_path, &link_alias).unwrap();
+        assert_eq!(check(&decoded, &mut store, true), Ok(()));
+        assert_eq!(check_parallel(&decoded, &mut store, true), Ok(()));
+        assert_eq!(store.stats(false).unwrap().counters["hashed_bytes"], 0);
+
+        // Changing group/other bits only on a WORK file holds for compiler and
+        // is restated by `with_the_modes_here`, while changing owner bits fails.
+        fs::set_permissions(&stat_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(check(&decoded, &mut store, true), Ok(()));
+        let restated = decoded.with_the_modes_here(&roots).unwrap();
+        assert_eq!(
+            restated.inputs[0].state,
+            State::Probed(Some(ProbedFile {
+                size: 6,
+                mode: 0o600,
+                links: 1,
+            }))
+        );
+        fs::set_permissions(&stat_path, fs::Permissions::from_mode(0o740)).unwrap();
+        assert!(
+            check(&decoded, &mut store, true)
+                .unwrap_err()
+                .contains("permissions")
+        );
+        assert!(
+            check_parallel(&decoded, &mut store, true)
+                .unwrap_err()
+                .contains("permissions")
+        );
+        fs::set_permissions(&stat_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        // Changing length fails both serial and parallel checks.
+        fs::write(&stat_path, b"seven!!").unwrap();
+        assert!(
+            check(&decoded, &mut store, true)
+                .unwrap_err()
+                .contains("the length of")
+        );
+        assert!(
+            check_parallel(&decoded, &mut store, true)
+                .unwrap_err()
+                .contains("the length of")
+        );
+        fs::write(&stat_path, b"sixbyt").unwrap();
+
+        // Changing hard-link count fails for `Probed(Some(..))`.
+        let stat_alias = tmp.path().join("stat_alias");
+        fs::hard_link(&stat_path, &stat_alias).unwrap();
+        assert!(
+            check(&decoded, &mut store, true)
+                .unwrap_err()
+                .contains("hard-link count")
+        );
+        fs::remove_file(&stat_alias).unwrap();
+
+        // Replacing `Probed(None)` with a symlink or removing it fails.
+        fs::remove_file(&link_path).unwrap();
+        assert!(
+            check(&decoded, &mut store, true)
+                .unwrap_err()
+                .contains("is gone")
+        );
+        std::os::unix::fs::symlink(&stat_path, &link_path).unwrap();
+        assert!(
+            check(&decoded, &mut store, true)
+                .unwrap_err()
+                .contains("different link")
+        );
+
+        // Merging rules: `Probed(None)` upgrades cleanly; `Probed(Some)` never
+        // merges into `File` in pure `State::merge` without explicit size proof.
+        let p_some = State::Probed(Some(ProbedFile {
+            size: 6,
+            mode: 0o644,
+            links: 1,
+        }));
+        let file = State::File([7; 32], 0o644, 1);
+        let mut s = State::Probed(None);
+        assert!(s.merge(&p_some));
+        assert_eq!(s, p_some);
+        assert!(s.merge(&State::Probed(None)));
+        assert_eq!(s, p_some);
+        assert!(!s.merge(&file));
+        assert_eq!(s.merge_probed_file(&file), Some(6));
+        assert_eq!(s, file);
+        assert_eq!(
+            State::Probed(Some(ProbedFile {
+                size: 6,
+                mode: 0o600,
+                links: 1,
+            }))
+            .merge_probed_file(&file),
+            None
+        );
+        let mut lp = State::Probed(None);
+        assert!(lp.merge(&file));
+        assert_eq!(lp, file);
     }
 }

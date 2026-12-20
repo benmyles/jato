@@ -264,6 +264,8 @@ pub(crate) enum GuardCheck {
     ObservedFile,
     Attributes,
     Update,
+    Probed,
+    LinkProbed,
 }
 
 impl GuardCheck {
@@ -277,6 +279,8 @@ impl GuardCheck {
             5 => GuardCheck::ObservedFile,
             6 => GuardCheck::Attributes,
             7 => GuardCheck::Update,
+            8 => GuardCheck::Probed,
+            9 => GuardCheck::LinkProbed,
             _ => return None,
         })
     }
@@ -2325,6 +2329,30 @@ impl GuardFile {
                     )
                 }));
             }
+            GuardCheck::Probed => {
+                let meta = match meta {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+                return Ok(meta.is_file().then(|| {
+                    let mut size = [0u8; 32];
+                    size[..8].copy_from_slice(&meta.len().to_le_bytes());
+                    guarded_file(
+                        size,
+                        crate::observe::file_mode(&meta),
+                        std::os::unix::fs::MetadataExt::nlink(&meta),
+                    )
+                }));
+            }
+            GuardCheck::LinkProbed => {
+                let meta = match meta {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+                return Ok(meta.is_file().then_some([0; 32]));
+            }
             GuardCheck::Directory => {
                 let meta = meta?;
                 return Ok(if meta.is_dir() {
@@ -2512,6 +2540,15 @@ pub(crate) fn observed_plan_guards(
                     GuardCheck::Attributes,
                     Some(guarded_file([0; 32], mode, links)),
                 ),
+                State::Probed(Some(file)) => {
+                    let mut size = [0u8; 32];
+                    size[..8].copy_from_slice(&file.size.to_le_bytes());
+                    (
+                        GuardCheck::Probed,
+                        Some(guarded_file(size, file.mode, file.links)),
+                    )
+                }
+                State::Probed(None) => (GuardCheck::LinkProbed, Some([0; 32])),
                 _ => continue,
             };
             let guard = GuardFile::observation(&input.path, check, digest, input.link.as_deref());
@@ -7286,6 +7323,8 @@ pub(crate) struct SharedGuards {
     programs: HashMap<OsString, Option<Digest>>,
     updates: HashMap<OsString, Option<Digest>>,
     attributes: HashMap<OsString, Option<Digest>>,
+    probed: HashMap<OsString, Option<Digest>>,
+    link_probed: HashMap<OsString, Option<Digest>>,
     directories: HashMap<OsString, Option<Digest>>,
     links: HashMap<OsString, Option<Digest>>,
     returns_to_root: HashMap<OsString, bool>,
@@ -7504,6 +7543,8 @@ impl SharedGuards {
             + self.programs.len()
             + self.updates.len()
             + self.attributes.len()
+            + self.probed.len()
+            + self.link_probed.len()
             + self.observed.len()
             + self.directories.len()
             + self.links.len();
@@ -7512,6 +7553,8 @@ impl SharedGuards {
             GuardCheck::Observed => &mut self.observed,
             GuardCheck::ObservedFile => &mut self.observed_files,
             GuardCheck::Attributes => &mut self.attributes,
+            GuardCheck::Probed => &mut self.probed,
+            GuardCheck::LinkProbed => &mut self.link_probed,
             // Permission checks differ even on the same regular file.
             // Only share a successful observation of the same kind.
             GuardCheck::Program => &mut self.programs,
@@ -7586,8 +7629,10 @@ fn recheck_extern_guard(
     };
     let plan = &item.plan;
     let compiler_extern = |guard: &GuardFile| {
-        guard.check == GuardCheck::ObservedFile
-            && guard.rel_path.is_absolute()
+        matches!(
+            guard.check,
+            GuardCheck::ObservedFile | GuardCheck::Probed | GuardCheck::LinkProbed
+        ) && guard.rel_path.is_absolute()
             && matches!(
                 guard.rel_path.extension().and_then(OsStr::to_str),
                 Some("rmeta" | "rlib")

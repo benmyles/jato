@@ -21583,7 +21583,7 @@ fn main() {
         (
             "probe",
             "probe",
-            "relation=other_child order=prior state=file missing=0 conditional=0 differing=0",
+            "relation=other_child order=prior state=probed missing=0 conditional=0 differing=0",
         ),
         (
             "prior",
@@ -62020,5 +62020,371 @@ fn a_whole_build_whose_hidden_compilations_proved_alike_is_put_back_whole_elsewh
             .iter()
             .any(|d| d.starts_with("miss")),
         "expected JATO_HIDE=target not to reuse Checkout 2's WORK_AT `derives`:\n{ls4}"
+    );
+}
+
+#[test]
+fn a_library_whose_dependency_archive_was_only_probed_hits_when_rebuilt() {
+    if !observes() {
+        return;
+    }
+    // A library crate `c` that depends transitively on `a` through `b` reads
+    // `liba-*.rmeta` and only asks `readlink` about `liba-*.rlib`. When `a`
+    // is rebuilt from the same sources (producing a different `.rlib` beside
+    // the same `.rmeta`, or even a differently sized or hard-linked `.rlib`),
+    // compiling `c --lib` hits without hashing `liba-*.rlib`, while linking
+    // `c --bin c` (which opens `liba-*.rlib`) still misses and relinks.
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['a','b','c']\n",
+    );
+    write(
+        p.root.join("a/Cargo.toml"),
+        "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("a/src/lib.rs"), "pub fn val() -> u32 { 42 }\n");
+    write(
+        p.root.join("b/Cargo.toml"),
+        "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n[dependencies]\na={path='../a'}\n",
+    );
+    write(
+        p.root.join("b/src/lib.rs"),
+        "pub fn val() -> u32 { a::val() + 1 }\n",
+    );
+    write(
+        p.root.join("c/Cargo.toml"),
+        "[package]\nname='c'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nb={path='../b'}\n",
+    );
+    write(
+        p.root.join("c/src/lib.rs"),
+        "pub fn cval() -> u32 { b::val() + 1 }\n",
+    );
+    write(
+        p.root.join("c/src/main.rs"),
+        "fn main() { println!(\"{}\", c::cval()); }\n",
+    );
+
+    let t1 = p.root.join("target");
+    let build = |target: &Path, args: &[&str]| {
+        let log = p.temp.path().join("probe-rlib.log");
+        let _ = fs::remove_file(&log);
+        success(
+            p.command()
+                .env("CARGO_TARGET_DIR", target)
+                .env("CARGO_INCREMENTAL", "1")
+                .env("JATO_LOG", &log)
+                .args(args),
+        );
+        fs::read_to_string(&log).unwrap_or_default()
+    };
+
+    // 1. Cold build of both `c --lib` and `c --bin c`.
+    let _ = build(&t1, &["build", "-p", "c", "--lib"]);
+    let _ = build(&t1, &["build", "-p", "c", "--bin", "c"]);
+    assert_eq!(
+        success(&mut Command::new(t1.join("debug/c"))).stdout,
+        b"44\n"
+    );
+
+    // 2. Compile `a` from nothing in a fresh target with an isolated cache so
+    //    `liba-*.rlib` has brand-new per-run bytes while `liba-*.rmeta` is
+    //    identical, then drop that new `liba-*.rlib` into `t1` (plus an extra
+    //    hard link) and remove only `c`'s outputs so Cargo re-invokes `c`.
+    let fresh_a = p.temp.path().join("fresh-a-target");
+    let fresh_a_cache = p.temp.path().join("fresh-a-cache");
+    success(
+        p.command()
+            .env("JATO_CACHE_DIR", &fresh_a_cache)
+            .env("CARGO_TARGET_DIR", &fresh_a)
+            .env("CARGO_INCREMENTAL", "1")
+            .args(["build", "-p", "a"]),
+    );
+    let find_ext = |dir: &Path, prefix: &str, ext: &str| {
+        files_of(dir)
+            .into_iter()
+            .find(|rel| {
+                rel.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|n| n.starts_with(prefix))
+                    && rel.extension() == Some(OsStr::new(ext))
+            })
+            .map(|rel| dir.join(rel))
+            .unwrap()
+    };
+    let old_rlib = find_ext(&t1, "liba-", "rlib");
+    let old_rmeta = find_ext(&t1, "liba-", "rmeta");
+    let new_rlib = find_ext(&fresh_a, "liba-", "rlib");
+    let new_rmeta = find_ext(&fresh_a, "liba-", "rmeta");
+    assert_eq!(
+        fs::read(&old_rmeta).unwrap(),
+        fs::read(&new_rmeta).unwrap(),
+        "expected identical liba.rmeta"
+    );
+    assert_ne!(
+        fs::read(&old_rlib).unwrap(),
+        fs::read(&new_rlib).unwrap(),
+        "expected fresh incremental compile of `a` to produce distinct liba.rlib bytes"
+    );
+    fs::copy(&new_rlib, &old_rlib).unwrap();
+    let rlib_alias = p.temp.path().join("liba-extra-link.rlib");
+    fs::hard_link(&old_rlib, &rlib_alias).unwrap();
+
+    // Remove `c`'s fingerprint and outputs so Cargo runs both `c --lib` and `c --bin c`.
+    for rel in files_of(&t1) {
+        let name = rel.to_string_lossy();
+        if name.contains("/c/")
+            || name.contains("libc-")
+            || name.contains("fingerprint/c-")
+            || name.ends_with("debug/c")
+            || name.ends_with("debug/c.d")
+        {
+            let _ = fs::remove_file(t1.join(&rel));
+        }
+    }
+
+    // 3. `c --lib` only readlink-probed `liba-*.rlib`, so it MUST HIT.
+    let lib_log = build(&t1, &["build", "-p", "c", "--lib"]);
+    assert!(
+        logged(&lib_log, "c").iter().any(|d| d == "hit")
+            && !logged(&lib_log, "c").iter().any(|d| d.starts_with("miss")),
+        "expected `c --lib` to hit after liba.rlib bytes and nlink changed:\n{lib_log}"
+    );
+
+    // 4. `c --bin c` opens and links `liba-*.rlib`, so it MUST MISS and relink cleanly.
+    let bin_log = build(&t1, &["build", "-p", "c", "--bin", "c"]);
+    assert!(
+        logged(&bin_log, "c").iter().any(|d| d.starts_with("miss")),
+        "expected linking `c --bin c` to miss when liba.rlib bytes changed:\n{bin_log}"
+    );
+    assert_eq!(
+        success(&mut Command::new(t1.join("debug/c"))).stdout,
+        b"44\n"
+    );
+
+    // 5. Replacing `liba-*.rlib` with a symlink MUST miss for `c --lib` (soundness).
+    fs::remove_file(&old_rlib).unwrap();
+    std::os::unix::fs::symlink(&new_rlib, &old_rlib).unwrap();
+    for rel in files_of(&t1) {
+        let name = rel.to_string_lossy();
+        if name.contains("/c/") || name.contains("libc-") || name.contains("fingerprint/c-") {
+            let _ = fs::remove_file(t1.join(&rel));
+        }
+    }
+    let sym_log = build(&t1, &["build", "-p", "c", "--lib"]);
+    assert!(
+        logged(&sym_log, "c").iter().any(|d| d.starts_with("miss")),
+        "expected `c --lib` to miss when liba.rlib became a symlink:\n{sym_log}"
+    );
+}
+
+#[test]
+fn a_compiler_probed_file_checks_length_mode_and_links_without_its_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['probe','app','reader']\n",
+    );
+    write(
+        p.root.join("probe/Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        p.root.join("probe/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+use std::os::unix::fs::MetadataExt;
+#[proc_macro]
+pub fn inspect(_: TokenStream) -> TokenStream {
+    let sm = std::fs::metadata("stat_file").unwrap();
+    let is_link = std::fs::read_link("link_file").is_ok();
+    let om = std::fs::File::open("opened_file").unwrap().metadata().unwrap();
+    format!(
+        "\"{}:{:o}:{}:{}:{}\"",
+        sm.len(),
+        sm.mode() & 0o777,
+        sm.nlink(),
+        is_link,
+        om.len()
+    )
+    .parse()
+    .unwrap()
+}
+"#,
+    );
+    write(
+        p.root.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nprobe={path='../probe'}\n",
+    );
+    write(
+        p.root.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", probe::inspect!()); }\n",
+    );
+    write(
+        p.root.join("reader/Cargo.toml"),
+        "[package]\nname='reader'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("reader/src/lib.rs"),
+        "pub const STAT_CONTENTS: &str = include_str!(\"../../stat_file\");\n",
+    );
+
+    let stat_file = p.root.join("stat_file");
+    let link_file = p.root.join("link_file");
+    let opened_file = p.root.join("opened_file");
+    write(&stat_file, "aaaaaa");
+    write(&link_file, "bbbb");
+    write(&opened_file, "cccccc");
+    fs::set_permissions(&stat_file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&link_file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&opened_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let build_app = |expected: &str| {
+        let log = p.temp.path().join("probed-app.log");
+        let _ = fs::remove_file(&log);
+        p.clean();
+        success(
+            p.command()
+                .env("JATO_WHOLE_BUILDS", "0")
+                .env("JATO_LOG", &log)
+                .args(["build", "-p", "app"]),
+        );
+        assert_eq!(
+            String::from_utf8(success(&mut Command::new(p.root.join("target/debug/app"))).stdout)
+                .unwrap()
+                .trim(),
+            expected
+        );
+        fs::read_to_string(&log).unwrap_or_default()
+    };
+
+    // Cold compile.
+    let _ = build_app("6:644:1:false:6");
+
+    // 1. Different bytes of the SAME length/mode/links on `stat_file` -> HIT.
+    write(&stat_file, "zzzzzz");
+    let log = build_app("6:644:1:false:6");
+    assert!(
+        logged(&log, "app").iter().any(|d| d == "hit")
+            && !logged(&log, "app").iter().any(|d| d.starts_with("miss")),
+        "expected hit when stat-only file changed bytes at same length:\n{log}"
+    );
+
+    // 2. Different bytes, length, mode, and nlink on `link_file` -> HIT.
+    write(&link_file, "much longer text than before");
+    fs::set_permissions(&link_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let link_alias = p.temp.path().join("link_file_alias");
+    fs::hard_link(&link_file, &link_alias).unwrap();
+    let log = build_app("6:644:1:false:6");
+    assert!(
+        logged(&log, "app").iter().any(|d| d == "hit")
+            && !logged(&log, "app").iter().any(|d| d.starts_with("miss")),
+        "expected hit when readlink-only file changed bytes/len/mode/links:\n{log}"
+    );
+    fs::remove_file(&link_alias).unwrap();
+
+    // 3. Different bytes at the SAME length on `opened_file` -> MUST MISS
+    //    because `File::open` opened it for reading (`access.read == true`).
+    write(&opened_file, "dddddd");
+    let log = build_app("6:644:1:false:6");
+    assert!(
+        logged(&log, "app").iter().any(|d| d.starts_with("miss")),
+        "expected miss when opened-and-fstat file changed bytes at same length:\n{log}"
+    );
+
+    // 4. Changing `stat_file` length -> MUST MISS and report length change.
+    write(&stat_file, "seven!!");
+    let log = build_app("7:644:1:false:6");
+    assert!(
+        log.contains("the length of") && logged(&log, "app").iter().any(|d| d.starts_with("miss")),
+        "expected length mismatch miss for stat_file:\n{log}"
+    );
+
+    // 5. Changing `stat_file` owner mode -> MUST MISS.
+    fs::set_permissions(&stat_file, fs::Permissions::from_mode(0o744)).unwrap();
+    let log = build_app("7:744:1:false:6");
+    assert!(
+        logged(&log, "app").iter().any(|d| d.starts_with("miss")),
+        "expected mode mismatch miss for stat_file:\n{log}"
+    );
+    fs::set_permissions(&stat_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // 6. Adding a hard link to `stat_file` -> MUST MISS.
+    let stat_alias = p.temp.path().join("stat_file_alias");
+    fs::hard_link(&stat_file, &stat_alias).unwrap();
+    let log = build_app("7:644:2:false:6");
+    assert!(
+        logged(&log, "app").iter().any(|d| d.starts_with("miss")),
+        "expected nlink mismatch miss for stat_file:\n{log}"
+    );
+    fs::remove_file(&stat_alias).unwrap();
+
+    // 7. Replacing `link_file` with a symlink -> MUST MISS.
+    fs::remove_file(&link_file).unwrap();
+    std::os::unix::fs::symlink(&stat_file, &link_file).unwrap();
+    let log = build_app("7:644:1:true:6");
+    assert!(
+        logged(&log, "app").iter().any(|d| d.starts_with("miss")),
+        "expected symlink miss for link_file:\n{log}"
+    );
+    fs::remove_file(&link_file).unwrap();
+    write(&link_file, "plain");
+
+    // 8. Whole build merging `app` (`Probed(Some)`) with `reader` (`File` on
+    //    the exact same `stat_file`) records cleanly, hits on repeat, and
+    //    misses when `stat_file` bytes change (because `reader` read them).
+    p.clean();
+    let stored_before = p.count("build_stored");
+    success(p.command().args(["check", "--workspace"]));
+    assert_eq!(
+        p.count("build_stored"),
+        stored_before + 1,
+        "whole build merging Probed(Some) and File on stat_file must record:\n{}",
+        p.stats()
+    );
+    p.clean();
+    let hits_before = p.count("build_hit");
+    success(p.command().args(["check", "--workspace"]));
+    assert_eq!(
+        p.count("build_hit"),
+        hits_before + 1,
+        "repeat whole build must hit:\n{}",
+        p.stats()
+    );
+    write(&stat_file, "OTHER!!");
+    p.clean();
+    let hits_before = p.count("build_hit");
+    success(p.command().args(["check", "--workspace"]));
+    assert_eq!(
+        p.count("build_hit"),
+        hits_before,
+        "whole build must miss when stat_file bytes change while reader reads it:\n{}",
+        p.stats()
+    );
+
+    // 9. `jato diag` guards `State::Probed` length changes soundly.
+    write(
+        p.root.join("app/src/main.rs"),
+        "fn main() { let s = probe::inspect!(); assert!(!s.is_empty()); let _unused_check: [u8; 7] = [0; 7]; }\n",
+    );
+    success(p.command().args(["check", "-p", "app"]));
+    let diag1 = success(p.command().args(["diag", "-p", "app"]));
+    assert!(diag1.status.success());
+    // Changing `stat_file` length must invalidate the `GuardCheck::Probed` guard
+    // so `jato diag` falls back / re-checks instead of serving a stale verdict.
+    write(
+        p.root.join("app/src/main.rs"),
+        "fn main() { const S: &str = probe::inspect!(); const _: () = assert!(S.len() == 15); }\n",
+    );
+    success(p.command().args(["check", "-p", "app"]));
+    let _ = success(p.command().args(["diag", "-p", "app"]));
+    write(&stat_file, "much_longer_now");
+    let diag_fail = p.command().args(["diag", "-p", "app"]).output().unwrap();
+    assert!(
+        !diag_fail.status.success(),
+        "jato diag must detect stat_file length change via GuardCheck::Probed"
     );
 }

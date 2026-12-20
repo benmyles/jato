@@ -762,7 +762,7 @@ pub fn record(
                 {
                     continue;
                 }
-                if matches!(input.state, State::File(..)) || input.state.absent() {
+                if input.state.is_file() || input.state.absent() {
                     let read = crate::command::ChildRead::at(Some(reads), *window, i);
                     if read.before_write(
                         access,
@@ -784,10 +784,17 @@ pub fn record(
                     && place.0 == roots::TARGET
                     && Manifest::is_build_script_out_path(&place.1)
                     && link.is_none()
-                    && let State::File(digest, mode, 1) = &input.state
                     && old.encoding == Encoding::Raw
-                    && old.digest == *digest
-                    && old.mode & 0o7777 == u32::from(*mode)
+                    && match &input.state {
+                        State::File(digest, mode, 1) => {
+                            old.digest == *digest && old.mode & 0o7777 == u32::from(*mode)
+                        }
+                        State::Probed(Some(file)) if file.links == 1 => {
+                            old.size == file.size && old.mode & 0o7777 == u32::from(file.mode)
+                        }
+                        State::Probed(None) => true,
+                        _ => false,
+                    }
                 {
                     continue;
                 }
@@ -837,11 +844,32 @@ pub fn record(
                 }
             }
             if let Some((prior_link, state)) = child_inputs.get_mut(&place) {
-                if *prior_link != link || !state.merge(&input.state) {
+                if *prior_link != link {
                     return Err(format!(
                         "nested tools observed different inputs at {}",
                         place.1.display()
                     ));
+                }
+                if !state.merge(&input.state) {
+                    let Some(probed_size) = state.merge_probed_file(&input.state) else {
+                        return Err(format!(
+                            "nested tools observed different inputs at {}",
+                            place.1.display()
+                        ));
+                    };
+                    if !crate::command::verify_probed_file_size(
+                        store,
+                        roots,
+                        place.0,
+                        &place.1,
+                        state,
+                        probed_size,
+                    ) {
+                        return Err(format!(
+                            "nested tools observed different inputs at {}",
+                            place.1.display()
+                        ));
+                    }
                 }
             } else {
                 child_inputs.insert(place, (link, input.state.clone()));
@@ -1144,13 +1172,34 @@ pub fn record(
         .map(|i| (i.root, i.path.clone()))
         .collect();
     for input in &mut manifest.inputs {
-        if let Some((link, state)) = child_inputs.remove(&(input.root, input.path.clone()))
-            && (input.link != link || !input.state.merge(&state))
-        {
-            return Err(format!(
-                "nested tool observed different input at {}",
-                input.path.display()
-            ));
+        if let Some((link, state)) = child_inputs.remove(&(input.root, input.path.clone())) {
+            if input.link != link {
+                return Err(format!(
+                    "nested tool observed different input at {}",
+                    input.path.display()
+                ));
+            }
+            if !input.state.merge(&state) {
+                let Some(probed_size) = input.state.merge_probed_file(&state) else {
+                    return Err(format!(
+                        "nested tool observed different input at {}",
+                        input.path.display()
+                    ));
+                };
+                if !crate::command::verify_probed_file_size(
+                    store,
+                    roots,
+                    input.root,
+                    &input.path,
+                    &input.state,
+                    probed_size,
+                ) {
+                    return Err(format!(
+                        "nested tool observed different input at {}",
+                        input.path.display()
+                    ));
+                }
+            }
         }
     }
     for (place, (link, state)) in child_inputs {

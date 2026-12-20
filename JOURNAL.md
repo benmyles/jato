@@ -1,5 +1,36 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.309
+
+Measured on the shared host from 4 hours of harvested `jato why` logs (`04:00Z`–`08:00Z`) and live `jato stats --json` deltas on `0.22.307`:
+
+1. Downstream `.rlib changed` misses accounted for **1,051 unit misses costing 16,905.9 s (4.70 CPU hours)** in 4 hours (`libshiftup_domain-*.rlib` alone drove 149 misses / 2,000.6 s, `libshiftup_db-*.rlib` 85 misses / 847.2 s). `strace -f` on both current `rustc` and Rust `1.89.0` confirmed that compiling a downstream `--crate-type lib` calls only `readlink` (`-1 EINVAL`) on transitive dependency `.rlib`s and all sysroot `.rlib`s — never `statx` or `openat` — while reading only the `.rmeta` beside them. Binaries and tests (`--bin`/`--test`) open and link `.rlib`s normally (`openat(O_RDONLY)` -> `access.read = true`).
+2. Hashing probed-only `.rlib`s and sysroot archives drove **97.68 GB** of `hashed_bytes` over 38 minutes (`154 GB/h`) on `0.22.307`.
+
+What changed:
+
+- Added `ProbedFile { size, mode, links }` and `State::Probed(Option<ProbedFile>)` in `src/manifest.rs` (wire tags `18` and `19`, backwards-compatible with existing caches, zero-alloc pin scan kept in sync) and `Changed::Size` (`"size"`). `Probed(None)` records `readlink`-only regular files and checks kind and symlink status alone; `Probed(Some(..))` records `stat`/`statx`/`access`/`O_PATH` probes and checks kind, symlink status, link count, mode (including cross-umask restatement in `with_the_modes_here`), and byte length without opening or hashing the file.
+- Updated `record()` (`src/command.rs`) so `Scope::Unit` records `State::Probed` when `access.probed` is set and the file was never read, executed, written, created, or removed. Added `State::merge_probed_file` and `verify_probed_file_size` across `Parts::add`, `record()` (including `carry()`), and `src/scripts_cache.rs` so `Probed(Some)` only upgrades to `State::File`/`Program`/`Update` after proving the recorded size matches the live file and digest. Updated `supplied_in_target`, `supplied_here`, `found_now`, `compiler_listings`, and `restored_probes` to treat `State::Probed` consistently with `State::File`.
+- Added `GuardCheck::Probed = 8` and `GuardCheck::LinkProbed = 9` in `src/diag.rs` across `observed_plan_guards`, `GuardFile::referent`, `SharedGuards`, and `recheck_extern_guard` so `jato diag` checks probed non-target inputs by length/mode/links or kind/symlink without hashing, while `UnitInputs::target_files` stops adding probed-only `.rlib`s to `CheckPlan.target_deps` on unit hits.
+
+Real-workspace A/B check on a 20-crate workspace (`leaf` -> 18 downstream libs -> `app`, release binary, isolated caches):
+
+| check | 0.22.308 | 0.22.309 |
+|---|---|---|
+| `split-debuginfo='unpacked'` cold build `hashed_bytes` | `517.53 MB` | `489.58 MB` (`-27.95 MB`) |
+| `split-debuginfo='unpacked'` after rebuilding `leaf` (distinct `.rlib`, identical `.rmeta`) — 18 downstream libs | `152.4 ms` / `0` hits / `18` misses / `0.85 MB` hashed | `130.3 ms` / `18` hits / `0` misses / `0.00 MB` hashed |
+| `split-debuginfo='unpacked'` after rebuilding `leaf` — `app` (links `.rlib`) | `0` hits / `1` miss (`330.2 ms`, `out=48438`) | `0` hits / `1` miss (`348.8 ms`, `out=48438`) |
+| Standard workspace cold `hashed_bytes` / repeat libs check | `515.98 MB` / `153.4 ms` (`0.18 MB` hashed) | `489.50 MB` (`-26.48 MB`) / `76.1 ms` (2.02x faster, `0.00 MB` hashed) |
+| `bench/same.py` comparing whole-build target (`0.22.308` vs `0.22.309`) | — | `149 / 149` real files byte-identical (`0` differing; only Cargo's `.cargo-build-lock` absent on whole-build hit) |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `manifest::tests::probed_file_round_trip_check_and_merge` | no `State::Probed` variant or wire tags `18`/`19` | round-trips `Probed(Some)` and `Probed(None)`, checks size/mode/links/symlink/removal without hashing, verifies `with_the_modes_here`, `State::merge`, and `merge_probed_file` |
+| `a_library_whose_dependency_archive_was_only_probed_hits_when_rebuilt` | downstream library misses when dependency `.rlib` changes beside identical `.rmeta` | downstream library hits with `State::Probed(None)` when `.rlib` changes bytes/length or is hard-linked (`nlink` 1 -> 2), misses when `.rlib` is removed or replaced with a symlink, and binary linking `.rlib` still checks bytes and relinks (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+| `a_compiler_probed_file_checks_length_mode_and_links_without_its_bytes` | macro-probed file hashes full bytes on every check | `stat`-probed file hits on same-length content edit, misses on length/mode/hard-link/symlink/removal changes; `File::open` + `fstat` still checks bytes; whole build merges probing crate + reading crate (`Probed(Some)` + `File`) cleanly; `jato diag` invalidates via `GuardCheck::Probed` when probed fixture changes length (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+
 ## 2026-12-20 · Jato 0.22.308
 
 Measured on the shared host from 2 hours of harvested `jato why` logs (`04:00Z`–`06:00Z`, 3,038 deduplicated misses):

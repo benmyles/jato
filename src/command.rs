@@ -7576,6 +7576,8 @@ fn state_label(state: &State) -> &'static str {
         State::Program(..) => "program",
         State::Update(..) => "update",
         State::File(..) => "file",
+        State::Probed(Some(_)) => "probed",
+        State::Probed(None) => "link_probed",
         State::Failed(_) => "lookup",
         State::Replaced => "replaced",
         State::CreatedDirectory(_) => "created_directory",
@@ -7606,6 +7608,43 @@ fn replacement_matches(output: &Output, digest: &Digest, mode: u16) -> bool {
         && output.encoding == Encoding::Raw
         && output.digest == *digest
         && output.mode & 0o7777 == u32::from(mode)
+}
+
+/// Verify that a regular file observed with a content digest also has the
+/// exact length recorded by an earlier `stat`/`access` probe before upgrading
+/// the probed observation into that stronger file state.
+pub(crate) fn verify_probed_file_size(
+    store: &mut Store,
+    roots: &Roots,
+    root: u8,
+    rel: &Path,
+    state: &State,
+    probed_size: u64,
+) -> bool {
+    let (digest, program, update) = match state {
+        State::File(d, _, _) => (*d, false, false),
+        State::Program(d, _, _) => (*d, true, false),
+        State::Update(d, _, _) => (*d, false, true),
+        _ => return false,
+    };
+    let Some(path) = roots.join(root, rel) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != probed_size {
+        return false;
+    }
+    let stamp = Stamp::of(&meta);
+    let actual = if program {
+        store.digest_known(&path, stamp)
+    } else if root == roots::TARGET && !update {
+        store.digest_placed(&path, stamp, roots)
+    } else {
+        store.digest_seen(&path, stamp)
+    };
+    actual.is_ok_and(|d| d == digest)
 }
 
 /// What the compiler commands inside a build relied on and wrote, gathered
@@ -7644,6 +7683,10 @@ pub struct Parts {
     /// Places two commands found in different states. That is expected of
     /// what the build itself wrote in between, and nothing else.
     differing: BTreeMap<Place, Disagreement>,
+    /// Probed file lengths that upgraded into a stronger file observation
+    /// (`State::File`/`Program`/`Update`) and must be verified against that
+    /// digest before recording the build.
+    probed_sizes: HashMap<Place, u64>,
     /// Compiler, observed input number and live mkdir evidence. A workspace
     /// twin and its absolute input must refer to the same observed name.
     directories: HashMap<u32, Vec<(usize, u32, observe::DirectoryAttempt)>>,
@@ -8551,11 +8594,18 @@ impl Parts {
                 if input.root == roots::TARGET
                     && at.0 == roots::TARGET
                     && input.link.is_none()
-                    && let State::File(digest, mode, 1) = &input.state
                     && let Some(old) = self.outputs.get(&at)
                     && old.encoding == Encoding::Raw
-                    && old.digest == *digest
-                    && old.mode & 0o7777 == u32::from(*mode)
+                    && match &input.state {
+                        State::File(digest, mode, 1) => {
+                            old.digest == *digest && old.mode & 0o7777 == u32::from(*mode)
+                        }
+                        State::Probed(Some(file)) if file.links == 1 => {
+                            old.size == file.size && old.mode & 0o7777 == u32::from(file.mode)
+                        }
+                        State::Probed(None) => true,
+                        _ => false,
+                    }
                     && Manifest::is_build_script_out_path(&at.1)
                     && let Some(writer) = self.scripted.iter().rev().find(|s| s.wrote.contains(&at))
                     && writer.under == under
@@ -8612,8 +8662,12 @@ impl Parts {
                     && at.0 == roots::TARGET
                     && input.link.is_none()
                     && (matches!(input.state, State::Dir(Some(_), _))
-                        || (matches!(input.state, State::File(_, _, 1))
-                            && Manifest::is_build_script_out_path(&at.1)))
+                        || (matches!(
+                            input.state,
+                            State::File(_, _, 1)
+                                | State::Probed(Some(crate::manifest::ProbedFile { links: 1, .. }))
+                                | State::Probed(None)
+                        ) && Manifest::is_build_script_out_path(&at.1)))
                 {
                     if matches!(input.state, State::Dir(Some(_), _)) {
                         self.directory_readers
@@ -8653,7 +8707,6 @@ impl Parts {
             {
                 if input.root == roots::TARGET
                     && link.is_none()
-                    && let State::File(digest, mode, 1) = &input.state
                     && window.after_tool(*writer)
                     && !self.differing.contains_key(&at)
                     && matches!(
@@ -8661,7 +8714,17 @@ impl Parts {
                         Some((None, State::RequiresAbsence | State::File(_, _, 1)))
                     )
                     && let Some(output) = self.outputs.get(&at)
-                    && replacement_matches(output, digest, *mode)
+                    && match &input.state {
+                        State::File(digest, mode, 1) => replacement_matches(output, digest, *mode),
+                        State::Probed(Some(file)) if file.links == 1 => {
+                            output.needs_single_link()
+                                && output.encoding == Encoding::Raw
+                                && output.size == file.size
+                                && output.mode & 0o7777 == u32::from(file.mode)
+                        }
+                        State::Probed(None) => output.needs_single_link(),
+                        _ => false,
+                    }
                 {
                     continue;
                 }
@@ -8679,12 +8742,28 @@ impl Parts {
             match self.inputs.get_mut(&at) {
                 None => drop(self.inputs.insert(at, value)),
                 Some(earlier) => {
-                    if earlier.0 != value.0 || !earlier.1.merge(&value.1) {
+                    if earlier.0 != value.0 {
                         self.differing.entry(at).or_insert_with(|| Disagreement {
                             contributor,
                             before: state_label(&earlier.1),
                             after: state_label(&value.1),
                         });
+                    } else if !earlier.1.merge(&value.1) {
+                        if let Some(size) = earlier.1.merge_probed_file(&value.1) {
+                            if *self.probed_sizes.entry(at.clone()).or_insert(size) != size {
+                                self.differing.entry(at).or_insert_with(|| Disagreement {
+                                    contributor,
+                                    before: state_label(&earlier.1),
+                                    after: state_label(&value.1),
+                                });
+                            }
+                        } else {
+                            self.differing.entry(at).or_insert_with(|| Disagreement {
+                                contributor,
+                                before: state_label(&earlier.1),
+                                after: state_label(&value.1),
+                            });
+                        }
                     }
                 }
             }
@@ -8695,7 +8774,12 @@ impl Parts {
             for input in &manifest.inputs {
                 if input.root == roots::TARGET
                     && input.link.is_none()
-                    && matches!(input.state, State::File(_, _, 1))
+                    && matches!(
+                        input.state,
+                        State::File(_, _, 1)
+                            | State::Probed(Some(crate::manifest::ProbedFile { links: 1, .. }))
+                            | State::Probed(None)
+                    )
                     && let Some(parent) = input.path.parent()
                     && listed.contains(parent)
                     && let Some(name) = input.path.file_name()
@@ -16469,7 +16553,10 @@ fn record(
                         }
                         None => parts.is_some_and(|parts| {
                             !parts.removed.contains(place)
-                                && matches!(parts.inputs.get(place), Some((None, State::File(..))))
+                                && parts
+                                    .inputs
+                                    .get(place)
+                                    .is_some_and(|(link, state)| link.is_none() && state.is_file())
                         }),
                     };
                     found && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
@@ -17864,8 +17951,35 @@ fn record(
                     {
                         return Err(format!("{} changed while it ran", path.display()));
                     }
-                    State::observed_file(store, path, stamp, roots, root, access)
-                        .map_err(|e| format!("{}: {e}", path.display()))?
+                    // A compiler that only asked about a regular file without
+                    // opening or executing it cannot have seen its bytes. Keep
+                    // what asking shows (or link-only existence for `readlink`),
+                    // never hashing the file.
+                    let only_probed = job.scope == Scope::Unit
+                        && access.probed
+                        && !access.read
+                        && !access.executed
+                        && !access.updated
+                        && !access.written
+                        && !access.created
+                        && !access.removed
+                        && !access.tried_removal
+                        && !access.exclusive_create
+                        && !access.appeared;
+                    if only_probed {
+                        if access.link_only {
+                            State::Probed(None)
+                        } else {
+                            State::Probed(Some(crate::manifest::ProbedFile {
+                                size: first.size,
+                                mode: access.mode,
+                                links: access.links,
+                            }))
+                        }
+                    } else {
+                        State::observed_file(store, path, stamp, roots, root, access)
+                            .map_err(|e| format!("{}: {e}", path.display()))?
+                    }
                 }
             }
             Kind::Other if access.read => {
@@ -18375,24 +18489,43 @@ fn record(
         }
         // A stat by Cargo cannot replace a readdir by a compiler, build
         // script, or retained part of the build this one started from.
+        let mut probed_sizes: HashMap<Place, u64> = parts.probed_sizes.clone();
         let mut merge = |inputs: &mut Vec<Input>, input: Input| -> Result<(), String> {
             let place = (input.root, input.path.clone());
             use std::collections::hash_map::Entry;
             match have.entry(place) {
                 Entry::Occupied(at) => {
                     let earlier = &mut inputs[*at.get()];
-                    if (matches!(
+                    let probed = matches!(earlier.state, State::Probed(..))
+                        || matches!(input.state, State::Probed(..));
+                    if matches!(
                         input.state,
                         State::Dir(Some(_), _)
                             | State::RequiresAbsence
                             | State::SuppliedDirectory(_)
-                    ) || carried.contains_key(at.key()))
-                        && (earlier.link != input.link || !earlier.state.merge(&input.state))
+                    ) || probed
+                        || carried.contains_key(at.key())
                     {
-                        return Err(format!(
-                            "inconsistent observations of {}",
-                            input.path.display()
-                        ));
+                        if earlier.link != input.link {
+                            return Err(format!(
+                                "inconsistent observations of {}",
+                                input.path.display()
+                            ));
+                        }
+                        if !earlier.state.merge(&input.state) {
+                            let Some(size) = earlier.state.merge_probed_file(&input.state) else {
+                                return Err(format!(
+                                    "inconsistent observations of {}",
+                                    input.path.display()
+                                ));
+                            };
+                            if *probed_sizes.entry(at.key().clone()).or_insert(size) != size {
+                                return Err(format!(
+                                    "inconsistent observations of {}",
+                                    input.path.display()
+                                ));
+                            }
+                        }
                     }
                 }
                 Entry::Vacant(at) => {
@@ -18952,6 +19085,24 @@ fn record(
                 }
             }
         }
+        for (place, probed_size) in &probed_sizes {
+            if let Some(&at) = have.get(place) {
+                let input = &manifest.inputs[at];
+                if !verify_probed_file_size(
+                    store,
+                    roots,
+                    input.root,
+                    &input.path,
+                    &input.state,
+                    *probed_size,
+                ) {
+                    return Err(format!(
+                        "inconsistent observations of {}",
+                        input.path.display()
+                    ));
+                }
+            }
+        }
         // A variable a compiler read with the value this command was
         // started with is this command's to depend on. Keep it even if
         // Cargo supplied a different value to another compiler. When
@@ -19339,10 +19490,7 @@ fn record(
         for input in &manifest.inputs {
             if input.root == roots::TARGET
                 && input.link.is_none()
-                && matches!(
-                    input.state,
-                    State::File(..) | State::Program(..) | State::Update(..)
-                )
+                && input.state.is_file()
                 && let Some(dir) = input.path.parent()
                 && let Some(name) = input.path.file_name()
                 && listed_here.contains(dir)
