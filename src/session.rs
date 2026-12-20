@@ -1358,6 +1358,7 @@ impl Server {
             if found.is_none() {
                 job.settle_proof(checked.take_proof());
                 job.settle_primary_proof(checked.take_primary_proof());
+                job.settle_said_proof(checked.take_said_proof());
             }
         }
         let run = UnitRun {

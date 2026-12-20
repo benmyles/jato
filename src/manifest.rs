@@ -578,7 +578,7 @@ pub const LIBRARY_PATH: &[u8] = b"LD_LIBRARY_PATH";
 /// shown the directory at the same place, wherever the directory is.
 pub const MOUNT_AT: &[u8] = b"JATO_MOUNT_AT";
 
-const TARGET_DIR: &[u8] = b"CARGO_TARGET_DIR";
+pub(crate) const TARGET_DIR: &[u8] = b"CARGO_TARGET_DIR";
 
 pub(crate) const PRIMARY_PACKAGE: &[u8] = b"CARGO_PRIMARY_PACKAGE";
 
@@ -2177,6 +2177,10 @@ pub struct Here<'a> {
     /// The result is looked at as one made with the opposite standard
     /// `CARGO_PRIMARY_PACKAGE`, to measure this compilation by.
     primary_elsewhere: bool,
+    /// The result is looked at as a hidden (`MOUNT_AT`) result made with the
+    /// opposite `CARGO_TARGET_DIR` presence (set vs unset), to prove
+    /// `SAID_ALIKE` invariance.
+    said_elsewhere: bool,
     /// The `CARGO_TARGET_DIR` the build was started with, as a record
     /// keeps one, where the compiler here is given the variable naming
     /// the place its target directory is shown at instead
@@ -2329,6 +2333,7 @@ impl<'a> Here<'a> {
             primary_alike: false,
             elsewhere: false,
             primary_elsewhere: false,
+            said_elsewhere: false,
             target_dir_said: None,
             seen: HashMap::new(),
         }
@@ -2352,6 +2357,7 @@ impl<'a> Here<'a> {
             primary_alike: false,
             elsewhere: false,
             primary_elsewhere: false,
+            said_elsewhere: false,
             target_dir_said: None,
             seen: seen.0,
         }
@@ -4624,6 +4630,49 @@ impl Manifest {
         Some(held)
     }
 
+    /// Whether this hidden result (`MOUNT_AT`) would hold here except for
+    /// `CARGO_TARGET_DIR` being set vs unset (where both say no more than
+    /// which directory Cargo uses). Used to prove `SAID_ALIKE` for
+    /// `TargetOnly` hidden crates and already-portable `WORK_AT` /
+    /// `ProveTarget` crates when another build names the target directory
+    /// the other way.
+    pub(crate) fn holds_but_for_target_dir_said(
+        &self,
+        here: &mut Here<'_>,
+        store: &mut Store,
+    ) -> Option<Result<(), String>> {
+        let said = here.target_dir_said.as_ref()?;
+        if self.placed(here.roots).is_err()
+            || !self.env.iter().any(|(name, _)| name == MOUNT_AT)
+            || self.env.iter().any(|(name, _)| name == SAID_ALIKE)
+            || self.is_first_look()
+            || self.env.iter().any(|(name, value)| {
+                name == WORK_AT && value.as_deref().is_some_and(|v| v.ends_with(b"#unproven"))
+            })
+        {
+            return None;
+        }
+        let recorded = self
+            .env
+            .iter()
+            .find(|(name, _)| name == TARGET_DIR)
+            .map(|(_, value)| value.as_deref())?;
+        if recorded == said.as_deref() || !self.said_no_more(recorded) {
+            return None;
+        }
+        here.said_elsewhere = true;
+        let held = self
+            .settled_anywhere(here)
+            .map_err(|e| e.why)
+            .and_then(|()| {
+                self.inputs.iter().try_for_each(|input| {
+                    self.as_recorded(input, here, store).map_err(|(why, _)| why)
+                })
+            });
+        here.said_elsewhere = false;
+        Some(held)
+    }
+
     /// The inputs of this result that say a second time, by the name it
     /// had where the result was made, what another input says of the same
     /// file by its place in the workspace or the target directory: the
@@ -4809,7 +4858,8 @@ impl Manifest {
                     // that came out the same whether the variable was
                     // set or not says so.
                     said.as_deref() == recorded.as_deref()
-                        || (has(SAID_ALIKE) && self.said_no_more(recorded.as_deref()))
+                        || ((has(SAID_ALIKE) || here.said_elsewhere)
+                            && self.said_no_more(recorded.as_deref()))
                 };
                 if taken {
                     current = recorded.as_deref().map(std::borrow::Cow::Borrowed);
@@ -9041,5 +9091,125 @@ mod tests {
         let mut lp = State::Probed(None);
         assert!(lp.merge(&file));
         assert_eq!(lp, file);
+    }
+
+    #[test]
+    fn holds_but_for_target_dir_said_checks_hidden_records_only() {
+        use crate::roots::Root;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let roots = Roots {
+            work: Some(Root::at("/repo/c2".into())),
+            target: Some(Root::at("/repo/c2/target".into())),
+        };
+        let target_mark = roots.mark(b"/repo/c2/target").into_owned();
+        let make_env = |with_work_at: bool, said_set: bool| {
+            let mut env = Env::new();
+            env.insert(OsStr::from_bytes(MOUNT_AT).to_owned(), "/mnt/target".into());
+            env.insert(OsStr::from_bytes(SAID_ALIKE).to_owned(), "either".into());
+            if with_work_at {
+                env.insert(OsStr::from_bytes(WORK_AT).to_owned(), "/mnt/work".into());
+            }
+            if said_set {
+                env.insert(
+                    OsStr::from_bytes(TARGET_DIR).to_owned(),
+                    "/repo/c2/target".into(),
+                );
+            }
+            env
+        };
+
+        // 1. TargetOnly MOUNT_AT record with CARGO_TARGET_DIR=None matches caller with full target dir.
+        let hidden_unset = Manifest {
+            env: vec![
+                (MOUNT_AT.to_vec(), Some(b"/mnt/target".to_vec())),
+                (TARGET_DIR.to_vec(), None),
+            ],
+            ..Manifest::default()
+        };
+        let env_set = make_env(false, true);
+        let mut here = Here::new(&roots, &env_set, &[], None, false);
+        here.target_dir_said = Some(Some(target_mark.clone()));
+        assert!(hidden_unset.settled_anywhere(&mut here).is_err());
+        assert_eq!(
+            hidden_unset.holds_but_for_target_dir_said(&mut here, &mut store),
+            Some(Ok(()))
+        );
+        // Same spelling returns None (would have matched directly).
+        let env_unset = make_env(false, false);
+        let mut here_unset = Here::new(&roots, &env_unset, &[], None, false);
+        here_unset.target_dir_said = Some(None);
+        assert_eq!(
+            hidden_unset.holds_but_for_target_dir_said(&mut here_unset, &mut store),
+            None
+        );
+        // Opt-out (`target_dir_said = None`) returns None.
+        let mut here_off = Here::new(&roots, &env_set, &[], None, false);
+        assert_eq!(
+            hidden_unset.holds_but_for_target_dir_said(&mut here_off, &mut store),
+            None
+        );
+
+        // 2. Portable WORK_AT record with CARGO_TARGET_DIR=None matches caller with full target dir.
+        let work_unset = Manifest {
+            env: vec![
+                (MOUNT_AT.to_vec(), Some(b"/mnt/target".to_vec())),
+                (WORK_AT.to_vec(), Some(b"/mnt/work".to_vec())),
+                (TARGET_DIR.to_vec(), None),
+            ],
+            ..Manifest::default()
+        };
+        let env_work_set = make_env(true, true);
+        let mut here_work = Here::new(&roots, &env_work_set, &[], None, false);
+        here_work.target_dir_said = Some(Some(target_mark.clone()));
+        assert_eq!(
+            work_unset.holds_but_for_target_dir_said(&mut here_work, &mut store),
+            Some(Ok(()))
+        );
+
+        // 3. Rejects #first, #unproven, told (no MOUNT_AT), already SAID_ALIKE, and non-target path.
+        let mut first = work_unset.clone();
+        first.env[1].1 = Some(b"/mnt/work#first".to_vec());
+        assert_eq!(
+            first.holds_but_for_target_dir_said(&mut here_work, &mut store),
+            None
+        );
+
+        let mut unproven = work_unset.clone();
+        unproven.env[1].1 = Some(b"/mnt/work#unproven".to_vec());
+        assert_eq!(
+            unproven.holds_but_for_target_dir_said(&mut here_work, &mut store),
+            None
+        );
+
+        let told = Manifest {
+            env: vec![(TARGET_DIR.to_vec(), None)],
+            ..Manifest::default()
+        };
+        assert_eq!(
+            told.holds_but_for_target_dir_said(&mut here, &mut store),
+            None
+        );
+
+        let mut already = hidden_unset.clone();
+        already
+            .env
+            .push((SAID_ALIKE.to_vec(), Some(b"either".to_vec())));
+        assert_eq!(
+            already.holds_but_for_target_dir_said(&mut here, &mut store),
+            None
+        );
+
+        let other_dir = Manifest {
+            env: vec![
+                (MOUNT_AT.to_vec(), Some(b"/mnt/target".to_vec())),
+                (TARGET_DIR.to_vec(), Some(b"/elsewhere".to_vec())),
+            ],
+            ..Manifest::default()
+        };
+        assert_eq!(
+            other_dir.holds_but_for_target_dir_said(&mut here, &mut store),
+            None
+        );
     }
 }

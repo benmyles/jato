@@ -63071,3 +63071,362 @@ fn damaged_indexes_reported_in_stats_and_cleaned_by_gc() {
     assert_eq!(parsed_after["damaged_indexes"], 0);
     assert_eq!(parsed_after["damaged_index_bytes"], 0);
 }
+
+#[test]
+fn hidden_crates_prove_target_dir_invariance_across_set_and_unset() {
+    let p = Project::new();
+    let registry = p.temp.path().join("cargo/registry/src/fake-reg");
+    let make_crate = |dir: &Path, cargo_toml: &str, lib_rs: &str| {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), cargo_toml).unwrap();
+        fs::write(dir.join("src/lib.rs"), lib_rs).unwrap();
+    };
+
+    // 1. Clean proc-macro under CARGO_HOME (used by both a fetched crate and a
+    //    workspace crate).
+    let pm_dir = registry.join("clean-pm-0.1.0");
+    make_crate(
+        &pm_dir,
+        r#"[package]
+name = "clean-pm"
+version = "0.1.0"
+edition = "2021"
+[lib]
+proc-macro = true
+"#,
+        r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn forty_two(_input: TokenStream) -> TokenStream {
+    "42u32".parse().unwrap()
+}
+"#,
+    );
+
+    // 2. Fetched crate under CARGO_HOME that uses `clean-pm` (`TargetOnly`
+    //    hidden, like `thiserror` / `idna_adapter` / `smithay`).
+    let fetched_dir = registry.join("fetched-dep-0.1.0");
+    make_crate(
+        &fetched_dir,
+        &format!(
+            r#"[package]
+name = "fetched-dep"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+clean-pm = {{ path = {:?} }}
+"#,
+            pm_dir
+        ),
+        r#"pub fn fetched_value() -> u32 { clean_pm::forty_two!() }
+"#,
+    );
+
+    // 3. Proc-macro that branches on `CARGO_TARGET_DIR` being set vs unset
+    //    (in code output) and one that branches only in a compiler warning.
+    let branch_pm_dir = registry.join("branch-pm-0.1.0");
+    make_crate(
+        &branch_pm_dir,
+        r#"[package]
+name = "branch-pm"
+version = "0.1.0"
+edition = "2021"
+[lib]
+proc-macro = true
+"#,
+        r##"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn target_flag(_input: TokenStream) -> TokenStream {
+    if std::env::var_os("CARGO_TARGET_DIR").is_some() {
+        "100u32".parse().unwrap()
+    } else {
+        "200u32".parse().unwrap()
+    }
+}
+#[proc_macro]
+pub fn target_warn(_input: TokenStream) -> TokenStream {
+    if std::env::var_os("CARGO_TARGET_DIR").is_some() {
+        "#[deprecated(note = \"set-only-warning\")] pub fn warn_fn() -> u32 { 7 } pub fn call_warn() -> u32 { warn_fn() }".parse().unwrap()
+    } else {
+        "pub fn warn_fn() -> u32 { 7 } pub fn call_warn() -> u32 { warn_fn() }".parse().unwrap()
+    }
+}
+"##,
+    );
+
+    let branch_dep_dir = registry.join("branch-dep-0.1.0");
+    make_crate(
+        &branch_dep_dir,
+        &format!(
+            r#"[package]
+name = "branch-dep"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+branch-pm = {{ path = {:?} }}
+"#,
+            branch_pm_dir
+        ),
+        r#"pub fn flag_value() -> u32 { branch_pm::target_flag!() }
+"#,
+    );
+
+    let warn_dep_dir = registry.join("warn-dep-0.1.0");
+    make_crate(
+        &warn_dep_dir,
+        &format!(
+            r#"[package]
+name = "warn-dep"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+branch-pm = {{ path = {:?} }}
+"#,
+            branch_pm_dir
+        ),
+        r#"branch_pm::target_warn!();
+"#,
+    );
+
+    let opt_env_dep_dir = registry.join("opt-env-dep-0.1.0");
+    make_crate(
+        &opt_env_dep_dir,
+        &format!(
+            r#"[package]
+name = "opt-env-dep"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+clean-pm = {{ path = {:?} }}
+"#,
+            pm_dir
+        ),
+        r#"pub fn has_env() -> u32 {
+    let _ = clean_pm::forty_two!();
+    if option_env!("CARGO_TARGET_DIR").is_some() { 1 } else { 0 }
+}
+"#,
+    );
+
+    let make_ws = |dir: &Path, dep_name: &str, dep_path: &Path, body: &str| {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                r#"[package]
+name = "ws-app"
+version = "0.1.0"
+edition = "2021"
+[profile.dev]
+incremental = false
+[dependencies]
+clean-pm = {{ path = {:?} }}
+{dep_name} = {{ path = {:?} }}
+"#,
+                pm_dir, dep_path
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.rs"), body).unwrap();
+    };
+
+    let run_mode = |dir: &Path, mode: &str, extra_env: &[(&str, &str)]| {
+        let mut cmd = p.command_in(dir);
+        match mode {
+            "unset" => {
+                cmd.env_remove("CARGO_TARGET_DIR");
+            }
+            "full" => {
+                cmd.env("CARGO_TARGET_DIR", dir.join("target"));
+            }
+            "rel" => {
+                cmd.env("CARGO_TARGET_DIR", "target");
+            }
+            other => panic!("unexpected mode {other}"),
+        }
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        success(cmd.args(["run", "-q"]))
+    };
+
+    // Part A: Clean fetched crate (`TargetOnly`) + clean workspace crate (`ProveWork`).
+    // c1 (unset, told) -> c2 (unset, proves WORK_AT without SAID_ALIKE) ->
+    // c3 (full, proves SAID_ALIKE for both fetched TargetOnly and workspace WORK_AT,
+    //     and promotes both earlier records) ->
+    // c4 (rel, 0 misses) -> c5 (unset, 0 misses) -> c6 (full, 0 misses).
+    let body_clean = r#"fn main() {
+    println!("{}:{}", fetched_dep::fetched_value(), clean_pm::forty_two!());
+}
+"#;
+    let c1 = p.temp.path().join("a1");
+    let c2 = p.temp.path().join("nested/a2-long");
+    let c3 = p.temp.path().join("nested/deep/a3-longer-name");
+    let c4 = p.temp.path().join("a4-rel-target-dir");
+    let c5 = p.temp.path().join("nested/a5-unset-again");
+    let c6 = p.temp.path().join("nested/deep/a6-full-again");
+    for c in [&c1, &c2, &c3, &c4, &c5, &c6] {
+        make_ws(c, "fetched-dep", &fetched_dir, body_clean);
+    }
+
+    let out1 = run_mode(&c1, "unset", &[]);
+    assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "42:42");
+
+    // c2 (unset) reuses fetched-dep (unset) and proves ws-app WORK_AT (unset, no SAID_ALIKE).
+    let out2 = run_mode(&c2, "unset", &[]);
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "42:42");
+    let proved_after_c2 = p.count("place_proved");
+
+    // c3 (full) proves SAID_ALIKE for fetched-dep (TargetOnly) and ws-app (WORK_AT)
+    // in a single pass, running ws-app hidden against c2's portable WORK_AT record,
+    // and promotes both earlier records via commit_beside.
+    let out3 = run_mode(&c3, "full", &[("JATO_LOG", "debug")]);
+    assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "42:42");
+    let log3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(
+        log3.contains("[fetched_dep] promoted hidden result for either CARGO_TARGET_DIR"),
+        "c3 must promote fetched-dep for either CARGO_TARGET_DIR:\n{log3}"
+    );
+    assert!(
+        log3.contains("[ws_app] promoted hidden result for either CARGO_TARGET_DIR"),
+        "c3 must promote ws-app for either CARGO_TARGET_DIR:\n{log3}"
+    );
+    assert!(
+        p.count("place_proved") > proved_after_c2,
+        "c3 must prove ws-app hidden against portable WORK_AT:\n{}",
+        p.stats()
+    );
+
+    // c5 (unset) and c6 (full) must hit with 0 misses for both `fetched-dep`
+    // (`TargetOnly`) and `ws-app` (`ProveWork`), confirming both records carry
+    // `SAID_ALIKE` (including the promoted `c1`/`c2` records).
+    let misses_before_reuse = p.count("miss");
+    for (dir, mode) in [(&c5, "unset"), (&c6, "full")] {
+        let out = run_mode(dir, mode, &[]);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42:42");
+        assert_eq!(
+            p.count("miss"),
+            misses_before_reuse,
+            "{mode} in {} must hit after SAID_ALIKE proof:\n{}",
+            dir.display(),
+            p.stats()
+        );
+    }
+
+    // c4 (relative "target"): `ws-app` (whose cwd is the workspace root, so
+    // "target" resolves to `real`) hits with 0 misses, while `fetched-dep`
+    // (whose cwd is in CARGO_HOME, so relative "target" points elsewhere)
+    // intentionally stays separate (`says_no_more` is false).
+    let out4 = run_mode(&c4, "rel", &[]);
+    assert_eq!(String::from_utf8_lossy(&out4.stdout).trim(), "42:42");
+    let why4 =
+        String::from_utf8_lossy(&success(p.command_in(&c4).args(["why"])).stdout).into_owned();
+    assert!(
+        !why4.contains("[ws_app] miss:"),
+        "ws-app must hit under relative CARGO_TARGET_DIR=target after SAID_ALIKE proof:\n{why4}"
+    );
+    assert!(
+        why4.contains("[fetched_dep] miss:"),
+        "fetched-dep under CARGO_HOME must stay separate for relative CARGO_TARGET_DIR=target:\n{why4}"
+    );
+
+    // JATO_SAY_TARGET=0 opt-out keeps unset and full separate.
+    let c7 = p.temp.path().join("a7-optout");
+    make_ws(&c7, "fetched-dep", &fetched_dir, body_clean);
+    let misses_before_optout = p.count("miss");
+    let out7 = run_mode(&c7, "rel", &[("JATO_SAY_TARGET", "0")]);
+    assert_eq!(String::from_utf8_lossy(&out7.stdout).trim(), "42:42");
+    let why7 =
+        String::from_utf8_lossy(&success(p.command_in(&c7).args(["why"])).stdout).into_owned();
+    assert!(
+        p.count("miss") > misses_before_optout && why7.contains("[ws_app] miss:"),
+        "JATO_SAY_TARGET=0 must not accept SAID_ALIKE for ws-app under relative target:\n{why7}\n{}",
+        p.stats()
+    );
+
+    // Part B: Macro that branches on CARGO_TARGET_DIR presence must stay separate.
+    let body_branch = r#"fn main() {
+    println!("{}", branch_dep::flag_value());
+}
+"#;
+    let b1 = p.temp.path().join("b1");
+    let b2 = p.temp.path().join("nested/b2-long");
+    let b3 = p.temp.path().join("b3-check-unset");
+    let b4 = p.temp.path().join("nested/deep/b4-check-full");
+    for b in [&b1, &b2, &b3, &b4] {
+        make_ws(b, "branch-dep", &branch_dep_dir, body_branch);
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&run_mode(&b1, "unset", &[]).stdout).trim(),
+        "200"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_mode(&b2, "full", &[]).stdout).trim(),
+        "100"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_mode(&b3, "unset", &[]).stdout).trim(),
+        "200"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_mode(&b4, "full", &[]).stdout).trim(),
+        "100"
+    );
+
+    // Part C: Macro that emits a warning only when CARGO_TARGET_DIR is set must stay separate.
+    let body_warn = r#"fn main() {
+    println!("{}", warn_dep::call_warn());
+}
+"#;
+    let w1 = p.temp.path().join("w1");
+    let w2 = p.temp.path().join("nested/w2-long");
+    let w3 = p.temp.path().join("w3-check-unset");
+    let w4 = p.temp.path().join("nested/deep/w4-check-full");
+    for w in [&w1, &w2, &w3, &w4] {
+        make_ws(w, "warn-dep", &warn_dep_dir, body_warn);
+    }
+    let wo1 = run_mode(&w1, "unset", &[]);
+    assert!(!String::from_utf8_lossy(&wo1.stderr).contains("set-only-warning"));
+    let wo2 = run_mode(&w2, "full", &[]);
+    assert!(String::from_utf8_lossy(&wo2.stderr).contains("set-only-warning"));
+    let wo3 = run_mode(&w3, "unset", &[]);
+    assert!(
+        !String::from_utf8_lossy(&wo3.stderr).contains("set-only-warning"),
+        "unset build must not replay set-only warning:\n{}",
+        String::from_utf8_lossy(&wo3.stderr)
+    );
+    let wo4 = run_mode(&w4, "full", &[]);
+    assert!(
+        String::from_utf8_lossy(&wo4.stderr).contains("set-only-warning"),
+        "full build must preserve set-only warning:\n{}",
+        String::from_utf8_lossy(&wo4.stderr)
+    );
+
+    // Part D: Explicit `option_env!("CARGO_TARGET_DIR")` must stay separate.
+    let body_env = r#"fn main() {
+    println!("{}", opt_env_dep::has_env());
+}
+"#;
+    let e1 = p.temp.path().join("e1");
+    let e2 = p.temp.path().join("nested/e2-long");
+    let e3 = p.temp.path().join("e3-check-unset");
+    let e4 = p.temp.path().join("nested/deep/e4-check-full");
+    for e in [&e1, &e2, &e3, &e4] {
+        make_ws(e, "opt-env-dep", &opt_env_dep_dir, body_env);
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&run_mode(&e1, "unset", &[]).stdout).trim(),
+        "0"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_mode(&e2, "full", &[]).stdout).trim(),
+        "1"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_mode(&e3, "unset", &[]).stdout).trim(),
+        "0"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_mode(&e4, "full", &[]).stdout).trim(),
+        "1"
+    );
+}

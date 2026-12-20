@@ -1167,6 +1167,10 @@ pub struct Job {
     /// result) whose outputs and diagnostics are compared with this run to
     /// prove `CARGO_PRIMARY_PACKAGE` invariance.
     primary_proof: std::sync::Mutex<Option<PrimaryProof>>,
+    /// Hidden result (`MOUNT_AT` / `WORK_AT`) with the opposite
+    /// `CARGO_TARGET_DIR` presence (set vs unset) whose outputs, diagnostics,
+    /// and input paths are compared with this run to prove `SAID_ALIKE`.
+    said_proof: std::sync::Mutex<Option<SaidProof>>,
     /// Where the compiler is shown its workspace, if it is not to learn
     /// where that is either: a crate of a checkout that may run code not
     /// its own. Decided with `hidden`, and of no account without it.
@@ -1329,6 +1333,7 @@ impl Job {
             measure_said: Default::default(),
             measure_primary: Default::default(),
             primary_proof: Default::default(),
+            said_proof: Default::default(),
             shown: None,
             prove_target: false,
             signs: Default::default(),
@@ -1448,6 +1453,7 @@ impl Job {
             measure_said: Default::default(),
             measure_primary: Default::default(),
             primary_proof: Default::default(),
+            said_proof: Default::default(),
             shown: None,
             prove_target: false,
             signs: Default::default(),
@@ -1488,6 +1494,7 @@ impl Job {
             measure_said: Default::default(),
             measure_primary: Default::default(),
             primary_proof: Default::default(),
+            said_proof: Default::default(),
             shown: None,
             prove_target: false,
             signs: Default::default(),
@@ -2615,6 +2622,16 @@ impl Job {
             .and_then(|mut slot| slot.take())
     }
 
+    pub fn settle_said_proof(&self, proof: Option<SaidProof>) {
+        if let Ok(mut slot) = self.said_proof.lock() {
+            *slot = proof;
+        }
+    }
+
+    fn take_said_proof(&self) -> Option<SaidProof> {
+        self.said_proof.lock().ok().and_then(|mut slot| slot.take())
+    }
+
     /// Before the compiler runs: a command whose output named the place it
     /// was compiled under is compiled where it is, for as long as that is
     /// remembered.
@@ -3695,6 +3712,9 @@ pub struct UnitLookup {
     // Opposite-primary result at this checkout (or a portable WORK_AT result)
     // to compare this run against for CARGO_PRIMARY_PACKAGE invariance.
     primary_proof: Option<PrimaryProof>,
+    // Hidden result (`MOUNT_AT` / `WORK_AT`) with the opposite CARGO_TARGET_DIR
+    // presence (set vs unset) to compare against for `SAID_ALIKE` invariance.
+    said_proof: Option<SaidProof>,
 }
 
 impl UnitLookup {
@@ -3707,6 +3727,10 @@ impl UnitLookup {
 
     pub fn take_primary_proof(&mut self) -> Option<PrimaryProof> {
         self.primary_proof.take()
+    }
+
+    pub fn take_said_proof(&mut self) -> Option<SaidProof> {
+        self.said_proof.take()
     }
 }
 
@@ -3725,6 +3749,48 @@ pub struct PrimaryProof {
     promote: Option<PrimaryPromote>,
 }
 
+struct SaidPromote {
+    recipe: Digest,
+    key: Digest,
+    manifest: Manifest,
+    has_work_at: bool,
+}
+
+/// What an earlier hidden (`MOUNT_AT` / `WORK_AT`) compilation made with the
+/// opposite `CARGO_TARGET_DIR` presence (set vs unset): its diagnostics,
+/// deterministic outputs, observed input path set, and stored manifest to
+/// promote with `SAID_ALIKE` once this run proves invariance.
+pub struct SaidProof {
+    detail: Digest,
+    made: Vec<(PathBuf, u64, Digest)>,
+    inputs: Vec<(u8, PathBuf)>,
+    promote: Option<SaidPromote>,
+}
+
+fn input_paths(inputs: &[crate::manifest::Input]) -> Vec<(u8, PathBuf)> {
+    // Exclude ephemeral temp files/directories the compiler or linker itself
+    // created and removed (`State::RequiresAbsence`, e.g. `rustcXXXXXX`,
+    // `rmetaXXXXXX`, `ccXXXXXX.res`) and any probes inside those transient
+    // directories (such as linker searches under `rustcXXXXXX/raw-dylibs/`).
+    let absent: Vec<(u8, &Path)> = inputs
+        .iter()
+        .filter(|input| matches!(input.state, crate::manifest::State::RequiresAbsence))
+        .map(|input| (input.root, input.path.as_path()))
+        .collect();
+    let mut paths: Vec<(u8, PathBuf)> = inputs
+        .iter()
+        .filter(|input| {
+            !absent.iter().any(|&(root, temp)| {
+                input.root == root && (input.path == temp || input.path.starts_with(temp))
+            })
+        })
+        .map(|input| (input.root, input.path.clone()))
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
 fn primary_made(manifest: &Manifest) -> Option<Vec<(PathBuf, u64, Digest)>> {
     if manifest.outputs.iter().any(|out| {
         out.root != roots::TARGET
@@ -3736,8 +3802,10 @@ fn primary_made(manifest: &Manifest) -> Option<Vec<(PathBuf, u64, Digest)>> {
     if made.is_empty() {
         return None;
     }
-    let program = made.iter().any(|(path, ..)| path.extension().is_none());
-    if program && manifest.names_a_run() {
+    let linked = made
+        .iter()
+        .any(|(path, ..)| path.extension().is_none() || path.extension() == Some(OsStr::new("so")));
+    if linked && manifest.names_a_run() {
         return None;
     }
     made.sort_unstable();
@@ -4450,6 +4518,7 @@ fn search(
     let mut proof_same_target_dir = false;
     let here_has_target_dir = job.request.env.contains_key(OsStr::new(TARGET_DIR));
     let mut primary_proof: Option<PrimaryProof> = None;
+    let mut said_proof: Option<SaidProof> = None;
     // What a compiler's results that are tied to other checkouts say of
     // this one: whether one of them is of the same sources, and what
     // differs for the first that is not. A result that is tied elsewhere
@@ -4796,6 +4865,82 @@ fn search(
                     promote,
                 });
             }
+            let want_said = !tree
+                && here.target_dir_said.is_some()
+                && job.hide().is_some()
+                && said_proof.as_ref().is_none_or(|p| {
+                    p.promote.is_none()
+                        && manifest
+                            .env
+                            .iter()
+                            .any(|(name, _)| name == crate::manifest::WORK_AT)
+                });
+            if want_said
+                && let Some(Ok(())) = manifest.holds_but_for_target_dir_said(&mut here, store)
+                && let Some(made) = primary_made(&manifest)
+            {
+                let has_work_at = manifest
+                    .env
+                    .iter()
+                    .any(|(name, _)| name == crate::manifest::WORK_AT);
+                let usable_for_place_proof = want_proof
+                    && proof.is_none()
+                    && manifest.pins.is_empty()
+                    && if job.shown.is_some() {
+                        has_work_at
+                    } else {
+                        job.prove_target && !has_work_at
+                    };
+                if usable_for_place_proof {
+                    let mut place_made: Vec<Made> = manifest
+                        .made_alike()
+                        .into_iter()
+                        .map(|(path, size, digest)| Made {
+                            path,
+                            size,
+                            digest,
+                            mode: 0,
+                            take: false,
+                        })
+                        .collect();
+                    place_made.extend(manifest.made_per_run().into_iter().map(
+                        |(path, size, digest, mode)| Made {
+                            path,
+                            size,
+                            digest,
+                            mode,
+                            take: true,
+                        },
+                    ));
+                    if place_made.iter().any(|m| !m.take) {
+                        proof = Some(place_made);
+                        proof_same_target_dir = false;
+                        elsewhere.same = true;
+                        elsewhere.same_place = false;
+                        elsewhere.by = if has_work_at {
+                            "workspace is"
+                        } else {
+                            "target directory is"
+                        };
+                    }
+                }
+                let promote = store.record(candidate).and_then(|stored| {
+                    let raw =
+                        Manifest::decode_verified(&stored, cand_recipe, &candidate.key).ok()?;
+                    Some(SaidPromote {
+                        recipe: *cand_recipe,
+                        key: candidate.key,
+                        manifest: raw,
+                        has_work_at,
+                    })
+                });
+                said_proof = Some(SaidProof {
+                    detail: manifest.detail,
+                    made,
+                    inputs: input_paths(&manifest.inputs),
+                    promote,
+                });
+            }
             if tree
                 && idx < NEAR
                 && let Some(c) = cache.as_deref_mut()
@@ -4953,6 +5098,7 @@ fn search(
         checked.candidates = candidates.into_iter().map(|(_, _, c)| c).collect();
         checked.proof = proof;
         checked.primary_proof = primary_proof;
+        checked.said_proof = said_proof;
         if job.tool {
             checked.changed_input = input_mismatch.and_then(|m| m.workspace_contents());
         }
@@ -18429,6 +18575,7 @@ fn record(
         }
     }
     let mut explicit_primary = false;
+    let mut explicit_target_dir = false;
     if plugins && job.facts.compiles() {
         // A procedural macro runs inside rustc. It can branch on the
         // compiler's cwd or Cargo's environment without opening a file,
@@ -18469,6 +18616,10 @@ fn record(
             .env
             .iter()
             .any(|(known, _)| known == crate::manifest::PRIMARY_PACKAGE);
+        explicit_target_dir = manifest
+            .env
+            .iter()
+            .any(|(known, _)| known == crate::manifest::TARGET_DIR);
         for name in [
             b"CARGO_TARGET_DIR".as_slice(),
             b"CARGO_BUILD_TARGET_DIR",
@@ -20235,6 +20386,36 @@ fn record(
         }
     }
     manifest.supplied_in_target(roots, &made);
+    let mut promote_said: Option<SaidPromote> = None;
+    if job.scope == Scope::Unit
+        && plugins
+        && shown
+        && !explicit_target_dir
+        && job.target_dir_said().is_some()
+        && !job.first_look.load(HIDDEN_ORDER)
+        && !manifest
+            .env
+            .iter()
+            .any(|(known, _)| known == crate::manifest::SAID_ALIKE)
+        && let Some(proof) = job.take_said_proof()
+        && manifest.detail == proof.detail
+        && primary_made(&manifest).is_some_and(|made| made == proof.made)
+        && input_paths(&manifest.inputs) == proof.inputs
+    {
+        log(
+            job.name(),
+            "its compiler made the same whether CARGO_TARGET_DIR was set or not: the result is one for either",
+        );
+        manifest.env.push((
+            crate::manifest::SAID_ALIKE.to_vec(),
+            Some(b"either".to_vec()),
+        ));
+        if let Some(promote) = proof.promote
+            && promote.has_work_at == shown_work
+        {
+            promote_said = Some(promote);
+        }
+    }
     manifest.normalize();
     manifest.check_repopulated_files(roots, report, &repopulated)?;
     if job.scope == Scope::Build
@@ -20960,6 +21141,30 @@ fn record(
     timing.next("cleanup");
     match stored {
         Ok(Some(key)) => {
+            if let Some(promote) = promote_said {
+                let mut promoted = promote.manifest;
+                if !promoted
+                    .env
+                    .iter()
+                    .any(|(known, _)| known == crate::manifest::SAID_ALIKE)
+                {
+                    promoted.env.push((
+                        crate::manifest::SAID_ALIKE.to_vec(),
+                        Some(b"either".to_vec()),
+                    ));
+                    promoted.verified_key = None;
+                    promoted.normalize();
+                    if matches!(
+                        store.commit_beside(producer, &promote.recipe, &promote.key, &promoted),
+                        Ok(Some(_))
+                    ) {
+                        log(
+                            job.name(),
+                            "promoted hidden result for either CARGO_TARGET_DIR",
+                        );
+                    }
+                }
+            }
             if let Some(promote) = promote_primary {
                 let mut promoted = promote.manifest;
                 if !promoted
@@ -22978,6 +23183,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
     };
     job.settle_proof(checked.take_proof());
     job.settle_primary_proof(checked.take_primary_proof());
+    job.settle_said_proof(checked.take_said_proof());
     let run = choose(&job, &mut store, &recipe, false, false);
     // The compiler will run. With other builds going on, wait for a
     // processor to run it on.
@@ -28016,6 +28222,60 @@ mod tests {
         assert!(
             !job.hidden(),
             "prove_target must still honor genuine NOT_THE_OTHERS mismatch"
+        );
+    }
+
+    #[test]
+    fn input_paths_excludes_requires_absence_and_descendants_but_keeps_absent() {
+        use crate::manifest::{Input, State};
+        let inputs = vec![
+            Input {
+                root: roots::WORK,
+                path: PathBuf::from("src/lib.rs"),
+                link: None,
+                state: State::File([1; 32], 0o644, 1),
+            },
+            Input {
+                root: roots::WORK,
+                path: PathBuf::from("probe.txt"),
+                link: None,
+                state: State::Absent,
+            },
+            Input {
+                root: roots::TARGET,
+                path: PathBuf::from("debug/build/app/out/rustcAbCdEf"),
+                link: None,
+                state: State::RequiresAbsence,
+            },
+            Input {
+                root: roots::TARGET,
+                path: PathBuf::from("debug/build/app/out/rustcAbCdEf/raw-dylibs/libpthread.so"),
+                link: None,
+                state: State::Absent,
+            },
+            Input {
+                root: roots::ABSOLUTE,
+                path: PathBuf::from("/tmp/cc123456.res"),
+                link: None,
+                state: State::RequiresAbsence,
+            },
+            Input {
+                root: roots::TARGET,
+                path: PathBuf::from("debug/build/app/out/real_missing.txt"),
+                link: None,
+                state: State::Absent,
+            },
+        ];
+        assert_eq!(
+            input_paths(&inputs),
+            vec![
+                (roots::WORK, PathBuf::from("probe.txt")),
+                (roots::WORK, PathBuf::from("src/lib.rs")),
+                (
+                    roots::TARGET,
+                    PathBuf::from("debug/build/app/out/real_missing.txt"),
+                ),
+            ]
         );
     }
 }

@@ -1,5 +1,35 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.314
+
+Measured on the shared host from 2.7 hours of harvested `jato why` logs (`09:37Z`–`12:19Z` on `0.22.308`):
+
+- `195` unit misses (`2,063.6 s` CPU, `34.4 min`) failed on `the environment variable CARGO_TARGET_DIR changed` (set in full vs unset) across both `TargetOnly`-hidden fetched crates (`thiserror`, `idna_adapter`, `smithay`) and already-portable `WORK_AT` workspace crates (`shiftup_db`, `pages_collect`, `shiftup_browser_worker`, `shiftup_integrations`, `shiftup`, `shiftup_agents`).
+- `TargetOnly` crates (`MOUNT_AT` without `WORK_AT`) never entered `ProveWork`/`ProveTarget` and therefore never set `SAID_ALIKE = "either"`; meanwhile, once an older told record aged out of cache, a checkout switching `CARGO_TARGET_DIR` (set vs unset) could not measure against an existing portable `WORK_AT` record because `holds_but_for_its_place` skipped `MOUNT_AT`/`WORK_AT` records, forcing it to compile told and miss again on the next checkout.
+
+What changed:
+
+- Added `Here.said_elsewhere` and `Manifest::holds_but_for_target_dir_said` (`src/manifest.rs`) to match hidden (`MOUNT_AT`) records that differ only in `CARGO_TARGET_DIR` (set vs unset, `said_no_more`), rejecting told records, `#first`, `#unproven`, already-`SAID_ALIKE`, and `JATO_SAY_TARGET=0`.
+- Added `SaidProof` / `SaidPromote`, `Job::{settle_said_proof, take_said_proof}`, `UnitLookup::take_said_proof`, and `input_paths` (`src/command.rs`, wired in `src/command.rs` and `src/session.rs`), excluding transient `State::RequiresAbsence` paths and their descendants (such as `rustcXXXXXX/raw-dylibs/` and `ccXXXXXX.res`) while preserving all real reads, probes, listings, and `State::Absent` inputs. Extended `primary_made` to reject `split-debuginfo` `.so` outputs (`names_a_run()`).
+- Updated `search()` (`src/command.rs`) so when `want_proof && proof.is_none()`, an unpinned portable `WORK_AT` (for `ProveWork`) or `MOUNT_AT` (for `ProveTarget`) record from `holds_but_for_target_dir_said` can also supply `proof` (leaving `proof_same_target_dir = false` so a same-`CARGO_TARGET_DIR` told candidate still upgrades over it, and leaving `job.measured_by` unset so `record()` verifies diagnostics and input paths before setting `SAID_ALIKE`).
+- Updated `record()` (`src/command.rs`) to track `explicit_target_dir` (`env!`/`option_env!("CARGO_TARGET_DIR")`), verify `detail`, `primary_made`, and `input_paths` against `said_proof`, mark `SAID_ALIKE = "either"`, and promote the matched hidden record via `Store::commit_beside` when `promote.has_work_at == shown_work`.
+
+Real-workspace A/B check (release binaries `0.22.313` vs `0.22.314`, told `c1` evicted so only portable `WORK_AT` unset + `TargetOnly` unset records remain hot, then `c3 (full)` -> `c4 (full)` with `JATO_WHOLE_BUILDS=1`, and `c5 (unset)` pulling only `c3 (full)`'s records):
+
+| check | 0.22.313 | 0.22.314 |
+|---|---|---|
+| `c3 (full)`: wall / `place_proved` | `4,749.8 ms` / `+0` (compiled `ws-app` told) | **`2,295.4 ms` / `+1`** (proved `WORK_AT` + `SAID_ALIKE` on first compile and promoted `c2` + `fetched-dep`) |
+| `c4 (full)`: wall / unit misses / `build_hit` | `848.4 ms` / `+1` / `+0` | **`220.0 ms` (`3.9x` faster)** / **`+0`** / **`+1`** |
+| `c5 (unset)` from `c3 (full)` only: wall / unit misses / hits | `3,503.5 ms` / `+2` / `+1` | **`1,114.1 ms` (`3.1x` faster)** / **`+0`** / **`+3`** |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `manifest::tests::holds_but_for_target_dir_said_checks_hidden_records_only` | no `holds_but_for_target_dir_said` helper | matches `TargetOnly` `MOUNT_AT` and portable `WORK_AT` across set vs unset, and rejects told, `#first`, `#unproven`, already-`SAID_ALIKE`, non-target paths, and `target_dir_said = None` |
+| `command::tests::input_paths_excludes_requires_absence_and_descendants_but_keeps_absent` | no `input_paths` filtering | excludes `State::RequiresAbsence` and probes inside those transient directories while keeping real `State::File` and `State::Absent` inputs |
+| `hidden_crates_prove_target_dir_invariance_across_set_and_unset` | `fetched-dep` never set `SAID_ALIKE` or promoted, and `ws-app` compiled told without a told `c1` | proves `SAID_ALIKE` and promotes both `fetched-dep` and `ws-app` in `c3`, hits with `0` misses in `c5 (unset)` / `c6 (full)` and for `ws-app` in `c4 (rel)`, keeps `fetched-dep` separate for `rel` under `CARGO_HOME`, honors `JATO_SAY_TARGET=0`, and keeps output-branching, warning-branching, and `option_env!("CARGO_TARGET_DIR")` crates separate across `default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89 |
+
 ## 2026-12-20 · Jato 0.22.313
 
 Three cache-hygiene and observability fixes from `TODO.md` (`:36`, `:38`, `:39`):
