@@ -1,5 +1,34 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.312
+
+Measured on the shared host from 88 minutes of harvested `jato why` logs on `0.22.308` (`09:37Z`–`11:05Z`):
+
+- Fetched procedural-macro crates that themselves run a direct or transitive procedural macro (`sqlx_macros`, `prost_derive`, `quote_use_macros`, `manyhow_macros`, `get_size_derive2`) missed in every worktree and target directory (`41` misses / `87.8 s` across those 5 crates alone in 88 minutes) and pinned their whole builds, because `can_hide()` refused fetched packed crates with direct macros and `knows_mount()` refused transitive ones (`what it writes cannot be looked at for another name of the directory`) (`TODO.md:16`).
+
+What changed:
+
+- Extended `Manifest::made_alike` (`src/manifest.rs`) to include raw target `.so` libraries alongside `.rmeta` and executable programs (excluding `split-debuginfo` `.so` outputs with `manifest.names_a_run()` in `search`).
+- Added `HidePlan::{TargetOnly, ProveTarget, ProveWork}` and `Job.prove_target` (`src/command.rs`) so fetched packed crates (`elsewhere && packed && (macros || found())`) hide `TARGET` at `mp` and measure their `.so` byte-for-byte against another target directory's told compilation (verifying matching `WORK` and distinct-length `TARGET` in `unlike_its_place`, never skipping proof under `JATO_HIDE=unproven`, setting `SAID_ALIKE` when proving across `CARGO_TARGET_DIR` differences, and keeping `options_mark`/`restate_or_note` scoped to `shows_work_now()`).
+- Updated `knows_mount` (`src/command.rs`) to admit packed plugins when `hide.proof.is_some()` and hold the gate whenever `hide.proof.is_some()` so `wrote_mount` always verifies byte equality across direct wrapper, `session` standalone, and `session` whole-build paths.
+- Updated `settle_hidden` (`src/command.rs`) to bypass pre-`0.22.312` `PACKED_UNSCANNABLE` `told-<recipe>` entries when `prove_target` is true (so already-cached hosts start proving `sqlx-macros` / `prost-derive` immediately without waiting up to a week) while scoping `before_second_runs` to `self.shown.is_some()` so genuine `NOT_THE_OTHERS` mismatches on target-dependent fetched proc-macros are properly remembered. Updated `Hide.bare` to drop `target_remap` for `prove_target`.
+
+Real-workspace A/B check (release binaries, 4 distinct checkouts using both direct `direct-outer -> inner-pm` and transitive `trans-outer -> reexport-pm -> inner-pm` fetched proc-macros with `JATO_WHOLE_BUILDS=1`):
+
+| check | 0.22.308 | 0.22.312 |
+|---|---|---|
+| Checkout 2 (`c2`): unit misses / `place_proved` | `+4` / `+1` | `+3` / `+3` (`direct_outer`, `trans_outer`, and `app` proved portable) |
+| Checkout 3 (`c3`): unit misses / `build_hit` | `+3` / `+0` | **`+0`** / **`+1`** |
+| Checkout 4 (`c4`): wall / unit misses / `build_hit` | `1,407.3 ms` / `+3` / `+0` | **`278.3 ms` (`5.1x` faster)** / **`+0`** / **`+1`** |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `manifest::tests::made_per_run_...` (`made_alike` `.so` coverage) | `made_alike()` returned `[]` for `libouter-*.so` | returns raw target `.so` while ignoring `.d` and `Encoding::Text` |
+| `command::tests::fetched_packed_target_proof_validates_pins_and_bypasses_legacy_unscannable_memory` | no `prove_target` pin validation or legacy memory bypass; `before_second_runs` bypassed `NOT_THE_OTHERS` when `shown` was `None` | validates `WORK` match and `TARGET` length inequality, bypasses legacy `PACKED_UNSCANNABLE` when `prove_target` is true, and honors genuine `NOT_THE_OTHERS` mismatches |
+| `fetched_proc_macro_using_proc_macro_is_measured_and_shared_across_targets` | `direct_outer` and `trans_outer` missed in every checkout and prevented whole-build hits | proves both direct and transitive fetched proc-macros in Checkout 2, gets `0` misses in Checkout 3, whole-build `build_hit` in Checkout 4, `0` misses under standalone `RUSTC_WRAPPER=jato`, and detects + remembers target-dependent `evil_outer` (`hidden_again` fires on `e2` and is `0` on `e3`) across `default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89 |
+
 ## 2026-12-20 · Jato 0.22.311
 
 Measured on the shared host (`jato stats --retention` and 56-minute live delta on `0.22.308`):

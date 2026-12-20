@@ -4663,9 +4663,9 @@ impl Manifest {
     /// The files of this result that a compiler makes the same of the
     /// same sources every time, by their place in the target directory,
     /// length and digest: the metadata of a crate, which holds a hash of
-    /// all its source once every macro has run, and a program. An archive
-    /// names the objects in it otherwise each time, and goes by the
-    /// metadata beside it.
+    /// all its source once every macro has run, a program, and a shared
+    /// library (proc-macro or dylib). An archive names the objects in it
+    /// otherwise each time, and goes by the metadata beside it.
     pub(crate) fn made_alike(&self) -> Vec<(PathBuf, u64, Digest)> {
         self.outputs
             .iter()
@@ -4674,6 +4674,7 @@ impl Manifest {
                 out.root == crate::roots::TARGET
                     && out.encoding == Encoding::Raw
                     && (extension == Some(OsStr::new("rmeta"))
+                        || extension == Some(OsStr::new("so"))
                         || (out.mode & 0o111 != 0 && extension.is_none()))
             })
             .map(|out| (out.path.clone(), out.size, out.digest))
@@ -5381,6 +5382,30 @@ mod tests {
         assert!(program.names_a_run());
         assert_eq!(program.made_alike().len(), 1);
         assert!(paths(&program).is_empty());
+
+        let proc_macro = Manifest {
+            outputs: vec![
+                output(
+                    "debug/deps/libouter-0123456789abcdef.so",
+                    0o755,
+                    Encoding::Raw,
+                ),
+                output(
+                    "debug/deps/libouter-0123456789abcdef.d",
+                    0o644,
+                    Encoding::Raw,
+                ),
+                output("debug/deps/libmarked.so", 0o755, Encoding::Text),
+            ],
+            ..Manifest::default()
+        };
+        assert!(!proc_macro.names_a_run());
+        assert_eq!(proc_macro.made_alike().len(), 1);
+        assert_eq!(
+            proc_macro.made_alike()[0].0,
+            PathBuf::from("debug/deps/libouter-0123456789abcdef.so")
+        );
+        assert!(paths(&proc_macro).is_empty());
     }
 
     #[test]

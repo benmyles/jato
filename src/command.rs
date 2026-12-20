@@ -811,6 +811,11 @@ fn remembered_real(said: &[u8]) -> Option<(u32, String)> {
 /// of the file.
 const NOT_THE_OTHERS: &str = "is not what a compiler made of the same sources in another checkout";
 
+/// Suffix recorded when a packed library (`proc-macro`/`dylib`) loaded a
+/// plugin without a proof candidate to compare its bytes against.
+const PACKED_UNSCANNABLE: &str =
+    "what it writes cannot be looked at for another name of the directory";
+
 /// What follows, in what is remembered of such a command, where no run of
 /// the compiler where its workspace is was compared with that one.
 const NOT_COMPARED: &str = "; no second run was compared with it";
@@ -1166,6 +1171,10 @@ pub struct Job {
     /// where that is either: a crate of a checkout that may run code not
     /// its own. Decided with `hidden`, and of no account without it.
     shown: Option<PathBuf>,
+    /// Whether this fetched packed library (`proc-macro` or `dylib`) hides
+    /// only its target directory and proves invariance by comparing its
+    /// output bytes against another target directory's told compilation.
+    prove_target: bool,
     /// Whether the compilation was seen to go by where its target
     /// directory is, in ways it would anywhere: for what is remembered
     /// about a command that had to be compiled where it is.
@@ -1239,6 +1248,17 @@ pub(crate) fn legacy_target(target: &Path) -> bool {
     target.join(previous).is_file()
 }
 
+enum HidePlan {
+    /// Hide only `TARGET` without a cross-checkout proof.
+    TargetOnly,
+    /// Fetched packed library (`proc-macro` / `dylib`): hide `TARGET` and
+    /// compare output bytes against another target directory's told run.
+    ProveTarget,
+    /// Workspace crate: hide both `TARGET` and `WORK` and compare against
+    /// another checkout's told run.
+    ProveWork(PathBuf),
+}
+
 impl Job {
     fn producer(&self) -> &'static str {
         match (self.scope, self.tool, self.facts.compiles()) {
@@ -1310,6 +1330,7 @@ impl Job {
             measure_primary: Default::default(),
             primary_proof: Default::default(),
             shown: None,
+            prove_target: false,
             signs: Default::default(),
             remembered: Default::default(),
             again_why: Default::default(),
@@ -1428,6 +1449,7 @@ impl Job {
             measure_primary: Default::default(),
             primary_proof: Default::default(),
             shown: None,
+            prove_target: false,
             signs: Default::default(),
             remembered: Default::default(),
             again_why: Default::default(),
@@ -1467,6 +1489,7 @@ impl Job {
             measure_primary: Default::default(),
             primary_proof: Default::default(),
             shown: None,
+            prove_target: false,
             signs: Default::default(),
             remembered: Default::default(),
             again_why: Default::default(),
@@ -1946,11 +1969,14 @@ impl Job {
         if let Some(mp) = crate::mount::available(cache) {
             self.mount = Some(mp);
             self.descriptor = false;
-            let (hidden, shown) = match self.can_hide() {
-                Some(shown) => (true, shown),
-                None => (false, None),
+            let (hidden, shown, prove_target) = match self.can_hide() {
+                Some(HidePlan::TargetOnly) => (true, None, false),
+                Some(HidePlan::ProveTarget) => (true, None, true),
+                Some(HidePlan::ProveWork(at)) => (true, Some(at), false),
+                None => (false, None, false),
             };
             self.shown = shown;
+            self.prove_target = prove_target;
             self.hidden.store(hidden, HIDDEN_ORDER);
         } else {
             let _ = self.told.set(
@@ -1992,7 +2018,7 @@ impl Job {
     /// directory is, and be found out before anybody uses what it made if
     /// it wrote the directory's other name into that. With the place its
     /// workspace is shown at, where it is kept from learning that too.
-    fn can_hide(&self) -> Option<Option<PathBuf>> {
+    fn can_hide(&self) -> Option<HidePlan> {
         let (real, mp) = self.mounted()?;
         let wanted = env::var_os("JATO_HIDE");
         let args = &self.request.args;
@@ -2110,23 +2136,33 @@ impl Job {
             }
             Ok(())
         };
-        if !(macros && (packed || !elsewhere)) && (elsewhere || !(lints || found())) {
+        if elsewhere {
+            if packed && (macros || found()) {
+                hide.bare = true;
+                return match quiet(&hide) {
+                    Ok(()) => Some(HidePlan::ProveTarget),
+                    Err(why) => {
+                        let _ = self.told.set(why);
+                        None
+                    }
+                };
+            }
             return match quiet(&hide) {
-                Ok(()) => Some(None),
+                Ok(()) => Some(HidePlan::TargetOnly),
                 Err(why) => {
                     let _ = self.told.set(why);
                     None
                 }
             };
         }
-        // A crate of a checkout that may run code not its own. It is
-        // worth hiding only together with its checkout.
-        if elsewhere {
-            let _ = self.told.set(
-                "it runs code that is not the compiler's own and writes a library that programs load, which cannot be looked at for the name of a place"
-                    .to_owned(),
-            );
-            return None;
+        if !(macros || lints || found()) {
+            return match quiet(&hide) {
+                Ok(()) => Some(HidePlan::TargetOnly),
+                Err(why) => {
+                    let _ = self.told.set(why);
+                    None
+                }
+            };
         }
         let at = crate::mount::work_mountpoint(mp);
         let shown = self.shows_work(&at, wanted.as_deref()).and_then(|work| {
@@ -2136,7 +2172,7 @@ impl Job {
         });
         match shown {
             // Whether it is, is decided once the cache was asked.
-            Ok(()) => Some(Some(at)),
+            Ok(()) => Some(HidePlan::ProveWork(at)),
             Err(why) => {
                 log(
                     self.name(),
@@ -2180,38 +2216,73 @@ impl Job {
     /// length: nearly every target directory ends alike, and is as far
     /// down as its workspace says.
     fn unlike_its_place(&self, pins: &[(u8, PathBuf)]) -> Result<(), String> {
-        let (Some(at), Some(mp)) = (self.shown.as_deref(), self.mount.as_deref()) else {
-            return Err("this compiler is shown its workspace nowhere else".to_owned());
+        let Some(mp) = self.mount.as_deref() else {
+            return Err("this compiler is shown its target directory nowhere else".to_owned());
         };
         let parts = |path: &Path| path.components().count();
-        let mut placed = false;
-        for (root, was) in pins {
-            let (place, what) = match *root {
-                roots::WORK => (at, "workspace"),
-                roots::TARGET => (mp, "target directory"),
-                _ => continue,
-            };
-            let work = *root == roots::WORK;
-            let alike = if was.as_os_str().len() == place.as_os_str().len() {
-                "is as long as"
-            } else if work && parts(was) == parts(place) {
-                "has as many parts as"
-            } else if work && was.file_name() == place.file_name() {
-                "ends like"
+        if let Some(at) = self.shown.as_deref() {
+            let mut placed = false;
+            for (root, was) in pins {
+                let (place, what) = match *root {
+                    roots::WORK => (at, "workspace"),
+                    roots::TARGET => (mp, "target directory"),
+                    _ => continue,
+                };
+                let work = *root == roots::WORK;
+                let alike = if was.as_os_str().len() == place.as_os_str().len() {
+                    "is as long as"
+                } else if work && parts(was) == parts(place) {
+                    "has as many parts as"
+                } else if work && was.file_name() == place.file_name() {
+                    "ends like"
+                } else {
+                    placed |= *root == roots::WORK;
+                    continue;
+                };
+                // Which place, is not said: Cargo keeps a wrapper's lines.
+                return Err(format!(
+                    "the name of its {what}, {}, {alike} that of the place a compiler is shown one at",
+                    was.display()
+                ));
+            }
+            if placed {
+                Ok(())
             } else {
-                placed |= *root == roots::WORK;
-                continue;
-            };
-            // Which place, is not said: Cargo keeps a wrapper's lines.
-            return Err(format!(
-                "the name of its {what}, {}, {alike} that of the place a compiler is shown one at",
-                was.display()
-            ));
-        }
-        if placed {
-            Ok(())
+                Err("it does not say where its workspace was".to_owned())
+            }
+        } else if self.prove_target {
+            // A fetched packed crate runs in CARGO_HOME (unchanged across
+            // checkouts) and hides only its target directory at `mp`.
+            let mut placed = false;
+            for (root, was) in pins {
+                match *root {
+                    roots::WORK => {
+                        if self.roots.path(roots::WORK) != Some(was.as_path()) {
+                            return Err(format!(
+                                "its workspace, {}, is not this compiler's",
+                                was.display()
+                            ));
+                        }
+                    }
+                    roots::TARGET => {
+                        if was.as_os_str().len() == mp.as_os_str().len() {
+                            return Err(format!(
+                                "the name of its target directory, {}, is as long as that of the place a compiler is shown one at",
+                                was.display()
+                            ));
+                        }
+                        placed = true;
+                    }
+                    _ => continue,
+                }
+            }
+            if placed {
+                Ok(())
+            } else {
+                Err("it does not say where its target directory was".to_owned())
+            }
         } else {
-            Err("it does not say where its workspace was".to_owned())
+            Err("this compiler is shown its workspace nowhere else".to_owned())
         }
     }
 
@@ -2245,10 +2316,15 @@ impl Job {
         self.first.lock().is_ok_and(|first| first.is_some())
     }
 
+    /// Whether this compilation is currently shown its workspace elsewhere.
+    pub fn shows_work_now(&self) -> bool {
+        self.shown.is_some() && self.hidden()
+    }
+
     /// Whether a lookup for this compilation is to say what a compiler
     /// made of the same sources in another checkout.
     pub fn wants_proof(&self) -> bool {
-        self.shown.is_some() && self.hidden()
+        (self.shown.is_some() || self.prove_target) && self.hidden()
     }
 
     /// After the cache was asked and before the compiler runs: a compiler
@@ -2264,15 +2340,22 @@ impl Job {
         if !self.wants_proof() {
             return;
         }
+        let place = if self.shown.is_some() {
+            "workspace"
+        } else {
+            "target directory"
+        };
         // Where the workspace is shown is not said: a wrapper's lines are
         // kept by Cargo with what the compiler said.
-        let unproven = hides_unproven();
+        let unproven = hides_unproven() && self.shown.is_some();
         match proof {
             Some(made) => {
                 let _ = self.proof.set(made);
                 log(
                     self.name(),
-                    "its compiler is shown its workspace elsewhere: another checkout compiled the same sources, and what this one makes is compared with that",
+                    format_args!(
+                        "its compiler is shown its {place} elsewhere: another checkout compiled the same sources, and what this one makes is compared with that"
+                    ),
                 );
             }
             None if unproven => log(
@@ -2283,7 +2366,9 @@ impl Job {
                 self.stay_real();
                 log(
                     self.name(),
-                    "its compiler is told where its workspace is: nothing another checkout made of the same sources is there to measure it by",
+                    format_args!(
+                        "its compiler is told where its {place} is: nothing another checkout made of the same sources is there to measure it by"
+                    ),
                 );
             }
         }
@@ -2392,7 +2477,7 @@ impl Job {
             mp,
             packed: self.packed(),
             local: work.is_none() && !self.used_elsewhere(),
-            bare: self.facts.incremental.is_none(),
+            bare: self.facts.incremental.is_none() || self.prove_target,
             work,
             proof: self.proof.get().map(Vec::as_slice),
             said: self.says_target(real),
@@ -2551,7 +2636,8 @@ impl Job {
         let remembered = match found {
             Some((age, times, why))
                 if (0..real_for(times)).contains(&age)
-                    && !(looks_twice() && before_second_runs(&why)) =>
+                    && !(self.shown.is_some() && looks_twice() && before_second_runs(&why))
+                    && !(self.prove_target && why.contains(PACKED_UNSCANNABLE)) =>
             {
                 Some((real_for(times) - age, why))
             }
@@ -3827,7 +3913,14 @@ impl OtherCheckouts {
             if self.same_place {
                 return "this checkout compiled the same sources where its compiler was told its target directory; this compiler is not told, and what it makes is every checkout's if it is the same".to_owned();
             }
-            return "another checkout compiled the same sources where its compiler was told its workspace; this compiler is not told, and what it makes is every checkout's if it is the same".to_owned();
+            let what = if job.shown.is_some() {
+                "workspace"
+            } else {
+                "target directory"
+            };
+            return format!(
+                "another checkout compiled the same sources where its compiler was told its {what}; this compiler is not told, and what it makes is every checkout's if it is the same"
+            );
         }
         if self.same {
             // The work was done before and is done again: the case that
@@ -4572,13 +4665,16 @@ fn search(
                                     take: false,
                                 })
                                 .collect();
-                            // A program whose objects keep their debugging
-                            // information in files of their own names
-                            // those for one run of the compiler: no two
-                            // runs link the same, and a second one here
+                            // A program or shared library whose objects keep
+                            // their debugging information in files of their
+                            // own names those for one run of the compiler: no
+                            // two runs link the same, and a second one here
                             // would show nothing.
-                            let program = made.iter().any(|made| made.path.extension().is_none());
-                            if program && manifest.names_a_run() {
+                            let linked = made.iter().any(|made| {
+                                made.path.extension().is_none()
+                                    || made.path.extension() == Some(OsStr::new("so"))
+                            });
+                            if linked && manifest.names_a_run() {
                                 if proof.is_none() {
                                     elsewhere.no_measure.get_or_insert_with(|| {
                                         "it is a program whose debugging information is kept in files named for one run of the compiler, which no two runs link the same"
@@ -5815,10 +5911,11 @@ pub fn knows_mount(pid: u32, line: &serde_json::Value, cwd: &Path, hide: Hide<'_
         return Knows::Name(why);
     }
     match macros {
-        None => Knows::Nothing,
-        Some(why) if hide.packed => Knows::Name(format!(
-            "{why}, and what it writes cannot be looked at for another name of the directory"
-        )),
+        None if hide.proof.is_none() => Knows::Nothing,
+        None => Knows::Maybe,
+        Some(why) if hide.packed && hide.proof.is_none() => {
+            Knows::Name(format!("{why}, and {PACKED_UNSCANNABLE}"))
+        }
         // It knows neither its checkout nor its target directory, and no
         // argument names either.
         Some(_) if hide.work.is_some() => Knows::Maybe,
@@ -18407,7 +18504,10 @@ fn record(
         manifest.env.push((at.to_vec(), value));
     }
     let alike = crate::manifest::SAID_ALIKE;
-    if shown_work && job.either_way() && !manifest.env.iter().any(|(known, _)| known == alike) {
+    if (shown_work || (shown && job.prove_target))
+        && job.either_way()
+        && !manifest.env.iter().any(|(known, _)| known == alike)
+    {
         // The compiler another checkout's was measured against was told
         // where its target directory is with `CARGO_TARGET_DIR` set where
         // this one's was not, or the reverse, and both made the same.
@@ -21529,7 +21629,7 @@ pub(crate) fn state_header(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 /// Key for caching `options_mark` results on disk so repeated cross-checkout
 /// builds reuse the probed option mark without re-spawning two rustc probes.
 fn options_mark_key(job: &Job) -> Option<String> {
-    options_mark_key_as(job, job.wants_proof())
+    options_mark_key_as(job, job.shows_work_now())
 }
 
 fn options_mark_key_as(job: &Job, shown: bool) -> Option<String> {
@@ -21660,7 +21760,7 @@ pub(crate) fn prepare_mark_probes(
 /// that changes nothing else confirms that those bytes are what this
 /// takes them for; if they are not, the state is not used.
 fn options_mark(job: &Job, cache_dir: &Path) -> Option<(Vec<u8>, [u8; 8])> {
-    options_mark_as(job, cache_dir, job.wants_proof())
+    options_mark_as(job, cache_dir, job.shows_work_now())
 }
 
 fn options_mark_as(job: &Job, cache_dir: &Path, shown: bool) -> Option<(Vec<u8>, [u8; 8])> {
@@ -21776,7 +21876,7 @@ fn restate_or_note(job: &Job, store: &Store, look: bool) -> bool {
     if !saved_state_wanted() || !job.state_travels() || job.hide_shown().is_none() {
         return false;
     }
-    let shown = job.wants_proof();
+    let shown = job.shows_work_now();
     let note = shown_here(directory, job.name());
     let noted = fs::symlink_metadata(&note).is_ok();
     if shown {
@@ -27815,5 +27915,107 @@ mod tests {
             "0.22.304 clippy must reuse pre-304 check legacy record"
         );
         assert_eq!(fs::read(&out_file).unwrap(), b"rmeta-bytes");
+    }
+
+    #[test]
+    fn fetched_packed_target_proof_validates_pins_and_bypasses_legacy_unscannable_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let work = dir.path().join("cargo/registry/src/index/outer-0.1.0");
+        let target = dir.path().join("ws-target");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let store = Store::open_at(cache.clone()).unwrap();
+
+        let mp = cache.join("mnt/target");
+        let mut req = Request {
+            program: OsString::from("rustc"),
+            args: vec![
+                OsString::from("--crate-type"),
+                OsString::from("proc-macro"),
+                OsString::from("--json=artifacts"),
+                OsString::from("src/lib.rs"),
+            ],
+            cwd: work.clone(),
+            env: Env::default(),
+            spare: false,
+        };
+        req.env.insert(
+            OsString::from("CARGO_HOME"),
+            dir.path().join("cargo").into_os_string(),
+        );
+        let mut job = Job::unit(req, Some(&target));
+        job.mount = Some(mp.clone());
+        job.prove_target = true;
+        job.hidden.store(true, HIDDEN_ORDER);
+        assert!(job.wants_proof());
+        assert!(!job.shows_work_now());
+
+        // Accepts a told result with matching WORK and distinct-length TARGET.
+        let other_target = dir.path().join("another-target-dir-with-different-len");
+        assert_ne!(other_target.as_os_str().len(), mp.as_os_str().len());
+        assert!(
+            job.unlike_its_place(&[
+                (roots::WORK, work.clone()),
+                (roots::TARGET, other_target.clone()),
+            ])
+            .is_ok()
+        );
+        // Rejects mismatched WORK, equal-length TARGET, or missing TARGET.
+        assert!(
+            job.unlike_its_place(&[
+                (roots::WORK, dir.path().join("other-work")),
+                (roots::TARGET, other_target.clone()),
+            ])
+            .is_err()
+        );
+        let same_len_target = PathBuf::from(format!("/{}", "t".repeat(mp.as_os_str().len() - 1)));
+        assert_eq!(same_len_target.as_os_str().len(), mp.as_os_str().len());
+        assert!(
+            job.unlike_its_place(&[
+                (roots::WORK, work.clone()),
+                (roots::TARGET, same_len_target),
+            ])
+            .is_err()
+        );
+        assert!(
+            job.unlike_its_place(&[(roots::WORK, work.clone())])
+                .is_err()
+        );
+
+        // Legacy pre-0.22.312 PACKED_UNSCANNABLE memory is bypassed when prove_target is true.
+        let recipe = job.recipe();
+        let legacy_why = format!(
+            "it runs code that is not the compiler's own, libinner.so, and {PACKED_UNSCANNABLE}"
+        );
+        let mut payload = b"yes\n1\n".to_vec();
+        payload.extend_from_slice(legacy_why.as_bytes());
+        store.put_aux(crate::index::AUX_KIND_PROBE, &real_key(&recipe), &payload);
+        job.settle_hidden(&store, &recipe);
+        assert!(
+            job.hidden(),
+            "prove_target must bypass pre-0.22.312 PACKED_UNSCANNABLE memory"
+        );
+
+        // When prove_target is false, PACKED_UNSCANNABLE is still honored.
+        job.prove_target = false;
+        job.settle_hidden(&store, &recipe);
+        assert!(
+            !job.hidden(),
+            "non-proof packed job must still honor memory"
+        );
+
+        // A genuine NOT_THE_OTHERS mismatch is honored even when prove_target is true.
+        job.prove_target = true;
+        job.hidden.store(true, HIDDEN_ORDER);
+        let diff_why = format!("libouter.so {NOT_THE_OTHERS}");
+        let mut payload2 = b"yes\n1\n".to_vec();
+        payload2.extend_from_slice(diff_why.as_bytes());
+        store.put_aux(crate::index::AUX_KIND_PROBE, &real_key(&recipe), &payload2);
+        job.settle_hidden(&store, &recipe);
+        assert!(
+            !job.hidden(),
+            "prove_target must still honor genuine NOT_THE_OTHERS mismatch"
+        );
     }
 }

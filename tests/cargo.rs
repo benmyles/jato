@@ -62806,3 +62806,210 @@ fn saved_state_for_never_given_recipes_declines_and_probes_one_in_eight() {
         off.stats()
     );
 }
+
+#[test]
+fn fetched_proc_macro_using_proc_macro_is_measured_and_shared_across_targets() {
+    if !observes() {
+        return;
+    }
+    let p = Project::named("fetched-pm-proof");
+    let reg = p.temp.path().join("cargo/registry/src/index");
+    // 1. Inner proc-macro (no macro deps of its own).
+    write(
+        reg.join("inner-pm-0.1.0/Cargo.toml"),
+        "[package]\nname='inner-pm'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        reg.join("inner-pm-0.1.0/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+#[proc_macro_attribute]
+pub fn id(_attr: TokenStream, item: TokenStream) -> TokenStream { item }
+#[proc_macro]
+pub fn target_len(_: TokenStream) -> TokenStream {
+    let n = std::env::var("CARGO_TARGET_DIR").map_or(0, |v| v.len());
+    format!("{n}usize").parse().unwrap()
+}
+"#,
+    );
+    // 2. Normal fetched library re-exporting inner-pm (like serde -> serde_derive
+    //    or displaydoc), so transitive consumers load inner-pm via -L dependency=.
+    write(
+        reg.join("reexport-pm-0.1.0/Cargo.toml"),
+        "[package]\nname='reexport-pm'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ninner-pm={path='../inner-pm-0.1.0'}\n",
+    );
+    write(
+        reg.join("reexport-pm-0.1.0/src/lib.rs"),
+        "pub use inner_pm::id;\n",
+    );
+    // 3. Fetched proc-macro using inner-pm directly (--extern inner_pm=...so).
+    write(
+        reg.join("direct-outer-0.1.0/Cargo.toml"),
+        "[package]\nname='direct-outer'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n[dependencies]\ninner-pm={path='../inner-pm-0.1.0'}\n",
+    );
+    write(
+        reg.join("direct-outer-0.1.0/src/lib.rs"),
+        "use proc_macro::TokenStream;\n#[inner_pm::id]\n#[proc_macro]\npub fn forty_two(_: TokenStream) -> TokenStream { \"42u32\".parse().unwrap() }\n",
+    );
+    // 4. Fetched proc-macro using inner-pm transitively (only -L dependency= has .so).
+    write(
+        reg.join("trans-outer-0.1.0/Cargo.toml"),
+        "[package]\nname='trans-outer'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n[dependencies]\nreexport-pm={path='../reexport-pm-0.1.0'}\n",
+    );
+    write(
+        reg.join("trans-outer-0.1.0/src/lib.rs"),
+        "use proc_macro::TokenStream;\n#[reexport_pm::id]\n#[proc_macro]\npub fn ninety_nine(_: TokenStream) -> TokenStream { \"99u32\".parse().unwrap() }\n",
+    );
+    // 5. Target-dependent fetched proc-macro whose inner macro embeds CARGO_TARGET_DIR.len().
+    write(
+        reg.join("evil-outer-0.1.0/Cargo.toml"),
+        "[package]\nname='evil-outer'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n[dependencies]\ninner-pm={path='../inner-pm-0.1.0'}\n",
+    );
+    write(
+        reg.join("evil-outer-0.1.0/src/lib.rs"),
+        "use proc_macro::TokenStream;\n#[proc_macro]\npub fn seen_len(_: TokenStream) -> TokenStream { let n = inner_pm::target_len!(); format!(\"{n}usize\").parse().unwrap() }\n",
+    );
+
+    let make_app = |root: &Path, with_evil: bool| {
+        let evil_dep = if with_evil {
+            format!(
+                "evil-outer={{path='{}'}}\n",
+                reg.join("evil-outer-0.1.0").display()
+            )
+        } else {
+            String::new()
+        };
+        write(
+            root.join("Cargo.toml"),
+            &format!(
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[profile.dev]\nincremental=false\n[dependencies]\ndirect-outer={{path='{}'}}\ntrans-outer={{path='{}'}}\n{evil_dep}",
+                reg.join("direct-outer-0.1.0").display(),
+                reg.join("trans-outer-0.1.0").display(),
+            ),
+        );
+        if with_evil {
+            write(
+                root.join("src/main.rs"),
+                "fn main() { println!(\"{}:{}:{}\", direct_outer::forty_two!(), trans_outer::ninety_nine!(), evil_outer::seen_len!()); }\n",
+            );
+        } else {
+            write(
+                root.join("src/main.rs"),
+                "fn main() { println!(\"{}:{}\", direct_outer::forty_two!(), trans_outer::ninety_nine!()); }\n",
+            );
+        }
+    };
+
+    // Part A: Portable direct & transitive fetched proc-macros across 4 distinct target dirs.
+    let c1 = p.temp.path().join("c1");
+    let c2 = p.temp.path().join("c2-second-checkout");
+    let c3 = p.temp.path().join("c3-third-checkout-longer");
+    let c4 = p.temp.path().join("c4-fourth-whole-build-dir");
+    for c in [&c1, &c2, &c3, &c4] {
+        make_app(c, false);
+    }
+
+    // Checkout 1 compiles told (creating the measure for Checkout 2).
+    let out1 = success(p.command_in(&c1).args(["run", "-q"]));
+    assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "42:99");
+
+    // Checkout 2 measures both direct_outer and trans_outer against Checkout 1,
+    // proves their .so bytes identical, and stores portable MOUNT_AT records.
+    let proved_before = p.count("place_proved");
+    let out2 = success(p.command_in(&c2).args(["run", "-q"]));
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "42:99");
+    assert!(
+        p.count("place_proved") >= proved_before + 2,
+        "both direct_outer and trans_outer must be proved portable:\n{}",
+        p.stats()
+    );
+
+    // Checkout 3 hits cache for BOTH direct_outer and trans_outer (and app!).
+    let misses_before = p.count("miss");
+    let out3 = success(p.command_in(&c3).args(["run", "-q"]));
+    assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "42:99");
+    assert_eq!(
+        p.count("miss"),
+        misses_before,
+        "Checkout 3 must reuse direct_outer, trans_outer, and app with zero misses:\n{}",
+        p.stats()
+    );
+
+    // Whole-build portability: Checkout 3 records a portable whole build, and
+    // Checkout 4 reuses it whole (`build_hit`) with zero compiler misses.
+    let c3_whole = p.temp.path().join("c3-whole-a");
+    let c4_whole = p.temp.path().join("c4-whole-b-longer");
+    make_app(&c3_whole, false);
+    make_app(&c4_whole, false);
+    let mut w3 = p.command_in(&c3_whole);
+    w3.env("JATO_WHOLE_BUILDS", "1");
+    let out_w3 = success(w3.args(["run", "-q"]));
+    assert_eq!(String::from_utf8_lossy(&out_w3.stdout).trim(), "42:99");
+    let build_hits_before = p.count("build_hit");
+    let mut w4 = p.command_in(&c4_whole);
+    w4.env("JATO_WHOLE_BUILDS", "1");
+    let out_w4 = success(w4.args(["run", "-q"]));
+    assert_eq!(String::from_utf8_lossy(&out_w4.stdout).trim(), "42:99");
+    assert_eq!(
+        p.count("build_hit"),
+        build_hits_before + 1,
+        "workspace using proven fetched proc-macros must get cross-checkout whole-build hit:\n{}",
+        p.stats()
+    );
+
+    // Standalone RUSTC_WRAPPER=jato in Checkout 5 hits cache for both proc-macros.
+    let c5 = p.temp.path().join("c5-wrapper-only-dir");
+    make_app(&c5, false);
+    let misses_wrap = p.count("miss");
+    let mut wrap = Command::new(env!("CARGO"));
+    wrap.current_dir(&c5)
+        .env("CARGO_HOME", p.temp.path().join("cargo"))
+        .env("CARGO_TARGET_DIR", c5.join("target"))
+        .env("JATO_CACHE_DIR", p.temp.path().join("cache"))
+        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("JATO_WHOLE_BUILDS", "0")
+        .env("JATO_EDIT_WINDOW", "0")
+        .env("JATO_BUSY", "0");
+    let out5 = success(wrap.args(["run", "-q"]));
+    assert_eq!(String::from_utf8_lossy(&out5.stdout).trim(), "42:99");
+    assert_eq!(
+        p.count("miss"),
+        misses_wrap,
+        "standalone RUSTC_WRAPPER=jato must reuse proven fetched proc-macros:\n{}",
+        p.stats()
+    );
+
+    // Part B: Target-dependent fetched proc-macro (evil-outer) fails byte
+    // comparison in Checkout 2, falls back to told, and prints each target's
+    // real length accurately across all 3 checkouts.
+    let e1 = p.temp.path().join("e1");
+    let e2 = p.temp.path().join("e2-much-longer-target-dir");
+    let e3 = p.temp.path().join("e3-even-longer-target-dir-name");
+    for e in [&e1, &e2, &e3] {
+        make_app(e, true);
+    }
+    for (idx, e) in [&e1, &e2, &e3].iter().enumerate() {
+        let again_before = p.count("hidden_again");
+        let expected_len = e.join("target").as_os_str().len();
+        let out = success(p.command_in(e).args(["run", "-q"]));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("42:99:{expected_len}"),
+            "evil-outer must reflect each target's real CARGO_TARGET_DIR length"
+        );
+        if idx == 1 {
+            assert!(
+                p.count("hidden_again") > again_before,
+                "e2 must detect the target-dependent .so mismatch and retry told:\n{}",
+                p.stats()
+            );
+        } else if idx == 2 {
+            assert_eq!(
+                p.count("hidden_again"),
+                again_before,
+                "e3 must remember the mismatch and compile told directly without retrying:\n{}",
+                p.stats()
+            );
+        }
+    }
+}
