@@ -1140,6 +1140,8 @@ pub struct Job {
     /// Canonical target mountpoint when unprivileged user+mount namespaces are
     /// active for this compilation.
     mount: Option<PathBuf>,
+    /// Set if a mounted native tool fell back to an unmounted retry.
+    mount_disabled: std::sync::atomic::AtomicBool,
     /// Whether the compiler is to be given the mountpoint's name for its
     /// target directory wherever it could learn the directory's own:
     /// in its environment as well as in its arguments. A compiler that
@@ -1204,6 +1206,26 @@ pub(crate) fn is_clippy_program(program: &Path) -> bool {
         .file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|n| n.contains("clippy-driver"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecipeEnv {
+    /// Current canonical recipe: omits rustup proxy breadcrumbs and, for
+    /// non-Clippy programs, `CLIPPY_ARGS`.
+    Canonical,
+    /// Pre-0.22.304 unit recipe with the caller's own values for those vars.
+    LegacyOwn,
+    /// Pre-0.22.304 plain-check unit recipe (`RUST_RECURSION_COUNT=1`,
+    /// `RUSTUP_TOOLCHAIN_SOURCE=<source>`, no `CLIPPY_ARGS`).
+    LegacyCheck(&'static [u8]),
+}
+
+/// Environment variables that never change what a plain `rustc`, `cc`, `c++`,
+/// or assembler unit produces (unless read via `env!`/`option_env!`, which
+/// `rustc` records in dep-info, or declared in `JATO_KEY_ENV`).
+fn unit_omitted_env(clippy: bool, name: &[u8]) -> bool {
+    matches!(name, b"RUST_RECURSION_COUNT" | b"RUSTUP_TOOLCHAIN_SOURCE")
+        || (!clippy && matches!(name, b"CLIPPY_ARGS" | b"CLIPPY_TERMINAL_WIDTH"))
 }
 
 /// Older targets can contain an executable from a different selection
@@ -1281,6 +1303,7 @@ impl Job {
             escapes,
             descriptor: true,
             mount: None,
+            mount_disabled: Default::default(),
             hidden: Default::default(),
             unsaid: Default::default(),
             measure_said: Default::default(),
@@ -1398,6 +1421,7 @@ impl Job {
             escapes: false,
             descriptor: false,
             mount: None,
+            mount_disabled: Default::default(),
             hidden: Default::default(),
             unsaid: Default::default(),
             measure_said: Default::default(),
@@ -1436,6 +1460,7 @@ impl Job {
             escapes: false,
             descriptor: false,
             mount: None,
+            mount_disabled: Default::default(),
             hidden: Default::default(),
             unsaid: Default::default(),
             measure_said: Default::default(),
@@ -1480,12 +1505,14 @@ impl Job {
         }
     }
 
-    fn keyed(&self, name: &[u8]) -> bool {
+    fn keyed_env(&self, name: &[u8], legacy_unit_env: bool) -> bool {
         match self.scope {
             Scope::Unit => {
-                keyed(name)
-                    || (name == b"CARGO_PRIMARY_PACKAGE"
-                        && is_clippy_program(Path::new(&self.request.program)))
+                let clippy = is_clippy_program(Path::new(&self.request.program));
+                if !legacy_unit_env && unit_omitted_env(clippy, name) {
+                    return false;
+                }
+                keyed(name) || (name == b"CARGO_PRIMARY_PACKAGE" && clippy)
             }
             // Cargo reads its configuration from variables that never reach
             // the compiler except as arguments.
@@ -1628,12 +1655,61 @@ impl Job {
     }
 
     pub fn recipe(&self) -> Digest {
-        self.recipe_and(umask(), None)
+        self.recipe_and(umask(), RecipeEnv::Canonical, None)
     }
 
     /// The recipe this command would have had under another process umask.
     pub fn recipe_with_umask(&self, mask: u32) -> Digest {
-        self.recipe_and(mask, None)
+        self.recipe_and(mask, RecipeEnv::Canonical, None)
+    }
+
+    /// Legacy pre-0.22.304 unit recipes (including `RUST_RECURSION_COUNT`,
+    /// `RUSTUP_TOOLCHAIN_SOURCE`, and for plain `rustc`/tools `CLIPPY_ARGS`),
+    /// so upgrading keeps existing cached units reachable without a cold cliff
+    /// and Clippy runs can immediately reuse prior check/build/test dep entries.
+    fn legacy_unit_recipes(&self, own_mask: u32, other_masks: &[u32]) -> Vec<(u32, Digest)> {
+        if self.scope != Scope::Unit {
+            return Vec::new();
+        }
+        let clippy = is_clippy_program(Path::new(&self.request.program));
+        let has_omitted = self
+            .request
+            .env
+            .keys()
+            .any(|k| unit_omitted_env(clippy, k.as_bytes()));
+        if !has_omitted {
+            return Vec::new();
+        }
+        let mut out: Vec<(u32, Digest)> = Vec::new();
+        let mut push = |mask: u32, mode: RecipeEnv| {
+            let digest = self.recipe_and(mask, mode, None);
+            if !out.iter().any(|(_, seen)| *seen == digest) {
+                out.push((mask, digest));
+            }
+        };
+        push(own_mask, RecipeEnv::LegacyOwn);
+        for &mask in other_masks {
+            push(mask, RecipeEnv::LegacyOwn);
+        }
+        if !clippy
+            && (self.request.env.contains_key(OsStr::new("CLIPPY_ARGS"))
+                || self
+                    .request
+                    .env
+                    .contains_key(OsStr::new("CLIPPY_TERMINAL_WIDTH")))
+        {
+            for source in [
+                b"default".as_slice(),
+                b"override".as_slice(),
+                b"toolchain-file".as_slice(),
+            ] {
+                push(own_mask, RecipeEnv::LegacyCheck(source));
+                for &mask in other_masks {
+                    push(mask, RecipeEnv::LegacyCheck(source));
+                }
+            }
+        }
+        out
     }
 
     fn is_archiver(&self) -> bool {
@@ -1662,11 +1738,11 @@ impl Job {
     /// should have been one.
     pub fn recipe_said(&self) -> Vec<u8> {
         let mut said = Vec::new();
-        self.recipe_and(umask(), Some(&mut said));
+        self.recipe_and(umask(), RecipeEnv::Canonical, Some(&mut said));
         said
     }
 
-    fn recipe_and(&self, mask: u32, mut said: Option<&mut Vec<u8>>) -> Digest {
+    fn recipe_and(&self, mask: u32, env_mode: RecipeEnv, mut said: Option<&mut Vec<u8>>) -> Digest {
         let mut hash = blake3::Hasher::new_derive_key(if self.test_build() {
             TEST_BUILD_EPOCH
         } else if self.scope == Scope::Build {
@@ -1740,17 +1816,48 @@ impl Job {
             field(&mut hash, &roots.mark_os(arg));
         }
         field(&mut hash, b"environment");
-        for (name, value) in &self.request.env {
-            // Cargo 1.89 exports an empty `CARGO_SBOM_PATH` only for primary
-            // packages; omit the empty value from unit recipes so primary and
-            // dependency compilations share one recipe on Rust 1.89 too.
-            if self.keyed(name.as_bytes())
-                && !(self.scope == Scope::Unit
-                    && name.as_bytes() == b"CARGO_SBOM_PATH"
-                    && value.is_empty())
-            {
-                field(&mut hash, name.as_bytes());
-                field(&mut hash, &roots.mark_os(value));
+        match env_mode {
+            RecipeEnv::Canonical | RecipeEnv::LegacyOwn => {
+                let legacy = env_mode == RecipeEnv::LegacyOwn;
+                for (name, value) in &self.request.env {
+                    // Cargo 1.89 exports an empty `CARGO_SBOM_PATH` only for primary
+                    // packages; omit the empty value from unit recipes so primary and
+                    // dependency compilations share one recipe on Rust 1.89 too.
+                    if self.keyed_env(name.as_bytes(), legacy)
+                        && !(self.scope == Scope::Unit
+                            && name.as_bytes() == b"CARGO_SBOM_PATH"
+                            && value.is_empty())
+                    {
+                        field(&mut hash, name.as_bytes());
+                        field(&mut hash, &roots.mark_os(value));
+                    }
+                }
+            }
+            RecipeEnv::LegacyCheck(source) => {
+                let mut entries: std::collections::BTreeMap<&[u8], std::borrow::Cow<'_, [u8]>> =
+                    std::collections::BTreeMap::new();
+                for (name, value) in &self.request.env {
+                    let key = name.as_bytes();
+                    if matches!(key, b"CLIPPY_ARGS" | b"CLIPPY_TERMINAL_WIDTH") {
+                        continue;
+                    }
+                    if self.keyed_env(key, true)
+                        && !(self.scope == Scope::Unit
+                            && key == b"CARGO_SBOM_PATH"
+                            && value.is_empty())
+                    {
+                        entries.insert(key, roots.mark_os(value));
+                    }
+                }
+                entries.insert(
+                    b"RUSTUP_TOOLCHAIN_SOURCE",
+                    std::borrow::Cow::Borrowed(source),
+                );
+                entries.insert(b"RUST_RECURSION_COUNT", std::borrow::Cow::Borrowed(b"1"));
+                for (name, value) in entries {
+                    field(&mut hash, name);
+                    field(&mut hash, &value);
+                }
             }
         }
         if let Some(key) = declared_env_key(&self.request.env) {
@@ -1791,12 +1898,49 @@ impl Job {
     /// Returns the argument to replace, and the directory to hold open.
     /// Enable canonical target bind-mounting for this compilation when
     /// unprivileged user+mount namespaces are permitted on this kernel.
-    pub fn enable_mount(&mut self, cache: &Path) {
-        if self.tool
-            || !self.remap
-            || !self.facts.compiles()
-            || self.roots.path(roots::TARGET).is_none()
+    fn can_mount_tool(&self, mp: &Path) -> bool {
+        if !self.tool {
+            return false;
+        }
+        let Some(target) = self.roots.path(roots::TARGET) else {
+            return false;
+        };
+        let program = Path::new(&self.request.program)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default();
+        let supported = self.remap || matches!(program, "nasm" | "yasm");
+        if !supported {
+            return false;
+        }
+        let mp_bytes = mp.as_os_str().as_bytes();
+        if self
+            .request
+            .args
+            .iter()
+            .any(|arg| memchr::memmem::find(arg.as_bytes(), mp_bytes).is_some())
         {
+            return false;
+        }
+        crate::mount::tool_mount_safe(&self.request.args, target, self.remap)
+    }
+
+    pub fn disable_mount(&self) {
+        self.mount_disabled.store(true, HIDDEN_ORDER);
+        self.hidden.store(false, HIDDEN_ORDER);
+    }
+
+    pub fn enable_mount(&mut self, cache: &Path) {
+        if self.tool {
+            if let Some(mp) = crate::mount::available(cache)
+                && self.can_mount_tool(&mp)
+            {
+                self.mount = Some(mp);
+                self.descriptor = false;
+            }
+            return;
+        }
+        if !self.remap || !self.facts.compiles() || self.roots.path(roots::TARGET).is_none() {
             return;
         }
         if let Some(mp) = crate::mount::available(cache) {
@@ -2779,6 +2923,9 @@ impl Job {
     /// `(real_target, canonical_mountpoint)` when this compilation runs inside
     /// a private target mount namespace.
     pub fn mounted(&self) -> Option<(&Path, &Path)> {
+        if self.mount_disabled.load(HIDDEN_ORDER) {
+            return None;
+        }
         Some((self.roots.path(roots::TARGET)?, self.mount.as_deref()?))
     }
 
@@ -2899,7 +3046,11 @@ impl Job {
                 .then_some((*target, alias.as_path()))
             });
             if let Some((target, alias)) = dirs
-                && let Some(rewritten) = crate::mount::rewrite_arg(prev, &args[i], target, alias)
+                && let Some(rewritten) = if self.tool {
+                    crate::mount::rewrite_tool_arg(prev, &args[i], target, alias, self.remap)
+                } else {
+                    crate::mount::rewrite_arg(prev, &args[i], target, alias)
+                }
             {
                 return rewritten;
             }
@@ -2930,7 +3081,7 @@ impl Job {
                 argv.push(format!("--remap-path-prefix={HELD_ALIAS}={TARGET_ALIAS}").into());
             }
             if let Some((_, mp)) = mounted {
-                let mut map = OsString::from("--remap-path-prefix=");
+                let mut map = OsString::from(option);
                 map.push(mp);
                 map.push("=");
                 map.push(TARGET_ALIAS);
@@ -3873,17 +4024,29 @@ fn unit_candidates(
         .into_iter()
         .map(|c| (own_mask, *recipe, c))
         .collect();
-    if !job.shares_umask() {
-        return Ok(out);
-    }
+    let other_masks = if job.shares_umask() {
+        other_umasks(store, own_mask)
+    } else {
+        Vec::new()
+    };
     let own_len = out.len();
-    for mask in other_umasks(store, own_mask) {
+    for &mask in &other_masks {
         let other_recipe = job.recipe_with_umask(mask);
         for cand in store.candidates(&other_recipe)? {
             out.push((mask, other_recipe, cand));
         }
     }
     out[own_len..].sort_by_key(|a| std::cmp::Reverse(a.2.id));
+    let canonical_len = out.len();
+    for (mask, legacy_recipe) in job.legacy_unit_recipes(own_mask, &other_masks) {
+        if legacy_recipe == *recipe {
+            continue;
+        }
+        for cand in store.candidates(&legacy_recipe)? {
+            out.push((mask, legacy_recipe, cand));
+        }
+    }
+    out[canonical_len..].sort_by_key(|a| std::cmp::Reverse(a.2.id));
     Ok(out)
 }
 
@@ -3943,13 +4106,25 @@ fn search(
         let _ = fs::write(file, job.recipe_said());
     }
     if candidates.is_empty() {
+        let other_masks = if !tree && job.shares_umask() {
+            other_umasks(store, own_mask)
+        } else {
+            Vec::new()
+        };
         let why = store
             .miss_reason(recipe, job.producer())
             .or_else(|| {
-                (!tree && job.shares_umask()).then(|| {
-                    other_umasks(store, own_mask).into_iter().find_map(|mask| {
-                        store.miss_reason(&job.recipe_with_umask(mask), job.producer())
-                    })
+                other_masks.iter().find_map(|&mask| {
+                    store.miss_reason(&job.recipe_with_umask(mask), job.producer())
+                })
+            })
+            .or_else(|| {
+                (!tree).then(|| {
+                    job.legacy_unit_recipes(own_mask, &other_masks)
+                        .into_iter()
+                        .find_map(|(_, legacy_recipe)| {
+                            store.miss_reason(&legacy_recipe, job.producer())
+                        })
                 })?
             })
             .unwrap_or_else(|| "no matching result in this cache".into());
@@ -4844,6 +5019,26 @@ fn run_recorded(
     recipe: &Digest,
     place: Option<&crate::jobs::Place>,
 ) -> Result<(Ran, Report)> {
+    if job.tool
+        && let Some((real, mp)) = job.mounted().map(|(r, m)| (r.to_owned(), m.to_owned()))
+    {
+        let (mut ran, report, overflowed) =
+            run_piped_buffered(argv, Some(job.observer(store)), (&real, &mp), false, place)?;
+        let retry_why = if overflowed {
+            Some("output exceeded mount capture buffer".to_owned())
+        } else {
+            tool_needs_unmount(&report, &real, &mp)
+        };
+        if let Some(why) = retry_why {
+            log(job.name(), format_args!("retrying tool unmounted: {why}"));
+            clear_made(&report, &real);
+            job.disable_mount();
+            let retry_argv = job.argv();
+            return run_piped(&retry_argv, Some((job, store)), None, None, place);
+        }
+        emit_demounted(&mut ran, Some((&real, &mp)))?;
+        return Ok((ran, report));
+    }
     if let Some(hide) = job.hide() {
         let hidden = run_piped_hidden(
             argv,
@@ -4876,6 +5071,199 @@ fn run_recorded(
     run_piped(argv, Some((job, store)), job.held(), job.mounted(), place)
 }
 
+/// Replace canonical mountpoint bytes with the real target path in compiler
+/// stdout/stderr so live diagnostics match unmounted runs and cache hits.
+pub(crate) fn demount_bytes<'a>(
+    bytes: &'a [u8],
+    mounted: Option<(&Path, &Path)>,
+) -> std::borrow::Cow<'a, [u8]> {
+    if let Some((real, mp)) = mounted
+        && let Some(replaced) = crate::roots::replace_path(
+            bytes,
+            mp.as_os_str().as_bytes(),
+            real.as_os_str().as_bytes(),
+        )
+    {
+        return std::borrow::Cow::Owned(replaced);
+    }
+    std::borrow::Cow::Borrowed(bytes)
+}
+
+/// Replace any mountpoint paths in buffered stdout/stderr and forward both
+/// streams to the caller.
+pub fn emit_demounted(ran: &mut Ran, mounted: Option<(&Path, &Path)>) -> io::Result<()> {
+    if let Some(stdout) = &mut ran.stdout {
+        if let std::borrow::Cow::Owned(replaced) = demount_bytes(stdout, mounted) {
+            *stdout = replaced;
+        }
+        io::stdout().write_all(stdout)?;
+        io::stdout().flush()?;
+    }
+    if let Some(stderr) = &mut ran.stderr {
+        if let std::borrow::Cow::Owned(replaced) = demount_bytes(stderr, mounted) {
+            *stderr = replaced;
+        }
+        io::stderr().write_all(stderr)?;
+        io::stderr().flush()?;
+    }
+    Ok(())
+}
+
+/// Undo target mount rewrites on a native tool's command line (removing the
+/// extra `-ffile-prefix-map=<mp>=<TARGET_ALIAS>` option and restoring `real`
+/// in place of `mp`).
+pub fn unmounted_tool_argv(argv: &[OsString], real: &Path, mp: &Path) -> Vec<OsString> {
+    let mut extra_map = OsString::from(C_MAP);
+    extra_map.push(mp);
+    extra_map.push("=");
+    extra_map.push(TARGET_ALIAS);
+    let mp_bytes = mp.as_os_str().as_bytes();
+    let real_bytes = real.as_os_str().as_bytes();
+    let mut out = Vec::with_capacity(argv.len());
+    for (idx, arg) in argv.iter().enumerate() {
+        if idx > 0 && *arg == extra_map {
+            continue;
+        }
+        if idx > 0
+            && let Some(replaced) = crate::mount::replace_root(arg.as_bytes(), mp_bytes, real_bytes)
+        {
+            out.push(OsString::from_vec(replaced));
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+/// Check whether a mounted native tool run escaped the target mountpoint or
+/// wrote the mountpoint path into any created/written output file.
+pub fn tool_needs_unmount(report: &Report, real: &Path, mp: &Path) -> Option<String> {
+    const MAX_SCAN: u64 = 64 << 20;
+    if let Some(why) = report.incomplete.as_deref().and_then(observe::left_how) {
+        return Some(why.to_owned());
+    }
+    let mp_bytes = mp.as_os_str().as_bytes();
+    for (path, access) in &report.paths {
+        if !(access.created || access.written) || access.removed || !path.starts_with(real) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > MAX_SCAN {
+            return Some(format!(
+                "{} is larger than the mount verification limit",
+                path.display()
+            ));
+        }
+        match fs::read(path) {
+            Ok(bytes) => {
+                if memchr::memmem::find(&bytes, mp_bytes).is_some() {
+                    return Some(format!(
+                        "{} names the target mountpoint {}",
+                        path.display(),
+                        mp.display()
+                    ));
+                }
+            }
+            Err(_) => {
+                return Some(format!(
+                    "could not verify {} for mountpoint names",
+                    path.display()
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Start a mounted native tool with buffered stdout/stderr (capped at
+/// `2 * CAPTURE_LIMIT`) so a retry unmounted leaks nothing to the caller.
+pub fn run_piped_buffered(
+    argv: &[OsString],
+    observed: Option<observe::Config>,
+    mounted: (&Path, &Path),
+    strip_session: bool,
+    place: Option<&crate::jobs::Place>,
+) -> Result<(Ran, Report, bool)> {
+    const LIMIT: usize = 2 * CAPTURE_LIMIT;
+    let begun = Instant::now();
+    let (mut child, session) = spawn_piped(
+        argv,
+        observed,
+        None,
+        Some(mounted),
+        strip_session,
+        place,
+        None,
+        None,
+        true,
+    )?;
+    let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    let read_capped = |mut pipe: std::process::ChildStdout| -> io::Result<(Vec<u8>, bool)> {
+        let mut buf = Vec::new();
+        let mut overflow = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = pipe.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if !overflow && buf.len().saturating_add(n) <= LIMIT {
+                buf.extend_from_slice(&chunk[..n]);
+            } else {
+                overflow = true;
+            }
+        }
+        Ok((buf, overflow))
+    };
+    let read_err = |mut pipe: std::process::ChildStderr| -> io::Result<(Vec<u8>, bool)> {
+        let mut buf = Vec::new();
+        let mut overflow = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = pipe.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if !overflow && buf.len().saturating_add(n) <= LIMIT {
+                buf.extend_from_slice(&chunk[..n]);
+            } else {
+                overflow = true;
+            }
+        }
+        Ok((buf, overflow))
+    };
+    let (out_res, err_res) = std::thread::scope(|scope| {
+        let t = scope.spawn(|| read_capped(out));
+        let e = read_err(err);
+        let o = t
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("output thread failed")));
+        (o, e)
+    });
+    let status = child.wait()?;
+    let report = session.map(observe::Session::finish).unwrap_or_default();
+    let (stdout, out_over) = out_res?;
+    let (stderr, err_over) = err_res?;
+    let overflowed = out_over || err_over || stdout.len().saturating_add(stderr.len()) > LIMIT;
+    Ok((
+        Ran {
+            code: exit_code(status),
+            success: status.success(),
+            stdout: (!overflowed).then_some(stdout),
+            stderr: (!overflowed).then_some(stderr),
+            millis: begun.elapsed().as_millis() as u64,
+        },
+        report,
+        overflowed,
+    ))
+}
+
 pub fn run_piped_config(
     argv: &[OsString],
     observed: Option<observe::Config>,
@@ -4898,6 +5286,7 @@ fn spawn_piped(
     place: Option<&crate::jobs::Place>,
     state_dir: Option<&Path>,
     hide: Option<Hide<'_>>,
+    rewrite_lib_path: bool,
 ) -> Result<(std::process::Child, Option<observe::Session>)> {
     let mut cmd = Command::new(&argv[0]);
     match &hide {
@@ -4919,6 +5308,17 @@ fn spawn_piped(
         }
         if hide.said {
             cmd.env(TARGET_DIR, hide.mp);
+        }
+    } else if rewrite_lib_path && let Some((real, mp)) = mounted {
+        let lib_var = OsStr::from_bytes(crate::manifest::LIBRARY_PATH);
+        if let Some(value) = env::var_os(lib_var)
+            && let Some(new) = crate::mount::replace_root(
+                value.as_bytes(),
+                real.as_os_str().as_bytes(),
+                mp.as_os_str().as_bytes(),
+            )
+        {
+            cmd.env(lib_var, OsString::from_vec(new));
         }
     }
     // Where the compiler is started, for one that is shown its workspace
@@ -5540,6 +5940,7 @@ pub fn run_piped_hidden(
         place,
         state_dir,
         Some(hide),
+        false,
     )?;
     let pid = child.id();
     let mut pipes = [
@@ -5842,6 +6243,7 @@ pub fn run_piped_with_state(
         place,
         state_dir,
         None,
+        false,
     )?;
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
@@ -19006,23 +19408,11 @@ fn record(
             out.mark_state_link();
         }
     }
-    fn demount<'a>(bytes: &'a [u8], mounted: Option<(&Path, &Path)>) -> std::borrow::Cow<'a, [u8]> {
-        if let Some((real, mp)) = mounted
-            && let Some(replaced) = crate::roots::replace_path(
-                bytes,
-                mp.as_os_str().as_bytes(),
-                real.as_os_str().as_bytes(),
-            )
-        {
-            return std::borrow::Cow::Owned(replaced);
-        }
-        std::borrow::Cow::Borrowed(bytes)
-    }
     let mounted = job.mounted();
     let detail = encode_detail(
         0,
-        &roots.mark(&demount(stdout, mounted)),
-        &roots.mark(&demount(stderr, mounted)),
+        &roots.mark(&demount_bytes(stdout, mounted)),
+        &roots.mark(&demount_bytes(stderr, mounted)),
     );
     manifest.detail = *blake3::hash(&detail).as_bytes();
     let mut promote_primary: Option<PrimaryPromote> = None;
@@ -26275,5 +26665,252 @@ mod tests {
             scratch_tmpdir(&env, &[], &roots, &homes, &leftover, false),
             None
         );
+    }
+
+    #[test]
+    fn plain_unit_recipes_omit_clippy_and_rustup_breadcrumbs_with_legacy_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let target = ws.join("target");
+        fs::create_dir_all(&target).unwrap();
+
+        let mk_job = |program: &str, extra_env: &[(&str, &str)]| {
+            let mut env = BTreeMap::new();
+            env.insert(
+                OsString::from("RUSTUP_TOOLCHAIN"),
+                OsString::from("stable-x86_64-unknown-linux-gnu"),
+            );
+            for (k, v) in extra_env {
+                env.insert(OsString::from(k), OsString::from(v));
+            }
+            let req = Request {
+                program: OsString::from(program),
+                args: vec![
+                    OsString::from("--crate-name"),
+                    OsString::from("dep"),
+                    OsString::from("src/lib.rs"),
+                ],
+                cwd: ws.clone(),
+                env,
+                spare: false,
+            };
+            Job::unit(req, Some(&target))
+        };
+
+        // Plain rustc shares one canonical recipe across check, clippy, and clippy -D warnings.
+        let check = mk_job(
+            "/usr/bin/rustc",
+            &[
+                ("RUST_RECURSION_COUNT", "1"),
+                ("RUSTUP_TOOLCHAIN_SOURCE", "default"),
+            ],
+        );
+        let clippy_plain = mk_job(
+            "/usr/bin/rustc",
+            &[
+                ("RUST_RECURSION_COUNT", "2"),
+                ("RUSTUP_TOOLCHAIN_SOURCE", "env"),
+                ("CLIPPY_ARGS", ""),
+                ("CLIPPY_TERMINAL_WIDTH", "0"),
+            ],
+        );
+        let clippy_deny = mk_job(
+            "/usr/bin/rustc",
+            &[
+                ("RUST_RECURSION_COUNT", "2"),
+                ("RUSTUP_TOOLCHAIN_SOURCE", "env"),
+                ("CLIPPY_ARGS", "-D__CLIPPY_HACKERY__warnings"),
+            ],
+        );
+        assert_eq!(check.recipe(), clippy_plain.recipe());
+        assert_eq!(check.recipe(), clippy_deny.recipe());
+
+        // Legacy fallback for clippy includes the pre-304 check recipe (`default`/`1`).
+        let mask = umask();
+        let check_legacy = check.recipe_and(mask, RecipeEnv::LegacyOwn, None);
+        assert_ne!(check_legacy, check.recipe());
+        let clippy_legacies = clippy_deny.legacy_unit_recipes(mask, &[]);
+        assert!(
+            clippy_legacies.iter().any(|(_, r)| *r == check_legacy),
+            "clippy legacy fallback must find pre-304 check recipe"
+        );
+        assert!(
+            clippy_legacies
+                .iter()
+                .any(|(_, r)| *r == clippy_deny.recipe_and(mask, RecipeEnv::LegacyOwn, None)),
+            "clippy legacy fallback must find its own pre-304 recipe"
+        );
+
+        // clippy-driver keeps CLIPPY_ARGS separate while sharing rustup breadcrumbs.
+        let drv_a = mk_job(
+            "/usr/bin/clippy-driver",
+            &[
+                ("RUST_RECURSION_COUNT", "2"),
+                ("RUSTUP_TOOLCHAIN_SOURCE", "env"),
+                ("CLIPPY_ARGS", ""),
+            ],
+        );
+        let drv_a_alt = mk_job(
+            "/usr/bin/clippy-driver",
+            &[
+                ("RUST_RECURSION_COUNT", "1"),
+                ("RUSTUP_TOOLCHAIN_SOURCE", "default"),
+                ("CLIPPY_ARGS", ""),
+            ],
+        );
+        let drv_b = mk_job(
+            "/usr/bin/clippy-driver",
+            &[
+                ("RUST_RECURSION_COUNT", "2"),
+                ("RUSTUP_TOOLCHAIN_SOURCE", "env"),
+                ("CLIPPY_ARGS", "-D__CLIPPY_HACKERY__warnings"),
+            ],
+        );
+        assert_eq!(drv_a.recipe(), drv_a_alt.recipe());
+        assert_ne!(drv_a.recipe(), drv_b.recipe());
+
+        // unmounted_tool_argv restores real target and drops the extra mount prefix map.
+        let real = Path::new("/work/ws/target");
+        let mp = Path::new("/cache/mnt/target");
+        let mounted_argv: Vec<OsString> = [
+            "/usr/bin/cc",
+            "-ffile-prefix-map=/work/ws/target=/proc/self/cwd/target",
+            "-ffile-prefix-map=/cache/mnt/target=/proc/self/cwd/target",
+            "-I",
+            "/cache/mnt/target/debug/out",
+            "-o",
+            "/cache/mnt/target/debug/out/a.o",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let restored = unmounted_tool_argv(&mounted_argv, real, mp);
+        assert_eq!(
+            restored,
+            [
+                "/usr/bin/cc",
+                "-ffile-prefix-map=/work/ws/target=/proc/self/cwd/target",
+                "-I",
+                "/work/ws/target/debug/out",
+                "-o",
+                "/work/ws/target/debug/out/a.o",
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn legacy_pre_304_unit_records_are_reused_by_check_and_clippy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let target = ws.join("target");
+        let out_file = target.join("debug/libdep.rmeta");
+        fs::create_dir_all(out_file.parent().unwrap()).unwrap();
+        fs::write(&out_file, b"rmeta-bytes").unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let mk = |extra: &[(&str, &str)]| {
+            let mut env = BTreeMap::new();
+            env.insert(
+                OsString::from("RUSTUP_TOOLCHAIN"),
+                OsString::from("stable-x86_64-unknown-linux-gnu"),
+            );
+            for (k, v) in extra {
+                env.insert(OsString::from(k), OsString::from(v));
+            }
+            Job::unit(
+                Request {
+                    program: OsString::from("/usr/bin/rustc"),
+                    args: vec![
+                        OsString::from("--crate-name"),
+                        OsString::from("dep"),
+                        OsString::from("--out-dir"),
+                        target.join("debug").into_os_string(),
+                        OsString::from("src/lib.rs"),
+                    ],
+                    cwd: ws.clone(),
+                    env,
+                    spare: false,
+                },
+                Some(&target),
+            )
+        };
+
+        let check = mk(&[
+            ("RUST_RECURSION_COUNT", "1"),
+            ("RUSTUP_TOOLCHAIN_SOURCE", "default"),
+        ]);
+        let clippy = mk(&[
+            ("RUST_RECURSION_COUNT", "2"),
+            ("RUSTUP_TOOLCHAIN_SOURCE", "env"),
+            ("CLIPPY_ARGS", "-D__CLIPPY_HACKERY__warnings"),
+        ]);
+
+        // Commit a pre-0.22.304 legacy record under check's LegacyOwn recipe.
+        let legacy_recipe = check.recipe_and(umask(), RecipeEnv::LegacyOwn, None);
+        let staged = store.stage(&out_file, &check.roots).unwrap();
+        let detail = encode_detail(0, b"", b"");
+        let manifest = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            outputs: vec![Output {
+                root: roots::TARGET,
+                path: PathBuf::from("debug/libdep.rmeta"),
+                digest: staged.digest,
+                size: staged.size,
+                mode: 0o666 & !umask(),
+                encoding: Encoding::Raw,
+            }],
+            ..Manifest::default()
+        };
+        let mut staged_list = vec![staged];
+        let committed = store
+            .commit(
+                check.producer(),
+                &legacy_recipe,
+                &manifest,
+                &detail,
+                100,
+                &mut staged_list,
+            )
+            .unwrap();
+        assert!(committed.is_some(), "commit returned None");
+        store.flush();
+        assert!(
+            !store.candidates(&legacy_recipe).unwrap().is_empty(),
+            "legacy_recipe has no candidates after commit"
+        );
+        assert!(
+            !unit_candidates(&check, &store, &check.recipe())
+                .unwrap()
+                .is_empty(),
+            "unit_candidates(&check) is empty"
+        );
+        fs::remove_file(&out_file).unwrap();
+
+        // Both check (zero cache cliff) and clippy (reuses pre-304 check dep) hit!
+        let mut lookup = UnitLookup::default();
+        let check_hit = reuse_unit(&check, &mut store, &check.recipe(), &mut lookup, None).unwrap();
+        assert!(
+            check_hit.is_some(),
+            "0.22.304 check must reuse pre-304 legacy record (target={:?})",
+            check.roots.path(roots::TARGET)
+        );
+        assert_eq!(fs::read(&out_file).unwrap(), b"rmeta-bytes");
+
+        fs::remove_file(&out_file).unwrap();
+        let clippy_hit =
+            reuse_unit(&clippy, &mut store, &clippy.recipe(), &mut lookup, None).unwrap();
+        assert!(
+            clippy_hit.is_some(),
+            "0.22.304 clippy must reuse pre-304 check legacy record"
+        );
+        assert_eq!(fs::read(&out_file).unwrap(), b"rmeta-bytes");
     }
 }

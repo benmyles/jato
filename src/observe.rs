@@ -2513,7 +2513,12 @@ mod imp {
 
         fn recorded_path(&self, path: &Path) -> Option<PathBuf> {
             if let Some((mp, real)) = &self.config.mount
-                && let Some(original) = crate::mount::unmount_path(path, mp, real)
+                && let Some(original) = crate::mount::unmount_path(path, mp, real).or_else(|| {
+                    path.strip_prefix(mp)
+                        .ok()
+                        .filter(|rest| !crate::mount::leaves_target(real, rest))
+                        .and_then(|_| crate::mount::unmount_keeping(path, mp, real))
+                })
             {
                 return Some(original);
             }
@@ -2748,14 +2753,15 @@ mod imp {
                 .shown
                 .as_ref()
                 .is_some_and(|(at, _)| path.starts_with(at));
-            let left = self.config.mount.as_ref().and_then(|(mp, _)| {
+            let left = self.config.mount.as_ref().and_then(|(mp, real)| {
                 let around = mp.parent()?;
                 let left = path != around
                     && match path.strip_prefix(mp) {
                         // The cache may itself be named by a way that goes up.
-                        Ok(rest) => rest
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir)),
+                        Ok(rest) => {
+                            crate::mount::has_parent(rest)
+                                && crate::mount::leaves_target(real, rest)
+                        }
                         Err(_) => !shown && path.starts_with(around),
                     };
                 left.then(|| path.strip_prefix(around).ok().map(Path::to_owned))

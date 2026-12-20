@@ -1,5 +1,41 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.304
+
+Measured on the shared host over 2.4 hours of live `0.22.302` decision logs (`21:58` to `00:22 UTC`, plus the first 7 minutes of `0.22.303`):
+
+1. `cargo clippy` compiles non-workspace dependencies and build-script C/C++/asm files with plain `rustc` and the same flags as `cargo check`/`build`/`test`, yet every dependency missed across `check` <-> `clippy` and across different `clippy -- <flags>` runs because unit recipes included rustup proxy breadcrumbs (`RUST_RECURSION_COUNT`, `RUSTUP_TOOLCHAIN_SOURCE`) and Clippy variables (`CLIPPY_ARGS`, and on Rust 1.89 `CLIPPY_TERMINAL_WIDTH`). In 2.4 hours, `no matching result` under `clippy` accounted for 8,497 Rust misses (15,609 s) and 2,436 C/C++/asm misses (2,611 s) — 18,221 s (~5.1 CPU hours) total, while also storing duplicate dependency entries in the cache.
+2. Native tools (`cc`, `c++`, `nasm`) did not bind-mount `TARGET`, so `-I <OUT_DIR>`, `-o <OUT_DIR>/...`, and `LD_LIBRARY_PATH=<TARGET>/debug/deps:<TARGET>/debug` exposed the real checkout's `TARGET` path. Every C/C++ crate reading a generated header from `OUT_DIR` (`libgit2-sys`, `openh264-sys2`, `blake3`, `unrar_sys`, `tree-sitter-*`) pinned itself to `TARGET` (826 `cc` misses, ~1,400 s) or recorded `roots::ORIGINAL` on `<checkout>/target/debug` and `<OUT_DIR>`, missing once the recording checkout was deleted (657 `cc`/`c++` misses for 781 s, plus 44 `nasm` misses; 56 more `target/debug is gone` misses in the first 7 minutes of `0.22.303`).
+
+What changed:
+
+- `Scope::Unit` canonical recipes (`Job::keyed_env`, `RecipeEnv::Canonical`) now omit `RUST_RECURSION_COUNT` and `RUSTUP_TOOLCHAIN_SOURCE`, and for non-Clippy programs (`!is_clippy_program`) also omit `CLIPPY_ARGS` and `CLIPPY_TERMINAL_WIDTH`. `clippy-driver` keeps `CLIPPY_ARGS` and `CLIPPY_TERMINAL_WIDTH` keyed, while crates reading `option_env!("CLIPPY_ARGS")` (tracked via `rustc` dep-info) and explicit `JATO_KEY_ENV=CLIPPY_ARGS` stay separate. To avoid any cold-cache cliff on upgrade, `unit_candidates` and `search` also probe pre-0.22.304 legacy unit recipes (`RecipeEnv::LegacyOwn`, plus `RecipeEnv::LegacyCheck` for `default`/`override`/`toolchain-file` when `CLIPPY_ARGS` or `CLIPPY_TERMINAL_WIDTH` is present on a non-Clippy unit) so existing caches stay warm immediately and Clippy immediately reuses pre-0.22.304 check/build/test dependency entries.
+- Enabled canonical `TARGET` bind-mounting (`Job::enable_mount`, `mount::tool_mount_safe`, `mount::rewrite_tool_arg`) for C/C++ compilers with `-ffile-prefix-map=` (`cc`, `c++`, `gcc`, `g++`, `clang`, `clang++`, adding `-ffile-prefix-map=<mp>=/proc/self/cwd/target`) and for `nasm`/`yasm` without `-g`/`-F`, rewriting target path arguments (`-o`, `-I`, `-isystem`, `-iquote`, `-idirafter`, `-include`, `-L`, NASM `-p`/`-P`, and bare target file args) and rewriting `LD_LIBRARY_PATH` to `<mp>` in `spawn_piped`. Added `mount::leaves_target` in `observe.rs` so safe in-target `../` header includes (such as `OUT_DIR/sub/../gen.h`) stay mounted while escapes and symlinks still trigger `LEFT_MOUNT`. Mounted tool runs buffer stdout/stderr (`run_piped_buffered`), demount `<mp>` back to `<real_target>` before writing to the caller (`emit_demounted`), and automatically clear outputs and retry unmounted (`TOOL_CHECK` in `session.rs`, `run_recorded`, and `RUN_OWN`) if `tool_needs_unmount` sees `LEFT_MOUNT`, any output containing `<mp>`, or capture overflow. Hardcoded literal absolute `#include` paths outside `<mp>` remain absolute inputs and still pin/invalidate; stdin pipes (`-`, `/dev/stdin`) and raw-path-emitting flags (`-E`, `-M*`, `-save-temps`, `--coverage`, `-gsplit-dwarf`) stay unmounted.
+
+Real-workspace A/B check on Jato's 84-crate workspace (including 40 C files in `zstd-sys`, `blake3`, and `libmdbx`):
+
+| check | 0.22.303 | 0.22.304 |
+|---|---|---|
+| `check` -> `clippy` (separate targets) | 0 Rust hits / 84 misses, 1 C hit / 39 misses (28.30 s) | 80 Rust hits / 4 misses, 37 C hits / 3 misses (26.38 s) |
+| `clippy` -> `clippy -- -W clippy::all` (separate targets) | 0 Rust hits / 84 misses, 1 C hit / 39 misses (31.33 s) | 80 Rust hits / 4 misses, 40 C hits / 0 misses (14.71 s) |
+| `0.22.303`-seeded `check` cache -> `0.22.304 check` | — | 81 Rust hits / 3 misses, 40 C hits / 0 misses (17.33 s; zero cache cliff) |
+| `0.22.303`-seeded `check` cache -> `0.22.304 clippy` | — | 80 Rust hits / 4 misses, 37 C hits / 3 misses (31.73 s; immediate reuse of pre-304 check deps) |
+| `check` in `c1`, delete `c1`, `check` in `c2` (40 C files) | 81 Rust hits / 3 misses, 33 C hits / 7 misses (7 `target/debug is gone`, 9.19 s) | 81 Rust hits / 3 misses, 40 C hits / 0 misses (0 `target/debug is gone`, 0 target pins, 7.25 s) |
+| `bench/same.py` comparing `0.22.304` `c2` target vs fresh build from nothing | — | 748 / 748 files present, 0 missing/extra, 745 byte-identical (3 diffs are `jato`'s own `dep-bin-jato`, `.o`, and `.a`) |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `mount::tests::tool_mount_rewrites_safe_target_args_and_rejects_raw_path_flags` | new | passes |
+| `command::tests::plain_unit_recipes_omit_clippy_and_rustup_breadcrumbs_with_legacy_fallback` | new | passes |
+| `command::tests::legacy_pre_304_unit_records_are_reused_by_check_and_clippy` | new | passes |
+| `plain_dependencies_and_tools_share_results_between_check_and_clippy` (`check` <-> `clippy` <-> `clippy -- -W`, `option_env!("CLIPPY_ARGS")`, `JATO_KEY_ENV=CLIPPY_ARGS`, `cc` dep) | misses across `check` and `clippy` | passes (default, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+| `cc_with_generated_out_dir_headers_shares_results_after_checkout_deletion` (`cc -g -Wall`, `OUT_DIR/sub/../gen.h`, stderr demounting, deleted first checkout, `nasm -P`, whole + unwatched) | misses (`tied to .../target` / `target/debug is gone`) | passes (default, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+| `cc_target_mount_retries_unmounted_on_escape_and_preserves_literal_absolute_includes` (escaping `../..` retry, literal `#include` failure after deletion, pipe-fed `cc`, `-MD -MF`) | new | passes (default, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+
+Not changed here: `scripts_cache` stays separate by `CLIPPY_ARGS` because build scripts can read arbitrary environment variables without dep-info; `nasm -g` (`rav1d`) stays unmounted because NASM 3.02 lacks `-ffile-prefix-map` and embeds debug paths into `.o`.
+
 ## 2026-12-19 · Jato 0.22.303
 
 Measured on the shared host across 3 hours of decision logs (`18:10` to `21:07 UTC`, plus the first 10 minutes of `0.22.302` after `21:58 UTC`):

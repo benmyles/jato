@@ -163,24 +163,60 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             }
             let kept = hidden.is_some();
             // The supervisor is already watching this process's children.
-            let ran = match hidden
-                .map(|ran| Ok((ran, Default::default())))
-                .unwrap_or_else(|| {
+            let ran = if let Some(ran) = hidden {
+                ran
+            } else if tool && let Some((real, mp)) = mounted {
+                let (mut ran, _, overflowed) = match command::run_piped_buffered(
+                    &argv,
+                    None,
+                    (real, mp),
+                    false,
+                    place.as_ref(),
+                ) {
+                    Ok(done) => done,
+                    Err(_) => return Ok(None),
+                };
+                wire::send(&mut stream, &[TOOL_CHECK])?;
+                wire::send(&mut stream, &[u8::from(overflowed)])?;
+                let reply = wire::receive(&mut stream)?;
+                if reply == [0] {
+                    command::emit_demounted(&mut ran, Some((real, mp)))?;
+                    ran
+                } else if reply.first() == Some(&1) {
+                    let mut rr = Reader(&reply[1..]);
+                    let mut retry = Vec::new();
+                    for _ in 0..rr.count()? {
+                        retry.push(os(rr.bytes()?));
+                    }
                     command::run_piped_with_state(
-                        &argv,
+                        &retry,
                         None,
-                        held.as_deref(),
-                        mounted,
+                        None,
+                        None,
                         false,
                         place.as_ref(),
-                        state_dir.as_deref(),
-                    )
-                }) {
-                Ok((ran, _)) => ran,
-                // That command line needs the directory/mount it could not be
-                // started with. Cargo's own does not.
-                Err(_) if held.is_some() || mounted.is_some() => return Ok(None),
-                Err(e) => return Err(e),
+                        None,
+                    )?
+                    .0
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                match command::run_piped_with_state(
+                    &argv,
+                    None,
+                    held.as_deref(),
+                    mounted,
+                    false,
+                    place.as_ref(),
+                    state_dir.as_deref(),
+                ) {
+                    Ok((ran, _)) => ran,
+                    // That command line needs the directory/mount it could not be
+                    // started with. Cargo's own does not.
+                    Err(_) if held.is_some() || mounted.is_some() => return Ok(None),
+                    Err(e) => return Err(e),
+                }
             };
             drop(place);
             let mut w = Writer(Vec::new());
@@ -402,14 +438,50 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 }
             }
             let (ran, mut report) = match hidden.unwrap_or_else(|| {
-                command::run_piped_config(
-                    &argv,
-                    Some(config),
-                    held.as_deref(),
-                    mounted,
-                    true,
-                    place.as_ref(),
-                )
+                if tool && let Some((real, mp)) = mounted {
+                    let (mut ran, report, overflowed) = command::run_piped_buffered(
+                        &argv,
+                        Some(config.clone()),
+                        (real, mp),
+                        true,
+                        place.as_ref(),
+                    )?;
+                    let retry_why = if overflowed {
+                        Some("output exceeded mount capture buffer".to_owned())
+                    } else {
+                        command::tool_needs_unmount(&report, real, mp)
+                    };
+                    if let Some(why) = retry_why {
+                        log(
+                            &program.to_string_lossy(),
+                            format_args!("retrying tool unmounted: {why}"),
+                        );
+                        command::clear_made(&report, real);
+                        let mut retry_cfg = config;
+                        retry_cfg.mount = None;
+                        let retry_argv = command::unmounted_tool_argv(&argv, real, mp);
+                        command::run_piped_config(
+                            &retry_argv,
+                            Some(retry_cfg),
+                            None,
+                            None,
+                            true,
+                            place.as_ref(),
+                        )
+                    } else {
+                        command::emit_demounted(&mut ran, Some((real, mp)))?;
+                        Ok((ran, report))
+                    }
+                } else {
+                    command::run_piped_config(
+                        &argv,
+                        Some(config),
+                        held.as_deref(),
+                        mounted,
+                        true,
+                        place.as_ref(),
+                    )
+                }
             }) {
                 Ok(done) => done,
                 Err(e) => {
@@ -471,6 +543,10 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
 /// in the place of whether the compiler has to run again: what it said is
 /// to be handed over first. Asked only of a process that runs this Jato.
 const ASKS_WHAT_IT_SAID: u8 = 2;
+
+/// A mounted native tool finished and asks the supervisor whether it stayed
+/// within its target mount and wrote no mountpoint path into its outputs.
+const TOOL_CHECK: u8 = 4;
 
 /// At the head of what a process that ran a compiler with an observer of
 /// its own sends before its answer: the compiler made something else than
@@ -1223,7 +1299,7 @@ impl Server {
         // replace it while this supervisor is still running. Only ask our
         // own executable to set up a namespace the observer can recognize.
         // A different wrapper can compile using the unmounted target path.
-        if !tool && observe::runs_this_jato(pid) {
+        if observe::runs_this_jato(pid) {
             job.enable_mount(&store.dir);
         }
         // Cargo decides what to recompile. Give each incremental compilation
@@ -1442,6 +1518,39 @@ impl Server {
                         done = wire::send(&mut stream, &knows.said())
                             .and_then(|()| wire::receive(&mut stream));
                         continue;
+                    }
+                    if asked == TOOL_CHECK {
+                        let over = wire::receive(&mut stream).unwrap_or_default();
+                        let overflowed = over.first().copied().unwrap_or(1) != 0;
+                        let first = scopes.end(pid).unwrap_or_default();
+                        let retry_why = if overflowed {
+                            Some("output exceeded mount capture buffer".to_owned())
+                        } else if let Some((real, mp)) = job.mounted() {
+                            command::tool_needs_unmount(&first, real, mp)
+                        } else {
+                            None
+                        };
+                        if let Some(why) = retry_why {
+                            log(job.name(), format_args!("retrying tool unmounted: {why}"));
+                            if let Some((real, _)) = job.mounted() {
+                                command::clear_made(&first, real);
+                            }
+                            job.disable_mount();
+                            let retry = job.argv();
+                            let mut reply = Writer(vec![1]);
+                            reply.number(retry.len() as u64);
+                            for arg in &retry {
+                                reply.bytes(arg.as_bytes());
+                            }
+                            scopes.begin(pid, job.observer(&store), scope);
+                            done = wire::send(&mut stream, &reply.0)
+                                .and_then(|()| wire::receive(&mut stream));
+                        } else {
+                            seen = Some(first);
+                            done = wire::send(&mut stream, &[0])
+                                .and_then(|()| wire::receive(&mut stream));
+                        }
+                        break;
                     }
                     let first = scopes.end(pid).unwrap_or_default();
                     let cleared = |first: &Report| {

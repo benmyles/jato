@@ -404,6 +404,13 @@ pub fn leaves(root: &Path, rest: &Path) -> bool {
     climbs_out(root, rest, false, true)
 }
 
+/// Stricter form of [`leaves`] for paths below the target bind mount:
+/// rejects any `..` that climbs above `root` as well as any symlink
+/// (relative or absolute) along a path that uses `..`.
+pub fn leaves_target(root: &Path, rest: &Path) -> bool {
+    climbs_out(root, rest, true, true)
+}
+
 /// Whether a directory's name can stand in text a program parses without
 /// being quoted there: a Make rule, a line of dep-info, a list of paths.
 pub fn plain(path: &Path) -> bool {
@@ -832,6 +839,15 @@ pub fn rewrite_arg(
     mountpoint: &Path,
 ) -> Option<OsString> {
     let path = arg_path(prev, arg)?;
+    rewrite_target_bytes(arg, path, real_target, mountpoint)
+}
+
+fn rewrite_target_bytes(
+    arg: &OsStr,
+    path: &[u8],
+    real_target: &Path,
+    mountpoint: &Path,
+) -> Option<OsString> {
     let real = real_target.as_os_str().as_bytes();
     let real = real.strip_suffix(b"/").unwrap_or(real);
     let rest = path.strip_prefix(real)?;
@@ -845,6 +861,205 @@ pub fn rewrite_arg(
     let mp = mp.strip_suffix(b"/").unwrap_or(mp);
     let prefix = &arg.as_bytes()[..arg.len() - path.len()];
     Some(OsString::from_vec([prefix, mp, rest].concat()))
+}
+
+fn tool_disallows_mount(arg: &OsStr, remaps_paths: bool) -> bool {
+    let b = arg.as_bytes();
+    if matches!(
+        b,
+        b"-" | b"/dev/stdin"
+            | b"-E"
+            | b"-M"
+            | b"-MM"
+            | b"-MD"
+            | b"-MMD"
+            | b"-MG"
+            | b"-MP"
+            | b"-MV"
+            | b"-MF"
+            | b"-MT"
+            | b"-MQ"
+            | b"-save-temps"
+            | b"--save-temps"
+            | b"-ftest-coverage"
+            | b"-fprofile-arcs"
+            | b"--coverage"
+            | b"-fprofile-generate"
+            | b"-fprofile-use"
+            | b"-gsplit-dwarf"
+            | b"-fembed-bitcode"
+    ) {
+        return true;
+    }
+    if [
+        b"/dev/fd/".as_slice(),
+        b"/proc/self/fd/",
+        b"-MF",
+        b"-MT",
+        b"-MQ",
+        b"-save-temps=",
+        b"--save-temps=",
+        b"-fprofile-dir=",
+        b"-fprofile-generate=",
+        b"-fprofile-use=",
+        b"-Wp,-M",
+    ]
+    .iter()
+    .any(|prefix| b.starts_with(prefix))
+    {
+        return true;
+    }
+    if !remaps_paths && (b.starts_with(b"-g") || b.starts_with(b"-F")) {
+        return true;
+    }
+    false
+}
+
+fn under_target(path: &[u8], real_target: &Path) -> bool {
+    let real = real_target.as_os_str().as_bytes();
+    let real = real.strip_suffix(b"/").unwrap_or(real);
+    if real.is_empty() {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix(real) else {
+        return false;
+    };
+    rest.is_empty() || rest[0] == b'/'
+}
+
+/// Path arguments of a C/C++ compiler or assembler (`cc`, `c++`, `nasm`,
+/// `yasm`) that can be redirected to the target bind mount. Keep this grammar
+/// identical for preflight (`tool_mount_safe`) and argument rewriting.
+fn tool_arg_path_kind<'a>(
+    prev: Option<&OsStr>,
+    arg: &'a OsStr,
+    real_target: &Path,
+    remaps_paths: bool,
+) -> Option<(ArgKind, &'a [u8])> {
+    let bytes = arg.as_bytes();
+    let prev = prev.map(OsStr::as_bytes);
+    if prev == Some(b"-o") {
+        return Some((ArgKind::OutputOrInc, bytes));
+    }
+    if let Some(path) = bytes.strip_prefix(b"-o").filter(|p| !p.is_empty()) {
+        return Some((ArgKind::OutputOrInc, path));
+    }
+    if matches!(
+        prev,
+        Some(b"-I" | b"-isystem" | b"-iquote" | b"-idirafter" | b"-L")
+    ) {
+        return Some((ArgKind::SearchDir, bytes));
+    }
+    for prefix in [
+        b"-isystem".as_slice(),
+        b"-iquote",
+        b"-idirafter",
+        b"-I",
+        b"-L",
+    ] {
+        if let Some(path) = bytes.strip_prefix(prefix).filter(|p| !p.is_empty()) {
+            return Some((ArgKind::SearchDir, path));
+        }
+    }
+    if prev == Some(b"-include") {
+        return Some((ArgKind::Extern, bytes));
+    }
+    if let Some(path) = bytes.strip_prefix(b"-include").filter(|p| !p.is_empty()) {
+        return Some((ArgKind::Extern, path));
+    }
+    if !remaps_paths {
+        if matches!(prev, Some(b"-p" | b"-P")) {
+            return Some((ArgKind::Extern, bytes));
+        }
+        for prefix in [b"-p".as_slice(), b"-P"] {
+            if let Some(path) = bytes.strip_prefix(prefix).filter(|p| !p.is_empty()) {
+                return Some((ArgKind::Extern, path));
+            }
+        }
+    }
+    if !bytes.starts_with(b"-")
+        && !matches!(
+            prev,
+            Some(
+                b"-D"
+                    | b"-U"
+                    | b"-x"
+                    | b"-MT"
+                    | b"-MQ"
+                    | b"-MF"
+                    | b"-Xclang"
+                    | b"-Xpreprocessor"
+                    | b"-Xassembler"
+                    | b"-Xlinker"
+                    | b"-param"
+                    | b"--param"
+                    | b"-dumpbase"
+                    | b"-dumpdir"
+                    | b"-aux-info"
+                    | b"-B"
+            )
+        )
+        && under_target(bytes, real_target)
+    {
+        return Some((ArgKind::Extern, bytes));
+    }
+    None
+}
+
+/// Whether a native tool (`cc`, `c++`, `nasm`, `yasm`) can safely run with the
+/// target directory bind-mounted at a canonical path: no stdin input, no flags
+/// that write raw un-remapped paths, at least one target path argument to
+/// rewrite, and no redirected target path or immediate directory entry that can
+/// escape `real_target`.
+pub fn tool_mount_safe(args: &[OsString], real_target: &Path, remaps_paths: bool) -> bool {
+    let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
+    let mut listed = |rest: &Path, forbid_abs: bool| match dirs.iter_mut().find(|(d, _)| d == rest)
+    {
+        Some((_, strict)) => *strict |= forbid_abs,
+        None => dirs.push((rest.to_path_buf(), forbid_abs)),
+    };
+    let mut rewritable = 0usize;
+    for (i, arg) in args.iter().enumerate() {
+        if tool_disallows_mount(arg, remaps_paths) {
+            return false;
+        }
+        let prev = i.checked_sub(1).map(|p| args[p].as_os_str());
+        let Some((kind, raw)) = tool_arg_path_kind(prev, arg, real_target, remaps_paths) else {
+            continue;
+        };
+        let path = Path::new(OsStr::from_bytes(raw));
+        let Ok(rest) = path.strip_prefix(real_target) else {
+            continue;
+        };
+        let forbid_abs = kind == ArgKind::OutputOrInc;
+        if suffix_escapes_target(real_target, rest, forbid_abs) {
+            return false;
+        }
+        rewritable += 1;
+        if matches!(kind, ArgKind::SearchDir | ArgKind::OutputOrInc) {
+            let dir = if kind == ArgKind::OutputOrInc {
+                rest.parent().unwrap_or(Path::new(""))
+            } else {
+                rest
+            };
+            listed(dir, forbid_abs);
+        }
+    }
+    rewritable > 0
+        && !dirs
+            .iter()
+            .any(|(rest, forbid_abs)| dir_children_escape_target(real_target, rest, *forbid_abs))
+}
+
+pub fn rewrite_tool_arg(
+    prev: Option<&OsStr>,
+    arg: &OsStr,
+    real_target: &Path,
+    mountpoint: &Path,
+    remaps_paths: bool,
+) -> Option<OsString> {
+    let (_, path) = tool_arg_path_kind(prev, arg, real_target, remaps_paths)?;
+    rewrite_target_bytes(arg, path, real_target, mountpoint)
 }
 
 #[cfg(test)]
@@ -1301,5 +1516,200 @@ mod tests {
             String::from_utf8(out.stdout).unwrap(),
             format!("{}/crates/a\nfound", shown.mp.display())
         );
+    }
+
+    #[test]
+    fn tool_mount_rewrites_safe_target_args_and_rejects_raw_path_flags() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ws/target");
+        let out = target.join("debug/build/pkg/out");
+        fs::create_dir_all(out.join("sub")).unwrap();
+        fs::create_dir_all(dir.path().join("outside")).unwrap();
+        let mp = Path::new("/cache/mnt/target");
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        let out_s = out.to_string_lossy().into_owned();
+
+        // Standard C compiler invocation with OUT_DIR include/output/bare file.
+        let safe = args(&[
+            "-Wall",
+            "-g",
+            "-I",
+            &out_s,
+            &format!("-isystem{out_s}/sub/"),
+            "-include",
+            &format!("{out_s}/gen.h"),
+            "-c",
+            &format!("{out_s}/gen.c"),
+            "-o",
+            &format!("{out_s}/gen.o"),
+        ]);
+        assert!(tool_mount_safe(&safe, &target, true));
+        assert_eq!(
+            rewrite_tool_arg(
+                Some(OsStr::new("-I")),
+                OsStr::new(&out_s),
+                &target,
+                mp,
+                true
+            )
+            .unwrap(),
+            OsString::from("/cache/mnt/target/debug/build/pkg/out")
+        );
+        assert_eq!(
+            rewrite_tool_arg(
+                None,
+                OsStr::new(&format!("-isystem{out_s}/sub/")),
+                &target,
+                mp,
+                true
+            )
+            .unwrap(),
+            OsString::from("-isystem/cache/mnt/target/debug/build/pkg/out/sub/")
+        );
+        assert_eq!(
+            rewrite_tool_arg(
+                Some(OsStr::new("-c")),
+                OsStr::new(&format!("{out_s}/gen.c")),
+                &target,
+                mp,
+                true
+            )
+            .unwrap(),
+            OsString::from("/cache/mnt/target/debug/build/pkg/out/gen.c")
+        );
+        // -D and unrelated paths are never rewritten.
+        assert_eq!(
+            rewrite_tool_arg(
+                None,
+                OsStr::new(&format!("-DDIR=\"{out_s}\"")),
+                &target,
+                mp,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_tool_arg(
+                Some(OsStr::new("-D")),
+                OsStr::new(&out_s),
+                &target,
+                mp,
+                true
+            ),
+            None
+        );
+
+        // NASM supports -P/-p pre-include only when !remaps_paths, and skips -g/-F.
+        let nasm_ok = args(&[
+            "-f",
+            "elf64",
+            "-P",
+            &format!("{out_s}/cfg.inc"),
+            "-o",
+            &format!("{out_s}/a.o"),
+            "a.asm",
+        ]);
+        assert!(tool_mount_safe(&nasm_ok, &target, false));
+        assert_eq!(
+            rewrite_tool_arg(
+                Some(OsStr::new("-P")),
+                OsStr::new(&format!("{out_s}/cfg.inc")),
+                &target,
+                mp,
+                false
+            )
+            .unwrap(),
+            OsString::from("/cache/mnt/target/debug/build/pkg/out/cfg.inc")
+        );
+        assert_eq!(
+            rewrite_tool_arg(
+                None,
+                OsStr::new(&format!("-p{out_s}/cfg.inc")),
+                &target,
+                mp,
+                false
+            )
+            .unwrap(),
+            OsString::from("-p/cache/mnt/target/debug/build/pkg/out/cfg.inc")
+        );
+        assert_eq!(
+            rewrite_tool_arg(
+                None,
+                OsStr::new(&format!("-p{out_s}/cfg.inc")),
+                &target,
+                mp,
+                true
+            ),
+            None
+        );
+        assert!(!tool_mount_safe(
+            &args(&["-f", "elf64", "-g", "-o", &format!("{out_s}/a.o"), "a.asm"]),
+            &target,
+            false
+        ));
+        assert!(!tool_mount_safe(
+            &args(&[
+                "-f",
+                "elf64",
+                "-Fdwarf",
+                "-o",
+                &format!("{out_s}/a.o"),
+                "a.asm"
+            ]),
+            &target,
+            false
+        ));
+
+        // Raw-path-emitting flags and stdin reject mounting.
+        for bad in [
+            "-",
+            "/dev/stdin",
+            "/dev/fd/3",
+            "-E",
+            "-M",
+            "-MM",
+            "-MD",
+            "-MMD",
+            "-MF",
+            "-MFfoo.d",
+            "-MT",
+            "-MQ",
+            "-save-temps",
+            "--coverage",
+            "-gsplit-dwarf",
+            "-Wp,-MD,foo.d",
+        ] {
+            let mut v = safe.clone();
+            v.push(OsString::from(bad));
+            assert!(!tool_mount_safe(&v, &target, true), "must reject {bad}");
+        }
+
+        // No target path to rewrite -> no mount needed.
+        assert!(!tool_mount_safe(
+            &args(&["-c", "foo.c", "-o", "foo.o"]),
+            &target,
+            true
+        ));
+
+        // leaves_target permits real in-target `..`, rejects escapes and symlinks.
+        assert!(!leaves_target(
+            &target,
+            Path::new("debug/build/pkg/out/sub/../gen.h")
+        ));
+        assert!(leaves_target(&target, Path::new("../outside")));
+        symlink(dir.path().join("outside"), out.join("abs_link")).unwrap();
+        symlink("../../../../../outside", out.join("rel_link")).unwrap();
+        assert!(leaves_target(
+            &target,
+            Path::new("debug/build/pkg/out/abs_link/../x")
+        ));
+        assert!(leaves_target(
+            &target,
+            Path::new("debug/build/pkg/out/rel_link/../x")
+        ));
+        // Escaping symlink inside output dir also disables tool mount.
+        assert!(!tool_mount_safe(&safe, &target, true));
     }
 }

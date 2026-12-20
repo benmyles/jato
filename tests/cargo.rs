@@ -60356,3 +60356,464 @@ pub fn lint_me(x: u32) -> u32 { x + 0 }
         );
     }
 }
+
+fn has_cc() -> bool {
+    Command::new("cc")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn plain_dependencies_and_tools_share_results_between_check_and_clippy() {
+    if !observes() || !has_matching_clippy() || !has_cc() {
+        return;
+    }
+    let p = Project::new();
+    let dep = p.temp.path().join("ext_dep");
+    let env_dep = p.temp.path().join("env_dep");
+    write(
+        dep.join("Cargo.toml"),
+        r#"[package]
+name = "ext_dep"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write(dep.join("src/lib.rs"), "pub fn val() -> i32 { 7 }\n");
+    write(dep.join("foo.c"), "int c_val(void) { return 9; }\n");
+    write(
+        dep.join("build.rs"),
+        r#"use std::{env, process::Command};
+fn main() {
+    let out = env::var("OUT_DIR").unwrap();
+    let st = Command::new("cc")
+        .args(["-O0", "-c", "foo.c", "-o", &format!("{out}/foo.o")])
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+"#,
+    );
+    write(
+        env_dep.join("Cargo.toml"),
+        r#"[package]
+name = "env_dep"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write(
+        env_dep.join("src/lib.rs"),
+        r#"pub fn ca() -> Option<&'static str> { option_env!("CLIPPY_ARGS") }
+"#,
+    );
+    write(
+        p.root.join("Cargo.toml"),
+        &format!(
+            r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ext_dep = {{ path = "{}" }}
+env_dep = {{ path = "{}" }}
+"#,
+            dep.display(),
+            env_dep.display()
+        ),
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+    let x = ext_dep::val() + 0;
+    println!("{} {:?}", x, env_dep::ca());
+}
+"#,
+    );
+
+    let run_in = |cache: &Path, target: &Path, args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = p.command();
+        cmd.env("JATO_CACHE_DIR", cache)
+            .env("CARGO_TARGET_DIR", target)
+            .args(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = success(&mut cmd);
+        let why = success(
+            p.command()
+                .env("JATO_CACHE_DIR", cache)
+                .env("CARGO_TARGET_DIR", target)
+                .arg("why"),
+        );
+        (out, String::from_utf8_lossy(&why.stdout).into_owned())
+    };
+    let missed = |why: &str, prefix: &str| {
+        why.lines()
+            .any(|l| l.starts_with(prefix) && l.contains("miss:"))
+    };
+
+    // Direction 1: check -> clippy -> clippy -- -D warnings
+    let c1 = p.temp.path().join("c1");
+    let _ = run_in(&c1, &p.temp.path().join("t1"), &["check"], &[]);
+    let (clip_out, clip_why) = run_in(&c1, &p.temp.path().join("t2"), &["clippy"], &[]);
+    assert!(
+        String::from_utf8_lossy(&clip_out.stderr).contains("identity_op"),
+        "clippy must still lint workspace crate app"
+    );
+    assert!(
+        !missed(&clip_why, "[ext_dep]"),
+        "ext_dep should hit under clippy after check:\n{clip_why}"
+    );
+    assert!(
+        !missed(&clip_why, "[cc foo.c]"),
+        "cc foo.c should hit under clippy after check:\n{clip_why}"
+    );
+    assert!(
+        missed(&clip_why, "[env_dep]"),
+        "env_dep reading option_env!(CLIPPY_ARGS) must stay separate:\n{clip_why}"
+    );
+
+    // clippy -- -W clippy::all reuses ext_dep and cc foo.c while keeping app separate.
+    let (_, clip_w_why) = run_in(
+        &c1,
+        &p.temp.path().join("t3"),
+        &["clippy", "--", "-W", "clippy::all"],
+        &[],
+    );
+    assert!(
+        !missed(&clip_w_why, "[ext_dep]"),
+        "ext_dep should hit across different CLIPPY_ARGS:\n{clip_w_why}"
+    );
+    assert!(
+        !missed(&clip_w_why, "[cc foo.c]"),
+        "cc foo.c should hit across different CLIPPY_ARGS:\n{clip_w_why}"
+    );
+    assert!(
+        missed(&clip_w_why, "[app]"),
+        "clippy-driver must stay separate across different CLIPPY_ARGS:\n{clip_w_why}"
+    );
+
+    // Direction 2: clippy -> check -> build (check binary reads None for option_env!(CLIPPY_ARGS))
+    let c2 = p.temp.path().join("c2");
+    let _ = run_in(&c2, &p.temp.path().join("u1"), &["clippy"], &[]);
+    let (_, check_why) = run_in(&c2, &p.temp.path().join("u2"), &["check"], &[]);
+    assert!(
+        !missed(&check_why, "[ext_dep]"),
+        "ext_dep should hit under check after clippy:\n{check_why}"
+    );
+    assert!(
+        !missed(&check_why, "[cc foo.c]"),
+        "cc foo.c should hit under check after clippy:\n{check_why}"
+    );
+    assert!(
+        missed(&check_why, "[env_dep]"),
+        "env_dep must recompile when CLIPPY_ARGS becomes unset:\n{check_why}"
+    );
+    let u3 = p.temp.path().join("u3");
+    let _ = run_in(&c2, &u3, &["build"], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&success(&mut Command::new(u3.join("debug/app"))).stdout).trim(),
+        "7 None"
+    );
+
+    // Explicit JATO_KEY_ENV=CLIPPY_ARGS keeps ext_dep separate on request.
+    let (_, key_why) = run_in(
+        &c2,
+        &p.temp.path().join("u4"),
+        &["check"],
+        &[("JATO_KEY_ENV", "CLIPPY_ARGS")],
+    );
+    assert!(
+        missed(&key_why, "[ext_dep]"),
+        "JATO_KEY_ENV=CLIPPY_ARGS must separate ext_dep:\n{key_why}"
+    );
+}
+
+#[test]
+fn cc_with_generated_out_dir_headers_shares_results_after_checkout_deletion() {
+    if !observes() || !has_cc() {
+        return;
+    }
+    let p = Project::new();
+    let has_nasm = Command::new("nasm")
+        .arg("-v")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    for whole in ["0", "1"] {
+        let cache = p.temp.path().join(format!("cache_w{whole}"));
+        let w1 = p.temp.path().join(format!("w1_w{whole}"));
+        let w2 = p.temp.path().join(format!("w2_w{whole}"));
+        for w in [&w1, &w2] {
+            write(
+                w.join("Cargo.toml"),
+                r#"[package]
+name = "ccpkg"
+version = "0.1.0"
+edition = "2021"
+"#,
+            );
+            write(w.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n");
+            write(
+                w.join("foo.c"),
+                "#include \"sub.h\"\nint f(void) { return GEN_VAL; }\n",
+            );
+            if has_nasm {
+                write(
+                    w.join("a.asm"),
+                    "section .text\nglobal asm_fn\nasm_fn:\n    mov eax, VAL\n    ret\n",
+                );
+            }
+            let nasm_block = if has_nasm {
+                r#"
+    fs::write(format!("{out}/cfg.inc"), "%define VAL 123\n").unwrap();
+    let ns = Command::new("nasm")
+        .args(["-f", "elf64", "-P", &format!("{out}/cfg.inc"), "-o", &format!("{out}/a.o"), "a.asm"])
+        .status()
+        .unwrap();
+    assert!(ns.success());
+"#
+            } else {
+                ""
+            };
+            write(
+                w.join("build.rs"),
+                &format!(
+                    r##"use std::{{env, fs, process::Command}};
+fn main() {{
+    let out = env::var("OUT_DIR").unwrap();
+    fs::create_dir_all(format!("{{out}}/sub")).unwrap();
+    fs::write(
+        format!("{{out}}/gen.h"),
+        "#define GEN_VAL 42\nstatic int w(void){{int u=1;return 0;}}\n",
+    ).unwrap();
+    fs::write(format!("{{out}}/sub/sub.h"), "#include \"../gen.h\"\n").unwrap();
+    let res = Command::new("cc")
+        .args(["-Wall", "-g", "-I", &format!("{{out}}/sub"), "-c", "foo.c", "-o", &format!("{{out}}/foo.o")])
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(!err.contains("/mnt/target"), "mountpoint leaked in cc stderr: {{err}}");
+    assert!(err.contains(&out), "expected real OUT_DIR in cc stderr: {{err}}");
+    {nasm_block}
+}}
+"##
+                ),
+            );
+        }
+
+        let mut c_run1 = p.command();
+        c_run1
+            .current_dir(&w1)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_WHOLE_BUILDS", whole)
+            .arg("check");
+        success(&mut c_run1);
+        if !cache.join("mnt/target").exists() {
+            return;
+        }
+
+        // Delete the first checkout completely, then build in the second checkout.
+        fs::remove_dir_all(&w1).unwrap();
+
+        let mut c_run2 = p.command();
+        c_run2
+            .current_dir(&w2)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_WHOLE_BUILDS", whole)
+            .arg("check");
+        success(&mut c_run2);
+
+        let mut why_cmd = p.command();
+        why_cmd
+            .current_dir(&w2)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("JATO_CACHE_DIR", &cache)
+            .arg("why");
+        let why = String::from_utf8_lossy(&success(&mut why_cmd).stdout).into_owned();
+        assert!(
+            !why.lines()
+                .any(|l| l.starts_with("[cc foo.c]") && l.contains("miss:")),
+            "cc foo.c missed after deleting first checkout (whole={whole}):\n{why}"
+        );
+        if has_nasm {
+            assert!(
+                !why.lines()
+                    .any(|l| l.starts_with("[nasm a.asm]") && l.contains("miss:")),
+                "nasm a.asm missed after deleting first checkout (whole={whole}):\n{why}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cc_target_mount_retries_unmounted_on_escape_and_preserves_literal_absolute_includes() {
+    if !observes() || !has_cc() {
+        return;
+    }
+    let p = Project::new();
+
+    // 1. Header inside OUT_DIR climbing out of TARGET into WORK retries unmounted cleanly.
+    for whole in ["0", "1"] {
+        let ws = p.temp.path().join(format!("esc_w{whole}"));
+        let cache = p.temp.path().join(format!("esc_c{whole}"));
+        write(
+            ws.join("Cargo.toml"),
+            r#"[package]
+name = "esc"
+version = "0.1.0"
+edition = "2021"
+"#,
+        );
+        write(ws.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n");
+        write(ws.join("work_hdr.h"), "#define WORK_MAGIC 777\n");
+        write(
+            ws.join("foo.c"),
+            "#include \"hop.h\"\nint f(void) { return WORK_MAGIC; }\n",
+        );
+        write(
+            ws.join("build.rs"),
+            r##"use std::{env, fs, path::Path, process::Command};
+fn main() {
+    let out = env::var("OUT_DIR").unwrap();
+    let ws = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let rel = Path::new(&out).strip_prefix(&ws).unwrap();
+    let ups = "../".repeat(rel.components().count());
+    fs::write(format!("{out}/hop.h"), format!("#include \"{ups}work_hdr.h\"\n")).unwrap();
+    let res = Command::new("cc")
+        .args(["-Wall", "-I", &out, "-c", "foo.c", "-o", &format!("{out}/foo.o")])
+        .output()
+        .unwrap();
+    assert!(res.status.success(), "cc escape failed: {}", String::from_utf8_lossy(&res.stderr));
+    assert!(
+        !String::from_utf8_lossy(&res.stderr).contains("No such file"),
+        "failed mounted attempt stderr leaked: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+}
+"##,
+        );
+        let mut cmd = p.command();
+        cmd.current_dir(&ws)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_WHOLE_BUILDS", whole)
+            .arg("check");
+        success(&mut cmd);
+    }
+
+    // 2. Hardcoded literal #include inside w1/target must fail after w1 is deleted.
+    let c_lit = p.temp.path().join("lit_c");
+    let w1 = p.temp.path().join("lit_w1");
+    let w2 = p.temp.path().join("lit_w2");
+    let secret = w1.join("target/secret.h");
+    write(&secret, "#define SECRET 1\n");
+    for w in [&w1, &w2] {
+        write(
+            w.join("Cargo.toml"),
+            r#"[package]
+name = "lit"
+version = "0.1.0"
+edition = "2021"
+"#,
+        );
+        write(w.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n");
+        write(
+            w.join("foo.c"),
+            &format!(
+                "#include \"{}\"\nint f(void) {{ return SECRET; }}\n",
+                secret.display()
+            ),
+        );
+        write(
+            w.join("build.rs"),
+            r#"use std::{env, process::Command};
+fn main() {
+    let out = env::var("OUT_DIR").unwrap();
+    let st = Command::new("cc")
+        .args(["-I", &out, "-c", "foo.c", "-o", &format!("{out}/foo.o")])
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+"#,
+        );
+    }
+    let mut c1 = p.command();
+    c1.current_dir(&w1)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("JATO_CACHE_DIR", &c_lit)
+        .env("JATO_WHOLE_BUILDS", "0")
+        .arg("check");
+    success(&mut c1);
+    fs::remove_dir_all(&w1).unwrap();
+    let mut c2 = p.command();
+    c2.current_dir(&w2)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("JATO_CACHE_DIR", &c_lit)
+        .env("JATO_WHOLE_BUILDS", "0")
+        .arg("check");
+    let out2 = c2.output().unwrap();
+    assert!(
+        !out2.status.success(),
+        "hardcoded literal #include must fail after w1 is deleted"
+    );
+
+    // 3. Pipe-fed cc and -MD -MF depfiles keep real target paths and never mount.
+    let wp = p.temp.path().join("pipe_md");
+    let cp = p.temp.path().join("pipe_c");
+    write(
+        wp.join("Cargo.toml"),
+        r#"[package]
+name = "pmd"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write(wp.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n");
+    write(
+        wp.join("bar.c"),
+        "#include \"g.h\"\nint b(void) { return G; }\n",
+    );
+    write(
+        wp.join("build.rs"),
+        r##"use std::{env, fs, io::Write, process::{Command, Stdio}};
+fn main() {
+    let out = env::var("OUT_DIR").unwrap();
+    fs::write(format!("{out}/g.h"), "#define G 5\n").unwrap();
+    let mut ch = Command::new("cc")
+        .args(["-x", "c", "-", "-c", "-o", &format!("{out}/pipe.o")])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ch.stdin.as_mut().unwrap().write_all(b"int p(void){return 3;}\n").unwrap();
+    assert!(ch.wait().unwrap().success());
+    let st = Command::new("cc")
+        .args(["-MD", "-MF", &format!("{out}/bar.d"), "-I", &out, "-c", "bar.c", "-o", &format!("{out}/bar.o")])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let dep = fs::read_to_string(format!("{out}/bar.d")).unwrap();
+    assert!(!dep.contains("/mnt/target"), "mountpoint leaked into .d: {dep}");
+    assert!(dep.contains(&out), "expected real OUT_DIR in .d: {dep}");
+}
+"##,
+    );
+    let mut c3 = p.command();
+    c3.current_dir(&wp)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("JATO_CACHE_DIR", &cp)
+        .env("JATO_WHOLE_BUILDS", "1")
+        .arg("check");
+    success(&mut c3);
+}
