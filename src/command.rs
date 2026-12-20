@@ -15987,6 +15987,16 @@ fn record(
     } else {
         Vec::new()
     };
+    let c_single_output = job
+        .tool
+        .then(|| {
+            crate::tools::c_single_output(
+                Path::new(&job.request.program),
+                &job.request.args,
+                &job.request.cwd,
+            )
+        })
+        .flatten();
     // What this command made itself, here or in one of its parts, cannot
     // also be something it depended on.
     let mut made: HashSet<Place> = parts
@@ -16798,6 +16808,26 @@ fn record(
             && root == roots::TARGET
             && access.temporary_output(&now)
             && Manifest::is_build_script_out_path(rel);
+        // A C/C++ compiler told its single object output with `-c -o <file>`
+        // probes and unlinks/truncates/renames over that path without depending
+        // on what was there before. Leave it out of recorded inputs only when
+        // observation confirms it wrote a fresh single-link regular file
+        // without reading, updating in place, executing, or using O_EXCL.
+        let c_output = c_single_output.as_deref() == Some(path.as_path())
+            && access.written
+            && access.created
+            && !access.read
+            && !access.updated
+            && !access.executed
+            && !access.exclusive_create
+            && !access.appeared
+            && access.link.is_none()
+            && access.origin.is_none()
+            && matches!(access.kind, Kind::Absent | Kind::File)
+            && (access.kind == Kind::Absent || access.links == 1)
+            && now
+                .as_ref()
+                .is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(m) == 1);
         let conditional = (access.tried_removal
             || access.exclusive_create
             || temporary
@@ -16807,6 +16837,7 @@ fn record(
             // surviving output before replacing it.
             || (job.tool && access.probed && access.first < access.made))
             && !own_metadata
+            && !c_output
             && !artifacts.contains(access.origin.as_ref().unwrap_or(path));
         let tool = if !access.by.is_empty() && !script_outputs.is_empty() {
             script_outputs.get(&(root, rel.to_owned())).copied()
@@ -17004,6 +17035,7 @@ fn record(
             if !own_again
                 && !relinked
                 && !prior_absence
+                && !c_output
                 && !(root == roots::TARGET
                     && !access.stray
                     && !access.own_read

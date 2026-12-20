@@ -61,6 +61,124 @@ pub fn c_family(name: &str) -> bool {
     matches!(plain, "cc" | "c++" | "gcc" | "g++" | "clang" | "clang++")
 }
 
+fn clean_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => (),
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                out.push(comp.as_os_str());
+            }
+        }
+    }
+    out
+}
+
+/// The single object output named by `-o` for a C/C++ compile (`-c`), never
+/// for archivers, preprocessors, or commands using `@response` files.
+pub fn c_single_output(program: &Path, args: &[OsString], cwd: &Path) -> Option<PathBuf> {
+    let name = program.file_name()?.to_str()?;
+    if !c_family(name) {
+        return None;
+    }
+    let mut compile_only = false;
+    let mut output: Option<&[u8]> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_bytes();
+        if arg == b"--" {
+            break;
+        }
+        if arg.starts_with(b"@") {
+            return None;
+        }
+        if matches!(arg, b"-E" | b"-M" | b"-MM" | b"-fsyntax-only") {
+            return None;
+        }
+        if matches!(
+            arg,
+            b"-I"
+                | b"-isystem"
+                | b"-iquote"
+                | b"-idirafter"
+                | b"-include"
+                | b"-imacros"
+                | b"-isysroot"
+                | b"-L"
+                | b"-D"
+                | b"-U"
+                | b"-x"
+                | b"-MT"
+                | b"-MQ"
+                | b"-MF"
+                | b"-Xclang"
+                | b"-Xpreprocessor"
+                | b"-Xassembler"
+                | b"-Xlinker"
+                | b"-param"
+                | b"--param"
+                | b"-dumpbase"
+                | b"-dumpdir"
+                | b"-aux-info"
+                | b"-B"
+                | b"-target"
+                | b"-arch"
+                | b"-mllvm"
+                | b"-u"
+                | b"-e"
+                | b"-T"
+                | b"-z"
+                | b"-l"
+                | b"-F"
+                | b"-framework"
+                | b"-iprefix"
+                | b"-iwithprefix"
+                | b"-iwithprefixbefore"
+                | b"-imultilib"
+                | b"-G"
+                | b"-specs"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg == b"-c" {
+            compile_only = true;
+        } else if arg == b"-o" {
+            let val = args.get(i + 1)?.as_bytes();
+            if output.replace(val).is_some() {
+                return None;
+            }
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix(b"-o").filter(|v| !v.is_empty())
+            && output.replace(val).is_some()
+        {
+            return None;
+        }
+        i += 1;
+    }
+    if !compile_only {
+        return None;
+    }
+    let raw = output?;
+    if raw.is_empty() || raw == b"-" || raw == b"/dev/null" {
+        return None;
+    }
+    let raw_path = Path::new(OsStr::from_bytes(raw));
+    let full = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        let base = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        base.join(raw_path)
+    };
+    Some(clean_lexical(&full))
+}
+
 /// Only protoc's built-in binary descriptor writer. Plugin execution, source
 /// generators, response files, streaming encode/decode and interactive modes
 /// retain normal execution. Inputs are discovered by observing the command,
@@ -290,5 +408,71 @@ mod tests {
             Some(OsString::from("/usr/bin:/bin"))
         );
         assert_eq!(after(path, OsStr::new("/missing")), None);
+    }
+
+    #[test]
+    fn c_single_output_parses_compile_only_object_and_rejects_ambiguous_modes() {
+        let cwd = Path::new("/work/pkg");
+        let parse = |prog: &str, args: &[&str]| {
+            c_single_output(
+                Path::new(prog),
+                &args.iter().map(OsString::from).collect::<Vec<_>>(),
+                cwd,
+            )
+        };
+        assert_eq!(
+            parse("/usr/bin/cc", &["-O2", "-c", "src/a.c", "-o", "out/a.o"]),
+            Some(PathBuf::from("/work/pkg/out/a.o"))
+        );
+        assert_eq!(
+            parse(
+                "/usr/bin/clang++-18",
+                &[
+                    "-MD",
+                    "-MT",
+                    "out/a.o",
+                    "-MF",
+                    "out/a.d",
+                    "-c",
+                    "-o/target/debug/out/sub/../a.o",
+                    "src/a.cpp",
+                ]
+            ),
+            Some(PathBuf::from("/target/debug/out/a.o"))
+        );
+        assert_eq!(
+            parse(
+                "/usr/bin/x86_64-linux-gnu-gcc",
+                &[
+                    "-Xclang",
+                    "-o",
+                    "-D",
+                    "-c",
+                    "-o",
+                    "out/flag_check",
+                    "-c",
+                    "out/flag_check.c",
+                ]
+            ),
+            Some(PathBuf::from("/work/pkg/out/flag_check"))
+        );
+        for (prog, args) in [
+            ("/usr/bin/ar", vec!["cqD", "out/liba.a", "out/a.o"]),
+            ("/usr/bin/gcc-ar", vec!["-c", "-o", "out/liba.a"]),
+            ("/usr/bin/nasm", vec!["-c", "-o", "out/a.o", "a.asm"]),
+            ("/usr/bin/rustc", vec!["-c", "-o", "out/a.o", "a.rs"]),
+            ("/usr/bin/cc", vec!["a.c", "-o", "out/a.out"]),
+            ("/usr/bin/cc", vec!["-c", "a.c"]),
+            ("/usr/bin/cc", vec!["-c", "-o", "-", "a.c"]),
+            ("/usr/bin/cc", vec!["-c", "-o", "/dev/null", "a.c"]),
+            ("/usr/bin/cc", vec!["-c", "-o", "a.o", "-o", "b.o", "a.c"]),
+            ("/usr/bin/cc", vec!["-c", "-o", "a.o", "@rsp.txt", "a.c"]),
+            ("/usr/bin/cc", vec!["-E", "-c", "-o", "a.i", "a.c"]),
+            ("/usr/bin/cc", vec!["-M", "-c", "-o", "a.d", "a.c"]),
+            ("/usr/bin/cc", vec!["-c", "-o"]),
+            ("/usr/bin/cc", vec!["-c", "--", "-o", "a.o", "a.c"]),
+        ] {
+            assert_eq!(parse(prog, &args), None, "{prog} {args:?}");
+        }
     }
 }

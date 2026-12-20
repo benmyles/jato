@@ -22936,7 +22936,11 @@ fn main() {
         }
     }
     let obj=out.join("large.o");
-    assert!(Command::new("cc").args(["-c","large.s","-o"]).arg(&obj).status().unwrap().success());
+    let src=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("large.s");
+    // Omit `-o` so cc writes the default `large.o` in OUT_DIR and still
+    // verifies the pre-existing object through the tool probe reserve.
+    assert!(Command::new("cc").current_dir(&out).arg("-c").arg(&src).status().unwrap().success());
+    assert!(obj.is_file());
     println!("cargo:rerun-if-changed=large.s");
 }"#,
         );
@@ -60816,4 +60820,347 @@ fn main() {
         .env("JATO_WHOLE_BUILDS", "1")
         .arg("check");
     success(&mut c3);
+}
+
+#[test]
+fn c_compiler_single_object_output_is_omitted_from_inputs_across_empty_and_populated_targets() {
+    if !observes() {
+        return;
+    }
+    let has_cc = Command::new("cc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_cc {
+        return;
+    }
+    let p = Project::whole();
+    write(p.root.join("native/both.h"), "int two(void);\n");
+    write(
+        p.root.join("native/one.c"),
+        "#include \"both.h\"\nint one(void) { return 10 + two(); }\n",
+    );
+    write(
+        p.root.join("native/two.c"),
+        "#include \"both.h\"\nint two(void) { return 2; }\n",
+    );
+    // Compile flag_check three times to the same -o path plus one.o and two.o
+    // without removing an absent archive so the whole build has no other
+    // RequiresAbsence prerequisites.
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let check = out.join("flag_check.c");
+    fs::write(&check, "int main(void) { return 0; }\n").unwrap();
+    let mut flags = Vec::new();
+    for flag in ["-Wno-unused-parameter", "-fvisibility=hidden", "-fno-plt"] {
+        let ok = Command::new("cc")
+            .arg(flag)
+            .arg("-o")
+            .arg(out.join("flag_check"))
+            .arg("-c")
+            .arg(&check)
+            .status()
+            .unwrap()
+            .success();
+        if ok {
+            flags.push(flag);
+        }
+    }
+    for name in ["one", "two"] {
+        let obj = out.join(format!("{name}.o"));
+        let ok = Command::new("cc")
+            .args(&flags)
+            .args(["-Inative", "-c"])
+            .arg(format!("native/{name}.c"))
+            .arg("-o")
+            .arg(&obj)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "failed compiling {name}.c");
+        println!("cargo:rustc-link-arg={}", obj.display());
+    }
+    for file in ["one.c", "two.c", "both.h"] {
+        println!("cargo:rerun-if-changed=native/{file}");
+    }
+}
+"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"extern "C" { fn one() -> i32; }
+fn main() { print!("{} {}", leaf::value(), unsafe { one() }); }
+"#,
+    );
+    let target = p.root.join("target");
+    let why = || String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    let run_app = || success(&mut Command::new(target.join("debug/app"))).stdout;
+
+    // 1. Build from nothing: all 5 cc runs succeed and are stored with zero
+    //    tool_declined_probe / tool_uncacheable.
+    p.run(&["build"]);
+    assert_eq!(run_app(), b"one:none 12");
+    assert_eq!(p.count("build_stored"), 1, "{}", why());
+    assert_eq!(p.count("tool_stored"), 5, "{}", p.stats());
+    assert_eq!(p.count("tool_declined_probe"), 0, "{}", p.stats());
+    assert_eq!(p.count("tool_uncacheable"), 0, "{}", p.stats());
+
+    // 2. First repeat in the SAME populated target MUST be an immediate whole-
+    //    build hit (objects do not carry State::RequiresAbsence).
+    let hits_before = p.count("build_hit");
+    p.run(&["build"]);
+    assert_eq!(run_app(), b"one:none 12");
+    assert_eq!(
+        p.count("build_hit"),
+        hits_before + 1,
+        "first repeat after build from nothing with C objects must hit whole build:\n{}",
+        why()
+    );
+
+    // 3. Backdated edit to two.c in the populated target: build.rs reruns over
+    //    existing flag_check, one.o, and two.o. All 3 flag checks + one.o MUST
+    //    hit the tool cache (zero now_exists misses!), and two.o compiles over
+    //    old two.o cleanly without tying its record to old two.o.
+    let two = p.root.join("native/two.c");
+    write(&two, "#include \"both.h\"\nint two(void) { return 7; }\n");
+    make_old(&two);
+    let tool_hits = p.count("tool_hit");
+    let tool_misses = p.count("tool_miss");
+    p.run(&["build"]);
+    assert_eq!(run_app(), b"one:none 17");
+    assert_eq!(
+        p.count("tool_hit"),
+        tool_hits + 4,
+        "expected 3 flag checks + one.o to hit in populated OUT_DIR:\n{}\n{}",
+        why(),
+        p.stats()
+    );
+    assert_eq!(
+        p.count("tool_miss"),
+        tool_misses + 1,
+        "expected only edited two.c to miss:\n{}\n{}",
+        why(),
+        p.stats()
+    );
+    assert_eq!(p.count("tool_declined_probe"), 0, "{}", p.stats());
+    assert_eq!(p.count("tool_uncacheable"), 0, "{}", p.stats());
+
+    // 4. Immediate repeat after the backdated C edit MUST hit whole-build cache
+    //    on the very next run (no two.o changed mismatch).
+    let hits_before = p.count("build_hit");
+    p.run(&["build"]);
+    assert_eq!(run_app(), b"one:none 17");
+    assert_eq!(
+        p.count("build_hit"),
+        hits_before + 1,
+        "repeat after backdated C edit must hit whole build immediately:\n{}",
+        why()
+    );
+
+    // 5. Corrupt existing one.o on disk and trigger a script rerun via two.c:
+    //    one.o still hits cache (ignores pre-existing one.o bytes) and restores
+    //    valid bytes; edited two.c builds cleanly and links.
+    let one_objs = compiled_c(&target, "one.o");
+    assert_eq!(one_objs.len(), 1);
+    fs::write(&one_objs[0], b"corrupted pre-existing object bytes").unwrap();
+    write(&two, "#include \"both.h\"\nint two(void) { return 9; }\n");
+    make_old(&two);
+    let tool_hits = p.count("tool_hit");
+    let tool_misses = p.count("tool_miss");
+    p.run(&["build"]);
+    assert_eq!(run_app(), b"one:none 19");
+    assert_eq!(p.count("tool_hit"), tool_hits + 4, "{}", why());
+    assert_eq!(p.count("tool_miss"), tool_misses + 1, "{}", why());
+
+    // 6. Clean target matches a build from nothing file for file.
+    p.clean();
+    p.run(&["build"]);
+    assert_eq!(run_app(), b"one:none 19");
+    assert_as_from_nothing(&p, &target, "c-obj-nothing-cache");
+}
+
+#[test]
+fn c_compiler_output_omission_rejects_reads_updates_excl_links_and_script_probes() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let has_cc = Command::new("cc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_cc {
+        return;
+    }
+    let path_with = |dir: &Path| {
+        std::env::join_paths(
+            std::iter::once(dir.to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap()
+    };
+
+    // 1. A fake `c++` that reads `-o` before replacing it must still decline.
+    {
+        let p = Project::new();
+        let tools = p.temp.path().join("tools-read");
+        let fake_cc = tools.join("c++");
+        write(
+            &fake_cc,
+            "#!/bin/sh\nset -eu\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nprev=$(cat \"$out\")\nprintf '%s+1' \"$prev\" > \"$out\"\n",
+        );
+        fs::set_permissions(&fake_cc, fs::Permissions::from_mode(0o755)).unwrap();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj = out.join("a.o");
+    fs::write(&obj, "seed").unwrap();
+    assert!(Command::new("c++").args(["-c", "a.c", "-o"]).arg(&obj).status().unwrap().success());
+    assert_eq!(fs::read_to_string(&obj).unwrap(), "seed+1");
+}"#,
+        );
+        success(
+            p.command()
+                .env("PATH", path_with(&tools))
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .args(["check"]),
+        );
+        assert_eq!(p.count("tool_stored"), 0, "{}", p.stats());
+        assert_eq!(p.count("tool_declined_read"), 1, "{}", p.stats());
+    }
+
+    // 2. A fake `c++` that appends to `-o` without truncating (in-place update)
+    //    must still decline.
+    {
+        let p = Project::new();
+        let tools = p.temp.path().join("tools-update");
+        let fake_cc = tools.join("c++");
+        write(
+            &fake_cc,
+            "#!/bin/sh\nset -eu\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nprintf '+more' >> \"$out\"\n",
+        );
+        fs::set_permissions(&fake_cc, fs::Permissions::from_mode(0o755)).unwrap();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj = out.join("a.o");
+    fs::write(&obj, "seed").unwrap();
+    assert!(Command::new("c++").args(["-c", "a.c", "-o"]).arg(&obj).status().unwrap().success());
+    assert_eq!(fs::read_to_string(&obj).unwrap(), "seed+more");
+}"#,
+        );
+        success(
+            p.command()
+                .env("PATH", path_with(&tools))
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .args(["check"]),
+        );
+        assert_eq!(p.count("tool_stored"), 0, "{}", p.stats());
+        assert_eq!(p.count("tool_declined_update"), 1, "{}", p.stats());
+    }
+
+    // 3. A fake `c++` that uses O_CREAT|O_EXCL (`set -C`) on `-o` must NOT omit
+    //    its absence precondition: calling it again when `-o` exists must miss
+    //    and fail rather than replaying a cached success.
+    {
+        let p = Project::new();
+        let tools = p.temp.path().join("tools-excl");
+        let fake_cc = tools.join("c++");
+        write(
+            &fake_cc,
+            "#!/bin/sh\nset -eu\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nset -C\nprintf 'fresh' > \"$out\"\n",
+        );
+        fs::set_permissions(&fake_cc, fs::Permissions::from_mode(0o755)).unwrap();
+        write(p.root.join("trigger.txt"), "1");
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    println!("cargo:rerun-if-changed=trigger.txt");
+    let _ = fs::read_to_string("trigger.txt").unwrap();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj = out.join("excl.o");
+    let ok = Command::new("c++").args(["-c", "a.c", "-o"]).arg(&obj).status().unwrap().success();
+    assert!(ok, "O_EXCL c++ failed because excl.o already existed");
+}"#,
+        );
+        success(
+            p.command()
+                .env("PATH", path_with(&tools))
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .args(["check"]),
+        );
+        assert_eq!(p.count("tool_stored"), 1, "{}", p.stats());
+        write(p.root.join("trigger.txt"), "2");
+        let rerun = p
+            .command()
+            .env("PATH", path_with(&tools))
+            .env("JATO_CACHE_SCRIPTS", "0")
+            .args(["check"])
+            .output()
+            .unwrap();
+        assert!(
+            !rerun.status.success(),
+            "O_EXCL cc must not hit cache when -o already exists"
+        );
+    }
+
+    // 4. A real `cc -c -o` targeting a pre-existing hard link (nlink > 1) must
+    //    not omit the link check (declined so hard-linked peers stay sound).
+    {
+        let p = Project::new();
+        write(p.root.join("a.c"), "int f(void) { return 42; }\n");
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj = out.join("linked.o");
+    let peer = out.join("peer.o");
+    fs::write(&obj, "old").unwrap();
+    let _ = fs::remove_file(&peer);
+    fs::hard_link(&obj, &peer).unwrap();
+    assert!(Command::new("cc").args(["-c", "a.c", "-o"]).arg(&obj).status().unwrap().success());
+}"#,
+        );
+        success(p.command().env("JATO_CACHE_SCRIPTS", "0").args(["check"]));
+        assert_eq!(p.count("tool_stored"), 0, "{}", p.stats());
+        assert_eq!(p.count("tool_declined_probe"), 1, "{}", p.stats());
+    }
+
+    // 5. If the build script itself checks `obj.exists()` before calling `cc`,
+    //    the build script still observes `obj` and changes its output when `obj`
+    //    exists on disk.
+    {
+        let p = Project::whole();
+        write(p.root.join("a.c"), "int f(void) { return 1; }\n");
+        write(p.root.join("trigger.txt"), "v1");
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    println!("cargo:rerun-if-changed=trigger.txt");
+    let _ = fs::read_to_string("trigger.txt").unwrap();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj = out.join("probe.o");
+    let seen = if obj.exists() { "present" } else { "absent" };
+    assert!(Command::new("cc").args(["-c", "a.c", "-o"]).arg(&obj).status().unwrap().success());
+    println!("cargo:rustc-env=SEEN_BEFORE_CC={seen}");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() { print!("{}", env!("SEEN_BEFORE_CC")); }"#,
+        );
+        assert_eq!(p.run(&["run", "-q"]).stdout, b"absent");
+        write(p.root.join("trigger.txt"), "v2");
+        assert_eq!(p.run(&["run", "-q"]).stdout, b"present");
+    }
 }

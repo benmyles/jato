@@ -3955,7 +3955,7 @@ impl Store {
             &self.tables,
             &dir,
             limit,
-            limit - limit / 10,
+            trim_target(limit),
             true,
             time,
         )?;
@@ -7421,7 +7421,7 @@ impl Store {
                 &self.tables,
                 &self.dir,
                 limit,
-                limit - limit / 10,
+                trim_target(limit),
                 true,
                 now(),
             )?;
@@ -7859,7 +7859,7 @@ impl Store {
         let evicted = if grouped {
             index::Removals::default()
         } else {
-            evict_with_headroom(wg, &self.tables, dir, limit, limit - limit / 10, true, time)?
+            evict_with_headroom(wg, &self.tables, dir, limit, trim_target(limit), true, time)?
         };
         index::expire_old_ran(&mut wg.tx, &self.tables, time - index::RAN_MAX_AGE_US, 64)?;
         let sweep = if grouped || self.standalone_probe && evicted.entries == 0 {
@@ -8613,6 +8613,15 @@ pub(crate) fn holds_readonly(
     }
 }
 
+/// Target cache size when trimming a full cache: keep a 10% cushion on small
+/// caches up to 1 GiB, then 2% capped at 8 GiB on large caches so a 450 GiB
+/// cache trims ~8 GiB (to 442 GiB) instead of sawing off 45 GiB at once.
+pub(crate) fn trim_target(limit: u64) -> u64 {
+    let tenth = limit / 10;
+    let cushion = (limit / 50).min(8 << 30).max(tenth.min(1 << 30)).min(tenth);
+    limit.saturating_sub(cushion)
+}
+
 fn evict_with_headroom(
     wg: &mut WriteGuard<'_>,
     tables: &Tables,
@@ -8633,8 +8642,7 @@ fn evict_with_headroom(
             let headroom_limit = used.saturating_sub(deficit).max(HEADROOM_MIN_KEEP);
             if headroom_limit < effective_limit {
                 effective_limit = headroom_limit;
-                effective_target =
-                    effective_target.min(effective_limit.saturating_sub(effective_limit / 10));
+                effective_target = effective_target.min(trim_target(effective_limit));
             }
         }
     }
@@ -16333,5 +16341,92 @@ mod tests {
         // What an earlier Jato left has to have been met at all.
         eprintln!("opened again after an earlier Jato's close: {came_back}");
         assert!(rounds < 12 || came_back > 0);
+    }
+
+    #[test]
+    fn trim_target_bounds_large_cache_sawtooth_while_preserving_small_cache_cushion() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Small caches (<= 10 GiB) keep the 10% cushion.
+        assert_eq!(trim_target(10 * MIB), 9 * MIB);
+        assert_eq!(trim_target(GIB), GIB - GIB / 10);
+        assert_eq!(trim_target(10 * GIB), 9 * GIB);
+        // Mid-sized caches keep at least 1 GiB until 2% exceeds 1 GiB (50 GiB).
+        assert_eq!(trim_target(20 * GIB), 19 * GIB);
+        assert_eq!(trim_target(50 * GIB), 49 * GIB);
+        assert_eq!(trim_target(100 * GIB), 98 * GIB);
+        // Large caches trim 2% capped at 8 GiB instead of 10%.
+        assert_eq!(trim_target(400 * GIB), 392 * GIB);
+        assert_eq!(trim_target(450 * GIB), 442 * GIB);
+        assert_eq!(trim_target(650 * GIB), 642 * GIB);
+        assert_eq!(trim_target(1024 * GIB), 1016 * GIB);
+        assert_eq!(trim_target(0), 0);
+    }
+
+    #[test]
+    fn large_budget_trim_stops_at_bounded_target_instead_of_dropping_a_tenth() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let store = Store::at(cache.clone()).unwrap();
+        let tables = &store.tables;
+        const OBJ_BYTES: u64 = 1 << 30;
+        const COST: u64 = ENTRY_OVERHEAD + OBJ_BYTES;
+        let limit: u64 = 100 * COST; // ~100 GiB -> trim_target ~98 GiB (not ~90 GiB)
+        let target = trim_target(limit);
+        assert!(
+            target > limit - limit / 10,
+            "large limit must trim less than a tenth: target={target}, limit={limit}"
+        );
+        let base_time = 10_000_000i64;
+        {
+            let mut wg = WriteGuard::begin(&store.env, &cache, "seed-large-trim").unwrap();
+            for i in 0u64..101 {
+                let digest = *blake3::hash(&i.to_le_bytes()).as_bytes();
+                let id = index::insert_entry(
+                    &mut wg.tx,
+                    tables,
+                    &digest,
+                    &digest,
+                    base_time + i as i64 * 1000,
+                    100,
+                    &[],
+                    &[],
+                )
+                .unwrap();
+                let mut objects = index::NewObjects::default();
+                objects
+                    .insert(&mut wg.tx, tables, &digest, OBJ_BYTES, OBJ_BYTES, false)
+                    .unwrap();
+                let links = objects
+                    .link_entry_outputs(&mut wg.tx, tables, id, &digest)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(links.stored, OBJ_BYTES);
+            }
+            index::add_counter(&mut wg.tx, tables, b"bytes", (101 * COST) as i64).unwrap();
+            wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
+        }
+        {
+            let mut wg = WriteGuard::begin(&store.env, &cache, "run-large-trim").unwrap();
+            let batch = evict_with_headroom(
+                &mut wg,
+                tables,
+                &cache,
+                limit,
+                target,
+                false,
+                base_time + 1_000_000_000,
+            )
+            .unwrap();
+            let after = index::usage_rw(&wg.tx, tables).unwrap();
+            assert_eq!(
+                batch.entries, 3,
+                "expected 101 GiB -> 98 GiB (3 entries, not 11)"
+            );
+            assert!(after <= target && after > limit - limit / 10);
+            assert!(!batch.pending);
+            wg.record_removals(Default::default(), batch);
+            wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
+        }
     }
 }

@@ -1,5 +1,34 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.305
+
+Measured on the shared host from live `0.22.303` decision logs and `jato stats --retention`:
+
+1. `gcc`/`as` and `clang` call `stat` on their `-o <obj>` output before creating or replacing it (`stat` + `open(O_CREAT|O_TRUNC)` when absent, `stat` + `unlink` + `open` or `stat` + `access` + `rename` when present). Every C/C++ object compiled into an empty target therefore recorded `State::RequiresAbsence` on its own `-o` path, and every C/C++ object compiled over an existing `.o` either tied its record to the old `.o` bytes (`State::File`) or failed with `tool_declined_probe` (46,233 cumulative declines on the shared host). Whenever a build script ran again in a populated target directory (`libgit2-sys`, `tract-linalg`, `zstd-sys`, `aws-lc-sys`, `olo-syntax`, `blake3`, `tree-sitter-*`, `smithay`, `libspa-sys`), unchanged objects missed with `<obj>.o now exists`: 690 misses (795.1 s) in 47 minutes of live `0.22.303` traffic (966 misses / 1,053.1 s across the full harvest). Whole builds from nothing with C objects also missed their first repeat in place for the same `State::RequiresAbsence` input, and backdated C edits ran the build script an extra time because the rewritten object record asked for its previous bytes.
+2. When the 450 GiB shared cache hit its ceiling (`483.18 GB`), `evict_with_headroom` trimmed to `limit - limit / 10` (`405 GiB`), sawing off ~45–53 GB in one wave every 5 to 20 minutes under load (`482.56 -> 429.19 GB`, `473.03 -> 432.69 GB`, `455.49 -> 438.03 GB`), leaving ~22 GiB unused on average and driving 1,993 capacity eviction misses (10,216.0 s, 13.8% of miss compile time) in 47 minutes and 13,137 capacity regrets (307 GB) overall.
+
+What changed:
+
+- Added `tools::c_single_output` in `src/tools.rs` and `c_output` handling in `src/command.rs`. For a native tool whose executable is in `tools::c_family` (`cc`, `c++`, `gcc`, `g++`, `clang`, `clang++`, never an archiver) invoked with `-c` and a single explicit `-o <file>` (no `@` response files, not `-E`/`-M`/`-MM`/`-fsyntax-only`, not `-` or `/dev/null`), Jato omits that output path from recorded inputs only when observation confirms the command wrote a fresh single-link regular file (`written && created && !read && !updated && !executed && !exclusive_create && !appeared && link.is_none() && origin.is_none()`, prior kind `Absent` or single-link `File`, resulting single-link regular file). Any wrapper or compiler that reads `-o`, appends/updates in place, uses `O_EXCL`, or targets a symlink or hard-linked file still declines or records the exact check, and a build script that probes the object itself before invoking `cc` still observes and records that probe. Existing caches stay fully valid without an epoch bump.
+- Added `cas::trim_target(limit)` in `src/cas.rs` and used it at all four publication/headroom trim sites (`3958`, `7424`, `7862`, `8637`). Small caches (`<= 10 GiB`) keep the 10% cushion (up to 1 GiB), while larger caches trim 2% capped at 8 GiB (so a 450 GiB cache trims ~8 GiB to 442 GiB instead of 45 GiB to 405 GiB, reclaiming ~18.5 GiB of usable cache capacity on average and shrinking each eviction wave ~5.6x).
+
+Real-workspace A/B check on Jato's 84-crate workspace (40 C compilations in `zstd-sys`, `blake3`, and `libmdbx`):
+
+| check | 0.22.304 | 0.22.305 |
+|---|---|---|
+| Cold `check` (empty target) -> rerun `zstd-sys`, `blake3`, `jato` build scripts in populated target (`JATO_CACHE_SCRIPTS=0`) | 5 tool hits / 35 misses (35 `now exists`), 14.68 s | 40 tool hits / 0 misses (0 `now exists`), 1.03 s |
+| `bench/same.py` comparing `0.22.305` populated-rerun target vs fresh build from nothing | — | 748 / 748 files present, 0 missing/extra, 745 byte-identical (3 diffs are `jato`'s own `dep-bin-jato`, `.o`, and `.a`) |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `tools::tests::c_single_output_parses_compile_only_object_and_rejects_ambiguous_modes` | new | passes |
+| `cas::tests::trim_target_bounds_large_cache_sawtooth_while_preserving_small_cache_cushion` | new | passes |
+| `cas::tests::large_budget_trim_stops_at_bounded_target_instead_of_dropping_a_tenth` | evicts 11 entries (to 90 GiB) | evicts 3 entries (to 98 GiB) |
+| `c_compiler_single_object_output_is_omitted_from_inputs_across_empty_and_populated_targets` (first whole-build repeat from nothing, populated rerun after backdated C edit, immediate repeat, corrupted `.o` overwrite, `assert_as_from_nothing`) | misses on `now exists` / re-records on first repeat | passes (default, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+| `c_compiler_output_omission_rejects_reads_updates_excl_links_and_script_probes` (read-before-write, append update, `O_EXCL`, pre-existing hard link, build-script own `exists()` check) | new | passes (default, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+
 ## 2026-12-20 · Jato 0.22.304
 
 Measured on the shared host over 2.4 hours of live `0.22.302` decision logs (`21:58` to `00:22 UTC`, plus the first 7 minutes of `0.22.303`):
