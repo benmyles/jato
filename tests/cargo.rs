@@ -62642,3 +62642,167 @@ fn a_whole_build_publishes_without_waiting_for_a_steady_index_sync() {
         p.stats()
     );
 }
+
+#[test]
+fn saved_state_for_never_given_recipes_declines_and_probes_one_in_eight() {
+    if !observes() {
+        return;
+    }
+    let nightly = std::env::var_os("JATO_TEST_NIGHTLY");
+    let p = Project::named("state-never-given");
+    fs::remove_dir_all(&p.root).unwrap();
+    let setup = |root: &Path, a: u32| {
+        write(
+            root.join("Cargo.toml"),
+            "[package]\nname='solo'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            root.join("src/lib.rs"),
+            "mod a; mod b; pub fn sum() -> u32 { a::val() + b::val() }\n",
+        );
+        write(
+            root.join("src/a.rs"),
+            &format!("pub fn val() -> u32 {{ {a} }}\n"),
+        );
+        write(root.join("src/b.rs"), "pub fn val() -> u32 { 42 }\n");
+    };
+    setup(&p.root, 0);
+
+    let run_check = |proj: &Project, root: &Path, log: Option<&Path>, retain_off: bool| {
+        let mut cmd = proj.command_in(root);
+        cmd.env("JATO_KEEP_FOR", "0")
+            .env("JATO_STATE_MIN_MS", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_EDIT_WINDOW", "0");
+        if retain_off {
+            cmd.env("JATO_RETAIN", "0");
+        }
+        if let Some(log) = log {
+            cmd.env("JATO_LOG", log);
+        }
+        if let Some(rustc) = nightly.as_deref() {
+            cmd.env("CARGO", Path::new(rustc).with_file_name("cargo"))
+                .env("RUSTC", rustc)
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env("RUSTFLAGS", "-Zincremental-info -Zincremental-verify-ich");
+        }
+        success(cmd.args(["check", "--lib"]))
+    };
+
+    // 1. First 8 unused saves in one checkout all save normally and cross
+    //    STATE_DECLINE_STORED (8.0) with zero reuse.
+    for i in 1..=8u32 {
+        write(
+            p.root.join("src/a.rs"),
+            &format!("pub fn val() -> u32 {{ {i} }}\n"),
+        );
+        run_check(&p, &p.root, None, false);
+    }
+    assert_eq!(p.count("state_saved"), 8, "{}", p.stats());
+    assert_eq!(p.count("state_given"), 0, "{}", p.stats());
+    let retention: Value =
+        serde_json::from_slice(&p.run(&["stats", "--retention"]).stdout).unwrap();
+    assert!(
+        retention["state_declined_recipes"].as_u64().unwrap() >= 1,
+        "{retention}"
+    );
+
+    // 2. The next 7 builds are declined without saving state.
+    let decline_log = p.temp.path().join("decline.log");
+    for i in 9..=15u32 {
+        write(
+            p.root.join("src/a.rs"),
+            &format!("pub fn val() -> u32 {{ {i} }}\n"),
+        );
+        run_check(&p, &p.root, Some(&decline_log), false);
+        assert_eq!(
+            p.count("state_saved"),
+            8,
+            "attempt {} after threshold must decline:\n{}",
+            i - 8,
+            p.stats()
+        );
+    }
+    let declined_text = fs::read_to_string(&decline_log).unwrap();
+    assert!(
+        declined_text.contains("skipping saved state: never given"),
+        "{declined_text}"
+    );
+
+    // 3. The 8th attempt after crossing the threshold saves a 1-in-8 probe.
+    let probe_log = p.temp.path().join("probe.log");
+    write(p.root.join("src/a.rs"), "pub fn val() -> u32 { 16 }\n");
+    run_check(&p, &p.root, Some(&probe_log), false);
+    assert_eq!(
+        p.count("state_saved"),
+        9,
+        "8th attempt must probe saved state:\n{}",
+        p.stats()
+    );
+    let probe_text = fs::read_to_string(&probe_log).unwrap();
+    assert!(
+        probe_text.contains("probing saved state: never given"),
+        "{probe_text}"
+    );
+
+    // 4. Attempt 9 declines again.
+    write(p.root.join("src/a.rs"), "pub fn val() -> u32 { 17 }\n");
+    run_check(&p, &p.root, None, false);
+    assert_eq!(p.count("state_saved"), 9, "{}", p.stats());
+
+    // 5. A second checkout starts with an empty target, receives the 1-in-8
+    //    probe's saved state, and immediately resumes saving.
+    let second = p.temp.path().join("second");
+    setup(&second, 18);
+    let out = run_check(&p, &second, None, false);
+    if nightly.is_some() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("ignoring cache"),
+            "nightly rustc must accept the 1-in-8 probe state:\n{stderr}"
+        );
+    }
+    assert_eq!(p.count("state_given"), 1, "{}", p.stats());
+    assert_eq!(
+        p.count("state_saved"),
+        10,
+        "giving saved state must resume saving at once:\n{}",
+        p.stats()
+    );
+
+    // 6. Subsequent edits back in the first checkout save every time again,
+    //    and retention no longer counts the recipe as declined.
+    for i in 19..=20u32 {
+        write(
+            p.root.join("src/a.rs"),
+            &format!("pub fn val() -> u32 {{ {i} }}\n"),
+        );
+        run_check(&p, &p.root, None, false);
+    }
+    assert_eq!(p.count("state_saved"), 12, "{}", p.stats());
+    let retention_after: Value =
+        serde_json::from_slice(&p.run(&["stats", "--retention"]).stdout).unwrap();
+    assert_eq!(
+        retention_after["state_declined_recipes"].as_u64().unwrap(),
+        0,
+        "{retention_after}"
+    );
+
+    // 7. JATO_RETAIN=0 disables declining completely.
+    let off = Project::named("state-never-given-retain-off");
+    fs::remove_dir_all(&off.root).unwrap();
+    setup(&off.root, 0);
+    for i in 1..=10u32 {
+        write(
+            off.root.join("src/a.rs"),
+            &format!("pub fn val() -> u32 {{ {i} }}\n"),
+        );
+        run_check(&off, &off.root, None, true);
+    }
+    assert_eq!(
+        off.count("state_saved"),
+        10,
+        "JATO_RETAIN=0 must never decline saved state:\n{}",
+        off.stats()
+    );
+}

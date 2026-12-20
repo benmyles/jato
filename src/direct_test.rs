@@ -3178,8 +3178,10 @@ fn stage_full_inc_session_from_cas(
     dst_crate_dir: &Path,
     id: &IncIdentity,
     clones: bool,
-) -> bool {
-    for (_, manifest) in crate::incremental::candidates(store, state_recipe, roots, None).records {
+) -> Option<Digest> {
+    for (candidate, manifest) in
+        crate::incremental::candidates(store, state_recipe, roots, None).records
+    {
         let mut sname: Option<OsString> = None;
         let mut files: Vec<(&crate::manifest::Output, OsString)> = Vec::new();
         let mut total_bytes = 0u64;
@@ -3219,13 +3221,13 @@ fn stage_full_inc_session_from_cas(
             continue;
         }
         if fs::create_dir_all(dst_crate_dir).is_err() {
-            return false;
+            return None;
         }
         let Ok(tmp) = tempfile::Builder::new()
             .prefix(".jato-dcas-")
             .tempdir_in(dst_crate_dir)
         else {
-            return false;
+            return None;
         };
         let tmp_path = tmp.keep();
         let mut ok = true;
@@ -3248,10 +3250,10 @@ fn stage_full_inc_session_from_cas(
             continue;
         }
         if finalize_staged_inc_session(dst_crate_dir, &tmp_path, &sname) {
-            return true;
+            return Some(candidate.key);
         }
     }
-    false
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3318,15 +3320,16 @@ fn seed_inc_for_crate(
     if plan.target_kind == "lib"
         && !plan.test_harness
         && let Some(ref state_recipe) = plan.state_recipe
-    {
-        let _ = stage_full_inc_session_from_cas(
+        && let Some(key) = stage_full_inc_session_from_cas(
             store,
             state_recipe,
             reloc_roots,
             &dst_crate_dir,
             &id,
             clones,
-        );
+        )
+    {
+        store.touch_if_free(&[key]);
     }
     Some(id.dir_name)
 }

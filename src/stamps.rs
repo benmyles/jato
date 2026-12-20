@@ -47,6 +47,9 @@ const MARKED_OUTPUT_DEV: u64 = 1u64 << 57;
 /// A whole build and a workspace path map to the file digest in the record.
 /// Bit 56 is reserved for settled file stamps on coarse clocks.
 const BUILD_INPUT_DEV: u64 = 1u64 << 55;
+/// Per-recipe counter for 1-in-8 probe saves of compiler state whose saved
+/// state has never been given. Never used to validate files.
+const STATE_PROBE_DEV: u64 = 1u64 << 54;
 
 // Keep the static slots, runtime lookup and display names in one list.
 // Writers already know their slots and need no name lookup after commit.
@@ -503,6 +506,7 @@ fn shared_key(mut stamp: Stamp) -> Option<Stamp> {
         RLIB_RAW_MAP_DEV
             | BUILD_LOCATION_DEV
             | BUILD_INPUT_DEV
+            | STATE_PROBE_DEV
             | SWEEP_DEV
             | PLACED_DEV
             | MARKED_OUTPUT_DEV
@@ -623,6 +627,10 @@ pub fn build_input_key(key: &Digest, path: &Digest) -> Stamp {
 
 pub fn build_location_key(key: &Digest) -> Stamp {
     digest_stamp(BUILD_LOCATION_DEV, key)
+}
+
+pub fn state_probe_key(recipe: &Digest) -> Stamp {
+    digest_stamp(STATE_PROBE_DEV, recipe)
 }
 
 pub fn sweep_key(target: &std::path::Path) -> Option<Stamp> {
@@ -1024,6 +1032,22 @@ impl StampCache {
         let idx = bucket_index(dev, ino, self.inner.num_buckets - 1);
         let byte_off = HEADER_BYTES + idx * WAYS * SLOT_BYTES;
         unsafe { &*(self.inner.ptr.add(byte_off).cast::<[Slot; WAYS]>()) }
+    }
+
+    /// Increment and return the 1-based attempt count for saving compiler
+    /// state under a never-given recipe. Lock-free and persisted across
+    /// processes in the shared stamp file; an evicted slot simply starts over
+    /// at 1.
+    pub fn next_state_probe(&self, recipe: &Digest) -> u64 {
+        let key = state_probe_key(recipe);
+        let prev = self
+            .get(&key)
+            .map_or(0, |raw| u64::from_le_bytes(raw[..8].try_into().unwrap()));
+        let next = prev.wrapping_add(1).max(1);
+        let mut val = [0u8; 32];
+        val[..8].copy_from_slice(&next.to_le_bytes());
+        self.put(&key, val);
+        next
     }
 
     /// Look up the exact `Stamp` without blocking or taking any lock.
@@ -2098,5 +2122,25 @@ mod tests {
         );
         stamps.sync_completed_at(later);
         assert_eq!(stamps.sync_due_deferred_at(true, || later), Some("forced"));
+    }
+
+    #[test]
+    fn next_state_probe_advances_across_handles_and_isolates_recipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = *blake3::hash(b"recipe-a").as_bytes();
+        let b = *blake3::hash(b"recipe-b").as_bytes();
+        let first = StampCache::open(dir.path()).unwrap();
+        let second = StampCache::open(dir.path()).unwrap();
+        for expected in 1..=16u64 {
+            let handle = if expected.is_multiple_of(2) {
+                &second
+            } else {
+                &first
+            };
+            assert_eq!(handle.next_state_probe(&a), expected);
+        }
+        assert_eq!(first.next_state_probe(&b), 1);
+        assert_eq!(second.next_state_probe(&b), 2);
+        assert_eq!(first.next_state_probe(&a), 17);
     }
 }

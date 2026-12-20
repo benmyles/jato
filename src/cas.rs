@@ -1732,6 +1732,18 @@ struct UnitReason {
 
 const MAX_UNIT_REASONS: usize = 32;
 
+/// Outcome of deciding whether to save compiler incremental state for a
+/// saved-state recipe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StateSave {
+    /// Save normally (insufficient history, state has been given, or retention off).
+    Save,
+    /// State has never been given, but this is the 1-in-8 probe save.
+    Probe { stored: f32, attempt: u64 },
+    /// State has never been given; decline this save.
+    Decline { stored: f32, attempt: u64 },
+}
+
 pub struct Store {
     unit_reasons: Option<Vec<UnitReason>>,
     env: Env,
@@ -1753,6 +1765,9 @@ pub struct Store {
     counts: BTreeMap<String, i64>,
     used: Vec<Digest>,
     noted: Vec<Digest>,
+    /// Saved-state recipes that this `Store` has already given to a compiler,
+    /// so `keep_state` never declines them even before `used` is flushed.
+    state_given_recipes: HashSet<Digest>,
     /// The record this store published last had been given up before.
     given_up: Option<crate::retain::Regret>,
     remote: Option<crate::remote::Remote>,
@@ -2857,6 +2872,7 @@ impl Store {
             counts: BTreeMap::new(),
             used: Vec::new(),
             noted: Vec::new(),
+            state_given_recipes: HashSet::new(),
             given_up: None,
             remote: None,
             #[cfg(target_os = "linux")]
@@ -2885,6 +2901,7 @@ impl Store {
             counts: BTreeMap::new(),
             used: Vec::new(),
             noted: Vec::new(),
+            state_given_recipes: HashSet::new(),
             given_up: None,
             remote: self.remote.clone(),
             #[cfg(target_os = "linux")]
@@ -6805,6 +6822,51 @@ impl Store {
     /// Count a record as used now, when the index is next written.
     pub fn touch(&mut self, key: &Digest) {
         self.used.push(*key);
+    }
+
+    /// Remember that a saved-state record for `recipe` was handed to a
+    /// compiler in this run, so `keep_state` keeps saving for it even if the
+    /// use has not been flushed to the index yet.
+    pub fn note_state_given(&mut self, recipe: &Digest) {
+        self.state_given_recipes.insert(*recipe);
+    }
+
+    /// Whether to save, probe (1 in 8), or decline compiler state for `recipe`
+    /// based on whether its previously stored state has ever been given.
+    pub fn state_save_decision(&self, recipe: &Digest) -> StateSave {
+        if self.state_given_recipes.contains(recipe) {
+            return StateSave::Save;
+        }
+        let Ok(ro) = self.env.begin_ro() else {
+            return StateSave::Save;
+        };
+        let Ok(Some(stored)) = crate::retain::state_never_given(&ro, &self.tables, recipe, now())
+        else {
+            return StateSave::Save;
+        };
+        let attempt = self.stamps.next_state_probe(recipe);
+        if attempt.is_multiple_of(crate::retain::STATE_PROBE_EVERY) {
+            StateSave::Probe { stored, attempt }
+        } else {
+            StateSave::Decline { stored, attempt }
+        }
+    }
+
+    /// Best-effort non-blocking touch of records (e.g. CAS saved state seeded
+    /// by `jato diag` or direct test) without waiting behind a busy index
+    /// writer or forcing a steady sync.
+    pub fn touch_if_free(&self, keys: &[Digest]) {
+        if keys.is_empty() {
+            return;
+        }
+        let Ok(Some(mut wg)) = WriteGuard::try_begin(&self.env, &self.dir, "hit_usage") else {
+            return;
+        };
+        let time = now();
+        let empty = BTreeMap::new();
+        if index::write_bookkeeping(&mut wg.tx, &self.tables, &empty, keys, &[], time).is_ok() {
+            let _ = wg.commit_deferred(&self.env, &self.stamps);
+        }
     }
 
     /// A concurrent publisher can replace an entry between the lookup

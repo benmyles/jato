@@ -75,7 +75,7 @@
 - [x] Learn expected use per record, recipe and kind. Leave a ghost for each capacity eviction and count a republication with the same key, output bytes or files read as a mistake.
 - [x] Report mistakes, learned classes, the next victims and holdings by kind in `jato stats`.
 - [ ] Compare regrets per thousand evictions and the hit rate by kind over a full day at a fixed cache size, before and after scoring by worth.
-- [ ] Decline to save compiler state for a recipe whose state is never given, keeping one in eight to notice a change.
+- [x] Decline to save compiler state for a recipe whose state is never given, keeping one in eight to notice a change (0.22.311: `retain::state_never_given` declines saved-state writes once a `"saved state"` or `"ranked saved state"` recipe reaches `STATE_DECLINE_STORED = 7.5` decayed saves with `< 0.5` reuse and regrets, `StampCache::next_state_probe` (`STATE_PROBE_DEV`) tracks lock-free 1-in-8 probe saves, `give_saved_state`/`jato diag`/`direct_test` count CAS saved-state reuse via `touch`/`touch_if_free` and `note_state_given`, `jato stats --retention` reports `state_declined_recipes`, and `JATO_RETAIN=0` disables declining).
 - [ ] Count a recorded build restored into another target directory apart from one continued in its own.
 
 - [x] Share a compilation between checkouts that includes a generated file through `OUT_DIR` or runs a procedural macro, by not telling the compiler where its target directory is. Compile it where it is when its output keeps the directory’s name. Exercise a target directory inside and outside the checkout, whole builds, a plain Cargo with the wrapper and `JATO_MOUNT=0`.

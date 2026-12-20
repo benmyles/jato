@@ -60,6 +60,12 @@ const GHOST_MAX: i64 = 400_000;
 /// A class says little before this many records.
 const PRIOR: f64 = 4.0;
 const LABEL_MAX: usize = 48;
+/// Decayed saved-state publications with zero reuse before declining to save
+/// compiler state for a recipe (7.5 = 8 recent saves under the 3-day half-life),
+/// keeping one in `STATE_PROBE_EVERY` to notice when another checkout begins
+/// using it.
+pub const STATE_DECLINE_STORED: f32 = 7.5;
+pub const STATE_PROBE_EVERY: u64 = 8;
 
 const ALL: &[u8] = b"*";
 const SWEEP_LEARNED: &[u8] = b"retain_sweep_learned";
@@ -99,6 +105,11 @@ pub fn enabled() -> bool {
 
 fn build_code() -> u8 {
     crate::stamps::producer_code("whole build")
+}
+
+fn is_state_kind(kind: u8) -> bool {
+    kind == crate::stamps::producer_code("saved state")
+        || kind == crate::stamps::producer_code(crate::incremental::PRODUCER)
 }
 
 /// The producer a list of outputs was published with.
@@ -414,12 +425,37 @@ pub fn variant_scale(
     kind: u8,
     now: i64,
 ) -> Result<f64> {
-    if !enabled() || kind == crate::stamps::producer_code("saved state") {
+    if !enabled() || is_state_kind(kind) {
         return Ok(1.0);
     }
     let own = Learned::read(rw, tables, recipe, now)?;
     let newer = Learned::read(rw, tables, &newer_class(recipe), now)?;
     variant_scale_for(rw, tables, kind, own.as_ref(), newer.as_ref(), now)
+}
+
+/// Whether `recipe`'s saved compiler state has been stored repeatedly
+/// (`>= STATE_DECLINE_STORED`, decayed) without ever being given or
+/// regretted. Returns the decayed `stored` count when declining applies.
+pub fn state_never_given(
+    ro: &impl Reads,
+    tables: &Tables,
+    recipe: &Digest,
+    now: i64,
+) -> Result<Option<f32>> {
+    if !enabled() {
+        return Ok(None);
+    }
+    let Some(row) = Learned::read(ro, tables, recipe, now)? else {
+        return Ok(None);
+    };
+    if !is_state_kind(row.kind) {
+        return Ok(None);
+    }
+    if row.stored >= STATE_DECLINE_STORED && row.reused < 0.5 && row.regrets < 0.5 {
+        Ok(Some(row.stored))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Maximum number of candidates a lookup should read for `recipe`, matching
@@ -442,7 +478,7 @@ pub fn candidate_cap(
         return Ok(default_variants);
     }
     let kind = own.as_ref().or(newer.as_ref()).map_or(0, |row| row.kind);
-    if kind == crate::stamps::producer_code("saved state") {
+    if is_state_kind(kind) {
         return Ok(crate::incremental::VARIANTS);
     }
     let scale = variant_scale_for(ro, tables, kind, own.as_ref(), newer.as_ref(), now)?;
@@ -875,7 +911,7 @@ pub fn superseded(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest, now: i64) -
     let kind = rw
         .get(tables.entry_outputs, &row.id.to_be_bytes())?
         .map_or(0, kind_of);
-    if kind == crate::stamps::producer_code("saved state") {
+    if is_state_kind(kind) {
         return Ok(());
     }
     ghost(rw, tables, key, now, None, Gone::Newer)
@@ -1399,6 +1435,9 @@ pub struct Summary {
     pub regret_newer_ms: u64,
     /// Records given up that are still remembered.
     pub ghosts: u64,
+    /// Saved-state command lines stored repeatedly without ever being given,
+    /// now probed one in eight.
+    pub state_declined_recipes: u64,
     pub kinds: Vec<Class>,
     /// The command lines most often given up by mistake.
     pub regretted: Vec<Class>,
@@ -1471,6 +1510,13 @@ pub fn summary(ro: &RoTxn<'_>, tables: &Tables, now: i64) -> Result<Summary> {
             && let Some(row) = Learned::decode(v)
         {
             let row = row.faded(now);
+            if is_state_kind(row.kind)
+                && row.stored >= STATE_DECLINE_STORED
+                && row.reused < 0.5
+                && row.regrets < 0.5
+            {
+                out.state_declined_recipes += 1;
+            }
             if row.stored >= 0.5 {
                 recipes.push(row);
             }
@@ -2741,6 +2787,151 @@ mod tests {
         assert_eq!(
             recipe_ghost(&rw, &tables, &recipe_digest, 3 * HOUR + 10)?,
             None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn state_never_given_declines_after_threshold_and_resumes_on_use() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let (env, tables) = open_index(dir)?;
+        let mut rw = env.begin_rw()?;
+        let plain = 801;
+        let ranked = 802;
+        let unit = 803;
+        let plain_recipe = digest(plain);
+        let ranked_recipe = digest(ranked);
+        let unit_recipe = digest(unit);
+        let mut t = HOUR;
+
+        // 7 unused saves stay below STATE_DECLINE_STORED (8.0).
+        for i in 1..=7 {
+            let k = store(
+                &mut rw,
+                &tables,
+                dir,
+                1000 + i,
+                plain,
+                "saved state",
+                t,
+                1000,
+                &[(2000 + i, MIB)],
+            )?;
+            let rk = store(
+                &mut rw,
+                &tables,
+                dir,
+                3000 + i,
+                ranked,
+                crate::incremental::PRODUCER,
+                t,
+                1000,
+                &[(4000 + i, MIB)],
+            )?;
+            // Superseding ranked saved state leaves no Gone::Newer ghost.
+            superseded(&mut rw, &tables, &rk, t + 1)?;
+            assert_eq!(recipe_ghost(&rw, &tables, &ranked_recipe, t + 2)?, None);
+            let _ = k;
+            t += 10_000_000;
+        }
+        assert_eq!(state_never_given(&rw, &tables, &plain_recipe, t)?, None);
+        assert_eq!(state_never_given(&rw, &tables, &ranked_recipe, t)?, None);
+
+        // Regular compiler recipes are never treated as saved state.
+        for i in 1..=9 {
+            store(
+                &mut rw,
+                &tables,
+                dir,
+                5000 + i,
+                unit,
+                "Rust compiler",
+                t,
+                1000,
+                &[(6000 + i, MIB)],
+            )?;
+        }
+        assert_eq!(state_never_given(&rw, &tables, &unit_recipe, t)?, None);
+
+        // The 8th unused save crosses the threshold for both plain and ranked saved state.
+        let eighth_plain = store(
+            &mut rw,
+            &tables,
+            dir,
+            1008,
+            plain,
+            "saved state",
+            t,
+            1000,
+            &[(2008, MIB)],
+        )?;
+        let eighth_ranked = store(
+            &mut rw,
+            &tables,
+            dir,
+            3008,
+            ranked,
+            crate::incremental::PRODUCER,
+            t,
+            1000,
+            &[(4008, MIB)],
+        )?;
+        assert!(
+            state_never_given(&rw, &tables, &plain_recipe, t)?.is_some_and(|s| s >= 7.5),
+            "plain state should decline after 8 unused saves"
+        );
+        assert!(
+            state_never_given(&rw, &tables, &ranked_recipe, t)?.is_some_and(|s| s >= 7.5),
+            "ranked state should decline after 8 unused saves"
+        );
+
+        // Retention disabled (`JATO_RETAIN=0`) never declines saved state.
+        OFF.with(|flag| flag.set(true));
+        let off = state_never_given(&rw, &tables, &plain_recipe, t)?;
+        OFF.with(|flag| flag.set(false));
+        assert_eq!(off, None);
+
+        // Summary counts both declining saved-state recipes.
+        rw.commit()?;
+        {
+            let ro = env.begin_ro()?;
+            let s = summary(&ro, &tables, t)?;
+            assert_eq!(s.state_declined_recipes, 2, "{s:?}");
+        }
+
+        // Giving the state once immediately stops declining for that recipe.
+        let mut rw = env.begin_rw()?;
+        used(&mut rw, &tables, &eighth_plain, t + 1_000_000)?;
+        assert_eq!(
+            state_never_given(&rw, &tables, &plain_recipe, t + 2_000_000)?,
+            None
+        );
+        assert!(
+            state_never_given(&rw, &tables, &ranked_recipe, t + 2_000_000)?.is_some(),
+            "unrelated ranked recipe must stay declined"
+        );
+        let _ = eighth_ranked;
+
+        // After reuse decays below 0.5 (> 1 half-life) while saves continue,
+        // declining smoothly resumes.
+        let later = t + (HALF_LIFE_US as i64) + HOUR;
+        for i in 1..=9 {
+            store(
+                &mut rw,
+                &tables,
+                dir,
+                7000 + i,
+                plain,
+                "saved state",
+                later + (i as i64) * 1_000_000,
+                1000,
+                &[(8000 + i, MIB)],
+            )?;
+        }
+        assert!(
+            state_never_given(&rw, &tables, &plain_recipe, later + 10_000_000)?.is_some(),
+            "plain recipe should decline again once old reuse decays"
         );
         Ok(())
     }

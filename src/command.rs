@@ -21266,6 +21266,28 @@ pub fn keep_state(
             may_wait |= !m.saved.is_empty() && renewal_may_wait(age, lasts);
         }
     }
+    match store.state_save_decision(&kept) {
+        crate::cas::StateSave::Save => {}
+        crate::cas::StateSave::Probe { stored, attempt } => {
+            log(
+                job.name(),
+                format_args!(
+                    "probing saved state: never given (stored {stored:.0}, attempt {attempt}, keeping 1 in {})",
+                    crate::retain::STATE_PROBE_EVERY
+                ),
+            );
+        }
+        crate::cas::StateSave::Decline { stored, attempt } => {
+            log(
+                job.name(),
+                format_args!(
+                    "skipping saved state: never given (stored {stored:.0}, attempt {attempt}, keeping 1 in {})",
+                    crate::retain::STATE_PROBE_EVERY
+                ),
+            );
+            return;
+        }
+    }
     let optional = may_wait && busy();
     if optional && defer_renewal(store, job.name()) {
         return;
@@ -22108,6 +22130,10 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
             store.count("state_clone_bytes", cloned_bytes);
         }
         store.touch(&candidate.key);
+        store.note_state_given(&kept);
+        if crate::accelerated() {
+            store.note_state_given(&crate::incremental::recipe(&kept));
+        }
         if now_local.is_some() {
             store.count("state_warm_given", 1);
             log(

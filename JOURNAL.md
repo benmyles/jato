@@ -1,5 +1,36 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.311
+
+Measured on the shared host (`jato stats --retention` and 56-minute live delta on `0.22.308`):
+
+- `saved state` had accumulated **145,222** publications, **105,842** capacity evictions (**5.64 TB**), and **28,168** superseded removals (**2.35 TB**), with decayed `stored = 27,810.7`, `reused = 4,990.3`, `regrets = 0.0`, `keep = 0.312`.
+- In a single 56-minute window (`09:36Z`–`10:33Z`), `saved state` published **1,276** records and evicted **1,157** (**72.19 GB** churned in under an hour) while `state_given` increased by only **108** (`8.5%`), displacing live compiler outputs and contributing to capacity regrets (`TODO.md:78`).
+
+What changed:
+
+- Added `retain::STATE_DECLINE_STORED = 7.5` (eight recent saves under the 3-day half-life), `retain::STATE_PROBE_EVERY = 8`, `retain::is_state_kind` (covering both `"saved state"` and `"ranked saved state"` across `variant_scale`, `candidate_cap`, `superseded`, and `state_never_given`), and `retain::state_never_given` (`src/retain.rs`). Added read-only `state_declined_recipes` to `retain::Summary` (`jato stats --retention`).
+- Added lock-free cross-process 1-in-8 probe counting in `StampCache::next_state_probe` under virtual device tag `STATE_PROBE_DEV` (`src/stamps.rs`), avoiding any MDBX writer lock or `fdatasync` on declined saves and using zero static counter slots.
+- Added `StateSave::{Save, Probe, Decline}`, `Store::note_state_given`, `Store::state_save_decision`, and non-blocking `Store::touch_if_free` (using `commit_deferred`) (`src/cas.rs`), and wired `keep_state` and `give_saved_state` (`src/command.rs`) so never-given recipes decline 7 of 8 saves before scanning incremental directories or locking the index, probe 1 in 8, and resume saving immediately when given.
+- Updated `jato diag` (`src/diag.rs`) and `direct_test` (`src/direct_test.rs`) to record CAS saved-state reuse via `store.touch_if_free`, so recipes whose CAS state is consumed by `jato diag` or direct tests are counted as reused and never declined.
+
+Real-workspace A/B check (release binaries, 24 single-checkout edits across two crates with `JATO_KEEP_FOR=0`, followed by a fresh second-checkout build):
+
+| check | 0.22.308 | 0.22.311 |
+|---|---|---|
+| 24 single-checkout edits (`c0`, `c1`; 48 compiles): `state_saved` / `state_published` | `48` / `48` | `20` / `20` (`8` initial + `2` probes per crate; `28/32` = `87.5%` post-threshold saves declined) |
+| 24 single-checkout edits: `superseded` / `superseded_mib` | `46` / `6.14 MiB` | `18` / `2.40 MiB` (`-60.9%` over 24 edits; `-87.5%` steady-state) |
+| `jato stats --retention`: `state_declined_recipes` before / after second-checkout pickup | — | `2` / `0` |
+| Second checkout (`ws2`) fresh-target build: `state_given` / `state_saved` delta | `+2` / `+2` | `+2` / `+2` (immediate resumption) |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `retain::tests::state_never_given_declines_after_threshold_and_resumes_on_use` | no never-given declining; ranked saved state could leave `Gone::Newer` ghosts | declines plain and ranked saved state at `>= 7.5` with zero reuse, ignores regular compilers and `JATO_RETAIN=0`, counts `state_declined_recipes`, resumes on `used()`, and re-declines after reuse decays past half-life |
+| `stamps::tests::next_state_probe_advances_across_handles_and_isolates_recipes` | no lock-free probe counter | advances `1..=17` across separate `StampCache::open` handles and isolates independent recipes |
+| `saved_state_for_never_given_recipes_declines_and_probes_one_in_eight` | saves every compilation indefinitely | saves 8 times, declines 7 attempts (`skipping saved state: never given`), probes on the 8th (`probing saved state: never given`), declines attempt 9, hands the probe state to a second checkout (verified with `-Zincremental-verify-ich` under `JATO_TEST_NIGHTLY`), resumes saving immediately, and respects `JATO_RETAIN=0` (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89, nightly) |
+
 ## 2026-12-20 · Jato 0.22.310
 
 Measured on the shared host from 2 hours of harvested `jato why` logs (`08:00Z`–`10:00Z`, 143 builds):

@@ -4875,12 +4875,12 @@ fn stage_inc_session_from_dir(
 /// checkout was deleted).
 fn stage_inc_session_from_cas_manifests(
     store: &Store,
-    lots: &[Manifest],
+    lots: &[(Digest, Manifest)],
     dst_crate_dir: &Path,
     id: &IncIdentity,
     clones: bool,
-) -> bool {
-    for manifest in lots {
+) -> Option<Digest> {
+    for (candidate_key, manifest) in lots {
         let mut sname: Option<OsString> = None;
         let mut bin_files: Vec<(&crate::manifest::Output, OsString)> = Vec::new();
         let mut total_bytes: u64 = 0;
@@ -4936,13 +4936,13 @@ fn stage_inc_session_from_cas_manifests(
             continue;
         }
         if fs::create_dir_all(dst_crate_dir).is_err() {
-            return false;
+            return None;
         }
         let Ok(tmp) = tempfile::Builder::new()
             .prefix(".jato-inc-cas-")
             .tempdir_in(dst_crate_dir)
         else {
-            return false;
+            return None;
         };
         let tmp_path = tmp.keep();
         let mut ok = true;
@@ -4972,10 +4972,10 @@ fn stage_inc_session_from_cas_manifests(
             continue;
         }
         if finalize_staged_inc_session(dst_crate_dir, &tmp_path, &sname) {
-            return true;
+            return Some(*candidate_key);
         }
     }
-    false
+    None
 }
 
 /// Seed `overlay/inc/<inc_dir_name>` with `.bin` incremental query tables
@@ -5005,12 +5005,12 @@ fn seed_overlay_inc_for_crate(
     id: IncIdentity,
     clones: bool,
     extra_args: &[OsString],
-) -> Option<(String, bool)> {
+) -> Option<(String, bool, Option<Digest>)> {
     let opts_hash = diag_inc_opts_hash(plan, extra_args);
     let dst_crate_dir = overlay_inc.join(&id.dir_name);
     let previous = fs::read(dst_crate_dir.join(DIAG_INC_OPTS_FILE)).ok();
     if previous.as_deref() == Some(REJECTED_SESSION) {
-        return Some((id.dir_name, false));
+        return Some((id.dir_name, false, None));
     }
     let existing_mtime = newest_completed_session(&dst_crate_dir).and_then(|(mt, _, _)| {
         if previous.as_deref() == Some(opts_hash.as_slice()) {
@@ -5044,7 +5044,7 @@ fn seed_overlay_inc_for_crate(
         && stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, local_mode, clones)
     {
         write_opts(&dst_crate_dir);
-        return Some((id.dir_name, true));
+        return Some((id.dir_name, true, None));
     }
 
     // If `overlay/inc/` already has a session at least as new as this
@@ -5057,7 +5057,7 @@ fn seed_overlay_inc_for_crate(
         .and_then(|mt| mt.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
     if existing_mtime.is_some() && existing_secs >= plan.recorded_at_secs {
-        return Some((id.dir_name, false));
+        return Some((id.dir_name, false, None));
     }
 
     // Priority 2a: sibling worktree's `captured_target_dir` if still on disk,
@@ -5085,7 +5085,7 @@ fn seed_overlay_inc_for_crate(
             )
         {
             write_opts(&dst_crate_dir);
-            return Some((id.dir_name, true));
+            return Some((id.dir_name, true, None));
         }
     }
 
@@ -5129,7 +5129,7 @@ fn seed_overlay_inc_for_crate(
                 crate::incremental::candidates(store, sr, reloc_roots, None)
                     .records
                     .into_iter()
-                    .map(|(_, m)| m)
+                    .map(|(c, m)| (c.key, m))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
@@ -5142,9 +5142,9 @@ fn seed_overlay_inc_for_crate(
         .map_or(0, |d| d.as_secs());
     let cas_manifests: Vec<_> = cas_manifests
         .into_iter()
-        .filter(|m| existing_mtime.is_none() || m.saved_at > existing_secs)
+        .filter(|(_, m)| existing_mtime.is_none() || m.saved_at > existing_secs)
         .collect();
-    let cas_secs = cas_manifests.first().map_or(0, |m| m.saved_at);
+    let cas_secs = cas_manifests.first().map_or(0, |(_, m)| m.saved_at);
     let try_sib = || {
         best_sibling.as_ref().is_some_and(|(_, sname, src_sess)| {
             stage_inc_session_from_dir(
@@ -5158,30 +5158,36 @@ fn seed_overlay_inc_for_crate(
         })
     };
     let try_cas = || {
-        !cas_manifests.is_empty()
-            && (existing_mtime.is_none() || cas_secs > existing_secs)
-            && stage_inc_session_from_cas_manifests(
-                store,
-                &cas_manifests,
-                &dst_crate_dir,
-                &id,
-                clones,
-            )
+        if cas_manifests.is_empty() || (existing_mtime.is_some() && cas_secs <= existing_secs) {
+            return None;
+        }
+        stage_inc_session_from_cas_manifests(store, &cas_manifests, &dst_crate_dir, &id, clones)
     };
     let order = if sib_secs >= cas_secs {
         [true, false]
     } else {
         [false, true]
     };
-    let seeded = order
-        .into_iter()
-        .any(|use_sib| if use_sib { try_sib() } else { try_cas() });
+    let mut seeded = false;
+    let mut cas_key = None;
+    for use_sib in order {
+        if use_sib {
+            if try_sib() {
+                seeded = true;
+                break;
+            }
+        } else if let Some(key) = try_cas() {
+            seeded = true;
+            cas_key = Some(key);
+            break;
+        }
+    }
     if seeded {
         write_opts(&dst_crate_dir);
-        return Some((id.dir_name, true));
+        return Some((id.dir_name, true, cas_key));
     }
 
-    Some((id.dir_name, false))
+    Some((id.dir_name, false, None))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -10318,9 +10324,10 @@ fn try_direct_diag(
             max_threads,
         )?;
         // Preserve the wave's original order when touching the live overlay.
+        let mut cas_state_used = Vec::new();
         for &idx in &to_compile {
             if let Some(id) = identities.remove(&idx)
-                && let Some((dir_name, seeded)) = seed_overlay_inc_for_crate(
+                && let Some((dir_name, seeded, cas_key)) = seed_overlay_inc_for_crate(
                     store,
                     &overlay_inc,
                     &effective_target,
@@ -10335,8 +10342,12 @@ fn try_direct_diag(
                 if seeded {
                     total_inc_seeded += 1;
                 }
+                if let Some(key) = cas_key {
+                    cas_state_used.push(key);
+                }
             }
         }
+        store.touch_if_free(&cas_state_used);
 
         struct WaveItemResult {
             quiet: bool,
