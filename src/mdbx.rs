@@ -251,6 +251,7 @@ struct EnvInner {
     reg_key: EnvRegistryKey,
     exclusive: bool,
     write_mu: Mutex<()>,
+    opened_again: std::sync::atomic::AtomicU32,
 }
 
 // `MDBX_env` opened with `MDBX_NOSTICKYTHREADS` is safe to share across threads;
@@ -416,9 +417,19 @@ impl Env {
             reg_key,
             exclusive,
             write_mu: Mutex::new(()),
+            opened_again: std::sync::atomic::AtomicU32::new(tries),
         });
         registry.publish(&inner);
         Ok(Self { inner })
+    }
+
+    /// Number of times opening this environment retried because the lock file
+    /// had no mutexes (left by an earlier Jato), returned once to the first
+    /// `Store` that records it.
+    pub fn take_opened_again(&self) -> u32 {
+        self.inner
+            .opened_again
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Begin a wait-free read-only MVCC snapshot transaction.

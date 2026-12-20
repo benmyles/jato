@@ -1970,6 +1970,27 @@ fn report(stats: &cas::Stats) -> String {
         mib(stats.database_bytes),
         stats.remembered_files
     );
+    if stats.damaged_indexes > 0 {
+        let _ = writeln!(
+            out,
+            "Damaged    {} {} put aside ({})",
+            stats.damaged_indexes,
+            if stats.damaged_indexes == 1 {
+                "index"
+            } else {
+                "indexes"
+            },
+            mib(stats.damaged_index_bytes),
+        );
+    }
+    let reopened = count("index_opened_again");
+    if reopened > 0 {
+        let _ = writeln!(
+            out,
+            "Reopened   {reopened} {} for a lock file without mutexes",
+            if reopened == 1 { "time" } else { "times" },
+        );
+    }
     if stats.plan_bytes > 0 {
         let _ = writeln!(
             out,
@@ -2456,6 +2477,12 @@ fn run() -> Result<i32> {
                 println!(
                     "Removed {} left by earlier versions of Jato",
                     mib(report.earlier_bytes)
+                );
+            }
+            if report.damaged_bytes > 0 {
+                println!(
+                    "Removed {} of damaged indexes put aside",
+                    mib(report.damaged_bytes)
                 );
             }
             if report.stamps_removed > 0 {

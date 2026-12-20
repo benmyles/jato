@@ -63013,3 +63013,61 @@ pub fn target_len(_: TokenStream) -> TokenStream {
         }
     }
 }
+
+#[test]
+fn damaged_indexes_reported_in_stats_and_cleaned_by_gc() {
+    let p = Project::new();
+    success(p.command().args(["check"]));
+
+    let cache = p.temp.path().join("cache");
+    let d1 = cache.join("damaged-1000");
+    let d1_lck = cache.join("damaged-1000-lck");
+    let d1_why = cache.join("damaged-1000.why");
+    fs::write(&d1, vec![0xabu8; 8192]).unwrap();
+    fs::write(&d1_lck, vec![0xcdu8; 1024]).unwrap();
+    fs::write(&d1_why, b"Jato test put this index aside\n").unwrap();
+    let expected_bytes = 8192 + 1024 + b"Jato test put this index aside\n".len() as u64;
+
+    let human_out = success(
+        Command::new(env!("CARGO_BIN_EXE_jato"))
+            .args(["stats"])
+            .env("JATO_CACHE_DIR", &cache)
+            .env_remove("JATO_REMOTE"),
+    );
+    let human = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        human.contains("Damaged    1 index put aside ("),
+        "expected Damaged line in jato stats:\n{human}"
+    );
+    let parsed = p.stats();
+    assert_eq!(parsed["damaged_indexes"], 1);
+    assert_eq!(parsed["damaged_index_bytes"], expected_bytes);
+
+    // Default `jato gc` preserves fresh damaged indexes for inspection.
+    success(
+        Command::new(env!("CARGO_BIN_EXE_jato"))
+            .args(["gc"])
+            .env("JATO_CACHE_DIR", &cache)
+            .env_remove("JATO_REMOTE"),
+    );
+    assert!(d1.exists() && d1_lck.exists() && d1_why.exists());
+
+    // Once past the max age, `jato gc` removes them and reports the bytes freed.
+    let gc_out = success(
+        Command::new(env!("CARGO_BIN_EXE_jato"))
+            .args(["gc"])
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_DAMAGED_MAX_AGE_SECS", "0")
+            .env_remove("JATO_REMOTE"),
+    );
+    let gc_stdout = String::from_utf8_lossy(&gc_out.stdout);
+    assert!(
+        gc_stdout.contains("of damaged indexes put aside"),
+        "expected damaged cleanup report from jato gc:\n{gc_stdout}"
+    );
+    assert!(!d1.exists() && !d1_lck.exists() && !d1_why.exists());
+
+    let parsed_after = p.stats();
+    assert_eq!(parsed_after["damaged_indexes"], 0);
+    assert_eq!(parsed_after["damaged_index_bytes"], 0);
+}

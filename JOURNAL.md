@@ -1,5 +1,27 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.313
+
+Three cache-hygiene and observability fixes from `TODO.md` (`:36`, `:38`, `:39`):
+
+- **Aged `damaged-*` index reporting and cleanup (`TODO.md:36`)**:
+  - `set_aside` (`src/cas.rs`) now calls `touch_path_now` on moved `damaged-<stamp>` and `damaged-<stamp>-lck` files so renaming an infrequently written index does not inherit an old mtime.
+  - Added `damaged_index_groups`, `damaged_index_summary`, and `remove_damaged_indexes` (`src/cas.rs`), grouping `damaged-<stamp>`, `-lck`, and `.why` siblings together. `Stats` now reports `damaged_indexes` and `damaged_index_bytes` in `--json` and under `Damaged` in `jato stats` (`src/main.rs`).
+  - `InlineSweep::run` (on shard wrap / `grace == 0`) and `Store::prune` remove any group whose siblings are all at least `DAMAGED_MAX_AGE_SECS` (7 days, configurable via `JATO_DAMAGED_MAX_AGE_SECS`) old; `jato gc 0` removes them immediately, and `jato gc` prints `Removed ... of damaged indexes put aside`.
+- **Report `index_opened_again` in `jato stats` (`TODO.md:38`)**:
+  - `EnvInner` (`src/mdbx.rs`) keeps the `tries` count from `Env::open_with_options` and exposes `Env::take_opened_again()` once to `Store::at` (`src/cas.rs`), which records and flushes `index_opened_again` into `tables.counts` only when non-zero (zero cost and zero static stamp slots on normal opens). `jato stats` prints `Reopened N time(s) for a lock file without mutexes` when non-zero.
+- **Skip pushing `#first` records to remote caches (`TODO.md:39`)**:
+  - Added `Manifest::FIRST_SUFFIX` (`b"#first"`) and `Manifest::is_first_look()` (`src/manifest.rs`) and skipped `remote.push_entry` in `Store::commit_entry` (`src/cas.rs`) when `record.is_first_look()` is true, while still pushing promoted portable records committed through `Store::commit_beside`.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `cas::tests::damaged_indexes_are_reported_in_stats_and_removed_after_max_age` | `damaged-*` files were hidden from `Stats` and kept forever | reports grouped counts and bytes, protects groups with a fresh `.why` sibling, removes aged groups in `InlineSweep::run`, and clears remaining ones in `prune(Some(0))` |
+| `cas::tests::first_look_records_are_not_pushed_to_remote_but_promoted_records_are` | `#first` staging records were uploaded to the remote cache and left orphaned there | skips remote push for `#first` (`remote_push == 0`, empty remote) and pushes only the promoted portable record from `commit_beside` (`remote_push == 1`) |
+| `cas::tests::an_index_opened_by_two_processes_as_its_last_user_closes_is_kept` | `OPENED_AGAIN` was only an in-process test atomic | asserts `stats.counters["index_opened_again"]` matches the exact child reopen total per round (and stays `0` after closes of this Jato) |
+| `damaged_indexes_reported_in_stats_and_cleaned_by_gc` | `jato stats` and `jato gc` ignored `damaged-*` files | verifies `jato stats`, `jato stats --json`, grace preservation under default `jato gc`, and removal + report under `JATO_DAMAGED_MAX_AGE_SECS=0 jato gc` across `default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89 |
+
 ## 2026-12-20 · Jato 0.22.312
 
 Measured on the shared host from 88 minutes of harvested `jato why` logs on `0.22.308` (`09:37Z`–`11:05Z`):

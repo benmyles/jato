@@ -621,6 +621,10 @@ fn said_how(said: Option<&[u8]>, be: &str, name: &str) -> String {
 /// The same for its workspace, of a compiler that was shown that at a
 /// place of Jato's own too and was started there.
 pub const WORK_AT: &[u8] = b"JATO_WORK_AT";
+/// Suffix appended to `WORK_AT` for a temporary first-run record kept only
+/// until the immediate second run decides whether the compiler goes by where
+/// its workspace is.
+pub const FIRST_SUFFIX: &[u8] = b"#first";
 
 /// A name the command looked for in the directories above its workspace,
 /// one after another: the way Cargo looks for its settings and for a
@@ -4516,6 +4520,15 @@ impl Manifest {
             || self.pins.iter().any(|(root, dir)| {
                 *root == crate::roots::TARGET && crate::roots::ends_as(dir, said)
             })
+    }
+
+    /// Whether this manifest is a temporary first-run record (`#first`) kept
+    /// only until the immediate second run checks whether the compiler goes by
+    /// its workspace. It answers nobody and is never pushed to a remote cache.
+    pub fn is_first_look(&self) -> bool {
+        self.env.iter().any(|(name, value)| {
+            name == WORK_AT && value.as_deref().is_some_and(|v| v.ends_with(FIRST_SUFFIX))
+        })
     }
 
     /// Whether this result would be found here but for where it was made:

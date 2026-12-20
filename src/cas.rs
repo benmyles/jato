@@ -942,6 +942,7 @@ pub struct TargetIncremental {
 pub struct PruneReport {
     pub evicted: u64,
     pub earlier_bytes: u64,
+    pub damaged_bytes: u64,
     pub stamps_removed: u64,
     pub ra_sweep: crate::sweep::SweepSummary,
 }
@@ -1025,6 +1026,10 @@ pub struct Stats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub targets_storage: Option<Vec<crate::sweep::TargetStorage>>,
     pub database_bytes: u64,
+    /// Damaged indexes put aside (`damaged-*`) still sitting in the cache
+    /// directory, and the total bytes they hold.
+    pub damaged_indexes: u64,
+    pub damaged_index_bytes: u64,
     /// The room the plans take in the index and the room they may take.
     pub plan_bytes: u64,
     pub plan_room: u64,
@@ -1789,7 +1794,11 @@ pub fn set_aside(dir: &Path, why: &anyhow::Error) {
     let mut moved = false;
     for suffix in ["", "-lck"] {
         let from = dir.join(format!("index-v3.mdbx{suffix}"));
-        moved |= fs::rename(&from, dir.join(format!("damaged-{stamp}{suffix}"))).is_ok();
+        let to = dir.join(format!("damaged-{stamp}{suffix}"));
+        if fs::rename(&from, &to).is_ok() {
+            moved = true;
+            touch_path_now(&to);
+        }
     }
     if moved {
         let _ = fs::write(
@@ -2855,7 +2864,7 @@ impl Store {
         const BTRFS: i64 = 0x9123_683e;
         #[allow(clippy::unnecessary_cast)]
         let verify = filesystem(&dir).is_none_or(|info| info.f_type as i64 != BTRFS);
-        Ok(Self {
+        let mut store = Self {
             unit_reasons: None,
             env,
             tables,
@@ -2877,7 +2886,13 @@ impl Store {
             remote: None,
             #[cfg(target_os = "linux")]
             scratch_lease: scratch_lease.map(Arc::new),
-        })
+        };
+        let reopened = store.env.take_opened_again();
+        if reopened > 0 {
+            store.count("index_opened_again", u64::from(reopened));
+            store.flush();
+        }
+        Ok(store)
     }
 
     /// Each compiler and build script has private pending updates. Keep
@@ -7361,6 +7376,7 @@ impl Store {
         }
         if let Some(remote) = self.remote.clone()
             && !remote.readonly
+            && !record.is_first_look()
         {
             let digests = entry.linked.as_chunks::<32>().0;
             let push = || {
@@ -8270,9 +8286,11 @@ impl Store {
         {
             let _ = fs::remove_dir_all(pool.anchored().join("shared"));
         }
+        let damaged_bytes = remove_damaged_indexes(&dir, (limit > 0).then(damaged_max_age_secs));
         Ok(PruneReport {
             evicted,
             earlier_bytes: remove_earlier_formats(&dir, None),
+            damaged_bytes,
             stamps_removed: 0,
             ra_sweep,
         })
@@ -8617,6 +8635,7 @@ impl Store {
         }
         let mdbx_bytes = fs::metadata(self.dir.join("index-v3.mdbx")).map_or(0, |m| m.len());
         let database_bytes = mdbx_bytes.saturating_add(self.stamps.disk_bytes(&self.dir));
+        let (damaged_indexes, damaged_index_bytes) = damaged_index_summary(&self.dir);
         let remembered_files = self.stamps.approx_entries();
 
         let ra_root = crate::sweep::ra_target_root(&self.dir);
@@ -8653,6 +8672,8 @@ impl Store {
             stored_bytes: counters.remove("bytes").unwrap_or(0),
             artifact_bytes,
             database_bytes,
+            damaged_indexes,
+            damaged_index_bytes,
             plan_bytes,
             plan_room: self.plan_room(Some(limit_bytes)),
             plans_seen,
@@ -9178,6 +9199,7 @@ impl InlineSweep {
         let wrapped = self.start == 0 || self.start + self.count >= 256;
         if wrapped || self.grace == 0 {
             sweep_temp_objects(&store.dir, Some(self.grace));
+            let _ = remove_damaged_indexes(&store.dir, Some(damaged_max_age_secs()));
         }
         let mut cleaned = false;
         if wrapped || self.grace == 0 || self.legacy_pending {
@@ -9331,6 +9353,99 @@ fn remove_earlier_formats_checked(dir: &Path, min_age_secs: Option<u64>) -> (u64
         }
     }
     (freed, remaining)
+}
+
+/// How long a `damaged-*` index put aside by `set_aside` is kept for
+/// inspection before inline sweeps and `jato gc` reclaim its space (7 days).
+const DAMAGED_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+
+fn damaged_max_age_secs() -> u64 {
+    env::var("JATO_DAMAGED_MAX_AGE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DAMAGED_MAX_AGE_SECS)
+}
+
+fn damaged_index_groups(dir: &Path) -> BTreeMap<String, Vec<(PathBuf, u64, Option<SystemTime>)>> {
+    let mut groups: BTreeMap<String, Vec<(PathBuf, u64, Option<SystemTime>)>> = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return groups;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("damaged-") else {
+            continue;
+        };
+        let stem = rest
+            .strip_suffix("-lck")
+            .or_else(|| rest.strip_suffix(".why"))
+            .unwrap_or(rest);
+        if stem.is_empty() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        groups
+            .entry(stem.to_owned())
+            .or_default()
+            .push((path, meta.len(), meta.modified().ok()));
+    }
+    groups
+}
+
+fn damaged_index_summary(dir: &Path) -> (u64, u64) {
+    let groups = damaged_index_groups(dir);
+    let bytes = groups
+        .values()
+        .flat_map(|files| files.iter())
+        .map(|(_, len, _)| *len)
+        .sum();
+    (groups.len() as u64, bytes)
+}
+
+/// Remove `damaged-*` index file groups (`damaged-<stamp>`, `-lck`, `.why`)
+/// once every sibling in the group is at least `min_age_secs` old (or
+/// immediately when `min_age_secs` is `None` or `Some(0)`). Returns the total
+/// bytes removed.
+fn remove_damaged_indexes(dir: &Path, min_age_secs: Option<u64>) -> u64 {
+    let now = SystemTime::now();
+    let mut freed = 0u64;
+    for (stem, files) in damaged_index_groups(dir) {
+        let eligible = match min_age_secs {
+            None | Some(0) => true,
+            Some(min_age) => {
+                let threshold = Duration::from_secs(min_age);
+                files.iter().all(|(_, _, modified)| {
+                    modified.is_some_and(|t| now.duration_since(t).unwrap_or_default() >= threshold)
+                })
+            }
+        };
+        if !eligible {
+            continue;
+        }
+        let mut group_freed = 0u64;
+        for (path, len, _) in files {
+            if fs::remove_file(&path).is_ok() {
+                group_freed = group_freed.saturating_add(len);
+            }
+        }
+        if group_freed > 0 {
+            crate::command::log(
+                "index",
+                format_args!("removed aged damaged-{stem} ({group_freed} bytes)"),
+            );
+            freed = freed.saturating_add(group_freed);
+        }
+    }
+    freed
 }
 
 #[cfg(test)]
@@ -16520,8 +16635,33 @@ mod tests {
                 earlier || again == 0,
                 "round {round}: {again} opened the index again after a close of this Jato"
             );
+            let again_total: u64 = names
+                .iter()
+                .filter(|n| n.starts_with("again-"))
+                .map(|n| {
+                    fs::read_to_string(dir.join(n))
+                        .unwrap()
+                        .trim()
+                        .parse::<u64>()
+                        .unwrap()
+                })
+                .sum();
             came_back += again;
             let store = Store::open_at(dir.clone()).unwrap();
+            let stats = store.stats(false).unwrap();
+            let stats_reopened = stats
+                .counters
+                .get("index_opened_again")
+                .copied()
+                .unwrap_or(0);
+            assert_eq!(
+                stats_reopened, again_total,
+                "round {round}: stats index_opened_again must match child reopen count"
+            );
+            assert!(
+                earlier || stats_reopened == 0,
+                "round {round}: unexpected index_opened_again={stats_reopened} after a close of this Jato"
+            );
             for key in std::iter::once("first").chain(keys.iter().map(String::as_str)) {
                 assert!(
                     store.get_aux(KIND, key.as_bytes()).is_some(),
@@ -16729,6 +16869,150 @@ mod tests {
             ghost.says().contains("given up for room"),
             "{}",
             ghost.says()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_indexes_are_reported_in_stats_and_removed_after_max_age() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache.clone())?;
+        let stats0 = store.stats(false)?;
+        assert_eq!(stats0.damaged_indexes, 0);
+        assert_eq!(stats0.damaged_index_bytes, 0);
+
+        let d1 = cache.join("damaged-1000");
+        let d1_lck = cache.join("damaged-1000-lck");
+        let d1_why = cache.join("damaged-1000.why");
+        let d2 = cache.join("damaged-2000");
+        let d2_why = cache.join("damaged-2000.why");
+        fs::write(&d1, vec![1u8; 4096])?;
+        fs::write(&d1_lck, vec![2u8; 512])?;
+        fs::write(&d1_why, b"corrupted\n")?;
+        fs::write(&d2, vec![3u8; 2048])?;
+        fs::write(&d2_why, b"corrupted again\n")?;
+
+        let group1_bytes = 4096 + 512 + b"corrupted\n".len() as u64;
+        let group2_bytes = 2048 + b"corrupted again\n".len() as u64;
+        let stats1 = store.stats(false)?;
+        assert_eq!(stats1.damaged_indexes, 2);
+        assert_eq!(stats1.damaged_index_bytes, group1_bytes + group2_bytes);
+
+        let old = SystemTime::now() - Duration::from_secs(DAMAGED_MAX_AGE_SECS + 60);
+        let backdate = |p: &Path| -> Result<()> {
+            OpenOptions::new().write(true).open(p)?.set_modified(old)?;
+            Ok(())
+        };
+
+        // Backdating only the main file while its .why sibling is fresh must
+        // keep the whole group (rename preserves an old index mtime).
+        backdate(&d1)?;
+        assert_eq!(
+            remove_damaged_indexes(&cache, Some(DAMAGED_MAX_AGE_SECS)),
+            0
+        );
+        assert!(d1.exists() && d1_lck.exists() && d1_why.exists());
+
+        // Once every sibling of group 1 is older than the max age, an inline
+        // sweep removes group 1 while leaving fresh group 2 intact.
+        backdate(&d1_lck)?;
+        backdate(&d1_why)?;
+        let sweep = InlineSweep {
+            start: 0,
+            count: 1,
+            grace: 0,
+            legacy_pending: false,
+        };
+        sweep.run(&store)?;
+        assert!(!d1.exists() && !d1_lck.exists() && !d1_why.exists());
+        assert!(d2.exists() && d2_why.exists());
+        let stats2 = store.stats(false)?;
+        assert_eq!(stats2.damaged_indexes, 1);
+        assert_eq!(stats2.damaged_index_bytes, group2_bytes);
+
+        // `prune(Some(0))` clears remaining damaged indexes immediately.
+        let report = store.prune(Some(0))?;
+        assert_eq!(report.damaged_bytes, group2_bytes);
+        assert!(!d2.exists() && !d2_why.exists());
+        let stats3 = store.stats(false)?;
+        assert_eq!(stats3.damaged_indexes, 0);
+        assert_eq!(stats3.damaged_index_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn first_look_records_are_not_pushed_to_remote_but_promoted_records_are() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let remote = dir.path().join("remote");
+        store.remote = Some(crate::remote::Remote::parse(remote.to_str().unwrap())?);
+
+        let source = dir.path().join("src");
+        let bytes = vec![19u8; 2 * CLONE_FLOOR as usize];
+        fs::write(&source, &bytes)?;
+        let roots = Roots::default();
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let detail = crate::command::encode_detail(0, b"ok", b"");
+        let place = crate::manifest::WORK_AT.to_vec();
+        let first_manifest = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: "out".into(),
+                digest,
+                size: bytes.len() as u64,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            }],
+            env: vec![(place.clone(), Some(b"/mnt/work#first".to_vec()))],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        assert!(first_manifest.is_first_look());
+        let recipe = [89; 32];
+        let mut staged = [store.stage(&source, &roots)?];
+        let first_key = store
+            .commit("unit", &recipe, &first_manifest, &detail, 11, &mut staged)?
+            .unwrap();
+        store.flush();
+        assert_eq!(
+            store
+                .stats(false)?
+                .counters
+                .get("remote_push")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "#first records must not be pushed to a remote cache"
+        );
+        assert!(
+            !remote.exists() || fs::read_dir(&remote)?.next().is_none(),
+            "remote cache directory must remain empty after committing #first"
+        );
+
+        // Promoting the kept record to portable WORK_AT (without #first) does push.
+        let mut promoted = first_manifest.clone();
+        promoted.env = vec![(place, Some(b"/mnt/work".to_vec()))];
+        assert!(!promoted.is_first_look());
+        let promoted_key = store
+            .commit_beside("unit", &recipe, &first_key, &promoted)?
+            .expect("promoted record stored beside");
+        store.flush();
+        assert_eq!(
+            store
+                .stats(false)?
+                .counters
+                .get("remote_push")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "promoted portable record must be pushed to the remote cache"
+        );
+        let remote_reader = crate::remote::Remote::parse(remote.to_str().unwrap())?;
+        let remote_candidates = remote_reader.recipe_keys(&recipe)?;
+        assert!(
+            remote_candidates.contains(&promoted_key) && !remote_candidates.contains(&first_key),
+            "remote must hold only promoted key, got {remote_candidates:?}"
         );
         Ok(())
     }
