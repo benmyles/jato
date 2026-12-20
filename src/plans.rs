@@ -46,6 +46,18 @@ const MOST: u64 = 8 << 30;
 /// How long after it was made a plan is used (`diag.rs`, `direct_test.rs`).
 pub const KEPT_FOR: u64 = 14 * 86_400;
 
+/// How long an equivalent stored plan stays fresh before its timestamp is
+/// rewritten (one fifty-sixth of `KEPT_FOR`). Skips redundant `check_plans`
+/// writes and index syncs on repeated builds and sibling worktrees while
+/// keeping active plans ahead of idle ones in `plan_times`.
+pub const REFRESH_AFTER: u64 = 6 * 3600;
+
+/// Whether a stored plan recorded at `recorded_at_secs` is still fresh enough
+/// relative to `now_secs` to skip rewriting an equivalent plan.
+pub const fn fresh_enough(recorded_at_secs: u64, now_secs: u64) -> bool {
+    recorded_at_secs <= now_secs && now_secs - recorded_at_secs < REFRESH_AFTER
+}
+
 /// Where the look through the table has got to, and that it went all the
 /// way through once.
 const SEEN_TO: &[u8] = b"plans_seen_to";

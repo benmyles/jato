@@ -1,5 +1,36 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.306
+
+Measured on the shared host from live `jato stats --json` (`0.22.304`–`0.22.305`):
+
+1. `check_plans` had accumulated 145,046 index writes, 30,994 contended acquisitions, 5,604.2 s holding the global index write lock, 44,008.3 s (12.2 hours) waiting on it, and 4,254 index syncs (4,035.9 s), adding ~2,525 writes and 121 syncs in 20 minutes. Every unit hit past the 1-hour guard and every sibling worktree hitting a cached crate rewrote all three keys (`ws_key`, `repo_key`, `rmeta_key`), ping-ponging the shared `repo`/`rmeta` rows across concurrent worktrees even when nothing changed besides `recorded_at_secs` and `captured_target_dir`, and `DirectTestBinding` rewrote all three binding keys on every Cargo test run.
+2. `diag_fb_upstream_plan` accounted for 2,717 of 4,421 `jato diag` Cargo fallbacks; among recent fallbacks carrying subreason counters, 135 of 176 (76.7%) were `diag_upstream_compiler_read`. Whenever a workspace had an opaque dependency alongside a `[patch.crates-io]` override or inherited patch (`opaque_unknown = true`), `jato diag` compiled Wave 1 and intermediate waves (taking up to 107 seconds on a large workspace) before `unverified_local_read` rejected a transitive read of an old target artifact and threw the wave outputs away. Separately, when a build/test plan referenced `--extern foo=…libfoo.rlib`, `live_dependency` verified `libfoo.rmeta` on disk without recording the `.rmeta` path in `verified_live_ws_deps`, causing false `compiler_read` fallbacks once `rewrite_extern_arg` switched `.rlib` to `.rmeta`.
+
+What changed:
+
+- Added `plans::REFRESH_AFTER` (`6 * 3600` s) and `plans::fresh_enough` in `src/plans.rs`, plus exhaustive field-by-field `same_content` and `covers_shared` checks on `CheckPlan` (`src/diag.rs`), `BuildPlan` (`src/direct_test.rs`), and `DirectTestBinding` (`src/direct_test.rs`). Same-checkout hits and misses skip rewriting unchanged keys for 6 hours instead of 1 hour; sibling worktrees skip rewriting shared `repo_key` and `rmeta_key` rows when a fresh unpinned sibling plan with no target-dir guard and no lost live `captured_inc_mark` already covers them; `DirectTestBinding` skips rewriting unchanged workspace, discovery, and repo binding keys; and zero-key updates return before encoding or taking the index write lock.
+- Added `pre_wave_unverified_upstream` in `src/diag.rs` and `pre_compile_unverified_upstream` in `src/direct_test.rs` to decide `compiler_read` fallbacks before acquiring overlays, materializing CAS dependencies, or running Wave 1 whenever `has_opaque_dependency` is true and a transitive rebuilt (or CAS-shadowed) upstream crate has `!only_local_edges(name)` with either no local `--extern` path or an existing target artifact on disk. Direct `--extern` dependencies and all-local workspaces stay direct. Also recorded the `.rmeta` digest verified by `live_dependency` for `.rlib` references in `verified_live_ws_deps`, and allowed `unverified_local_read` to accept CAS-shadowed `expected_ws_rmeta` artifacts materialized into the plan's overlay when `only_local_edges` holds.
+- Confirmed live `0.22.305` telemetry before starting `0.22.306`: `0` `now exists` misses across 785 live unit misses (`03:56:30Z`–`04:17Z`), and the shared 450 GiB cache trimmed smoothly in ~8 GiB steps (`478.28 -> 470.02 GB`) instead of 45–53 GB waves.
+
+Real-workspace A/B check on a 25-crate workspace across two Git worktrees (release binary, `JATO_WHOLE_BUILDS=0`):
+
+| check | 0.22.305 | 0.22.306 |
+|---|---|---|
+| Sibling worktree `wt2` first `check --workspace` (`check_plans` held time / keys per crate) | 6,605.6 ms held (3 keys/crate: `ws` + `repo` + `rmeta`) | 631.2 ms held (1 key/crate: `ws` only, ~10.5x less lock hold) |
+| Warm repeat `wt2` `check --workspace` (2 runs, `check_plans` writes added) | 2,293 ms / 1,008 ms | 345 ms / 307 ms, 0 writes |
+| `bench/same.py` comparing `wt2/target` (`0.22.305` vs `0.22.306`) | — | 178 / 178 files byte-identical (0 missing, 0 differing) |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `diag::tests::redundant_check_plan_writes_are_skipped_until_changed_or_stale` | rewrites all 3 keys on repeat and sibling worktrees | skips identical/covered writes until changed, target removed, or aged 6 h |
+| `diag::tests::pre_wave_unverified_upstream_detects_opaque_and_transitive_reads_before_waves` | compiles waves before `unverified_local_read` rejects | detects transitive/opaque cases pre-wave; keeps direct `--extern` and all-local direct |
+| `direct_test::tests::redundant_build_plan_writes_are_skipped_until_changed_or_stale` | rewrites ws and repo keys on repeat and sibling worktrees | skips identical/covered writes until changed, target removed, or aged 6 h |
+| `repeated_check_and_test_cache_hits_skip_redundant_check_plan_writes` | rewrites plans on unit hits / bindings | 0 `check_plans` writes on warm check, test, and sibling repeats (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+| `diag_falls_back_before_compiling_waves_when_opaque_upstream_would_reject` | spawns Wave 1+ compilers before `compiler_read`, falsely rejects `.rlib` -> `.rmeta` | 0 direct `rustc` runs before `compiler_read` fallback; direct `--extern` and `.rlib` -> `.rmeta` stay `rustc-direct` |
+
 ## 2026-12-20 · Jato 0.22.305
 
 Measured on the shared host from live `0.22.303` decision logs and `jato stats --retention`:

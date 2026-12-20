@@ -61164,3 +61164,309 @@ fn main() {
         assert_eq!(p.run(&["run", "-q"]).stdout, b"present");
     }
 }
+
+#[test]
+fn repeated_check_and_test_cache_hits_skip_redundant_check_plan_writes() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['core','app']\n",
+    );
+    write(
+        p.root.join("core/Cargo.toml"),
+        "[package]\nname='core'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("core/src/lib.rs"),
+        "pub fn num() -> i32 { 7 }\n",
+    );
+    write(
+        p.root.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncore={path='../core'}\n",
+    );
+    write(
+        p.root.join("app/src/lib.rs"),
+        "pub fn double() -> i32 { core::num() * 2 }\n#[test] fn works() { assert_eq!(double(), 14); }\n",
+    );
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "init"]);
+
+    let plan_writes = |work: &Path| -> u64 {
+        let out = success(p.command_in(work).args(["stats", "--json"]));
+        let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
+        stats["index_writers"]["check_plans"]["writes"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+
+    // 1. Cold check + test populate CheckPlans, BuildPlans, and DirectTestBinding.
+    success(p.command().args(["check", "--workspace"]));
+    success(
+        p.command()
+            .env("JATO_DIRECT_TEST", "1")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "-p", "app", "--lib"]),
+    );
+    // Warm up the exact unit cache hit once so any hit-only enrichment settles.
+    let _ = fs::remove_dir_all(p.root.join("target"));
+    success(p.command().args(["check", "--workspace"]));
+    let _ = fs::remove_dir_all(p.root.join("target"));
+    success(
+        p.command()
+            .env("JATO_DIRECT_TEST", "0")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "-p", "app", "--lib"]),
+    );
+
+    // 2. Repeating unit-cached check and test in the same checkout must perform
+    //    ZERO `check_plans` writes.
+    let before_check = plan_writes(&p.root);
+    let _ = fs::remove_dir_all(p.root.join("target"));
+    success(p.command().args(["check", "--workspace"]));
+    let after_check = plan_writes(&p.root);
+    assert_eq!(
+        after_check, before_check,
+        "repeat unit-cached check should not rewrite check_plans"
+    );
+
+    let before_test = plan_writes(&p.root);
+    let _ = fs::remove_dir_all(p.root.join("target"));
+    success(
+        p.command()
+            .env("JATO_DIRECT_TEST", "0")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "-p", "app", "--lib"]),
+    );
+    let after_test = plan_writes(&p.root);
+    assert_eq!(
+        after_test, before_test,
+        "repeat unit-cached test should not rewrite check_plans"
+    );
+
+    // 3. Sibling worktree populates its own workspace keys once, then performs
+    //    ZERO `check_plans` writes on repeat while keeping `jato diag` direct.
+    let wt2 = p.temp.path().join("wt2");
+    git(
+        &p.root,
+        &["worktree", "add", "-q", "--detach", wt2.to_str().unwrap()],
+    );
+    success(p.command_in(&wt2).args(["check", "--workspace"]));
+    let wt2_before = plan_writes(&wt2);
+    let _ = fs::remove_dir_all(wt2.join("target"));
+    success(p.command_in(&wt2).args(["check", "--workspace"]));
+    let wt2_after = plan_writes(&wt2);
+    assert_eq!(
+        wt2_after, wt2_before,
+        "repeat unit-cached check in sibling worktree should write 0 check_plans"
+    );
+    let diag = success(
+        p.command_in(&wt2)
+            .args(["diag", "--json", "--no-fallback", "-p", "app"]),
+    );
+    let report: Value = serde_json::from_slice(&diag.stdout).unwrap();
+    assert_eq!(report["source"], "rustc-direct", "{report}");
+}
+
+#[test]
+fn diag_falls_back_before_compiling_waves_when_opaque_upstream_would_reject() {
+    if !observes() {
+        return;
+    }
+
+    // 1. Patched crate behind a registry re-export: after editing `widget`,
+    //    `jato diag` must fall back with `compiler_read` BEFORE spawning any compiler.
+    {
+        let p = Project::whole();
+        let dep = registry_reexport(&p);
+        success(p.command().args(["check", "-p", "client"]));
+        write(&dep, "pub struct Surface;");
+        make_old(&dep);
+        let log = p.temp.path().join("opaque.log");
+        let out = output_retry_etxtbsy(p.command().env("JATO_LOG", &log).args([
+            "diag",
+            "--json",
+            "--no-fallback",
+            "-p",
+            "client",
+        ]));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let trace = fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(out.status.code(), Some(2), "{report}\n{trace}");
+        assert_eq!(report["upstream_crate"], "widget", "{report}");
+        assert_eq!(report["upstream_reason"], "compiler_read", "{report}");
+        assert!(
+            !trace.contains("compiler_ms="),
+            "expected pre-wave fallback with 0 direct rustc runs:\n{trace}"
+        );
+        let before = p.count("diag_upstream_compiler_read");
+        let full = output_retry_etxtbsy(p.command().args(["diag", "--json", "-p", "client"]));
+        let full_report: Value = serde_json::from_slice(&full.stdout).unwrap();
+        assert_eq!(full.status.code(), Some(1), "{full_report}");
+        assert!(full_report.to_string().contains("E0599"), "{full_report}");
+        assert_eq!(p.count("diag_upstream_compiler_read"), before + 1);
+    }
+
+    // 2. Transitive local chain `app -> mid -> core` with an opaque registry dep
+    //    and an unrelated inherited `[patch.crates-io]` (`opaque_unknown = true`):
+    //    - `diag -p app` falls back pre-wave (`0` `compiler_ms=`),
+    //    - `diag -p mid` (where `core` is a direct `--extern`) stays `rustc-direct`.
+    {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\nresolver='2'\nmembers=['core','mid','app']\nexclude=['vendor']\n",
+                "[workspace.dependencies]\n",
+                "[patch.crates-io]\nextra={path='vendor/extra'}\n",
+            ),
+        );
+        write(
+            p.root.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with='private'\n[source.private]\ndirectory='../registry'\n",
+        );
+        let reg = p.temp.path().join("registry/regdep-1.0.0");
+        write(
+            reg.join("Cargo.toml"),
+            "[package]\nname='regdep'\nversion='1.0.0'\nedition='2021'\n",
+        );
+        write(
+            reg.join(".cargo-checksum.json"),
+            r#"{"package":null,"files":{}}"#,
+        );
+        write(reg.join("src/lib.rs"), "pub const R: usize = 3;\n");
+        let extra = p.root.join("vendor/extra");
+        write(
+            extra.join("Cargo.toml"),
+            "[workspace]\n[workspace.dependencies]\nregdep='1'\n[package]\nname='extra'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nregdep={workspace=true}\n",
+        );
+        write(
+            extra.join("src/lib.rs"),
+            "pub fn x() -> usize { regdep::R }\n",
+        );
+        write(
+            p.root.join("core/Cargo.toml"),
+            "[package]\nname='core'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        let core_src = p.root.join("core/src/lib.rs");
+        write(&core_src, "pub fn v() -> usize { 1 }\n");
+        write(
+            p.root.join("mid/Cargo.toml"),
+            "[package]\nname='mid'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncore={path='../core'}\n",
+        );
+        write(
+            p.root.join("mid/src/lib.rs"),
+            "pub fn w() -> usize { core::v() + 1 }\n",
+        );
+        write(
+            p.root.join("app/Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmid={path='../mid'}\nregdep='1'\n",
+        );
+        write(
+            p.root.join("app/src/lib.rs"),
+            "pub fn z() -> usize { mid::w() + regdep::R }\n",
+        );
+        success(p.command().args(["check", "-p", "mid"]));
+        success(p.command().args(["check", "-p", "app"]));
+
+        write(&core_src, "pub fn v() -> usize { 2 }\n");
+        make_old(&core_src);
+        let log = p.temp.path().join("chain.log");
+        let out = output_retry_etxtbsy(p.command().env("JATO_LOG", &log).args([
+            "diag",
+            "--json",
+            "--no-fallback",
+            "-p",
+            "app",
+        ]));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let trace = fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(out.status.code(), Some(2), "{report}\n{trace}");
+        assert_eq!(report["upstream_crate"], "core", "{report}");
+        assert_eq!(report["upstream_reason"], "compiler_read", "{report}");
+        assert!(
+            !trace.contains("compiler_ms="),
+            "expected pre-wave fallback with 0 direct rustc runs:\n{trace}"
+        );
+
+        let mid_out = success(
+            p.command()
+                .args(["diag", "--json", "--no-fallback", "-p", "mid"]),
+        );
+        let mid_report: Value = serde_json::from_slice(&mid_out.stdout).unwrap();
+        assert_eq!(mid_report["source"], "rustc-direct", "{mid_report}");
+    }
+
+    // 3. A `.rlib` extern verified via `live_dependency` also verifies its sibling
+    //    `.rmeta` on disk, so `diag` rewriting `.rlib` -> `.rmeta` stays direct
+    //    even alongside an opaque registry dependency.
+    {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nresolver='2'\nmembers=['core','app']\n",
+        );
+        write(
+            p.root.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with='private'\n[source.private]\ndirectory='../registry'\n",
+        );
+        let reg = p.temp.path().join("registry/regdep-1.0.0");
+        write(
+            reg.join("Cargo.toml"),
+            "[package]\nname='regdep'\nversion='1.0.0'\nedition='2021'\n",
+        );
+        write(
+            reg.join(".cargo-checksum.json"),
+            r#"{"package":null,"files":{}}"#,
+        );
+        write(reg.join("src/lib.rs"), "pub const R: usize = 3;\n");
+        write(
+            p.root.join("core/Cargo.toml"),
+            "[package]\nname='core'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("core/src/lib.rs"),
+            "pub fn v() -> usize { 1 }\n",
+        );
+        write(
+            p.root.join("app/Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncore={path='../core'}\nregdep='1'\n",
+        );
+        let app_src = p.root.join("app/src/lib.rs");
+        write(&app_src, "pub fn z() -> usize { core::v() + regdep::R }\n");
+        // Build (not check) so `app`'s plan records `--extern core=.../libcore-*.rlib`.
+        success(p.command().args(["build", "-p", "app"]));
+        let mut removed_rlib = 0usize;
+        let mut dirs = vec![p.root.join("target")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let ft = entry.file_type().unwrap();
+                if ft.is_dir() {
+                    dirs.push(path);
+                } else if ft.is_file() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.starts_with("libcore-") && name.ends_with(".rlib") {
+                        fs::remove_file(&path).unwrap();
+                        removed_rlib += 1;
+                    }
+                }
+            }
+        }
+        assert!(removed_rlib > 0, "expected libcore-*.rlib in target");
+        write(
+            &app_src,
+            "pub fn z() -> usize { core::v() + regdep::R + 1 }\n",
+        );
+        let out = success(
+            p.command()
+                .args(["diag", "--json", "--no-fallback", "-p", "app"]),
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["source"], "rustc-direct", "{report}");
+    }
+}

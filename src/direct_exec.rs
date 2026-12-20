@@ -35,7 +35,7 @@ pub(crate) const SCOPE_EXEC: u8 = 2;
 const EXEC_MAGIC: &[u8; 4] = b"JEX2";
 
 /// Serializable metadata for one primary executable target produced by a build.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecTarget {
     /// `"bin"`, `"example"`, or `"test"`.
     pub kind: String,

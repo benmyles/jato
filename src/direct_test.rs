@@ -103,14 +103,14 @@ const INC_COPY_CAP_BYTES: u64 = 64 << 20;
 
 // ---- persisted schemas -----------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PlanExtern {
     name: String,
     target_rel: PathBuf,
     stem: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct TargetDep {
     rel_path: PathBuf,
     digest: Digest,
@@ -120,7 +120,7 @@ struct TargetDep {
     mode: u32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct BuildPlan {
     version: u32,
     /// A clean unit is skipped on a direct test. Its compiler may have
@@ -599,7 +599,7 @@ impl BuildPlan {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct DirectTestBinding {
     version: u32,
     // A previous Cargo diagnostic can come from any unit in the
@@ -846,6 +846,32 @@ impl DirectTestBinding {
         } else {
             crate::command::BINDING_OVERRIDE_EPOCH
         }
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            version,
+            needs_diagnostics,
+            recorded_at_secs: _,
+            target_stem,
+            selection,
+            layout,
+            discovery,
+            configuration,
+            dependencies,
+            binaries,
+            exec_target,
+        } = self;
+        *version == other.version
+            && *needs_diagnostics == other.needs_diagnostics
+            && *target_stem == other.target_stem
+            && *selection == other.selection
+            && *layout == other.layout
+            && *discovery == other.discovery
+            && *configuration == other.configuration
+            && *dependencies == other.dependencies
+            && *binaries == other.binaries
+            && *exec_target == other.exec_target
     }
 }
 
@@ -1097,6 +1123,141 @@ fn enrich_plan_from_existing(plan: &mut BuildPlan, existing: &BuildPlan) {
     }
 }
 
+impl BuildPlan {
+    fn has_target_guard(&self) -> bool {
+        !self.captured_target_dir.as_os_str().is_empty()
+            && self
+                .guard_files
+                .iter()
+                .chain(self.external_guards.iter())
+                .any(|g| {
+                    g.rel_path.is_absolute() && g.rel_path.starts_with(&self.captured_target_dir)
+                })
+    }
+
+    fn eq_fields(&self, other: &Self, shared: bool) -> bool {
+        let Self {
+            version,
+            compiler_messages,
+            script_warnings,
+            recorded_at_secs: _,
+            package_name,
+            package_manifest,
+            crate_name,
+            target_kind,
+            test_harness,
+            crate_root,
+            extra_filename,
+            produced_stem,
+            profile_deps_rel,
+            emit_arg,
+            primary_artifact_rel,
+            primary_artifact_digest,
+            primary_rlib_digest,
+            primary_artifact_size,
+            primary_artifact_mode,
+            produced_rmeta_rel,
+            produced_rmeta_digest,
+            produced_rmeta_size,
+            produced_rmeta_mode,
+            pinned,
+            marker,
+            program,
+            rustc_stamp,
+            args,
+            cwd,
+            env,
+            env_defaults,
+            required_overrides,
+            out_dir_rel,
+            sources,
+            externs,
+            target_deps,
+            guard_files,
+            external_guards,
+            watched_env,
+            target_alias,
+            captured_target_dir,
+            state_recipe,
+            captured_inc_mark,
+            exec_target,
+        } = self;
+        *version == other.version
+            && *compiler_messages == other.compiler_messages
+            && *script_warnings == other.script_warnings
+            && *package_name == other.package_name
+            && *package_manifest == other.package_manifest
+            && *crate_name == other.crate_name
+            && *target_kind == other.target_kind
+            && *test_harness == other.test_harness
+            && *crate_root == other.crate_root
+            && *extra_filename == other.extra_filename
+            && *produced_stem == other.produced_stem
+            && *profile_deps_rel == other.profile_deps_rel
+            && *emit_arg == other.emit_arg
+            && *primary_artifact_rel == other.primary_artifact_rel
+            && *primary_artifact_digest == other.primary_artifact_digest
+            && *primary_rlib_digest == other.primary_rlib_digest
+            && *primary_artifact_size == other.primary_artifact_size
+            && *primary_artifact_mode == other.primary_artifact_mode
+            && *produced_rmeta_rel == other.produced_rmeta_rel
+            && *produced_rmeta_digest == other.produced_rmeta_digest
+            && *produced_rmeta_size == other.produced_rmeta_size
+            && *produced_rmeta_mode == other.produced_rmeta_mode
+            && *pinned == other.pinned
+            && *marker == other.marker
+            && *program == other.program
+            && *rustc_stamp == other.rustc_stamp
+            && *args == other.args
+            && *cwd == other.cwd
+            && *env == other.env
+            && *env_defaults == other.env_defaults
+            && *required_overrides == other.required_overrides
+            && *out_dir_rel == other.out_dir_rel
+            && *sources == other.sources
+            && *externs == other.externs
+            && *target_deps == other.target_deps
+            && *guard_files == other.guard_files
+            && *external_guards == other.external_guards
+            && *watched_env == other.watched_env
+            && *target_alias == other.target_alias
+            && *state_recipe == other.state_recipe
+            && *exec_target == other.exec_target
+            && (shared
+                || (*captured_target_dir == other.captured_target_dir
+                    && *captured_inc_mark == other.captured_inc_mark))
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        self.eq_fields(other, false)
+    }
+
+    fn covers_shared(&self, other: &Self) -> bool {
+        if !crate::plans::fresh_enough(self.recorded_at_secs, other.recorded_at_secs) {
+            return false;
+        }
+        if self.same_content(other) {
+            return true;
+        }
+        if self.captured_target_dir == other.captured_target_dir {
+            return false;
+        }
+        if self.pinned || other.pinned || self.has_target_guard() || other.has_target_guard() {
+            return false;
+        }
+        if !self.eq_fields(other, true) {
+            return false;
+        }
+        if other.captured_inc_mark.is_some()
+            && (self.captured_inc_mark.is_none()
+                || (self.state_recipe.is_none() && !self.captured_target_dir.is_dir()))
+        {
+            return false;
+        }
+        true
+    }
+}
+
 fn prepare_build_plan(
     store: &Store,
     canon_work: &Path,
@@ -1112,10 +1273,12 @@ fn prepare_build_plan(
         let existing = store.plan_variants_for_write(&repo_prefix, &repo_key, REPO_BUILD_VARIANTS);
         let mut keep_others: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut deletes: Vec<Vec<u8>> = Vec::new();
+        let mut existing_repo = None;
         for (k, v) in existing {
             if k.as_slice() == repo_key.as_slice() {
                 if let Some(prev) = BuildPlan::decode_indexed(&v, &k, &git_dir) {
                     enrich_plan_from_existing(&mut plan, &prev);
+                    existing_repo = Some(prev);
                 }
                 continue;
             }
@@ -1123,21 +1286,58 @@ fn prepare_build_plan(
                 PlanRecord::indexed(&v, &k, &git_dir).map_or(0, |p| p.summary.recorded_at_secs);
             keep_others.push((ts, k));
         }
-        let Some(encoded) = plan.into_record() else {
-            return;
-        };
+        let write_repo = !existing_repo
+            .as_ref()
+            .is_some_and(|prev| prev.covers_shared(&plan));
+        let write_ws = !store
+            .get_check_plan(&ws_key)
+            .and_then(|v| BuildPlan::decode_indexed(&v, &ws_key, canon_work))
+            .is_some_and(|prev| {
+                crate::plans::fresh_enough(prev.recorded_at_secs, plan.recorded_at_secs)
+                    && prev.same_content(&plan)
+            });
         if keep_others.len() >= REPO_BUILD_VARIANTS {
             keep_others.sort_by_key(|a| std::cmp::Reverse(a.0));
             for (_, old_k) in keep_others.into_iter().skip(REPO_BUILD_VARIANTS - 1) {
                 deletes.push(old_k);
             }
         }
-        write.keys = vec![ws_key.to_vec(), repo_key.to_vec()];
+        let mut keys = Vec::with_capacity(2);
+        if write_ws {
+            keys.push(ws_key.to_vec());
+        }
+        if write_repo {
+            keys.push(repo_key.to_vec());
+        }
+        if keys.is_empty() && deletes.is_empty() {
+            return;
+        }
+        let encoded = if keys.is_empty() {
+            Vec::new()
+        } else {
+            let Some(encoded) = plan.into_record() else {
+                return;
+            };
+            encoded
+        };
+        write.keys = keys;
         write.deletes = deletes;
         write.encoded = encoded;
-    } else if let Some(encoded) = plan.into_record() {
-        write.keys.push(ws_key.to_vec());
-        write.encoded = encoded;
+    } else {
+        if store
+            .get_check_plan(&ws_key)
+            .and_then(|v| BuildPlan::decode_indexed(&v, &ws_key, canon_work))
+            .is_some_and(|prev| {
+                crate::plans::fresh_enough(prev.recorded_at_secs, plan.recorded_at_secs)
+                    && prev.same_content(&plan)
+            })
+        {
+            return;
+        }
+        if let Some(encoded) = plan.into_record() {
+            write.keys.push(ws_key.to_vec());
+            write.encoded = encoded;
+        }
     }
 }
 
@@ -1666,10 +1866,7 @@ pub fn prepare_unit_plan(
             .get_check_plan(&ws_key)
             .and_then(|b| BuildPlan::decode_indexed(&b, &ws_key, &canon_work));
         if let Some(existing) = existing_ws {
-            if plan
-                .recorded_at_secs
-                .saturating_sub(existing.recorded_at_secs)
-                < 3600
+            if crate::plans::fresh_enough(existing.recorded_at_secs, plan.recorded_at_secs)
                 && existing.target_alias == plan.target_alias
                 && existing.marker == plan.marker
                 && existing.compiler_messages == plan.compiler_messages
@@ -2097,13 +2294,45 @@ fn prepare_binding(
         configuration: capture_configuration(work, &target.manifest_dir_rel, store)?,
         exec_target: target,
     };
-    let mut keys = vec![
-        bind_ws_key(work, &selection).to_vec(),
-        WorkspaceDiscovery::key(work).to_vec(),
-    ];
+    let mut keys = Vec::with_capacity(3);
+    let ws_key = bind_ws_key(work, &selection);
+    if !store
+        .get_check_plan(&ws_key)
+        .and_then(|b| DirectTestBinding::decode(&b))
+        .is_some_and(|prev| {
+            crate::plans::fresh_enough(prev.recorded_at_secs, binding.recorded_at_secs)
+                && prev.same_content(&binding)
+        })
+    {
+        keys.push(ws_key.to_vec());
+    }
+    let disc_key = WorkspaceDiscovery::key(work);
+    if !store
+        .get_check_plan(&disc_key)
+        .and_then(|b| DirectTestBinding::decode(&b))
+        .is_some_and(|prev| {
+            crate::plans::fresh_enough(prev.recorded_at_secs, binding.recorded_at_secs)
+                && prev.discovery == binding.discovery
+        })
+    {
+        keys.push(disc_key.to_vec());
+    }
     if let Some(git_dir) = crate::ra::git_common_dir(work) {
         let lock_hash = workspace_lock_hash(work, store.stamps()).unwrap_or([0u8; 8]);
-        keys.push(bind_repo_key(&git_dir, &lock_hash, &selection).to_vec());
+        let repo_key = bind_repo_key(&git_dir, &lock_hash, &selection);
+        if !store
+            .get_check_plan(&repo_key)
+            .and_then(|b| DirectTestBinding::decode(&b))
+            .is_some_and(|prev| {
+                crate::plans::fresh_enough(prev.recorded_at_secs, binding.recorded_at_secs)
+                    && prev.same_content(&binding)
+            })
+        {
+            keys.push(repo_key.to_vec());
+        }
+    }
+    if keys.is_empty() {
+        return None;
     }
     Some(crate::cas::PlanWrite {
         keys,
@@ -4971,6 +5200,28 @@ pub fn try_run_direct_test(
         }
     }
 
+    if let Some(name) = pre_compile_unverified_upstream(
+        has_opaque_dependency,
+        &dirty,
+        &closure,
+        &plans,
+        &by_stem,
+        &expected_cas_ws_deps,
+        &effective_target,
+        || declared(),
+    ) {
+        let name = name.to_owned();
+        store.count("unverified_ws_dep_fallback", 1);
+        plan_fallback(
+            &mut store,
+            TestFallback::CompilerRead,
+            format!(
+                "rebuilt upstream crate `{name}` would be read from target behind an opaque dependency"
+            ),
+        );
+        return Ok(None);
+    }
+
     // 5. Prepare isolated overlay & materialize any missing clean target_deps
     //    (plus clean CAS-backed target binary if needed in a cold worktree).
     let overlay = overlays().acquire_for_test(&store.dir, &overlay_dir_name(&workspace_root))?;
@@ -6250,6 +6501,140 @@ pub fn try_run_direct_test(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
+fn pre_compile_unverified_upstream<'a>(
+    has_opaque_dependency: bool,
+    dirty: &BTreeSet<usize>,
+    closure: &BTreeSet<usize>,
+    plans: &'a [BuildPlan],
+    by_stem: &HashMap<String, usize>,
+    expected_cas_ws_deps: &HashMap<PathBuf, (Digest, u64, u32, Option<Digest>)>,
+    effective_target: &Path,
+    declared: impl FnOnce() -> &'a crate::diag::LocalCrates,
+) -> Option<&'a str> {
+    if !has_opaque_dependency || dirty.is_empty() {
+        return None;
+    }
+    let mut dirty_up: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut has_dirty_edge = false;
+    for &idx in dirty {
+        let mut seen = HashSet::new();
+        for ext in &plans[idx].externs {
+            if let Some(&up_idx) = by_stem.get(&ext.stem)
+                && up_idx != idx
+                && dirty.contains(&up_idx)
+                && seen.insert(up_idx)
+            {
+                dirty_up.entry(idx).or_default().push(up_idx);
+                has_dirty_edge = true;
+            }
+        }
+        for dep in &plans[idx].target_deps {
+            if let Some((stem, _)) = artifact_crate_name(&dep.rel_path)
+                && let Some(&up_idx) = by_stem.get(stem)
+                && up_idx != idx
+                && dirty.contains(&up_idx)
+                && seen.insert(up_idx)
+            {
+                dirty_up.entry(idx).or_default().push(up_idx);
+                has_dirty_edge = true;
+            }
+        }
+    }
+    if !has_dirty_edge && expected_cas_ws_deps.is_empty() {
+        return None;
+    }
+    let paths = declared();
+    let mut local_extern_up: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &idx in closure {
+        let mut seen = HashSet::new();
+        for ext in &plans[idx].externs {
+            if let Some(&up_idx) = by_stem.get(&ext.stem)
+                && up_idx != idx
+                && closure.contains(&up_idx)
+                && seen.insert(up_idx)
+            {
+                local_extern_up.entry(idx).or_default().push(up_idx);
+            }
+        }
+    }
+    let artifact_present_in_target = |up: &BuildPlan, dep: &BuildPlan| -> bool {
+        if effective_target.join(&up.primary_artifact_rel).exists() {
+            return true;
+        }
+        if up
+            .produced_rmeta_rel
+            .as_ref()
+            .is_some_and(|r| effective_target.join(r).exists())
+        {
+            return true;
+        }
+        dep.target_deps.iter().any(|d| {
+            artifact_crate_name(&d.rel_path).is_some_and(|(s, _)| s == up.produced_stem)
+                && effective_target.join(&d.rel_path).exists()
+        })
+    };
+    for &dep_idx in dirty {
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut ancestors: BTreeSet<usize> = BTreeSet::new();
+        let mut stack = vec![dep_idx];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if cur != dep_idx {
+                ancestors.insert(cur);
+            }
+            if let Some(ups) = dirty_up.get(&cur) {
+                stack.extend(ups.iter().copied());
+            }
+        }
+        let direct_extern_stems: HashSet<&str> = plans[dep_idx]
+            .externs
+            .iter()
+            .map(|e| e.stem.as_str())
+            .collect();
+        if !ancestors.is_empty() {
+            let mut local_reachable: HashSet<usize> = HashSet::new();
+            let mut lstack = vec![dep_idx];
+            while let Some(cur) = lstack.pop() {
+                if !local_reachable.insert(cur) {
+                    continue;
+                }
+                if let Some(ups) = local_extern_up.get(&cur) {
+                    lstack.extend(ups.iter().copied());
+                }
+            }
+            for &up_idx in &ancestors {
+                let up = &plans[up_idx];
+                if paths.only_local_edges(&up.crate_name)
+                    || direct_extern_stems.contains(up.produced_stem.as_str())
+                {
+                    continue;
+                }
+                if !local_reachable.contains(&up_idx)
+                    || artifact_present_in_target(up, &plans[dep_idx])
+                {
+                    return Some(up.crate_name.as_str());
+                }
+            }
+        }
+        if !expected_cas_ws_deps.is_empty() {
+            for d in &plans[dep_idx].target_deps {
+                if expected_cas_ws_deps.contains_key(&d.rel_path)
+                    && let Some((stem, name)) = artifact_crate_name(&d.rel_path)
+                    && !direct_extern_stems.contains(stem)
+                    && !paths.only_local_edges(name)
+                    && effective_target.join(&d.rel_path).exists()
+                {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7418,5 +7803,108 @@ mod tests {
         assert!(ok, "child should see gate file created during callback");
         assert_eq!(callback_seen.as_deref(), Some(rmeta.as_path()));
         assert_eq!(String::from_utf8_lossy(&stderr.rendered), "warning: demo\n");
+    }
+
+    #[test]
+    fn redundant_build_plan_writes_are_skipped_until_changed_or_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_at(dir.path().join("cache")).unwrap();
+        let writes = || store.stamps().index_writers()["check_plans"].writes;
+
+        let wt1 = dir.path().join("wt1");
+        let wt2 = dir.path().join("wt2");
+        let git_dir = wt1.join(".git");
+        fs::create_dir_all(git_dir.join("worktrees/wt2")).unwrap();
+        fs::create_dir_all(wt1.join("target")).unwrap();
+        fs::create_dir_all(wt2.join("target")).unwrap();
+        fs::write(
+            wt2.join(".git"),
+            format!("gitdir: {}\n", git_dir.join("worktrees/wt2").display()),
+        )
+        .unwrap();
+        fs::write(git_dir.join("worktrees/wt2/commondir"), "../..\n").unwrap();
+
+        let base_ts = now_secs();
+        let mut p1 = sample_build_plan();
+        p1.pinned = false;
+        p1.recorded_at_secs = base_ts;
+        p1.captured_target_dir = wt1.join("target");
+        p1.captured_inc_mark = Some([5; 8]);
+
+        let mut w1 = crate::cas::PlanWrite::default();
+        prepare_build_plan(&store, &wt1, p1.clone(), &mut w1);
+        assert_eq!(w1.keys.len(), 2);
+        store.put_unit_plans(&[w1]);
+        assert_eq!(writes(), 1);
+
+        // Repeat in wt1 within REFRESH_AFTER -> 0 writes.
+        let mut p1_repeat = p1.clone();
+        p1_repeat.recorded_at_secs = base_ts + 45;
+        let mut w1_repeat = crate::cas::PlanWrite::default();
+        prepare_build_plan(&store, &wt1, p1_repeat, &mut w1_repeat);
+        assert!(w1_repeat.keys.is_empty() && w1_repeat.deletes.is_empty());
+        assert!(w1_repeat.encoded.is_empty());
+        store.put_unit_plans(&[w1_repeat]);
+        assert_eq!(writes(), 1);
+
+        // Sibling worktree wt2 writes only its own ws_key, skipping repo_key.
+        let mut p2 = p1.clone();
+        p2.recorded_at_secs = base_ts + 90;
+        p2.captured_target_dir = wt2.join("target");
+        p2.captured_inc_mark = Some([6; 8]);
+        let mut w2 = crate::cas::PlanWrite::default();
+        prepare_build_plan(&store, &wt2, p2.clone(), &mut w2);
+        assert_eq!(
+            w2.keys,
+            vec![build_ws_key(&wt2, &p2.plan_key_hash()).to_vec()]
+        );
+        store.put_unit_plans(&[w2]);
+        assert_eq!(writes(), 2);
+
+        // Repeat in wt2 -> 0 writes.
+        let mut p2_repeat = p2.clone();
+        p2_repeat.recorded_at_secs = base_ts + 120;
+        let mut w2_repeat = crate::cas::PlanWrite::default();
+        prepare_build_plan(&store, &wt2, p2_repeat, &mut w2_repeat);
+        assert!(w2_repeat.keys.is_empty());
+        store.put_unit_plans(&[w2_repeat]);
+        assert_eq!(writes(), 2);
+
+        // Deleting wt1/target causes wt2 to refresh repo_key.
+        fs::remove_dir_all(wt1.join("target")).unwrap();
+        let mut p2_live = p2.clone();
+        p2_live.recorded_at_secs = base_ts + 150;
+        let mut w2_live = crate::cas::PlanWrite::default();
+        prepare_build_plan(&store, &wt2, p2_live, &mut w2_live);
+        assert_eq!(w2_live.keys.len(), 1);
+        assert_ne!(w2_live.keys[0], build_ws_key(&wt2, &p2.plan_key_hash()));
+        store.put_unit_plans(&[w2_live]);
+        assert_eq!(writes(), 3);
+
+        // Aging past REFRESH_AFTER refreshes both ws_key and repo_key.
+        let mut p2_aged = p2.clone();
+        p2_aged.recorded_at_secs = base_ts + crate::plans::REFRESH_AFTER + 150;
+        let mut w2_aged = crate::cas::PlanWrite::default();
+        prepare_build_plan(&store, &wt2, p2_aged, &mut w2_aged);
+        assert_eq!(w2_aged.keys.len(), 2);
+
+        // Non-git workspace also skips redundant writes until aged or changed.
+        let nongit = dir.path().join("nongit");
+        fs::create_dir_all(nongit.join("target")).unwrap();
+        let mut ng = p1.clone();
+        ng.captured_target_dir = nongit.join("target");
+        let mut wn1 = crate::cas::PlanWrite::default();
+        prepare_build_plan(&store, &nongit, ng.clone(), &mut wn1);
+        assert_eq!(wn1.keys.len(), 1);
+        store.put_unit_plans(&[wn1]);
+        let before = writes();
+
+        let mut ng_repeat = ng.clone();
+        ng_repeat.recorded_at_secs = base_ts + 30;
+        let mut wn2 = crate::cas::PlanWrite::default();
+        prepare_build_plan(&store, &nongit, ng_repeat, &mut wn2);
+        assert!(wn2.keys.is_empty());
+        store.put_unit_plans(&[wn2]);
+        assert_eq!(writes(), before);
     }
 }

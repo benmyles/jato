@@ -15,14 +15,14 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ExternalManifest {
     path: PathBuf,
     resolved: PathBuf,
     digest: Digest,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WorkspaceDiscovery {
     /// Cargo can read a sibling package even for metadata --no-deps.
     /// The observed absolute search belongs to this checkout only.
