@@ -1,5 +1,36 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.308
+
+Measured on the shared host from 2 hours of harvested `jato why` logs (`04:00Z`–`06:00Z`, 3,038 deduplicated misses):
+
+1. `CARGO_TARGET_DIR` spelling switches (between unset, relative, and full target paths on workspace crates such as `shiftup_db`, `shiftup`, `shiftup_browser_worker`, `browser_journey`, `shiftup_telemetry`, and `shiftup_server`) caused 31 unit misses costing `343.1 s` when a told first compilation in the same checkout was rejected as a measure, and when multiple told candidates existed with differing `CARGO_TARGET_DIR` presence.
+2. Whole-build `pinned_elsewhere` misses accounted for 71 whole-build misses in 2 hours (the second largest whole-build miss category after real source edits): every whole build whose crates had been shown the workspace elsewhere and proved portable (`JATO_WORK_AT`) still pinned `WORK` and every `WORK_AT` unit in `Parts::absorb`, forcing every other checkout through `start_from_cached` + Cargo + one-by-one unit hits instead of a direct whole-build restore.
+
+What changed:
+
+- Updated `Manifest::holds_but_for_its_place` (`src/manifest.rs`) so a same-checkout told result (without `MOUNT_AT` or `WORK_AT`) serves as a proof measure when only `CARGO_TARGET_DIR` differs and `said_no_more` holds, promoting the second build to portable `WORK_AT` + `SAID_ALIKE` for all three spellings and every other checkout. Added `same_place` to `OtherCheckouts` (`src/command.rs`) so `jato why` reports `"this checkout compiled the same sources ..."` instead of `"another checkout"`.
+- Updated `search` (`src/command.rs`) to track `proof_same_target_dir` and upgrade `proof` when a later candidate's `CARGO_TARGET_DIR` presence matches the caller (resetting `job.measured_primary` cleanly on upgrade), so macros branching on `CARGO_TARGET_DIR` compile once instead of twice.
+- Added `Job::is_clippy_build`, `Job::build_work_at`, and `Job::seen_env_in` (`src/command.rs`) and wired `seen_env_in(&store.dir)` across all 10 lookup, continuation, and seeding sites. `Parts::absorb` and `record` now keep proven portable `WORK_AT` Cargo units (excluding `#unproven`, `#first`, non-unit commands, and root-marking mountpoints) unpinned and record `(WORK_AT, Some(at))` on the whole build (preserving it across edits for retained parts, keeping `CARGO_TARGET_DIR=<TARGET>` unpinned via `target_dir_unhidden` when script-free and every target-watching unit was hidden or pinned, ignoring legacy pre-0.22.308 `(WORK_AT, None)` build entries in `settled_anywhere`, and never letting `WORK_AT` bypass `env_location` for other build variables). Callers with `JATO_HIDE=0`/`target`/`unproven`/`all`, `JATO_HIDE_LIBRARIES=0`, `JATO_MOUNT=0`, Clippy ancestor `clippy.toml`, or earlier Jato versions stay separate.
+
+Real-workspace A/B check on a 25-member proc-macro workspace (release binary, isolated caches):
+
+| check | 0.22.307 | 0.22.308 |
+|---|---|---|
+| 3rd-checkout `jato check` (wall / build_hit / build_near / unit_hits) | `334.5 ms` / `0` / `1` / `25` | `33.1 ms` (10.1x faster) / `1` / `0` / `0` |
+| `bench/same.py` comparing 3rd-checkout `target/` (`0.22.307` vs `0.22.308`) | — | `184 / 184` real files byte-identical (`0` differing; only Cargo's empty `.cargo-build-lock` absent on whole-build hit) |
+| Same-checkout `CARGO_TARGET_DIR` unset -> full -> relative (`JATO_WHOLE_BUILDS=0`, relative run wall / hits / misses / `place_proved`) | `814.5 ms` / `1` hit / `25` misses / `0` | `227.3 ms` (3.58x faster) / `26` hits / `0` misses / `25` |
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `manifest::tests::holds_but_for_its_place_measures_same_checkout_when_only_target_dir_differs` | `holds_but_for_its_place` returns `None` when `placed().is_ok()` | accepts same-checkout told results with differing `said_no_more` `CARGO_TARGET_DIR`, rejects same value, extra paths, `None` `target_dir_said`, and hidden results |
+| `manifest::tests::build_manifest_work_at_matches_only_when_portable_and_ignores_legacy_none` | build manifests have no `WORK_AT` matching | accepts legacy `(WORK_AT, None)`, matches portable `(WORK_AT, Some(at))` across checkouts only on exact match, preserves `env_location` on other watched build vars |
+| `a_told_compilation_measures_another_target_dir_in_the_same_checkout` | second build in same checkout compiles told again | measures against first build, proves `SAID_ALIKE`, prints truthful `this checkout` `jato why`, and hits on 3rd spelling and other checkouts (`units`, `whole`, `wrapper`) |
+| `a_compiler_prefers_a_measure_with_the_same_target_dir_presence` | scans newest differing candidate and compiles `tells` twice | upgrades to matching `CARGO_TARGET_DIR` candidate so `tells` compiles once for both unset and set callers |
+| `a_whole_build_whose_hidden_compilations_proved_alike_is_put_back_whole_elsewhere` | Checkout 3 misses whole build and re-asks every `WORK_AT` crate | Checkout 3 restores whole (`build_hit`, `0` unit runs) for `build`/`check`/`clippy`, matches fresh build file-for-file and under `JATO_WHOLE_BUILDS=0`, rejects `JATO_HIDE=target`/`0`, `JATO_HIDE_LIBRARIES=0`, `JATO_MOUNT=0`, and ancestor `clippy.toml`, preserves `WORK_AT` across edits, and keeps independent `WORK_AT` crates on build-script `start_from_cached` (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89) |
+
 ## 2026-12-20 · Jato 0.22.307
 
 Measured on the shared 450 GiB host from live `jato stats --retention`, `jato stats --victims=all`, and harvested `jato why` logs (`0.22.305`–`0.22.306`):

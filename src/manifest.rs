@@ -4413,13 +4413,29 @@ impl Manifest {
         here: &mut Here<'_>,
         store: &mut Store,
     ) -> Option<Result<(), String>> {
-        if self.placed(here.roots).is_ok()
-            || self
-                .env
-                .iter()
-                .any(|(name, _)| name == MOUNT_AT || name == WORK_AT)
+        if self
+            .env
+            .iter()
+            .any(|(name, _)| name == MOUNT_AT || name == WORK_AT)
         {
             return None;
+        }
+        if self.placed(here.roots).is_ok() {
+            // In the same checkout, a result a compiler made where it was told
+            // still serves as a measure when only how the build named its target
+            // directory differs, and both ways say no more than which directory
+            // Cargo uses.
+            let Some(said) = &here.target_dir_said else {
+                return None;
+            };
+            let recorded = self
+                .env
+                .iter()
+                .find(|(name, _)| name == TARGET_DIR)
+                .map(|(_, value)| value.as_deref())?;
+            if recorded == said.as_deref() || !self.said_no_more(recorded) {
+                return None;
+            }
         }
         here.elsewhere = true;
         let held = self
@@ -4672,6 +4688,13 @@ impl Manifest {
                     current = said.as_deref().map(std::borrow::Cow::Borrowed);
                 }
             }
+            // Pre-0.22.308 whole builds recorded `(WORK_AT, None)` whenever a
+            // part had been shown its workspace elsewhere; accept those in their
+            // own checkout while requiring an exact match when a portable build
+            // records `(WORK_AT, Some(at))`.
+            if name == WORK_AT && recorded.is_none() && self.is_build_manifest() {
+                continue;
+            }
             if current.as_deref() == recorded.as_deref() {
                 // Legacy script and whole-build records marked watched
                 // paths without pinning them. This check also applies
@@ -4683,25 +4706,36 @@ impl Manifest {
                     name.as_slice(),
                     b"CARGO_TARGET_DIR" | b"CARGO_BUILD_TARGET_DIR"
                 ) && self.scripts.is_empty()
-                    && self
+                    && (self
                         .pinned
                         .iter()
-                        .any(|&part| self.parts[part as usize].selection);
+                        .any(|&part| self.parts[part as usize].selection)
+                        || (self.is_build_manifest()
+                            && self.env.iter().any(|(entry, at)| {
+                                entry == WORK_AT
+                                    && at.as_ref().is_some_and(|at| {
+                                        !crate::roots::marks_root(at, crate::roots::TARGET)
+                                            && !crate::roots::marks_root(at, WORK)
+                                    })
+                            })));
                 // A compiler that was shown its target directory at a
                 // place of Jato's own never saw where the directory is:
                 // the variable said that place to it. The result names
                 // the variable as Cargo set it, and holds wherever a
                 // compiler is shown the directory at the same place,
                 // which the entry saying so has to match like any other.
-                // Only one compiler's result says where: a whole build
-                // has the name without a place, and is tied as before.
-                // So is a result whose compiler was shown the directory
-                // at a place inside it.
+                // Only one compiler's result frees its watched variables
+                // from a location pin: a whole build's own variables stay
+                // tied as before. So is a result whose compiler was shown
+                // the directory at a place inside it.
                 //
                 // The same holds for the workspace of a compiler that was
                 // shown its workspace at such a place, by the entry that
                 // says where.
                 let shown = |id| {
+                    if self.is_build_manifest() {
+                        return false;
+                    }
                     let entry = if id == crate::roots::TARGET {
                         MOUNT_AT
                     } else {
@@ -8476,5 +8510,173 @@ mod tests {
                 .is_some_and(|r| r.is_err())
         );
         assert!(other.holds_but_for_primary(&mut here, &mut store).is_none());
+    }
+
+    #[test]
+    fn holds_but_for_its_place_measures_same_checkout_when_only_target_dir_differs() {
+        use crate::roots::Root;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(tmp.path().join("cache")).unwrap();
+        let here_roots = Roots {
+            work: Some(Root::at("/repo".into())),
+            target: Some(Root::at("/repo/target".into())),
+        };
+        let full = here_roots.mark(b"/repo/target").into_owned();
+        let told = |recorded: Option<&[u8]>, hidden: bool| {
+            let mut env = vec![(TARGET_DIR.to_vec(), recorded.map(<[u8]>::to_vec))];
+            if hidden {
+                env.push((MOUNT_AT.to_vec(), Some(b"/cache/mnt/target".to_vec())));
+            }
+            Manifest {
+                env,
+                pins: vec![
+                    (WORK, "/repo".into()),
+                    (crate::roots::TARGET, "/repo/target".into()),
+                ],
+                ..Manifest::default()
+            }
+        };
+        let mut env = Env::new();
+        env.insert("CARGO_TARGET_DIR".into(), "/repo/target".into());
+
+        // Same checkout, differing CARGO_TARGET_DIR where both say no more -> proof candidate.
+        let unset_told = told(None, false);
+        for said in [Some(full.clone()), Some(b"target".to_vec())] {
+            let mut here = Here::new(&here_roots, &env, &[], None, false);
+            here.compiler = true;
+            here.target_dir_said = Some(said);
+            assert_eq!(
+                unset_told.holds_but_for_its_place(&mut here, &mut store),
+                Some(Ok(()))
+            );
+        }
+        // Same checkout, exact same CARGO_TARGET_DIR -> not a proof fallback (it would hit).
+        let mut same = Here::new(&here_roots, &env, &[], None, false);
+        same.compiler = true;
+        same.target_dir_said = Some(None);
+        assert!(
+            unset_told
+                .holds_but_for_its_place(&mut same, &mut store)
+                .is_none()
+        );
+        // Without target_dir_said (e.g. JATO_SAY_TARGET=0 or told build) -> None.
+        let mut no_said = Here::new(&here_roots, &env, &[], None, false);
+        no_said.compiler = true;
+        assert!(
+            unset_told
+                .holds_but_for_its_place(&mut no_said, &mut store)
+                .is_none()
+        );
+        // Relative told result measures full and unset builds in the same checkout.
+        let end_told = told(Some(b"target"), false);
+        for said in [None, Some(full.clone())] {
+            let mut here = Here::new(&here_roots, &env, &[], None, false);
+            here.compiler = true;
+            here.target_dir_said = Some(said);
+            assert_eq!(
+                end_told.holds_but_for_its_place(&mut here, &mut store),
+                Some(Ok(()))
+            );
+        }
+        // A variable that says more (another dir or ../) never qualifies.
+        for extra in [&b"/somewhere/else"[..], b"../target"] {
+            let bad = told(Some(extra), false);
+            let mut here = Here::new(&here_roots, &env, &[], None, false);
+            here.compiler = true;
+            here.target_dir_said = Some(None);
+            assert!(bad.holds_but_for_its_place(&mut here, &mut store).is_none());
+        }
+        // Already-hidden result never serves as a proof measure.
+        let hidden = told(None, true);
+        let mut here = Here::new(&here_roots, &env, &[], None, false);
+        here.compiler = true;
+        here.target_dir_said = Some(Some(full));
+        assert!(
+            hidden
+                .holds_but_for_its_place(&mut here, &mut store)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn build_manifest_work_at_matches_only_when_portable_and_ignores_legacy_none() {
+        use crate::roots::Root;
+        let at = |work: &str| Roots {
+            work: Some(Root::at(work.into())),
+            target: Some(Root::at(format!("{work}/target").into())),
+        };
+        let (here_roots, other_roots) = (at("/repo"), at("/other/checkout"));
+        let env_with = |work_at: Option<&str>, extra: Option<(&str, &str)>| -> Env {
+            let mut env = Env::new();
+            if let Some(at) = work_at {
+                env.insert(OsStr::from_bytes(WORK_AT).to_owned(), at.into());
+            }
+            if let Some((k, v)) = extra {
+                env.insert(k.into(), v.into());
+            }
+            env
+        };
+
+        // Pre-0.22.308 build manifest carrying `(WORK_AT, None)` holds whether
+        // the caller supplies `WORK_AT` or not.
+        let legacy = Manifest {
+            env: vec![(WORK_AT.to_vec(), None)],
+            parts: vec![Part::default()],
+            ..Manifest::default()
+        };
+        for work_at in [None, Some("/cache/mnt/work")] {
+            let env = env_with(work_at, None);
+            let mut here = Here::new(&here_roots, &env, &[], None, false);
+            assert_eq!(
+                legacy.settled_anywhere(&mut here).map_err(|e| e.why),
+                Ok(())
+            );
+        }
+
+        // Portable 0.22.308 build manifest carrying `(WORK_AT, Some(at))` holds
+        // across checkouts only when `WORK_AT` matches, and rejects told/older
+        // callers without `WORK_AT` or with a different mountpoint.
+        let portable = Manifest {
+            env: vec![(WORK_AT.to_vec(), Some(b"/cache/mnt/work".to_vec()))],
+            parts: vec![Part::default()],
+            ..Manifest::default()
+        };
+        let matching = env_with(Some("/cache/mnt/work"), None);
+        for roots in [&here_roots, &other_roots] {
+            let mut here = Here::new(roots, &matching, &[], None, false);
+            assert_eq!(
+                portable.settled_anywhere(&mut here).map_err(|e| e.why),
+                Ok(())
+            );
+        }
+        for work_at in [None, Some("/other-cache/mnt/work")] {
+            let env = env_with(work_at, None);
+            let mut here = Here::new(&other_roots, &env, &[], None, false);
+            assert_eq!(
+                portable.settled_anywhere(&mut here).unwrap_err().check,
+                "env"
+            );
+        }
+
+        // `WORK_AT` on a build manifest must never bypass `env_location` for
+        // another watched variable that marks `WORK`.
+        let marked_extra = here_roots.mark(b"/repo/cfg").into_owned();
+        let with_extra = Manifest {
+            env: vec![
+                (WORK_AT.to_vec(), Some(b"/cache/mnt/work".to_vec())),
+                (b"EXTRA".to_vec(), Some(marked_extra)),
+            ],
+            parts: vec![Part::default()],
+            ..Manifest::default()
+        };
+        let other_env = env_with(
+            Some("/cache/mnt/work"),
+            Some(("EXTRA", "/other/checkout/cfg")),
+        );
+        let mut here = Here::new(&other_roots, &other_env, &[], None, false);
+        assert_eq!(
+            with_extra.settled_anywhere(&mut here).unwrap_err().check,
+            "env_location"
+        );
     }
 }

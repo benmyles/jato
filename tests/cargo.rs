@@ -2726,9 +2726,11 @@ fn compilers_share_across_umasks_with_place_proof_and_split_debuginfo() {
             "fn main() { println!(\"{}\", leaf::value()); }\n",
         );
     };
-    let run = |root: &Path, mask: libc::mode_t| {
+    let run = |root: &Path, mask: libc::mode_t, whole: bool| {
         let mut cmd = p.command_in(root);
-        cmd.env("JATO_LOG", "debug").args(["build", "-q"]);
+        cmd.env("JATO_LOG", "debug")
+            .env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
+            .args(["build", "-q"]);
         unsafe {
             cmd.pre_exec(move || {
                 libc::umask(mask);
@@ -2764,8 +2766,8 @@ fn compilers_share_across_umasks_with_place_proof_and_split_debuginfo() {
     for c in [&c1, &c2, &c3, &c4] {
         make_checkout(c);
     }
-    let _ = run(&c1, 0o022);
-    let second = run(&c2, 0o077);
+    let _ = run(&c1, 0o022, true);
+    let second = run(&c2, 0o077, true);
     let hid = hid_the_workspace(&second);
     assert!(
         hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
@@ -2774,15 +2776,25 @@ fn compilers_share_across_umasks_with_place_proof_and_split_debuginfo() {
     if !hid {
         return;
     }
-    let third = run(&c3, 0o022);
+    let third = run(&c3, 0o022, true);
     assert!(
         third.contains("[leaf] hit (from umask 0077)"),
         "third checkout (0022) should hit second's (0077) shared leaf:\n{third}"
     );
-    let fourth = run(&c4, 0o077);
+    // The second checkout's 0077 whole build keeps `leaf` unpinned (proven
+    // portable via `WORK_AT`), so the fourth checkout under 0077 restores
+    // `leaf` whole (leaving only `app` out) and also hits `leaf` as a unit
+    // when whole builds are off.
+    let fourth = run(&c4, 0o077, true);
     assert!(
-        fourth.contains("[leaf] hit"),
-        "fourth checkout (0077) should hit shared leaf:\n{fourth}"
+        fourth.contains("1 of its 3 compilations to make again") && !fourth.contains("[leaf] "),
+        "fourth checkout (0077) should restore portable leaf whole:\n{fourth}"
+    );
+    fs::remove_dir_all(c4.join("target")).unwrap();
+    let fourth_units = run(&c4, 0o077, false);
+    assert!(
+        fourth_units.contains("[leaf] hit"),
+        "fourth checkout (0077, units) should hit shared leaf:\n{fourth_units}"
     );
 }
 
@@ -5951,9 +5963,24 @@ fn libraries_whose_objects_are_named_for_one_run_are_measured_and_then_answered(
             }
         }
         assert!(made_in(&roots[2]) == first, "{mode}: the third checkout");
-        // Each of the three builds is recorded whole.
+        // Without unpacked split-debuginfo every compilation of the second
+        // checkout proved portable via `WORK_AT`, so the third checkout hits
+        // that whole build directly instead of recording a third build; with
+        // unpacked split-debuginfo the binary stays pinned and each checkout
+        // records its own build.
         if mode == "whole" {
-            assert_eq!(p.count("build_stored"), 3, "{mode}, {split}: {used}");
+            let expected_stored = if split { 3 } else { 2 };
+            let expected_hits = if split { 0 } else { 1 };
+            assert_eq!(
+                p.count("build_stored"),
+                expected_stored,
+                "{mode}, {split}: {used}"
+            );
+            assert_eq!(
+                p.count("build_hit"),
+                expected_hits,
+                "{mode}, {split}: {used}"
+            );
         }
 
         // Cargo finds nothing to do in any of them.
@@ -61567,5 +61594,431 @@ fn adaptive_variant_cap_stops_thrashing_past_baseline_limit() {
         0,
         "expected zero misses across all 28 variants after cap expansion: {}",
         p.stats()
+    );
+}
+
+#[test]
+fn a_told_compilation_measures_another_target_dir_in_the_same_checkout() {
+    if !observes() {
+        return;
+    }
+    for mode in ["units", "whole", "wrapper"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let kept = kept_crates(&p);
+        let root = p.temp.path().join("a/checkout");
+        checkout_saying_its_target(&root, &kept);
+
+        // Build 1 in this checkout (CARGO_TARGET_DIR unset): compiles told.
+        let (printed0, expected0, log0) = build_said(&p, mode, &root, Said::Nothing, &[]);
+        assert_eq!(printed0, expected0, "{mode}: {log0}");
+        assert!(!hid_the_workspace(&log0), "{mode}: {log0}");
+
+        // Build 2 in the SAME checkout with full CARGO_TARGET_DIR: measures
+        // against Build 1 instead of compiling told again.
+        fs::remove_dir_all(root.join("target")).unwrap();
+        let (printed1, expected1, log1) = build_said(&p, mode, &root, Said::Name, &[]);
+        assert_eq!(printed1, expected1, "{mode}: {log1}");
+        assert_eq!(
+            naming_the_mount(&p, &root.join("target")),
+            Vec::<PathBuf>::new(),
+            "{mode}"
+        );
+        let hid = hid_the_workspace(&log1);
+        assert!(
+            hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+            "{mode}: {log1}"
+        );
+        if !hid {
+            continue;
+        }
+        if mode != "whole" {
+            let measured = logged(&log1, "derives");
+            assert!(
+                measured.iter().any(|d| d.contains("is compared with that"))
+                    && measured
+                        .iter()
+                        .any(|d| d.contains("the result is one for either"))
+                    && !measured.iter().any(|d| d.starts_with("runs again")),
+                "{mode}: {log1}"
+            );
+            if mode == "units" {
+                let why = explained(&p, &root, "derives");
+                assert!(
+                    why.iter().any(|line| line.starts_with(
+                        "miss: this checkout compiled the same sources where its compiler was told its target directory"
+                    )),
+                    "{mode}: {why:?}"
+                );
+            }
+        }
+
+        // Build 3 in the SAME checkout with relative CARGO_TARGET_DIR=target:
+        // derives hits the proved SAID_ALIKE result.
+        fs::remove_dir_all(root.join("target")).unwrap();
+        let (printed2, expected2, log2) = build_said(&p, mode, &root, Said::End, &[]);
+        assert_eq!(printed2, expected2, "{mode}: {log2}");
+        let decided2 = logged(&log2, "derives");
+        assert!(
+            !decided2.iter().any(|d| d.starts_with("miss")),
+            "{mode}: {log2}"
+        );
+        assert!(
+            mode == "whole" || decided2.iter().any(|d| d == "hit"),
+            "{mode}: {log2}"
+        );
+
+        // Build 4 in ANOTHER checkout with CARGO_TARGET_DIR unset: derives hits
+        // the result promoted in Checkout A without compiling at all.
+        let other = p.temp.path().join("bb/further/checkout");
+        checkout_saying_its_target(&other, &kept);
+        let (printed3, expected3, log3) = build_said(&p, mode, &other, Said::Nothing, &[]);
+        assert_eq!(printed3, expected3, "{mode}: {log3}");
+        let decided3 = logged(&log3, "derives");
+        assert!(
+            !decided3.iter().any(|d| d.starts_with("miss")),
+            "{mode}: {log3}"
+        );
+        assert!(
+            mode == "whole" || decided3.iter().any(|d| d == "hit"),
+            "{mode}: {log3}"
+        );
+    }
+}
+
+#[test]
+fn a_compiler_prefers_a_measure_with_the_same_target_dir_presence() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let kept = kept_crates(&p);
+    let hide_off = &[("JATO_HIDE", "0")][..];
+
+    // Checkout 1 (older told result): CARGO_TARGET_DIR unset.
+    let c1 = p.temp.path().join("a/checkout");
+    checkout_saying_its_target(&c1, &kept);
+    let (p1, e1, l1) = build_said(&p, "units", &c1, Said::Nothing, hide_off);
+    assert_eq!(p1, e1, "{l1}");
+
+    // Checkout 2 (newer told result, scanned first): CARGO_TARGET_DIR set.
+    // Use 4 path segments below temp so its depth differs from `<cache>/mnt/work`.
+    let c2 = p.temp.path().join("bb/b/further/checkout");
+    checkout_saying_its_target(&c2, &kept);
+    let (p2, e2, l2) = build_said(&p, "units", &c2, Said::Name, hide_off);
+    assert_eq!(p2, e2, "{l2}");
+
+    // Checkout 3 (CARGO_TARGET_DIR unset): must prefer Checkout 1's matching
+    // told result over Checkout 2's newer differing one, so `tells` compiles
+    // ONCE instead of running again told.
+    let c3 = p.temp.path().join("ccc/and/further/checkout");
+    checkout_saying_its_target(&c3, &kept);
+    let (p3, e3, l3) = build_said(&p, "units", &c3, Said::Nothing, &[]);
+    assert_eq!(p3, e3, "{l3}");
+    let hid = hid_the_workspace(&l3);
+    assert!(hid || std::env::var_os("JATO_TEST_HIDE").is_none(), "{l3}");
+    if !hid {
+        return;
+    }
+    let tells3 = logged(&l3, "tells");
+    assert!(
+        tells3.iter().any(|d| d.contains("is compared with that"))
+            && !tells3.iter().any(|d| d.starts_with("runs again"))
+            && !tells3.iter().any(|d| d.contains("one for either")),
+        "expected tells to measure against matching unset candidate once:\n{l3}"
+    );
+
+    // Checkout 4 (CARGO_TARGET_DIR unset): hits Checkout 3's portable result.
+    let c4 = p.temp.path().join("dddd/checkout");
+    checkout_saying_its_target(&c4, &kept);
+    let (p4, e4, l4) = build_said(&p, "units", &c4, Said::Nothing, &[]);
+    assert_eq!(p4, e4, "{l4}");
+    assert!(logged(&l4, "tells").iter().any(|d| d == "hit"), "{l4}");
+
+    // Checkout 5 (CARGO_TARGET_DIR relative `target`): must NOT reuse Checkout
+    // 3's unset result, and prefers Checkout 2's matching set candidate so
+    // `tells` also compiles ONCE and prints `true`.
+    let c5 = p.temp.path().join("eeeee/still/further/checkout");
+    checkout_saying_its_target(&c5, &kept);
+    let (p5, e5, l5) = build_said(&p, "units", &c5, Said::End, &[]);
+    assert_eq!(p5, e5, "{l5}");
+    let tells5 = logged(&l5, "tells");
+    assert!(
+        tells5.iter().any(|d| d.contains("is compared with that"))
+            && !tells5.iter().any(|d| d.starts_with("runs again"))
+            && !tells5.iter().any(|d| d.contains("one for either")),
+        "expected tells to measure against matching set candidate once:\n{l5}"
+    );
+}
+
+#[test]
+fn a_whole_build_whose_hidden_compilations_proved_alike_is_put_back_whole_elsewhere() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let kept = kept_crates(&p);
+    let make_portable_ws = |root: &Path| {
+        write(
+            root.join("Cargo.toml"),
+            &format!(
+                "[workspace]\nresolver='2'\nmembers=['derives', 'middle', 'app']\n[workspace.dependencies]\nmac={{path='{}/mac'}}\n",
+                kept.display()
+            ),
+        );
+        write(
+            root.join("derives/Cargo.toml"),
+            "[package]\nname='derives'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={workspace=true}\n",
+        );
+        write(
+            root.join("derives/src/lib.rs"),
+            "#[derive(mac::Named)]\npub struct Leaf;\npub fn leaf() -> &'static str { Leaf::name() }\n",
+        );
+        write(
+            root.join("middle/Cargo.toml"),
+            "[package]\nname='middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={workspace=true}\nderives={path='../derives'}\n",
+        );
+        write(
+            root.join("middle/src/lib.rs"),
+            "#[derive(mac::Named)]\npub struct Mid;\npub fn mid() -> String { format!(\"{}:{}\", derives::leaf(), Mid::name()) }\n",
+        );
+        write(
+            root.join("app/Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={workspace=true}\nmiddle={path='../middle'}\n",
+        );
+        write(
+            root.join("app/src/main.rs"),
+            "#[derive(mac::Named)]\nstruct App;\nfn main() { println!(\"{}:{}\", middle::mid(), App::name()); }\n",
+        );
+    };
+
+    let c1 = p.temp.path().join("a/checkout");
+    let c2 = p.temp.path().join("bb/further/checkout");
+    let c3 = p.temp.path().join("ccc/and/further/checkout");
+    for root in [&c1, &c2, &c3] {
+        make_portable_ws(root);
+    }
+
+    // Checkout 1 compiles told; Checkout 2 measures against Checkout 1 and
+    // records a portable WORK_AT whole build.
+    let (_, l1) = run_as_asked(&p, &c1, &["build"], &[]);
+    assert!(!hid_the_workspace(&l1), "{l1}");
+    let (_, l2) = run_as_asked(&p, &c2, &["build"], &[]);
+    let hid = hid_the_workspace(&l2);
+    assert!(hid || std::env::var_os("JATO_TEST_HIDE").is_none(), "{l2}");
+    if !hid {
+        return;
+    }
+    assert_eq!(
+        success(&mut Command::new(c2.join("target/debug/app"))).stdout,
+        b"Leaf:Mid:App\n"
+    );
+
+    // Checkout 3 restores the ENTIRE build whole with zero Cargo/compiler calls!
+    let hits_before = p.count("build_hit");
+    let (_, l3) = run_as_asked(&p, &c3, &["build"], &[]);
+    assert_eq!(
+        p.count("build_hit"),
+        hits_before + 1,
+        "expected whole-build restore in Checkout 3:\n{l3}"
+    );
+    for unit in ["derives", "middle", "app"] {
+        assert!(
+            logged(&l3, unit).is_empty(),
+            "expected no Cargo/unit run for {unit} on whole-build hit:\n{l3}"
+        );
+    }
+    assert_eq!(
+        success(&mut Command::new(c3.join("target/debug/app"))).stdout,
+        b"Leaf:Mid:App\n"
+    );
+    assert_eq!(
+        naming_the_mount(&p, &c3.join("target")),
+        Vec::<PathBuf>::new()
+    );
+
+    // Verify file-for-file parity against a fresh build from nothing in its own
+    // cache (check mode from clean targets), and verify every compilation asked
+    // for alone hits its unit record.
+    fs::remove_dir_all(c1.join("target")).unwrap();
+    fs::remove_dir_all(c2.join("target")).unwrap();
+    let (_, _) = run_as_asked(&p, &c1, &["check"], &[]);
+    let (_, _) = run_as_asked(&p, &c2, &["check"], &[]);
+    let lock = fs::read(c2.join("Cargo.lock")).unwrap();
+    let c3_check = p.temp.path().join("ccc/check-target/checkout");
+    make_portable_ws(&c3_check);
+    fs::write(c3_check.join("Cargo.lock"), &lock).unwrap();
+    let check_hits_before = p.count("build_hit");
+    let (_, l3c) = run_as_asked(&p, &c3_check, &["check"], &[]);
+    assert_eq!(
+        p.count("build_hit"),
+        check_hits_before + 1,
+        "expected whole-build check hit:\n{l3c}"
+    );
+    let mut fresh = carried_from_nothing_in(&p, &c3_check, &["check"]);
+    // A pure whole-build hit never launches Cargo, so Cargo's empty build lock
+    // file is not created. Every real build output and fingerprint matches.
+    fresh.remove(Path::new("debug/.cargo-build-lock"));
+    same_bytes(&c3_check.join("target"), &fresh, &l3c);
+    let c3_units = p.temp.path().join("ccc/units-target/checkout");
+    make_portable_ws(&c3_units);
+    fs::write(c3_units.join("Cargo.lock"), &lock).unwrap();
+    let (_, l3u) = run_as_asked(&p, &c3_units, &["check"], &[("JATO_WHOLE_BUILDS", "0")]);
+    for unit in ["derives", "middle", "app"] {
+        let said = logged(&l3u, unit);
+        assert!(
+            said.iter().any(|d| d == "hit") && !said.iter().any(|d| d.starts_with("miss")),
+            "expected unit hit for {unit} under JATO_WHOLE_BUILDS=0:\n{l3u}"
+        );
+    }
+
+    // Told/disabled hiding settings must NOT take the portable WORK_AT build.
+    for (dir, extra) in [
+        ("dddd/t1/checkout", ("JATO_HIDE", "target")),
+        ("eeeee/t2/checkout", ("JATO_HIDE", "0")),
+        ("ffffff/t3/checkout", ("JATO_HIDE_LIBRARIES", "0")),
+        ("ggggggg/t4/checkout", ("JATO_MOUNT", "0")),
+    ] {
+        let root = p.temp.path().join(dir);
+        make_portable_ws(&root);
+        fs::write(root.join("Cargo.lock"), &lock).unwrap();
+        let before = p.count("build_hit");
+        let (_, log) = run_as_asked(&p, &root, &["check"], &[extra]);
+        assert_eq!(
+            p.count("build_hit"),
+            before,
+            "{extra:?} must not hit portable WORK_AT build:\n{log}"
+        );
+    }
+
+    // Clippy portable whole build hits across checkouts, but misses when an
+    // ancestor directory above a checkout holds `clippy.toml`.
+    let (_, _) = run_as_asked(&p, &c1, &["clippy"], &[]);
+    let (_, _) = run_as_asked(&p, &c2, &["clippy"], &[]);
+    let c3_clippy = p.temp.path().join("hhh/clippy-hit/checkout");
+    make_portable_ws(&c3_clippy);
+    fs::write(c3_clippy.join("Cargo.lock"), &lock).unwrap();
+    let clippy_before = p.count("build_hit");
+    let (_, lclip) = run_as_asked(&p, &c3_clippy, &["clippy"], &[]);
+    assert_eq!(
+        p.count("build_hit"),
+        clippy_before + 1,
+        "expected portable Clippy whole-build hit:\n{lclip}"
+    );
+    let c4_parent = p.temp.path().join("iiii/with-clippy-toml");
+    write(
+        c4_parent.join("clippy.toml"),
+        "cognitive-complexity-threshold = 10\n",
+    );
+    let c4_clippy = c4_parent.join("checkout");
+    make_portable_ws(&c4_clippy);
+    fs::write(c4_clippy.join("Cargo.lock"), &lock).unwrap();
+    let clippy_before_toml = p.count("build_hit");
+    let (_, lclip_toml) = run_as_asked(&p, &c4_clippy, &["clippy"], &[]);
+    assert_eq!(
+        p.count("build_hit"),
+        clippy_before_toml,
+        "ancestor clippy.toml must prevent portable Clippy whole-build hit:\n{lclip_toml}"
+    );
+
+    // Editing one crate in Checkout 3 continues cleanly from the restored build,
+    // and the resulting build keeps `WORK_AT` for its retained units so
+    // `JATO_HIDE=target` still misses it.
+    write(
+        c3.join("app/src/main.rs"),
+        "#[derive(mac::Named)]\nstruct App;\nfn main() { println!(\"edited:{}:{}\", middle::mid(), App::name()); }\n",
+    );
+    let (_, ledit) = run_as_asked(&p, &c3, &["build"], &[]);
+    assert_eq!(
+        success(&mut Command::new(c3.join("target/debug/app"))).stdout,
+        b"edited:Leaf:Mid:App\n"
+    );
+    assert!(
+        logged(&ledit, "derives").is_empty() && logged(&ledit, "middle").is_empty(),
+        "expected derives and middle to be kept across edit:\n{ledit}"
+    );
+    fs::remove_dir_all(c3.join("target")).unwrap();
+    let before_told_edit = p.count("build_hit");
+    let (_, ltold_edit) = run_as_asked(&p, &c3, &["build"], &[("JATO_HIDE", "target")]);
+    assert_eq!(
+        p.count("build_hit"),
+        before_told_edit,
+        "build carrying retained WORK_AT units must not answer JATO_HIDE=target:\n{ltold_edit}"
+    );
+
+    // Workspace WITH a build script plus an independent WORK_AT crate:
+    // Checkout 3 starts from Checkout 2's build, reruns only the build script
+    // branch, and keeps the independent WORK_AT crate directly in place without
+    // Cargo re-asking for it.
+    let ps = Project::whole();
+    let kept_s = kept_crates(&ps);
+    let make_script_ws = |root: &Path| {
+        write(
+            root.join("Cargo.toml"),
+            &format!(
+                "[workspace]\nresolver='2'\nmembers=['derives', 'gen']\n[workspace.dependencies]\nmac={{path='{}/mac'}}\n",
+                kept_s.display()
+            ),
+        );
+        write(
+            root.join("derives/Cargo.toml"),
+            "[package]\nname='derives'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={workspace=true}\n",
+        );
+        write(
+            root.join("derives/src/lib.rs"),
+            "#[derive(mac::Named)]\npub struct Shared;\npub fn shared() -> &'static str { Shared::name() }\n",
+        );
+        write(
+            root.join("gen/Cargo.toml"),
+            "[package]\nname='gen'\nversion='0.1.0'\nedition='2021'\nbuild='build.rs'\n",
+        );
+        write(
+            root.join("gen/build.rs"),
+            "fn main() { println!(\"cargo:rustc-env=GEN_MARK=ok\"); }\n",
+        );
+        write(
+            root.join("gen/src/lib.rs"),
+            "pub fn mark() -> &'static str { env!(\"GEN_MARK\") }\n",
+        );
+    };
+    let run_unset_target = |proj: &Project, root: &Path, args: &[&str], extra: &[(&str, &str)]| {
+        let log = proj.temp.path().join("decisions.log");
+        let _ = fs::remove_file(&log);
+        let mut cmd = proj.command_in(root);
+        cmd.env_remove("CARGO_TARGET_DIR");
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let output = success(
+            cmd.env("JATO_LOG", &log)
+                .env("GIT_CEILING_DIRECTORIES", proj.temp.path())
+                .args(args),
+        );
+        (output, fs::read_to_string(&log).unwrap_or_default())
+    };
+    let s1 = ps.temp.path().join("a/script-ws");
+    let s2 = ps.temp.path().join("bb/b/further/script-ws");
+    let s3 = ps.temp.path().join("ccc/and/further/script-ws");
+    let s4 = ps.temp.path().join("dddd/told/script-ws");
+    for root in [&s1, &s2, &s3, &s4] {
+        make_script_ws(root);
+    }
+    let (_, _) = run_unset_target(&ps, &s1, &["check"], &[]);
+    let (_, ls2) = run_unset_target(&ps, &s2, &["check"], &[]);
+    assert!(hid_the_workspace(&ls2), "{ls2}");
+    let (_, ls3) = run_unset_target(&ps, &s3, &["check"], &[]);
+    assert!(
+        logged(&ls3, "derives").is_empty(),
+        "expected independent WORK_AT crate `derives` to stay kept from Checkout 2's build:\n{ls3}"
+    );
+    let (_, ls4) = run_unset_target(&ps, &s4, &["check"], &[("JATO_HIDE", "target")]);
+    assert!(
+        logged(&ls4, "derives")
+            .iter()
+            .any(|d| d.starts_with("miss")),
+        "expected JATO_HIDE=target not to reuse Checkout 2's WORK_AT `derives`:\n{ls4}"
     );
 }

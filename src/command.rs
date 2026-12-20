@@ -2727,6 +2727,151 @@ impl Job {
         std::borrow::Cow::Owned(env)
     }
 
+    /// Whether this whole-build invocation is `cargo clippy`.
+    fn is_clippy_build(&self) -> bool {
+        let end = self
+            .request
+            .args
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or(self.request.args.len());
+        let mut i = 0;
+        while i < end {
+            match self.request.args[i].to_str() {
+                Some("clippy") => return true,
+                Some(
+                    "--config" | "-Z" | "-C" | "--color" | "--manifest-path" | "--target-dir"
+                    | "--explain",
+                ) => i += 2,
+                Some(s) if s.starts_with('-') || s.starts_with('+') => i += 1,
+                _ => break,
+            }
+        }
+        false
+    }
+
+    /// The place where compilers in this whole build are shown the workspace
+    /// when proven portable (`JATO_WORK_AT`), or `None` when hiding is off,
+    /// unproven, library-restricted, or incompatible with this checkout's
+    /// paths, settings, or environment.
+    pub fn build_work_at(&self, cache: &Path) -> Option<PathBuf> {
+        if self.scope != Scope::Build {
+            return None;
+        }
+        let wanted = env::var_os("JATO_HIDE");
+        if wanted
+            .as_deref()
+            .is_some_and(|v| v == "0" || v == "target" || v == "unproven" || v == "all")
+        {
+            return None;
+        }
+        if env::var_os("JATO_HIDE_LIBRARIES").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let mp = crate::mount::available(cache)?;
+        let at = crate::mount::work_mountpoint(&mp);
+        let work = self.roots.path(roots::WORK)?;
+        let target = self.roots.path(roots::TARGET)?;
+        if self
+            .roots
+            .spellings()
+            .iter()
+            .filter(|(id, _)| *id == roots::WORK)
+            .count()
+            != 1
+            || self
+                .roots
+                .spellings()
+                .iter()
+                .filter(|(id, _)| *id == roots::TARGET)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        if !crate::mount::plain(work)
+            || !crate::mount::plain(&at)
+            || !crate::mount::plain(target)
+            || !crate::mount::plain(&mp)
+            || self.request.cwd.starts_with(target)
+        {
+            return None;
+        }
+        let around = at.parent().unwrap_or(&at);
+        if around.starts_with(work)
+            || work.starts_with(around)
+            || around.starts_with(target)
+            || target.starts_with(around)
+        {
+            return None;
+        }
+        let inside = |path: &OsStr| Path::new(path).starts_with(work);
+        if ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
+            .iter()
+            .filter_map(|name| self.request.env.get(OsStr::new(name)))
+            .any(|value| inside(value))
+        {
+            return None;
+        }
+        if self.is_clippy_build() {
+            if self
+                .request
+                .env
+                .get(OsStr::new("CLIPPY_CONF_DIR"))
+                .is_some_and(|dir| Path::new(dir).starts_with(work))
+            {
+                return None;
+            }
+            let settings = |dir: &Path| {
+                [".clippy.toml", "clippy.toml"]
+                    .iter()
+                    .any(|name| fs::symlink_metadata(dir.join(name)).is_ok())
+            };
+            if work.ancestors().skip(1).any(settings) || at.ancestors().skip(1).any(settings) {
+                return None;
+            }
+        }
+        let hide = Hide {
+            real: target,
+            mp: &mp,
+            packed: false,
+            local: false,
+            bare: false,
+            work: Some((work, &at)),
+            proof: None,
+            said: false,
+            twice: false,
+        };
+        for (name, value) in &self.request.env {
+            let rewritten = given(name, value, &hide, work);
+            let check = rewritten.as_deref().unwrap_or(value);
+            if memchr::memmem::find(check.as_bytes(), target.as_os_str().as_bytes()).is_some()
+                || crate::mount::names_root(check.as_bytes(), work.as_os_str().as_bytes())
+            {
+                return None;
+            }
+        }
+        Some(at)
+    }
+
+    /// The variables as seen during lookup against `cache`. For units this is
+    /// `seen_env()`; for whole builds it adds `JATO_WORK_AT` when proven
+    /// hidden-workspace results are valid for this invocation.
+    pub fn seen_env_in(&self, cache: &Path) -> std::borrow::Cow<'_, Env> {
+        if self.scope != Scope::Build {
+            return self.seen_env();
+        }
+        let Some(at) = self.build_work_at(cache) else {
+            return std::borrow::Cow::Borrowed(&self.request.env);
+        };
+        let mut env = self.request.env.clone();
+        env.insert(
+            OsStr::from_bytes(crate::manifest::WORK_AT).to_owned(),
+            at.into_os_string(),
+        );
+        std::borrow::Cow::Owned(env)
+    }
+
     /// What the process that starts the compiler is told of this: nothing,
     /// to hide the directory, and that what is written cannot be looked at.
     pub fn hide_byte(&self) -> u8 {
@@ -3649,7 +3794,7 @@ impl Made {
 }
 
 /// What a lookup learned from a compiler's results that are tied to other
-/// checkouts.
+/// checkouts (or to this checkout under another `CARGO_TARGET_DIR`).
 #[derive(Default)]
 struct OtherCheckouts {
     /// The result the miss is explained by is one of them.
@@ -3658,6 +3803,9 @@ struct OtherCheckouts {
     asked: usize,
     /// One of them is of the same sources.
     same: bool,
+    /// The matching result was made in this checkout under another
+    /// `CARGO_TARGET_DIR`.
+    same_place: bool,
     /// What of that checkout the result of the same sources is tied to.
     by: &'static str,
     /// What differs here for the first that is not.
@@ -3676,6 +3824,9 @@ impl OtherCheckouts {
             // The compiler runs once, as it would have anyway, and its
             // result is every checkout's if it comes out the same.
             store.count("place_proof", 1);
+            if self.same_place {
+                return "this checkout compiled the same sources where its compiler was told its target directory; this compiler is not told, and what it makes is every checkout's if it is the same".to_owned();
+            }
             return "another checkout compiled the same sources where its compiler was told its workspace; this compiler is not told, and what it makes is every checkout's if it is the same".to_owned();
         }
         if self.same {
@@ -3688,6 +3839,12 @@ impl OtherCheckouts {
                 .or(job.told.get().map(String::as_str))
                 .map(|reason| format!(": {reason}"))
                 .unwrap_or_default();
+            if self.same_place {
+                return format!(
+                    "this checkout compiled the same sources under another CARGO_TARGET_DIR, and its result is tied to where its {}; this compiler knows where its own is too{reason}",
+                    self.by
+                );
+            }
             return format!(
                 "another checkout compiled the same sources, and its result is tied to where that checkout's {}; this compiler knows where its own is too{reason}",
                 self.by
@@ -3721,7 +3878,7 @@ fn lookup(
         store.forget(key);
     }
     if matches!(&found, Ok(None)) && store.has_remote() {
-        let given = job.seen_env();
+        let given = job.seen_env_in(&store.dir);
         let mut here = Here::new(
             &job.roots,
             &given,
@@ -4169,7 +4326,7 @@ fn search(
         .as_deref_mut()
         .map(|c| std::mem::take(&mut c.seen))
         .unwrap_or_default();
-    let given = job.seen_env();
+    let given = job.seen_env_in(&store.dir);
     let mut here = Here::with_seen(
         &job.roots,
         &given,
@@ -4197,6 +4354,8 @@ fn search(
     let mut skipped_edits = 0;
     let mut edits = crate::manifest::InputEdits::default();
     let mut proof: Option<Vec<Made>> = None;
+    let mut proof_same_target_dir = false;
+    let here_has_target_dir = job.request.env.contains_key(OsStr::new(TARGET_DIR));
     let mut primary_proof: Option<PrimaryProof> = None;
     // What a compiler's results that are tied to other checkouts say of
     // this one: whether one of them is of the same sources, and what
@@ -4357,28 +4516,49 @@ fn search(
                 elsewhere.nearest = !tree && manifest.placed(&job.roots).is_err();
             }
             // For a compiler that is to be shown its workspace elsewhere:
-            // what a compiler made of these sources in another checkout,
-            // where it was told where its workspace is. For any other
-            // compiler of Rust the first two such results are looked at
-            // all the same, to say what kept them from being used.
+            // what a compiler made of these sources in another checkout (or
+            // in this checkout under another CARGO_TARGET_DIR), where it was
+            // told its place. When multiple candidates could measure this
+            // compiler, prefer one whose build had CARGO_TARGET_DIR set or
+            // unset as this build does. For any other compiler of Rust the
+            // first two such results are looked at all the same, to say what
+            // kept them from being used.
+            let recorded_target_dir = manifest
+                .env
+                .iter()
+                .find(|(name, _)| name == TARGET_DIR.as_bytes())
+                .map(|(_, said)| said.is_some());
+            let matches_target_dir =
+                recorded_target_dir.is_none_or(|set| set == here_has_target_dir);
+            let want_proof = job.wants_proof();
+            let upgrading_proof =
+                proof.is_some() && !proof_same_target_dir && want_proof && matches_target_dir;
             if !tree
-                && proof.is_none()
-                && (job.wants_proof()
-                    || (here.compiler && !job.tool && elsewhere.asked < 2 && !elsewhere.same))
+                && ((proof.is_none()
+                    && (want_proof
+                        || (here.compiler && !job.tool && elsewhere.asked < 2 && !elsewhere.same)))
+                    || upgrading_proof)
                 && let Some(held) = manifest.holds_but_for_its_place(&mut here, store)
             {
-                elsewhere.asked += 1;
-                if held.is_ok() {
-                    elsewhere.same = true;
+                let same_place = manifest.placed(&job.roots).is_ok();
+                let pinned_by = || {
                     let pinned = |root| manifest.pins.iter().any(|(pin, _)| *pin == root);
-                    elsewhere.by = match (pinned(roots::WORK), pinned(roots::TARGET)) {
+                    match (pinned(roots::WORK), pinned(roots::TARGET)) {
                         (true, true) => "workspace and target directory are",
                         (false, true) => "target directory is",
                         _ => "workspace is",
-                    };
+                    }
+                };
+                if !upgrading_proof {
+                    elsewhere.asked += 1;
+                    if held.is_ok() {
+                        elsewhere.same = true;
+                        elsewhere.same_place = same_place;
+                        elsewhere.by = pinned_by();
+                    }
                 }
                 match held {
-                    Ok(()) if !job.wants_proof() => (),
+                    Ok(()) if !want_proof => (),
                     Ok(()) => match job.unlike_its_place(&manifest.pins) {
                         Ok(()) => {
                             let mut made: Vec<Made> = manifest
@@ -4399,10 +4579,12 @@ fn search(
                             // would show nothing.
                             let program = made.iter().any(|made| made.path.extension().is_none());
                             if program && manifest.names_a_run() {
-                                elsewhere.no_measure.get_or_insert_with(|| {
-                                    "it is a program whose debugging information is kept in files named for one run of the compiler, which no two runs link the same"
-                                        .to_owned()
-                                });
+                                if proof.is_none() {
+                                    elsewhere.no_measure.get_or_insert_with(|| {
+                                        "it is a program whose debugging information is kept in files named for one run of the compiler, which no two runs link the same"
+                                            .to_owned()
+                                    });
+                                }
                             } else {
                                 made.extend(manifest.made_per_run().into_iter().map(
                                     |(path, size, digest, mode)| Made {
@@ -4413,35 +4595,39 @@ fn search(
                                         take: true,
                                     },
                                 ));
-                                proof =
+                                let candidate_proof =
                                     Some(made).filter(|made| made.iter().any(|made| !made.take));
-                                job.measured_by(
-                                    manifest
-                                        .env
-                                        .iter()
-                                        .find(|(name, _)| name == TARGET_DIR.as_bytes())
-                                        .map(|(_, said)| said.is_some()),
-                                );
-                                if proof.is_some()
-                                    && here.primary_alike
-                                    && let Some((_, recorded_primary)) = manifest
-                                        .env
-                                        .iter()
-                                        .find(|(name, _)| name == crate::manifest::PRIMARY_PACKAGE)
-                                    && crate::manifest::standard_primary(
-                                        recorded_primary.as_deref(),
-                                    )
-                                {
-                                    let current_primary = job
-                                        .request
-                                        .env
-                                        .get(OsStr::from_bytes(crate::manifest::PRIMARY_PACKAGE))
-                                        .map(|v| v.as_bytes());
-                                    if recorded_primary.as_deref() != current_primary {
-                                        job.measured_primary(Some(manifest.detail));
-                                    }
-                                }
-                                if proof.is_none() {
+                                if let Some(made) = candidate_proof {
+                                    proof = Some(made);
+                                    proof_same_target_dir = matches_target_dir;
+                                    elsewhere.same = true;
+                                    elsewhere.same_place = same_place;
+                                    elsewhere.by = pinned_by();
+                                    job.measured_by(recorded_target_dir);
+                                    let primary_detail = (here.primary_alike)
+                                        .then(|| {
+                                            let (_, recorded_primary) =
+                                                manifest.env.iter().find(|(name, _)| {
+                                                    name == crate::manifest::PRIMARY_PACKAGE
+                                                })?;
+                                            if !crate::manifest::standard_primary(
+                                                recorded_primary.as_deref(),
+                                            ) {
+                                                return None;
+                                            }
+                                            let current_primary = job
+                                                .request
+                                                .env
+                                                .get(OsStr::from_bytes(
+                                                    crate::manifest::PRIMARY_PACKAGE,
+                                                ))
+                                                .map(|v| v.as_bytes());
+                                            (recorded_primary.as_deref() != current_primary)
+                                                .then_some(manifest.detail)
+                                        })
+                                        .flatten();
+                                    job.measured_primary(primary_detail);
+                                } else if proof.is_none() {
                                     elsewhere.no_measure.get_or_insert_with(|| {
                                         "what the other checkout made holds no file a compiler makes the same every time"
                                             .to_owned()
@@ -4450,29 +4636,33 @@ fn search(
                             }
                         }
                         Err(why) => {
-                            log(
-                                job.name(),
-                                format_args!(
-                                    "what another checkout made is no measure here: {why}"
-                                ),
-                            );
-                            elsewhere.no_measure.get_or_insert(why);
+                            if proof.is_none() {
+                                log(
+                                    job.name(),
+                                    format_args!(
+                                        "what another checkout made is no measure here: {why}"
+                                    ),
+                                );
+                                elsewhere.no_measure.get_or_insert(why);
+                            }
                         }
                     },
                     Err(why) => {
-                        // Said for a compiler that could have been
-                        // measured: a result that is tied elsewhere and
-                        // is of other inputs is the one case the miss
-                        // itself gives no reason for.
-                        if job.wants_proof() {
-                            log(
-                                job.name(),
-                                format_args!(
-                                    "what another checkout made is of other inputs than are here: {why}"
-                                ),
-                            );
+                        if proof.is_none() {
+                            // Said for a compiler that could have been
+                            // measured: a result that is tied elsewhere and
+                            // is of other inputs is the one case the miss
+                            // itself gives no reason for.
+                            if want_proof {
+                                log(
+                                    job.name(),
+                                    format_args!(
+                                        "what another checkout made is of other inputs than are here: {why}"
+                                    ),
+                                );
+                            }
+                            elsewhere.differs.get_or_insert(why);
                         }
-                        elsewhere.differs.get_or_insert(why);
                     }
                 }
             }
@@ -4689,9 +4879,10 @@ pub fn verify_live_run<T>(
     if candidates.is_empty() {
         return Ok(None);
     }
+    let given = job.seen_env_in(&store.dir);
     let mut here = Here::new(
         &job.roots,
-        &job.request.env,
+        &given,
         &job.path,
         job.facts.width,
         job.facts.ansi,
@@ -4842,9 +5033,10 @@ pub(crate) fn edited_part(
     manifest: &Manifest,
 ) -> Option<(usize, Vec<Difference>)> {
     const MAX_EDITS: usize = 64;
+    let given = job.seen_env_in(&store.dir);
     let mut here = Here::new(
         &job.roots,
-        &job.request.env,
+        &given,
         &job.path,
         job.facts.width,
         job.facts.ansi,
@@ -7466,6 +7658,15 @@ pub struct Parts {
     /// places it examined, by the places it wrote to, and by whether what
     /// it wrote names where the build is.
     units: Vec<RecordedCompiler>,
+    /// Proven portable `JATO_WORK_AT` values observed on Cargo-started units
+    /// that did not otherwise pin a location.
+    work_at: BTreeSet<Vec<u8>>,
+    /// Indices in `units` that carried a proven portable `JATO_WORK_AT`.
+    work_at_units: HashSet<usize>,
+    /// True if any unpinned unit (or non-unit command) watched
+    /// `CARGO_TARGET_DIR`/`CARGO_BUILD_TARGET_DIR` marking `TARGET` without
+    /// being kept from its target directory (`JATO_MOUNT_AT`).
+    target_dir_unhidden: bool,
     /// Only for checking split debug replacements on a successful build
     /// which cannot be cached. Never used for freshness or publication.
     declined_units: Vec<Vec<Place>>,
@@ -8512,7 +8713,7 @@ impl Parts {
             }
         }
         for (name, value) in &manifest.env {
-            if name == crate::manifest::PRIMARY_ALIKE {
+            if name == crate::manifest::PRIMARY_ALIKE || name == crate::manifest::WORK_AT {
                 continue;
             }
             let value = match value {
@@ -8544,21 +8745,55 @@ impl Parts {
                 }
             }
         }
-        // What a compiler made that was shown its workspace elsewhere is
-        // for a compilation that is shown it at the same place, and its
-        // result says so. A build has no such thing to say: it is tied to
-        // its checkout by that compilation as it was when the compiler
-        // was told, and in another checkout the compilation is asked for
-        // again, where a result of its kind answers and an earlier Jato
-        // makes its own.
-        if manifest
+        // What a compiler made that was shown its workspace elsewhere and
+        // proved equal to a told run holds wherever a build shows its
+        // compilers the workspace at the same place. Keep proven portable
+        // Cargo-started units unpinned until record() decides whether the
+        // build can carry `JATO_WORK_AT`; fall back to pinning `WORK` for
+        // unproven/first runs, non-unit commands, or mountpoints inside a root.
+        if let Some((_, value)) = manifest
             .env
             .iter()
-            .any(|(name, _)| name == crate::manifest::WORK_AT)
-            && let Some(root) = to.path(roots::WORK)
+            .find(|(name, _)| name == crate::manifest::WORK_AT)
         {
-            self.pins.insert((roots::WORK, root.to_owned()));
-            names = true;
+            let portable = value
+                .as_deref()
+                .filter(|_| apart && !names)
+                .and_then(&text)
+                .filter(|at| {
+                    !at.ends_with(UNPROVEN.as_bytes())
+                        && !at.ends_with(FIRST.as_bytes())
+                        && !roots::marks_root(at, roots::WORK)
+                        && !roots::marks_root(at, roots::TARGET)
+                });
+            if let Some(at) = portable {
+                self.work_at.insert(at);
+                self.work_at_units.insert(self.units.len());
+            } else if let Some(root) = to.path(roots::WORK) {
+                self.pins.insert((roots::WORK, root.to_owned()));
+                names = true;
+            }
+        }
+        let target_hidden = manifest.env.iter().any(|(name, at)| {
+            name == crate::manifest::MOUNT_AT
+                && at
+                    .as_deref()
+                    .and_then(&text)
+                    .is_some_and(|at| !roots::marks_root(&at, roots::TARGET))
+        });
+        if !target_hidden
+            && !(apart && names)
+            && manifest.env.iter().any(|(name, value)| {
+                matches!(
+                    name.as_slice(),
+                    b"CARGO_TARGET_DIR" | b"CARGO_BUILD_TARGET_DIR"
+                ) && value
+                    .as_deref()
+                    .and_then(&text)
+                    .is_some_and(|v| roots::marks_root(&v, roots::TARGET))
+            })
+        {
+            self.target_dir_unhidden = true;
         }
         let mut wrote = Vec::with_capacity(manifest.outputs.len());
         for output in &manifest.outputs {
@@ -9506,9 +9741,10 @@ pub(crate) fn verified_script_markers(
     if existing.is_empty() {
         return None;
     }
+    let given = job.seen_env_in(&store.dir);
     let mut here = Here::new(
         &job.roots,
-        &job.request.env,
+        &given,
         &job.path,
         job.facts.width,
         job.facts.ansi,
@@ -10508,9 +10744,10 @@ fn try_near(
         .as_deref_mut()
         .map(|c| std::mem::take(&mut c.seen))
         .unwrap_or_default();
+    let given = job.seen_env_in(&store.dir);
     let mut here = Here::with_seen(
         &job.roots,
-        &job.request.env,
+        &given,
         &job.path,
         job.facts.width,
         job.facts.ansi,
@@ -12183,9 +12420,10 @@ fn continue_in_target(
     let seen = cache
         .map(|c| std::mem::take(&mut c.seen))
         .unwrap_or_default();
+    let given = job.seen_env_in(&store.dir);
     let mut here = Here::with_seen(
         &job.roots,
-        &job.request.env,
+        &given,
         &job.path,
         job.facts.width,
         job.facts.ansi,
@@ -14276,9 +14514,10 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
     if recent.is_empty() {
         return None;
     }
+    let given = job.seen_env_in(&store.dir);
     let mut here = Here::new(
         &job.roots,
-        &job.request.env,
+        &given,
         &job.path,
         job.facts.width,
         job.facts.ansi,
@@ -14720,9 +14959,10 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
         return None;
     }
     let begun = Instant::now();
+    let given = job.seen_env_in(&store.dir);
     let mut here = Here::new(
         &job.roots,
-        &job.request.env,
+        &given,
         &job.path,
         job.facts.width,
         job.facts.ansi,
@@ -15125,9 +15365,10 @@ pub fn seed_target_for_workspace(
         )
     });
 
+    let given = job.seen_env_in(&store.dir);
     let mut here = Here::new(
         &job.roots,
-        &job.request.env,
+        &given,
         &job.path,
         job.facts.width,
         job.facts.ansi,
@@ -18049,6 +18290,7 @@ fn record(
     // Compilers of the build this one started from that were not run again,
     // and directories that build recorded the entries of.
     let mut kept: Vec<(&Part, bool, bool, Option<Told>)> = Vec::new();
+    let mut base_work_at: Option<Vec<u8>> = None;
     // Output that names where the build is, by what it holds, among what
     // the build's own programs wrote; and whether any of it, or any such
     // output of a build this one started from, is no compiler's of
@@ -18587,7 +18829,15 @@ fn record(
                 }
             }
             manifest.replans = base.replans + u32::from(!start.replanned.is_empty());
-            manifest.env.extend(base.env.iter().cloned());
+            for (name, value) in &base.env {
+                if name == crate::manifest::WORK_AT {
+                    if let Some(at) = value {
+                        base_work_at = Some(at.clone());
+                    }
+                    continue;
+                }
+                manifest.env.push((name.clone(), value.clone()));
+            }
             manifest.which.extend(base.which.iter().cloned());
             // What the earlier build wrote that names where it was made
             // is here only if this is that place: anywhere else it was
@@ -18882,6 +19132,7 @@ fn record(
             unplaced = true;
         }
     }
+    let mut pin_work_at = false;
     if job.scope == Scope::Build {
         // Cargo marks a target directory when it creates one, and this
         // build may have found its own already made. A target directory
@@ -18945,12 +19196,41 @@ fn record(
         // can come from a different recipe. Check it there too.
         watched.insert(crate::manifest::LIBRARY_PATH.to_vec());
         // On a script-free build, target variables watched only by
-        // compiler parts already have a precise location dependency.
-        // Do not turn that into an unassigned pin of the entire build.
+        // compiler parts that are pinned or kept from the target directory
+        // already have a precise location guard. Do not turn that into an
+        // unassigned pin of the entire build.
+        let mut portable_work_at: Option<Vec<u8>> = None;
+        if let Some(parts) = parts {
+            let carried_work_at = (!kept.is_empty()).then_some(()).and(base_work_at);
+            let mut all_work_at = parts.work_at.clone();
+            if let Some(at) = &carried_work_at {
+                all_work_at.insert(at.clone());
+            }
+            if !all_work_at.is_empty() {
+                let expected_work_at = job
+                    .build_work_at(&store.dir)
+                    .map(|at| roots.mark_os(at.as_os_str()).into_owned());
+                if all_work_at.len() == 1 && expected_work_at.as_ref() == all_work_at.iter().next()
+                {
+                    portable_work_at = expected_work_at;
+                } else {
+                    if let Some(root) = roots.path(roots::WORK)
+                        && !manifest.pins.iter().any(|(id, _)| *id == roots::WORK)
+                    {
+                        manifest.pins.push((roots::WORK, root.to_owned()));
+                    }
+                    unplaced |= carried_work_at.is_some();
+                    pin_work_at = true;
+                }
+            }
+        }
         let placed_targets = parts.is_some_and(|p| {
-            p.scripted.is_empty() && p.units.iter().any(|u| u.names && u.selection)
+            p.scripted.is_empty()
+                && ((start.is_none() && p.units.iter().any(|u| u.names && u.selection))
+                    || (portable_work_at.is_some()
+                        && !p.target_dir_unhidden
+                        && start.is_none_or(|s| s.manifest.scripts.is_empty())))
         }) && report.programs.is_empty()
-            && start.is_none()
             && !watched.contains(b"CARGO_TARGET_DIR".as_slice())
             && !watched.contains(b"CARGO_BUILD_TARGET_DIR".as_slice());
         for name in watched {
@@ -18961,6 +19241,11 @@ fn record(
             }
         }
         unplaced |= manifest.pin_build_env(roots, placed_targets);
+        if let Some(at) = portable_work_at {
+            manifest
+                .env
+                .push((crate::manifest::WORK_AT.to_vec(), Some(at)));
+        }
     }
     if let Some(target) = roots.path(roots::TARGET)
         && let Err(rel) = crate::target_cleanup::check_parents(
@@ -19677,11 +19962,12 @@ fn record(
             let outputs = ordered(wrote.iter().filter_map(output_at).collect());
             // With nothing left of what it wrote there is nothing Cargo
             // could find missing.
+            let names = *names || (pin_work_at && parts.work_at_units.contains(&index));
             if outputs.is_empty() {
                 theirs.extend(inputs);
-                unplaced |= *names;
+                unplaced |= names;
             } else {
-                if *names {
+                if names {
                     pinned.push(apart.len() as u32);
                 }
                 let mut dependencies = Vec::new();
