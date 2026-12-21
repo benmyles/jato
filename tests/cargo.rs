@@ -65462,3 +65462,193 @@ fn main() {{
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_remap_scope_prevents_mountpoint_leaks_and_double_compiles() {
+    if !observes() {
+        return;
+    }
+    let help = Command::new("rustc")
+        .args(["--help", "-v"])
+        .output()
+        .unwrap();
+    if !String::from_utf8_lossy(&help.stdout).contains("--remap-path-scope") {
+        // Rust 1.89 does not accept `--remap-path-scope`.
+        return;
+    }
+
+    let check_no_mount_bytes = |dir: &Path, label: &str| {
+        for rel in files_of(dir) {
+            let path = dir.join(&rel);
+            let ext = path.extension().and_then(OsStr::to_str);
+            if matches!(ext, Some("rmeta" | "rlib")) {
+                let bytes = fs::read(&path).unwrap();
+                assert!(
+                    memchr::memmem::find(&bytes, b"mnt/target").is_none()
+                        && memchr::memmem::find(&bytes, b"mnt/work").is_none(),
+                    "{label}: mountpoint path leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    };
+
+    for whole in ["0", "1"] {
+        let p = Project::new();
+
+        // 1. Non-proc-macro crate with `build.rs` + `include!(concat!(env!("OUT_DIR"), ...))`
+        //    under `--remap-path-scope=object` and `JATO_HIDE=all` must neither leak `mnt/target`
+        //    into `.rmeta`/`.rlib` nor compile twice (`hidden_again == 0`).
+        let ws1 = p.temp.path().join(format!("out_dir_w{whole}"));
+        write(
+            ws1.join("Cargo.toml"),
+            "[package]\nname = \"outinc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            ws1.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/private.rs"), "pub fn val() -> u32 { 42 }\n").unwrap();
+}
+"#,
+        );
+        write(
+            ws1.join("src/lib.rs"),
+            "include!(concat!(env!(\"OUT_DIR\"), \"/private.rs\"));\n",
+        );
+        let again_before = p.count("hidden_again");
+        success(
+            p.command_in(&ws1)
+                .env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_HIDE", "all")
+                .env("RUSTFLAGS", "--remap-path-scope=object")
+                .args(["build", "--release", "-q"]),
+        );
+        check_no_mount_bytes(&ws1.join("target"), &format!("outinc whole={whole}"));
+        assert_eq!(
+            p.count("hidden_again"),
+            again_before,
+            "outinc whole={whole} should not compile twice under --remap-path-scope=object"
+        );
+
+        // 2. Custom env-var include pointing inside TARGET without `OUT_DIR` (exercises
+        //    `knows_mount` + `Gate::Holding` defense-in-depth under `--remap-path-scope=object`):
+        //    must never leak `mnt/target` into `.rmeta`/`.rlib`.
+        let ws2 = p.temp.path().join(format!("custom_inc_w{whole}"));
+        let target2 = ws2.join("target");
+        let gen_file = target2.join("custom_gen.rs");
+        write(&gen_file, "pub fn custom_val() -> u32 { 7 }\n");
+        write(
+            ws2.join("Cargo.toml"),
+            "[package]\nname = \"custominc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            ws2.join("src/lib.rs"),
+            "include!(env!(\"CUSTOM_GEN_RS\"));\n",
+        );
+        success(
+            p.command_in(&ws2)
+                .env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_HIDE", "all")
+                .env("CUSTOM_GEN_RS", &gen_file)
+                .env("RUSTFLAGS", "--remap-path-scope=object")
+                .args(["build", "--release", "-q"]),
+        );
+        check_no_mount_bytes(&target2, &format!("custominc whole={whole}"));
+
+        // 3. Workspace crate using a proc-macro under `--remap-path-scope=object` must skip
+        //    workspace hiding (`hidden_again == 0`) instead of compiling twice.
+        let ws3 = p.temp.path().join(format!("ws_pm_w{whole}"));
+        write(
+            ws3.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"pm\", \"user\"]\nresolver = \"2\"\n",
+        );
+        write(
+            ws3.join("pm/Cargo.toml"),
+            "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [lib]\nproc-macro = true\n",
+        );
+        write(
+            ws3.join("pm/src/lib.rs"),
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn make_fn(_input: TokenStream) -> TokenStream {
+    "pub fn generated() -> u32 { 99 }".parse().unwrap()
+}
+"#,
+        );
+        write(
+            ws3.join("user/Cargo.toml"),
+            "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\npm = { path = \"../pm\" }\n",
+        );
+        write(ws3.join("user/src/lib.rs"), "pm::make_fn!();\n");
+        let again_before = p.count("hidden_again");
+        success(
+            p.command_in(&ws3)
+                .env("JATO_WHOLE_BUILDS", whole)
+                .env("RUSTFLAGS", "--remap-path-scope=object")
+                .args(["build", "--release", "-q"]),
+        );
+        check_no_mount_bytes(&ws3.join("target"), &format!("ws_pm whole={whole}"));
+        assert_eq!(
+            p.count("hidden_again"),
+            again_before,
+            "ws_pm whole={whole} should not double-compile workspace proc-macro user under --remap-path-scope=object"
+        );
+
+        // 4. `--remap-path-scope=all` keeps full remapping and still allows hiding + sharing
+        //    across checkouts for `include!(concat!(env!("OUT_DIR"), ...))`.
+        let ws4a = p.temp.path().join(format!("all_a_w{whole}"));
+        let ws4b = p.temp.path().join(format!("all_b_w{whole}"));
+        for ws in [&ws4a, &ws4b] {
+            write(
+                ws.join("Cargo.toml"),
+                "[package]\nname = \"allscope\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write(
+                ws.join("build.rs"),
+                r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/private.rs"), "pub fn val() -> u32 { 55 }\n").unwrap();
+}
+"#,
+            );
+            write(
+                ws.join("src/lib.rs"),
+                "include!(concat!(env!(\"OUT_DIR\"), \"/private.rs\"));\n",
+            );
+        }
+        success(
+            p.command_in(&ws4a)
+                .env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_HIDE", "all")
+                .env("RUSTFLAGS", "--remap-path-scope=all")
+                .args(["build", "--release", "-q"]),
+        );
+        check_no_mount_bytes(&ws4a.join("target"), &format!("allscope_a whole={whole}"));
+        let hits_before = p.count("hit");
+        let misses_before = p.count("miss");
+        success(
+            p.command_in(&ws4b)
+                .env("JATO_WHOLE_BUILDS", "0")
+                .env("JATO_HIDE", "all")
+                .env("RUSTFLAGS", "--remap-path-scope=all")
+                .args(["build", "--release", "-q"]),
+        );
+        check_no_mount_bytes(&ws4b.join("target"), &format!("allscope_b whole={whole}"));
+        assert_eq!(
+            p.count("miss"),
+            misses_before,
+            "allscope whole={whole} expected cache hit with --remap-path-scope=all"
+        );
+        assert!(
+            p.count("hit") > hits_before,
+            "allscope whole={whole} expected unit hit with --remap-path-scope=all"
+        );
+    }
+}

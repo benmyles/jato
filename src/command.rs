@@ -1330,7 +1330,12 @@ impl Job {
         let escapes = aliases
             && roots.path(roots::TARGET).is_some_and(|target| {
                 let out = facts.out_dir_at.and(facts.hint.as_deref());
-                crate::mount::target_unit_escapes_target(&request.args, out, target)
+                (facts.partial_remap_scope
+                    && facts
+                        .source
+                        .as_deref()
+                        .is_some_and(|src| src.starts_with(target)))
+                    || crate::mount::target_unit_escapes_target(&request.args, out, target)
                     || (facts.dep_info
                         && out.is_some_and(|out| {
                             out.starts_with(target) && !can_name_dep_file(target, out, &facts)
@@ -2302,6 +2307,13 @@ impl Job {
             }
             Ok(())
         };
+        if self.facts.partial_remap_scope && self.request.env.contains_key(OsStr::new("OUT_DIR")) {
+            let _ = self.told.set(
+                "its compiler keeps real paths under --remap-path-scope, so OUT_DIR cannot be hidden"
+                    .to_owned(),
+            );
+            return None;
+        }
         if elsewhere {
             if packed && (macros || found()) {
                 hide.bare = true;
@@ -2329,6 +2341,13 @@ impl Job {
                     None
                 }
             };
+        }
+        if self.facts.partial_remap_scope {
+            let _ = self.told.set(
+                "its compiler keeps real paths under --remap-path-scope, so its workspace cannot be hidden"
+                    .to_owned(),
+            );
+            return None;
         }
         let at = crate::mount::work_mountpoint(mp);
         let shown = self.shows_work(&at, wanted.as_deref()).and_then(|work| {
@@ -6463,7 +6482,13 @@ fn only_includes(text: &[u8], name: &[u8]) -> Option<usize> {
 /// every macro has run. Its source may have asked for a variable that
 /// holds the name, and code that is not the compiler's own may have read
 /// any variable at all.
-pub fn knows_mount(pid: u32, line: &serde_json::Value, cwd: &Path, hide: Hide<'_>) -> Knows {
+pub fn knows_mount(
+    pid: u32,
+    line: &serde_json::Value,
+    cwd: &Path,
+    hide: Hide<'_>,
+    partial_remap: bool,
+) -> Knows {
     // The libraries Jato has every watched program load are its own.
     let ours = |path: &Path| observe::is_fast_library(path) || observe::is_script_library(path);
     let macros = match crate::mount::loaded_plugin(pid, ours) {
@@ -6488,9 +6513,19 @@ pub fn knows_mount(pid: u32, line: &serde_json::Value, cwd: &Path, hide: Hide<'_
     let Ok(text) = read_limited(&real(path), MAX_DEP_INFO) else {
         return Knows::Name("its dep-info could not be read".to_owned());
     };
+    knows_mount_from_dep(macros, &text, hide, real, partial_remap)
+}
+
+fn knows_mount_from_dep(
+    macros: Option<String>,
+    text: &[u8],
+    hide: Hide<'_>,
+    real: impl Fn(&Path) -> PathBuf,
+    partial_remap: bool,
+) -> Knows {
     // A source that asks for the variable gets what the build was started
     // with, and a compiler that fails for the lack of it has to fail.
-    if hide.said && asks_target_dir(&text) {
+    if hide.said && asks_target_dir(text) {
         return Knows::Name(ASKS_TARGET_DIR.to_owned());
     }
     let asked: Vec<&[u8]> = text
@@ -6499,11 +6534,31 @@ pub fn knows_mount(pid: u32, line: &serde_json::Value, cwd: &Path, hide: Hide<'_
         .filter(|line| crate::mount::names_mount(line, hide.mp))
         .map(|line| &line[..memchr::memchr(b'=', line).unwrap_or(line.len())])
         .collect();
-    if let Knows::Name(why) = asks_for_more(&text, &asked, real) {
+    if let Knows::Name(why) = asks_for_more(text, &asked, real) {
         return Knows::Name(why);
     }
+    // Under a partial `--remap-path-scope` (anything without `all`), rustc
+    // writes unremapped source paths into `.rmeta`/`.rlib`, so any source
+    // inside the target or workspace mountpoint would leak that mountpoint.
+    if partial_remap {
+        for source in text
+            .split(|b| *b == b'\n')
+            .filter_map(|line| line.strip_suffix(b":"))
+        {
+            if crate::mount::names_mount(source, hide.mp)
+                || hide
+                    .work
+                    .is_some_and(|(_, at)| crate::mount::names_mount(source, at))
+            {
+                return Knows::Name(
+                    "it compiled a source inside the mountpoint while --remap-path-scope keeps real paths"
+                        .to_owned(),
+                );
+            }
+        }
+    }
     match macros {
-        None if hide.proof.is_none() => Knows::Nothing,
+        None if hide.proof.is_none() && !partial_remap => Knows::Nothing,
         None => Knows::Maybe,
         Some(why) if hide.packed && hide.proof.is_none() => {
             Knows::Name(format!("{why}, and {PACKED_UNSCANNABLE}"))
@@ -6857,6 +6912,7 @@ pub fn run_piped_hidden(
             Some(Vec::new()),
         ),
     ];
+    let partial_remap = crate::facts::Facts::has_partial_remap_scope(&argv[1..]);
     let mut gate = Gate::Deciding;
     let mut unseen = None;
     let mut scanned = 0;
@@ -6968,12 +7024,12 @@ pub fn run_piped_hidden(
                         }
                     }
                 } else {
-                    knows_mount(pid, &message, cwd, hide)
+                    knows_mount(pid, &message, cwd, hide, partial_remap)
                 };
                 gate = match knows {
                     // A compiler that runs where its workspace is not
                     // says nothing before all it wrote was looked at.
-                    Knows::Nothing if hide.work.is_none() => Gate::Open,
+                    Knows::Nothing if hide.work.is_none() && !partial_remap => Gate::Open,
                     Knows::Nothing | Knows::Maybe => Gate::Holding,
                     Knows::Name(why) => {
                         unseen = Some(why);
@@ -30274,5 +30330,180 @@ mod tests {
                 .map(|(u, _)| u),
             Some(false)
         );
+    }
+
+    #[test]
+    fn partial_remap_scope_guards_hiding_and_knows_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let work = root.join("work");
+        let target = work.join("target");
+        let cargo_home = root.join("cargo");
+        let fetched = cargo_home.join("registry/src/idx/serde-1.0.0");
+        let mp = root.join("cache/mnt/target");
+        fs::create_dir_all(target.join("release/deps")).unwrap();
+        fs::create_dir_all(target.join("release/build/serde/out")).unwrap();
+        fs::create_dir_all(&fetched).unwrap();
+        fs::create_dir_all(&mp).unwrap();
+
+        let make_job = |cwd: &Path, args: &[&str], out_dir: Option<&Path>| {
+            let mut env = BTreeMap::new();
+            env.insert(
+                OsString::from("CARGO_HOME"),
+                cargo_home.as_os_str().to_owned(),
+            );
+            if let Some(out) = out_dir {
+                env.insert(OsString::from("OUT_DIR"), out.as_os_str().to_owned());
+            }
+            let req = Request {
+                program: OsString::from("/usr/bin/rustc"),
+                args: args.iter().map(OsString::from).collect(),
+                cwd: cwd.to_path_buf(),
+                env,
+                spare: false,
+            };
+            let mut job = Job::unit(req, Some(&target));
+            job.mount = Some(mp.clone());
+            job
+        };
+
+        let out_arg = target.join("release/deps");
+        let out_dir = target.join("release/build/serde/out");
+        let pm_arg = format!("pm={}", target.join("release/deps/libpm.so").display());
+
+        // 1. Fetched crate with OUT_DIR under `--remap-path-scope=object` skips hiding.
+        let fetched_with_out = make_job(
+            &fetched,
+            &[
+                "--crate-name",
+                "serde",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+                "--json=artifacts",
+                "--remap-path-scope=object",
+                "--out-dir",
+                out_arg.to_str().unwrap(),
+            ],
+            Some(&out_dir),
+        );
+        assert!(fetched_with_out.can_hide().is_none());
+
+        // 2. Fetched crate with OUT_DIR under `--remap-path-scope=all` still hides.
+        let fetched_all = make_job(
+            &fetched,
+            &[
+                "--crate-name",
+                "serde",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+                "--json=artifacts",
+                "--remap-path-scope=all",
+                "--out-dir",
+                out_arg.to_str().unwrap(),
+            ],
+            Some(&out_dir),
+        );
+        assert!(matches!(fetched_all.can_hide(), Some(HidePlan::TargetOnly)));
+
+        // 3. Fetched crate without OUT_DIR under `--remap-path-scope=object` still hides.
+        let fetched_no_out = make_job(
+            &fetched,
+            &[
+                "--crate-name",
+                "tokio",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+                "--json=artifacts",
+                "--remap-path-scope=object",
+                "--out-dir",
+                out_arg.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(matches!(
+            fetched_no_out.can_hide(),
+            Some(HidePlan::TargetOnly)
+        ));
+
+        // 4. Workspace crate with proc-macro under `--remap-path-scope=object` skips ProveWork.
+        let ws_pm = make_job(
+            &work,
+            &[
+                "--crate-name",
+                "olo_net",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+                "--json=artifacts",
+                "--extern",
+                &pm_arg,
+                "--remap-path-scope=object",
+                "--out-dir",
+                out_arg.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(ws_pm.can_hide().is_none());
+
+        // 5. Source file directly inside TARGET with `--remap-path-scope=object` disables remap.
+        let target_src = out_dir.join("generated.rs");
+        let target_source_job = make_job(
+            &work,
+            &[
+                "--crate-name",
+                "gen",
+                target_src.to_str().unwrap(),
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata",
+                "--remap-path-scope=object",
+                "--out-dir",
+                out_arg.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(!target_source_job.remap);
+
+        // 6. `knows_mount_from_dep` with `partial_remap = true` rejects any `.d` prerequisite
+        //    inside the mountpoint and never returns `Knows::Nothing` (so `wrote_mount` runs).
+        let clean_dep = b"libclean.rlib: src/lib.rs\n\nsrc/lib.rs:\n";
+        let mp_src = mp.join("release/build/serde/out/private.rs");
+        let mp_dep = format!(
+            "libmp.rlib: {}\n\n{}:\n",
+            mp_src.display(),
+            mp_src.display()
+        );
+        let hide = Hide {
+            real: &target,
+            mp: &mp,
+            packed: false,
+            local: false,
+            bare: true,
+            work: None,
+            proof: None,
+            said: false,
+            twice: false,
+        };
+        let resolve =
+            |p: &Path| crate::mount::unmount_path(p, &mp, &target).unwrap_or_else(|| work.join(p));
+        assert!(matches!(
+            knows_mount_from_dep(None, clean_dep, hide, resolve, false),
+            Knows::Nothing
+        ));
+        assert!(matches!(
+            knows_mount_from_dep(None, clean_dep, hide, resolve, true),
+            Knows::Maybe
+        ));
+        assert!(matches!(
+            knows_mount_from_dep(None, mp_dep.as_bytes(), hide, resolve, true),
+            Knows::Name(_)
+        ));
     }
 }

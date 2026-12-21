@@ -1702,6 +1702,7 @@ impl Server {
                                         &message,
                                         &job.request.cwd,
                                         hide,
+                                        job.facts.partial_remap_scope,
                                     ),
                                     _ => command::Knows::Name(
                                         "its compiler could not be looked at".to_owned(),

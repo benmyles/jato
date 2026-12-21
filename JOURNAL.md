@@ -1,5 +1,27 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.324
+
+Observed on the shared host from harvested `jato why` logs (`2026-12-20T06:00Z`–`19:45Z`) and confirmed by local reproduction:
+
+- `59` unique cross-compiled `musl` release builds (`21` `serde`, `21` `thiserror`, `7` `olo_net`, `5` `olo_app`, `4` `olo_watch`, `1` `olo_ssh_sign`) compiled twice with `lib<crate>-<hash>.rmeta names the directory as only this run was given it`.
+- Confirmed root cause and an accompanying silent correctness bug: when `rustc` receives a partial `--remap-path-scope` (any scope list without `all`, such as `--remap-path-scope=object` from Cargo `trim-paths = "object"`, or `-Z remap-path-scope=...`), `rustc` keeps unremapped real source paths in `.rmeta` and `.rlib` even when Jato passes `--remap-path-prefix=<mp>=...`. For crates with proc-macros or workspace hiding, `wrote_mount` caught `<mp>` after compiling the whole crate and forced a second compilation; for non-proc-macro crates using `include!(concat!(env!("OUT_DIR"), ...))` under `TargetOnly` hiding, `knows_mount` returned `Knows::Nothing`, opened `Gate::Open`, skipped `wrote_mount`, and silently stored `.rmeta` containing the literal mountpoint path (`.../mnt/target/...`).
+
+Changes:
+
+- Added `Facts::partial_remap_scope` and `Facts::has_partial_remap_scope` (`src/facts.rs`) recognizing `--remap-path-scope` and `-Z remap-path-scope` whenever `all` is absent (tested across Rust 1.89, stable 1.90+, and nightly).
+- Updated `Job::unit` (`src/command.rs`) to disable target-root remapping when `facts.partial_remap_scope` holds and the crate root source itself lives inside `TARGET`.
+- Updated `Job::can_hide` (`src/command.rs`) to skip hiding under `partial_remap_scope` when `OUT_DIR` is present (avoiding `serde`/`thiserror` double compiles and `OUT_DIR` leaks while keeping unhidden mounted sharing for `build.rs` crates that do not `include!` from `OUT_DIR`) and to skip workspace hiding (`ProveWork`, avoiding `olo_net`/`olo_app`/`olo_watch`/`olo_ssh_sign` double compiles), while keeping `TargetOnly`/`ProveTarget` sharing for fetched crates without `OUT_DIR`.
+- Hardened `knows_mount` / `knows_mount_from_dep`, `run_piped_hidden` (`src/command.rs`), and `session.rs`: under `partial_remap_scope`, any `.d` prerequisite naming `hide.mp` or `hide.work` immediately returns `Knows::Name(...)`, and `Knows::Nothing` / `Gate::Open` is never taken so `wrote_mount` always verifies every emitted `.rmeta`/`.rlib` artifact for mountpoint bytes. Zero `EPOCH` bump; existing caches remain directly reusable.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `facts::tests::partial_remap_scope_detects_non_all_scopes` | `--remap-path-scope` was ignored by `Facts::parse` | distinguishes partial scopes (`object`, `object,diagnostics`, `macro,diagnostics,debuginfo`, `-Z remap-path-scope=...`) from absent or `all` scopes |
+| `command::tests::partial_remap_scope_guards_hiding_and_knows_mount` | `can_hide()` hid `OUT_DIR` and `ProveWork`, and `knows_mount` returned `Knows::Nothing` | skips hiding for `OUT_DIR` and `ProveWork` under `object`, preserves hiding for `--remap-path-scope=all` and fetched crates without `OUT_DIR`, disables remap for in-target sources, rejects `.d` prerequisites naming `hide.mp`, and returns `Knows::Maybe` instead of `Knows::Nothing` |
+| `cargo::partial_remap_scope_prevents_mountpoint_leaks_and_double_compiles` | `outinc` silently leaked `mnt/target/.../private.rs` into `.rmeta`; workspace proc-macro user compiled twice | zero `mnt/target` or `mnt/work` bytes in any `.rmeta`/`.rlib` across `OUT_DIR` include, custom target env-var include, and workspace proc-macro crates; `hidden_again == 0` for `OUT_DIR` and workspace proc-macro crates; `--remap-path-scope=all` still shares across checkouts (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`) |
+
 ## 2026-12-20 · Jato 0.22.323
 
 Observed on the shared host from harvested `jato why` logs (`2026-12-20T12:00Z`–`18:50Z`):

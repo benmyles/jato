@@ -34,6 +34,10 @@ pub struct Facts {
     pub json: bool,
     pub native_cpu: bool,
     pub keeps_real_paths: bool,
+    /// `--remap-path-scope` (or `-Z remap-path-scope`) was specified without
+    /// `all`, so `rustc` keeps unremapped real paths in `.rmeta` / `.rlib`
+    /// even when `--remap-path-prefix` is passed.
+    pub partial_remap_scope: bool,
     /// The crates named on the command line.
     pub externs: Vec<PathBuf>,
     /// The command produces something other than a Rust library: a
@@ -243,6 +247,18 @@ impl Facts {
                     }
                 }
                 "--cfg" if value == "trybuild" => facts.keeps_real_paths = true,
+                "--remap-path-scope" => {
+                    if !value.split(',').any(|scope| scope == "all") {
+                        facts.partial_remap_scope = true;
+                    }
+                }
+                "-Z" => {
+                    if let Some(scope) = value.strip_prefix("remap-path-scope=")
+                        && !scope.split(',').any(|part| part == "all")
+                    {
+                        facts.partial_remap_scope = true;
+                    }
+                }
                 "--diagnostic-width" => {
                     widths += 1;
                     width_tokens = tokens;
@@ -274,6 +290,42 @@ impl Facts {
             facts.name = "rustc".into();
         }
         facts
+    }
+
+    /// Whether `args` specifies `--remap-path-scope` (or `-Z remap-path-scope`)
+    /// without `all`.
+    pub fn has_partial_remap_scope(args: &[OsString]) -> bool {
+        let mut i = 0;
+        while i < args.len() {
+            let Some(arg) = args[i].to_str() else {
+                i += 1;
+                continue;
+            };
+            i += 1;
+            let scope = if arg == "--remap-path-scope" {
+                let val = args.get(i).and_then(|v| v.to_str());
+                if val.is_some() {
+                    i += 1;
+                }
+                val
+            } else if let Some(val) = arg.strip_prefix("--remap-path-scope=") {
+                Some(val)
+            } else if arg == "-Z" {
+                let val = args.get(i).and_then(|v| v.to_str());
+                if val.is_some() {
+                    i += 1;
+                }
+                val.and_then(|v| v.strip_prefix("remap-path-scope="))
+            } else {
+                arg.strip_prefix("-Zremap-path-scope=")
+            };
+            if let Some(scope) = scope
+                && !scope.split(',').any(|part| part == "all")
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// A command that compiles a crate, as opposed to one that asks the
@@ -650,5 +702,40 @@ mod tests {
             direct.mold_thread_args(8),
             Some([OsString::from("-C"), OsString::from("link-arg=--threads=8")])
         );
+    }
+
+    #[test]
+    fn partial_remap_scope_detects_non_all_scopes() {
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        for partial in [
+            &["--remap-path-scope=object"][..],
+            &["--remap-path-scope", "object"][..],
+            &["--remap-path-scope=object,diagnostics"][..],
+            &["--remap-path-scope=macro,diagnostics,debuginfo"][..],
+            &["-Z", "remap-path-scope=object"][..],
+            &["-Zremap-path-scope=debuginfo"][..],
+        ] {
+            let a = args(partial);
+            assert!(
+                Facts::parse(&a, Path::new("/w")).partial_remap_scope,
+                "{partial:?}"
+            );
+            assert!(Facts::has_partial_remap_scope(&a), "{partial:?}");
+        }
+        for full in [
+            &["--crate-name", "foo", "src/lib.rs"][..],
+            &["--remap-path-scope=all"][..],
+            &["--remap-path-scope", "all"][..],
+            &["--remap-path-scope=object,all"][..],
+            &["-Z", "remap-path-scope=all"][..],
+            &["-Zremap-path-scope=all"][..],
+        ] {
+            let a = args(full);
+            assert!(
+                !Facts::parse(&a, Path::new("/w")).partial_remap_scope,
+                "{full:?}"
+            );
+            assert!(!Facts::has_partial_remap_scope(&a), "{full:?}");
+        }
     }
 }
