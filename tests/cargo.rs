@@ -64733,3 +64733,216 @@ fn pipelined_downstream_library_waits_for_in_flight_rlib_and_hits_cache() {
         "edited top must not wait for in-flight libbase.rlib:\n{why2}"
     );
 }
+
+#[test]
+fn cross_umask_recreated_out_dir_subdirs_record_and_recover() {
+    use std::os::unix::process::CommandExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"lua\", \"helper\"]\ndefault-members = [\"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        p.root.join("helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        p.root.join("helper/src/lib.rs"),
+        "pub fn bonus() -> i32 { 7 }\n",
+    );
+    write(
+        p.root.join("lua/Cargo.toml"),
+        "[package]\nname = \"lua\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(p.root.join("lua/c/lua.h"), "int lua_answer(void);\n");
+    write(
+        p.root.join("lua/c/lua.c"),
+        "#include \"lua.h\"\nint lua_answer(void) { return 35; }\n",
+    );
+    write(p.root.join("lua/trigger"), "v1\n");
+    write(
+        p.root.join("lua/build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    println!("cargo:rerun-if-changed=trigger");
+    println!("cargo:rerun-if-changed=c/lua.h");
+    println!("cargo:rerun-if-changed=c/lua.c");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let inc = out.join("lua-build/include");
+    let lib = out.join("lua-build/lib");
+    for dir in [&inc, &lib] {
+        if dir.exists() {
+            fs::remove_dir_all(dir).unwrap();
+        }
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(inc.join("lua.h"), fs::read("c/lua.h").unwrap()).unwrap();
+    let obj = lib.join("lua.o");
+    let st = Command::new("cc")
+        .args(["-O2", "-I"])
+        .arg(&inc)
+        .args(["-c", "c/lua.c", "-o"])
+        .arg(&obj)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let archive = lib.join("liblua_demo.a");
+    let st = Command::new("ar")
+        .args(["crDs"])
+        .arg(&archive)
+        .arg(&obj)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    println!("cargo:rustc-link-search=native={}", lib.display());
+    println!("cargo:rustc-link-lib=static=lua_demo");
+}
+"#,
+    );
+    write(
+        p.root.join("lua/src/lib.rs"),
+        "unsafe extern \"C\" { fn lua_answer() -> i32; }\npub fn answer() -> i32 { unsafe { lua_answer() } }\n",
+    );
+    write(
+        p.root.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nlua = { path = \"../lua\" }\nhelper = { path = \"../helper\" }\n",
+    );
+    write(
+        p.root.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", lua::answer() + helper::bonus()); }\n",
+    );
+
+    let run_umask = |mask: u32, args: &[&str]| {
+        let mut cmd = p.command();
+        cmd.args(args);
+        // SAFETY: child sets only its own process umask before execing jato.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        success(&mut cmd);
+    };
+    let why = || String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    let app_out = || success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+
+    // 1. Initial build under umask 0022 (0755 dirs, 0644 files).
+    run_umask(0o022, &["build", "-q"]);
+    assert_eq!(app_out(), b"42\n");
+    assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+    assert_eq!(p.count("build_stored"), 1, "{}", why());
+
+    // 2. Switch to umask 0077 (0700 dirs, 0600 files) in the SAME populated
+    //    target and trigger lua's build script to remove & recreate
+    //    out/lua-build/{include,lib}: whole build must record with
+    //    State::Replaced (not fail with proof=ownership_or_order).
+    write(p.root.join("lua/trigger"), "v2\n");
+    run_umask(0o077, &["build", "-q"]);
+    let why_077 = why();
+    assert_eq!(app_out(), b"42\n");
+    assert_eq!(p.count("build_uncacheable"), 0, "{why_077}");
+    assert_eq!(p.count("build_stored"), 2, "{why_077}");
+    assert!(
+        why_077.contains("a build script runs again wherever a build starts from this one"),
+        "{why_077}"
+    );
+
+    // 3. The State::Replaced record must never restore whole into an empty
+    //    target; seeding into a fresh target keeps untouched `helper`, reruns
+    //    `lua`'s build script cleanly under umask 0077, and records a clean
+    //    whole build that hits whole on repeat.
+    let empty_target = p.root.join("target-empty");
+    let run_umask_in = |mask: u32, target: &Path, args: &[&str]| {
+        let mut cmd = p.command();
+        cmd.env("CARGO_TARGET_DIR", target).args(args);
+        // SAFETY: child sets only its own process umask before execing jato.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        success(&mut cmd);
+    };
+    let hits_before_empty = p.count("build_hit");
+    run_umask_in(0o077, &empty_target, &["build", "-q"]);
+    let why_empty = String::from_utf8(
+        success(
+            p.command()
+                .env("CARGO_TARGET_DIR", &empty_target)
+                .arg("why"),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        success(&mut Command::new(empty_target.join("debug/app"))).stdout,
+        b"42\n"
+    );
+    assert_eq!(p.count("build_hit"), hits_before_empty, "{why_empty}");
+    assert_eq!(p.count("build_uncacheable"), 0, "{why_empty}");
+    assert!(
+        why_empty.contains("whole-build prerequisites target_files=0"),
+        "{why_empty}"
+    );
+    assert!(
+        !why_empty.contains("a build script runs again wherever a build starts from this one"),
+        "{why_empty}"
+    );
+    // Clearing `empty_target` and building again under umask 0077 restores
+    // the clean zero-prerequisite whole build immediately.
+    fs::remove_dir_all(&empty_target).unwrap();
+    run_umask_in(0o077, &empty_target, &["build", "-q"]);
+    let why_empty2 = String::from_utf8(
+        success(
+            p.command()
+                .env("CARGO_TARGET_DIR", &empty_target)
+                .arg("why"),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        p.count("build_hit"),
+        hits_before_empty + 1,
+        "first:\n{why_empty}\nsecond:\n{why_empty2}"
+    );
+    assert_eq!(
+        success(&mut Command::new(empty_target.join("debug/app"))).stdout,
+        b"42\n"
+    );
+
+    // 4. A follow-up build under umask 0077 in the original populated target
+    //    (with an app edit and trigger bump) also records a clean whole build
+    //    once the recreated dirs match 0700 -> 0700, and hits whole on repeat.
+    write(
+        p.root.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", lua::answer() + helper::bonus() + 1); }\n",
+    );
+    write(p.root.join("lua/trigger"), "v3\n");
+    let stored_before_clean = p.count("build_stored");
+    run_umask(0o077, &["build", "-q"]);
+    let why_clean = why();
+    assert_eq!(app_out(), b"43\n");
+    assert_eq!(p.count("build_uncacheable"), 0, "{why_clean}");
+    assert_eq!(
+        p.count("build_stored"),
+        stored_before_clean + 1,
+        "{why_clean}"
+    );
+    assert!(
+        !why_clean.contains("a build script runs again wherever a build starts from this one"),
+        "{why_clean}"
+    );
+
+    let hits_before = p.count("build_hit");
+    run_umask(0o077, &["build", "-q"]);
+    let why_hit = why();
+    assert_eq!(p.count("build_hit"), hits_before + 1, "{why_hit}");
+    assert_eq!(app_out(), b"43\n");
+}

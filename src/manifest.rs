@@ -231,6 +231,34 @@ impl State {
             .then(|| Self::observed_directory(a))
     }
 
+    /// Same single-script `OUT_DIR` directory recreation as
+    /// [`State::recreated_directory`], except the recreated directory carries
+    /// a different mode than before (for example when umask switched between
+    /// `0022` and `0077`). Keep the rest of the build and mark that script to
+    /// re-run (`State::Replaced`) instead of dropping the whole build.
+    pub(crate) fn recreated_directory_mode_changed(
+        rel: &Path,
+        a: &crate::observe::Access,
+        now: &fs::Metadata,
+    ) -> bool {
+        a.kind == Kind::Dir
+            && a.tried_removal
+            && a.created
+            && a.written
+            && a.first < a.made
+            && !a.removed
+            && !a.appeared
+            && !a.updated
+            && !a.executed
+            && !a.exclusive_create
+            && a.link.is_none()
+            && a.origin.is_none()
+            && a.listing.is_some()
+            && Manifest::is_build_script_out_path(rel)
+            && now.is_dir()
+            && crate::observe::file_mode(now) != a.mode
+    }
+
     pub fn directory_link(dir: &Path) -> Self {
         match fs::metadata(dir) {
             Ok(meta) if meta.is_dir() => Self::directory(None, crate::observe::file_mode(&meta)),

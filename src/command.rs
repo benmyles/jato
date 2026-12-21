@@ -8178,6 +8178,24 @@ pub struct Parts {
 }
 
 impl Parts {
+    /// Whether every part that examined `place` started strictly after `made`
+    /// (when `script` recreated this `OUT_DIR` subdirectory under another mode)
+    /// and no stray, loose, other-script, or differing observation saw it.
+    fn all_readers_after_recreation(&self, place: &Place, script: u16, made: u64) -> bool {
+        if made == 0 || self.differing.contains_key(place) || self.removed.contains(place) {
+            return false;
+        }
+        let Some(&number) = self.numbers.get(place) else {
+            return false;
+        };
+        self.only_script_tools(number, script, made)
+            && self
+                .units
+                .iter()
+                .filter(|u| u.examined.contains(&number))
+                .all(|u| u.window.before > made)
+    }
+
     /// If a successful compilation changed an input, its dependency record
     /// is unusable. We can still verify which outputs that single compiler
     /// made. Otherwise a split debug session rename runs Cargo a second
@@ -17596,6 +17614,8 @@ fn record(
     // this command's own outputs are taken out before they are recorded.
     let mut listings: HashMap<Place, Vec<observe::ListedEntry>> = HashMap::new();
     let mut recreated_dirs = Vec::new();
+    let mut replaced_dirs: HashMap<PathBuf, u16> = HashMap::new();
+    let mut replaced_repopulated: HashMap<Place, u16> = HashMap::new();
     let mut repopulated = HashMap::new();
     let mut watched: BTreeSet<Vec<u8>> = BTreeSet::new();
     let repositories = match job.scope {
@@ -17980,19 +18000,38 @@ fn record(
                 .as_ref()
                 .is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(m) == 1)
             && let Some(did) = scripts_did.get_mut(usize::from(child.under) - 1)
-            && let Some(state) = State::before_replacement(store, report, root, rel, access)
         {
-            did.0.push(place.clone());
-            conditional_outputs.insert(place.clone());
-            repopulated.insert(place.clone(), out);
-            own.insert(place);
-            manifest.inputs.push(Input {
-                root,
-                path: rel.to_owned(),
-                link: None,
-                state,
-            });
-            continue;
+            let parent_mode_changed = path
+                .parent()
+                .and_then(|p| fs::symlink_metadata(p).ok())
+                .is_some_and(|pm| pm.is_dir() && observe::file_mode(&pm) != parent.mode);
+            if parent_mode_changed {
+                did.0.push(place.clone());
+                conditional_outputs.insert(place.clone());
+                repopulated.insert(place.clone(), out);
+                replaced_repopulated.insert(place.clone(), child.under);
+                own.insert(place);
+                manifest.inputs.push(Input {
+                    root,
+                    path: rel.to_owned(),
+                    link: None,
+                    state: State::Replaced,
+                });
+                continue;
+            }
+            if let Some(state) = State::before_replacement(store, report, root, rel, access) {
+                did.0.push(place.clone());
+                conditional_outputs.insert(place.clone());
+                repopulated.insert(place.clone(), out);
+                own.insert(place);
+                manifest.inputs.push(Input {
+                    root,
+                    path: rel.to_owned(),
+                    link: None,
+                    state,
+                });
+                continue;
+            }
         }
         // The first nested writer can cover a readlink from an earlier
         // unsuccessful probe. Its exact original file remains in
@@ -18134,10 +18173,14 @@ fn record(
                             && access.wrote != 0
                             && access.by.as_slice() == [access.wrote]
                         {
-                            let state = State::recreated_directory(rel, access, m)
-                                .ok_or("ownership_or_order")?;
-                            recreated_dirs.push(rel.to_owned());
-                            Ok(state)
+                            if let Some(state) = State::recreated_directory(rel, access, m) {
+                                recreated_dirs.push(rel.to_owned());
+                                Ok(state)
+                            } else if State::recreated_directory_mode_changed(rel, access, m) {
+                                Err("dir_mode_changed")
+                            } else {
+                                Err("ownership_or_order")
+                            }
                         } else {
                             rewrites.condition(store, path, rel, access, m)
                         }
@@ -18238,6 +18281,32 @@ fn record(
                                 && parts.is_some_and(|p| p.inputs.contains_key(&place)))
                             // A second name would still hold the old file.
                             && (job.test_build() || access.links == 1);
+                        // A single build script that removed and recreated an
+                        // `OUT_DIR` subdirectory under another umask (for
+                        // example `0022` -> `0077`) cannot keep its old mode as
+                        // a whole-build input condition; keep the rest of the
+                        // build and force that script (and any post-recreation
+                        // reader parts) to re-run on continuation.
+                        let script_out_dir = proof == "dir_mode_changed"
+                            && job.scope == Scope::Build
+                            && root == roots::TARGET
+                            && access.kind == Kind::Dir
+                            && access.link.is_none()
+                            && !access.own_read
+                            && !access.own_wrote
+                            && !access.stray
+                            && access.wrote != 0
+                            && access.by.as_slice() == [access.wrote]
+                            && Manifest::is_build_script_out_path(rel)
+                            && now.as_ref().is_ok_and(|m| m.is_dir())
+                            && parts.is_none_or(|parts| {
+                                !parts.inputs.contains_key(&place)
+                                    || parts.all_readers_after_recreation(
+                                        &place,
+                                        access.wrote,
+                                        access.made,
+                                    )
+                            });
                         // A Cargo that one build script started asked about
                         // a file of its own before it wrote it anew with
                         // other bytes: what it remembers of a compilation or
@@ -18282,11 +18351,14 @@ fn record(
                             access.links,
                             access.capture_outcome(),
                         );
-                        if (script_out || nested)
+                        if (script_out || script_out_dir || nested)
                             && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
                             && let Some(did) =
                                 scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1))
                         {
+                            if script_out_dir {
+                                replaced_dirs.insert(rel.to_owned(), access.wrote);
+                            }
                             own.insert(place.clone());
                             did.0.push(place);
                             manifest.inputs.push(Input {
@@ -19463,6 +19535,17 @@ fn record(
                 replacements.insert(number, (place, *digest, *mode));
                 continue;
             }
+            // A build script recreated this `OUT_DIR` subdirectory under a
+            // different mode (`State::Replaced`). Every part that examined it
+            // started strictly after recreation and is bound to the
+            // `State::Replaced` input index so continuation omits both.
+            if place.0 == roots::TARGET
+                && replaced_dirs.contains_key(&place.1)
+                && link.is_none()
+                && matches!(state, State::Dir(..))
+            {
+                continue;
+            }
             // Keep the script's initial condition until all output
             // names are known and the later listing can be checked.
             if !prior_absence
@@ -20434,6 +20517,21 @@ fn record(
             cur = parent;
         }
     }
+    for (place, script) in &replaced_repopulated {
+        let valid = place.0 == roots::TARGET
+            && place
+                .1
+                .parent()
+                .and_then(|p| replaced_dirs.get(p))
+                .is_some_and(|owner| owner == script);
+        if !valid {
+            return Err(format!(
+                "a compiler replaced {} without a checked parent directory",
+                place.1.display()
+            ));
+        }
+        repopulated.remove(place);
+    }
     manifest.check_recreated_directories(roots, report, &recreated_dirs, &repopulated, &dir_own)?;
     // A directory the build did not make, in which a script that ran
     // again wrote where it had written before, is explained in the same
@@ -20556,6 +20654,7 @@ fn record(
         for input in &manifest.inputs {
             let place = (input.root, input.path.clone());
             if input.root == roots::TARGET
+                && input.state != State::Replaced
                 && let Some(&number) = parts.numbers.get(&place)
                 && parts.directory_readers.contains_key(&number)
                 && parts.script_listings.contains_key(&place)
@@ -24635,6 +24734,147 @@ mod tests {
 
     /// The mark of a directory that a Cargo made for itself goes where the
     /// directory goes. It is put back with anything else below it, and
+    #[test]
+    fn cross_umask_recreated_out_dir_records_replaced_and_guards_reader_order() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let inc_rel = Path::new("debug/build/mlua-sys-1111111111111111/out/lua-build/include");
+        let lib_rel = Path::new("debug/build/mlua-sys-1111111111111111/out/lua-build/lib");
+        let inc_dir = target.join(inc_rel);
+        let lib_dir = target.join(lib_rel);
+        fs::create_dir_all(&inc_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::set_permissions(&inc_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&lib_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut request = Request::current(OsStr::new("cargo"), &["build".into()]).unwrap();
+        request.cwd = tmp.path().to_owned();
+        let roots = Roots {
+            work: Some(roots::Root::at(request.cwd.clone())),
+            target: Some(roots::Root::at(target.clone())),
+        };
+        let job = Job::build(request, "cargo", roots, vec![]);
+        let mut store = Store::at(tmp.path().join("cache")).unwrap();
+        let ran = Ran {
+            code: 0,
+            success: true,
+            stdout: Some(vec![]),
+            stderr: Some(vec![]),
+            millis: 0,
+        };
+
+        let make_dir_access = |old_mode: u16, listing_name: &str| {
+            let mut a = observe::test_access(2, true);
+            a.kind = observe::Kind::Dir;
+            a.mode = old_mode;
+            a.tried_removal = true;
+            a.created = true;
+            a.written = true;
+            a.made = 10;
+            a.wrote = 1;
+            a.others = true;
+            a.listed_by_others = true;
+            a.probed = true;
+            a.by.push(1);
+            a.listing = Some(vec![observe::ListedEntry {
+                name: OsString::from(listing_name),
+                kind: libc::DT_REG,
+            }]);
+            a
+        };
+
+        let mut report = Report::default();
+        report.programs.push(target.join("mlua-script"));
+        report
+            .paths
+            .insert(inc_dir.clone(), make_dir_access(0o755, "lua.h"));
+        report
+            .paths
+            .insert(lib_dir.clone(), make_dir_access(0o755, "liblua.a"));
+
+        let lib_place = (roots::TARGET, lib_rel.to_owned());
+        let mut parts = Parts::default();
+        parts.numbers.insert(lib_place.clone(), 0);
+        parts.inputs.insert(
+            lib_place.clone(),
+            (
+                None,
+                State::directory(
+                    Some(observe::listing_digest(vec![observe::ListedEntry {
+                        name: OsString::from("liblua.a"),
+                        kind: libc::DT_REG,
+                    }])),
+                    0o700,
+                ),
+            ),
+        );
+        parts.units.push(RecordedCompiler {
+            window: observe::ToolWindow {
+                before: 20,
+                after: 30,
+            },
+            examined: vec![0],
+            wrote: vec![],
+            names: false,
+            selection: false,
+            told: Told::default(),
+        });
+
+        // 1. Single-script cross-umask recreation (0755 -> 0700) with post-recreation
+        //    compiler listing (window.before = 20 > made = 10) records both dirs as
+        //    State::Replaced instead of dropping the whole build.
+        let manifest = record(
+            &job,
+            &mut store,
+            &[0; 32],
+            &ran,
+            &report,
+            Recording::Build(&parts),
+            &mut RecordMetrics::new("record", Instant::now(), false),
+        )
+        .unwrap();
+        assert!(manifest.inputs.iter().any(|input| {
+            input.root == roots::TARGET && input.path == inc_rel && input.state == State::Replaced
+        }));
+        assert!(manifest.inputs.iter().any(|input| {
+            input.root == roots::TARGET && input.path == lib_rel && input.state == State::Replaced
+        }));
+
+        // 2. A compiler that read/listed the directory BEFORE recreation (before <= made)
+        //    is refused so stale observations can never be merged.
+        parts.units[0].window.before = 5;
+        let err = record(
+            &job,
+            &mut store,
+            &[0; 32],
+            &ran,
+            &report,
+            Recording::Build(&parts),
+            &mut RecordMetrics::new("record", Instant::now(), false),
+        )
+        .unwrap_err();
+        assert!(err.contains("examined"), "{err}");
+
+        // 3. Two scripts touching the recreated directory are refused even when
+        //    compiler reader order is restored.
+        parts.units[0].window.before = 20;
+        report.programs.push(target.join("other-script"));
+        report.paths.get_mut(&inc_dir).unwrap().by.push(2);
+        let err = record(
+            &job,
+            &mut store,
+            &[0; 32],
+            &ran,
+            &report,
+            Recording::Build(&parts),
+            &mut RecordMetrics::new("record", Instant::now(), false),
+        )
+        .unwrap_err();
+        assert!(err.contains("examined"), "{err}");
+    }
+
     /// left for that Cargo to make where nothing is.
     #[test]
     fn the_mark_of_a_directory_cargo_made_stays_with_what_is_below_it() {

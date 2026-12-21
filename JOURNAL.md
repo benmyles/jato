@@ -1,5 +1,24 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.321
+
+Observed on the shared host in `olo-prs4` (`13` whole-build refusals in 80 min):
+
+- `build-script-build examined .../build/mlua-sys-.../out/lua-build/include before writing it (owner=script probe=1 read=0 unlink_attempt=1 ... proof=ownership_or_order)` when a build run under umask `0077` followed an earlier build in the same target created under umask `0022` (or the reverse). `State::recreated_directory` requires `file_mode(now) == a.mode`, so recreating a listed `OUT_DIR` subdirectory with `0700` over `0755` fell through to `proof=ownership_or_order` and discarded the entire whole build even though only that single build script touched the directory.
+
+Changes:
+
+- Added `State::recreated_directory_mode_changed` (`src/manifest.rs`) matching the exact single-script `OUT_DIR` directory recreation shape of `State::recreated_directory` when `file_mode(now) != a.mode`, returning `Err("dir_mode_changed")` in `record()` while leaving same-mode recreations untouched on the existing `State::recreated_directory` + `check_recreated_directories` path.
+- Added `Parts::all_readers_after_recreation` (`src/command.rs`, delegating tool checks to `Parts::only_script_tools` plus `self.units` `window.before > made`) and a `script_out_dir` branch in `record()` that marks the recreated directory as `State::Replaced` in `replaced_dirs` + `manifest.inputs`, forces that build script (and post-recreation reader parts bound to that input index) to rerun on continuation or empty-target seeding while keeping the rest of the workspace cached, and skips merging `parts.inputs` `State::Dir` over `State::Replaced`.
+- Upgraded repopulated `cc`/`ar` tool outputs inside a mode-changed parent directory to `State::Replaced` (`replaced_repopulated`), verifying parent ownership in `replaced_dirs` before `check_recreated_directories`, and guarded the post-recreation script-listing verifier against `State::Replaced`. Zero `EPOCH` bump; existing caches remain directly reusable.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `command::tests::cross_umask_recreated_out_dir_records_replaced_and_guards_reader_order` | `record()` fails with `proof=ownership_or_order` | records single-script `0755 -> 0700` `OUT_DIR` subdirs as `State::Replaced` when readers start strictly after recreation; refuses pre-recreation readers (`before <= made`) and two-script contention |
+| `cross_umask_recreated_out_dir_subdirs_record_and_recover` | `0022 -> 0077` populated build drops whole build with `proof=ownership_or_order` | records `State::Replaced` whole build across `0022 -> 0077`, seeds untouched `helper` into an empty target and hits whole on repeat, and recovers cleanly in place under `0077 -> 0077` with whole-build hit (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`) |
+
 ## 2026-12-20 · Jato 0.22.320
 
 Measured on the shared host from harvested `jato why` logs (`2026-12-20T12:00Z`–`17:17Z`, 5 hours):
