@@ -652,7 +652,7 @@ impl Access {
     }
 
     #[cfg(target_os = "linux")]
-    fn note_capture(&mut self, result: Result<Digest, &'static str>) -> Option<Digest> {
+    pub(crate) fn note_capture(&mut self, result: Result<Digest, &'static str>) -> Option<Digest> {
         if matches!(result, Err("no_attempt")) {
             return None;
         }
@@ -2629,7 +2629,22 @@ mod imp {
                 // both original names and both snapshots at recording.
                 && (!access.read || matches!(how, Use::Remove { by_cargo:true })
                     || crate::stamps::stamp_at_rest_by(stamp, files.started))
-                && let Some(before) = access.note_capture(files.capture_rewrite(&config.roots, path, stamp))
+                && let Some(before) = access.note_capture(
+                    if (access.read
+                        && matches!(
+                            how,
+                            Use::Write {
+                                mode: WriteMode::Replace,
+                                ..
+                            }
+                        ))
+                        || crate::command::is_nested_cargo_metadata(path)
+                    {
+                        files.capture_rewrite_read(&config.roots, path, stamp)
+                    } else {
+                        files.capture_rewrite(&config.roots, path, stamp)
+                    },
+                )
             {
                 saved.insert(stamp, before);
                 return;

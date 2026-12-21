@@ -145,6 +145,8 @@ impl Project {
             .env_remove("JATO_PATH")
             .env_remove("JATO_CACHE_TESTS")
             .env_remove("JATO_TEST_EVENT_LIMIT")
+            .env_remove("JATO_TEST_CARGO_REWRITE_LIMIT")
+            .env_remove("JATO_TEST_CARGO_METADATA_LIMIT")
             .env_remove("JATO_PARALLEL_TESTS")
             .env_remove("JATO_TEST_THREADS")
             .env_remove("RUST_TEST_THREADS")
@@ -64398,4 +64400,209 @@ fn failed_flag_probe_before_c_output_records_script_and_whole_builds() {
         neg_why.contains("before a nested compiler replaced it"),
         "{neg_why}"
     );
+}
+
+#[test]
+fn nested_cargo_records_whole_builds_when_rewrite_budget_runs_out() {
+    let p = Project::whole();
+    let inner = p.root.join("inner");
+    write(
+        inner.join("Cargo.toml"),
+        r#"[workspace]
+members = ["liba", "binb"]
+resolver = "2"
+"#,
+    );
+    write(
+        inner.join("liba/Cargo.toml"),
+        r#"[package]
+name = "liba"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write(inner.join("liba/src/lib.rs"), "pub fn val() -> u32 { 1 }\n");
+    write(
+        inner.join("binb/Cargo.toml"),
+        r#"[package]
+name = "binb"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+liba = { path = "../liba" }
+"#,
+    );
+    write(
+        inner.join("binb/src/main.rs"),
+        "fn main() { println!(\"{}\", liba::val()); }\n",
+    );
+    write(
+        p.root.join("Cargo.toml"),
+        r#"[package]
+name = "nested_budget"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    println!("cargo:rerun-if-changed=inner/liba/src/lib.rs");
+    println!("cargo:rerun-if-changed=inner/binb/src/main.rs");
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target = out
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == "debug"))
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("nested-target");
+    let status = Command::new(env::var("CARGO").unwrap())
+        .args(["build", "-q", "--release", "--offline", "--manifest-path"])
+        .arg(manifest.join("inner/Cargo.toml"))
+        .args(["-p", "binb"])
+        .env("CARGO_TARGET_DIR", &target)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+"#,
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}\n");
+
+    // Pre-generate lockfiles so Cargo does not create them during the build.
+    let mut gen_inner = Command::new("cargo");
+    gen_inner
+        .args(["generate-lockfile", "--offline", "--manifest-path"])
+        .arg(inner.join("Cargo.toml"));
+    success(&mut gen_inner);
+    let mut gen_outer = Command::new("cargo");
+    gen_outer
+        .args(["generate-lockfile", "--offline", "--manifest-path"])
+        .arg(p.root.join("Cargo.toml"));
+    success(&mut gen_outer);
+
+    // Step 1: Populate the target directory via Jato with whole-build recording off,
+    // so .rustc_info.json belongs to Jato while nested-Cargo artifacts sit on disk.
+    success(
+        p.command()
+            .env("JATO_WHOLE_BUILDS", "0")
+            .args(["build", "-q"]),
+    );
+
+    // Step 2: Edit liba so nested Cargo removes old artifacts unread and rewrites
+    // metadata while the 2 GiB unread-removal budget is exhausted
+    // (JATO_TEST_CARGO_REWRITE_LIMIT=0). Small read-then-replace metadata files
+    // still capture from the dedicated metadata reserve, while unread removals fall
+    // back cleanly to State::Absent.
+    write(
+        inner.join("liba/src/lib.rs"),
+        "pub fn val() -> u32 { 42 }\npub fn extra_symbol() -> u32 { 7 }\n",
+    );
+    success(
+        p.command()
+            .env("JATO_TEST_CARGO_REWRITE_LIMIT", "0")
+            .args(["build", "-q"]),
+    );
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert_eq!(p.count("build_uncacheable"), 0, "{why}");
+    assert_eq!(p.count("build_stored"), 1, "{why}");
+    assert!(
+        !why.contains("a build script runs again wherever a build starts from this one"),
+        "metadata reserve should prevent script rerun fallback when only removal budget ran out:\n{why}"
+    );
+    // Re-running in the populated target gets a direct whole-build hit (proving
+    // no State::Replaced was emitted and State::Absent matched the recorded output).
+    success(p.command().args(["build", "-q"]));
+    let hit_why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert_eq!(p.count("build_hit"), 1, "{hit_why}");
+    let target = p.root.join("target");
+    let ours = files_in(&target);
+    // Overwriting the nested binary with stale bytes must NOT hit State::Absent blindly.
+    let stale_bin = target.join("nested-target/release/binb");
+    fs::write(&stale_bin, b"stale-binary").unwrap();
+    success(p.command().args(["build", "-q"]));
+    let stale_why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert_eq!(p.count("build_hit"), 1, "{stale_why}");
+    // Verify file-for-file equality against a build from nothing in a fresh cache.
+    p.clean();
+    success(
+        p.command()
+            .env("JATO_CACHE_DIR", p.temp.path().join("fresh-cache"))
+            .args(["build", "-q"]),
+    );
+    let nothing = files_in(&target);
+    assert_eq!(
+        ours.keys().collect::<Vec<_>>(),
+        nothing.keys().collect::<Vec<_>>()
+    );
+    for (file, bytes) in &ours {
+        let name = file.file_name().unwrap().to_string_lossy();
+        let made_from = name.starts_with("dep-") && !name.starts_with("dep-run-build-script");
+        assert!(
+            bytes == &nothing[file]
+                || file.extension().is_some_and(|kind| kind == "rlib")
+                || made_from,
+            "{} differs",
+            file.display()
+        );
+    }
+
+    // Step 3: Even when BOTH the removal budget and the metadata reserve are
+    // exhausted (JATO_TEST_CARGO_METADATA_LIMIT=0), nested-Cargo read-then-replace
+    // files fall back to State::Replaced so the rest of the build is still stored
+    // (as a build to start from, never put back whole).
+    let p2 = Project::whole();
+    fs::create_dir_all(p2.root.join("inner/liba/src")).unwrap();
+    fs::create_dir_all(p2.root.join("inner/binb/src")).unwrap();
+    fs::create_dir_all(p2.root.join("src")).unwrap();
+    for rel in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "src/main.rs",
+        "inner/Cargo.toml",
+        "inner/Cargo.lock",
+        "inner/liba/Cargo.toml",
+        "inner/liba/src/lib.rs",
+        "inner/binb/Cargo.toml",
+        "inner/binb/src/main.rs",
+    ] {
+        fs::copy(p.root.join(rel), p2.root.join(rel)).unwrap();
+    }
+    let target2 = p2.root.join("target");
+    let mut plain2 = Command::new("cargo");
+    plain2
+        .current_dir(&p2.root)
+        .env("CARGO_TARGET_DIR", &target2)
+        .args(["build", "-q"]);
+    success(&mut plain2);
+    write(
+        p2.root.join("inner/liba/src/lib.rs"),
+        "pub fn val() -> u32 { 99 }\npub fn another_symbol() -> u32 { 11 }\n",
+    );
+    success(
+        p2.command()
+            .env("JATO_TEST_CARGO_REWRITE_LIMIT", "0")
+            .env("JATO_TEST_CARGO_METADATA_LIMIT", "0")
+            .args(["build", "-q"]),
+    );
+    let why2 = String::from_utf8(p2.run(&["why"]).stdout).unwrap();
+    assert_eq!(p2.count("build_uncacheable"), 0, "{why2}");
+    assert_eq!(p2.count("build_stored"), 1, "{why2}");
+    assert!(
+        why2.contains("a build script runs again wherever a build starts from this one"),
+        "{why2}"
+    );
+    // The State::Replaced record is never put back whole in a fresh target, and
+    // builds cleanly from scratch there.
+    p2.clean();
+    success(p2.command().args(["build", "-q"]));
+    let why2_next = String::from_utf8(p2.run(&["why"]).stdout).unwrap();
+    assert_eq!(p2.count("build_hit"), 0, "{why2_next}");
+    assert_as_from_nothing(&p2, &target2, "fresh-cache-2");
 }

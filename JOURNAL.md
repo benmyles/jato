@@ -1,5 +1,26 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.319
+
+Measured on the shared host from live `jato why` logs on `0.22.310` (`2026-12-20T00:00Z`–`16:16Z`):
+
+- `23` whole-build refusals on `2026-12-20` (including 9-minute and 13-minute `olo-prepush` / `olo-bug-3` builds with `cargo_ms=544613` and `781661`) failed with `capture=budget proof=no_predecessor`: nested `cargo build --release` invocations across multiple cross-target directories (`armadad`, `pool-host`, `diskbackup-host`, `rex-link`) unlinked more than `2 GiB` of pre-existing `.rlib`/binary outputs unread (`read=0 probe=1 removal=1`), exhausting `Predecessors::cargo`. Once exhausted, both subsequent unread removals (`olo_armadad`, `olo_pool_host`, `libaws_lc_sys-*.rlib`) and tiny 85–500 byte nested-Cargo metadata files (`fingerprint/lib-olo_armada_core.json`, `fingerprint/output-*`) hit `capture=budget` and dropped the entire build.
+- `7` post-`0.22.310` whole-build refusals (`inconsistent observations of rex-link/.../out/libolo_crash-*.rmeta`) occurred when `taken_away_unread` recorded `State::Absent` and inserted the output into `conditional_outputs`, and a downstream compiler in `parts.units` then probed (`State::Probed`) or read (`State::File` with `carried`) the newly compiled output, colliding with `State::Absent` during `record()`'s `parts.inputs` merge.
+
+What changed:
+
+- Added a dedicated `32 MiB` metadata reserve (`REPLACED_METADATA_BY_CARGO`, files `<= 1 MiB`) in `Predecessors::capture_rewrite_read` (`src/cas.rs`), routed nested-Cargo read-then-replace and `is_nested_cargo_metadata` (`fingerprint/*`, `.fingerprint/*`, `.rustc_info.json`) captures (`src/observe.rs`) and verifications (`TargetRewrites::matches_with_reserve` in `src/command.rs`) through it so gigabytes of unread binary/archive removals cannot starve small metadata files.
+- Added `TargetRewrites::last_budgeted` (`src/command.rs`) to distinguish genuine verification-budget exhaustion from I/O/race failures without changing error strings. Strictly when budget runs out (`capture=budget` or `last_budgeted`, never `capture=no_attempt` or I/O failures), `taken_away_unread` falls back soundly to `State::Absent` (same condition as `changed_bytes`/`size_or_mode`) and `rewritten_whole_by_nested_cargo` falls back soundly to `State::Replaced` (keeping the rest of the build and forcing that script to rerun on continuation).
+- Reconciled `taken_away` compiler outputs during `parts.inputs` merge in `record()` (`src/command.rs`): when a downstream `parts.units` compiler only read or probed a freshly written output strictly after `first_event < writer.window.before <= reader.window.before` (unique `parts.units` writer, `!parts.loose`, matching digest/size/mode/links), keep the pre-build `State::Absent` condition instead of failing with `inconsistent observations`. Zero `EPOCH` bump; existing caches remain directly reusable.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `cas::tests::capture_rewrite_read_uses_metadata_reserve_when_cargo_budget_is_empty` | no dedicated reserve; empty `cargo` rejected small metadata files with `Err("budget")` | captures `<= 1 MiB` metadata files from `cargo_reads` when `cargo == 0`; rejects `> 1 MiB`, drained `cargo_reads`, and outside-target files |
+| `command::tests::nested_cargo_budget_exhaustion_and_taken_away_downstream_reads` | `capture=budget` refused both `taken_away_unread` and `rewritten_whole_by_nested_cargo`; pipelined downstream `State::Probed` hit `inconsistent observations` | records `State::Absent` and `State::Replaced` on `capture=budget`, accepts post-writer pipelined `State::Probed`, rejects pre-writer reader (`window.before < writer.window.before`) |
+| `cargo::nested_cargo_records_whole_builds_when_rewrite_budget_runs_out` | failed with `capture=budget proof=no_predecessor` on unread removals and `fingerprint/*` | stores cleanly under `JATO_TEST_CARGO_REWRITE_LIMIT=0` (direct repeat hit without `State::Replaced`, file-for-file match against fresh cache, stale binary miss) and under `JATO_TEST_CARGO_METADATA_LIMIT=0` (`State::Replaced`, never hits whole) |
+
 ## 2026-12-20 · Jato 0.22.318
 
 Measured on the shared host from harvested `jato why` logs (`2026-12-19T18:10Z`–`2026-12-20T15:35Z`):

@@ -4659,6 +4659,8 @@ pub(crate) struct Predecessors {
     scope: OutputScope,
     #[cfg(target_os = "linux")]
     cargo: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(target_os = "linux")]
+    cargo_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Predecessors {
@@ -4671,6 +4673,25 @@ impl Predecessors {
     /// at 128 MiB none of its builds in a built target was recorded, and
     /// every one of them had Cargo go through all of it again.
     pub(crate) const REPLACED_BY_CARGO: usize = 2 << 30;
+    /// Dedicated reserve for small metadata files (such as fingerprints and
+    /// `.rustc_info.json`) that a script's own Cargo reads before replacing,
+    /// so gigabytes of unread binary/archive removals cannot starve them.
+    pub(crate) const REPLACED_METADATA_BY_CARGO: usize = 32 << 20;
+    pub(crate) const REPLACED_METADATA_FILE_LIMIT: u64 = 1 << 20;
+
+    pub(crate) fn cargo_rewrite_limit() -> usize {
+        std::env::var("JATO_TEST_CARGO_REWRITE_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(Self::REPLACED_BY_CARGO)
+    }
+
+    pub(crate) fn cargo_metadata_limit() -> usize {
+        std::env::var("JATO_TEST_CARGO_METADATA_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(Self::REPLACED_METADATA_BY_CARGO)
+    }
 
     pub(crate) fn new(stamps: &StampCache) -> Self {
         Self {
@@ -4691,7 +4712,13 @@ impl Predecessors {
             #[cfg(target_os = "linux")]
             scope: OutputScope::Other,
             #[cfg(target_os = "linux")]
-            cargo: Arc::new(std::sync::atomic::AtomicUsize::new(Self::REPLACED_BY_CARGO)),
+            cargo: Arc::new(std::sync::atomic::AtomicUsize::new(
+                Self::cargo_rewrite_limit(),
+            )),
+            #[cfg(target_os = "linux")]
+            cargo_reads: Arc::new(std::sync::atomic::AtomicUsize::new(
+                Self::cargo_metadata_limit(),
+            )),
         }
     }
 
@@ -4843,13 +4870,44 @@ impl Predecessors {
         path: &Path,
         stamp: Stamp,
     ) -> Result<Digest, &'static str> {
+        self.capture_rewrite_with_reserve(roots, path, stamp, false)
+    }
+
+    /// Capture a file that a script's own Cargo read before replacing. Small
+    /// metadata files (fingerprints, `.rustc_info.json`) draw from a dedicated
+    /// reserve first so large unread binary/archive removals cannot starve them.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_rewrite_read(
+        &self,
+        roots: &Roots,
+        path: &Path,
+        stamp: Stamp,
+    ) -> Result<Digest, &'static str> {
+        self.capture_rewrite_with_reserve(roots, path, stamp, true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_rewrite_with_reserve(
+        &self,
+        roots: &Roots,
+        path: &Path,
+        stamp: Stamp,
+        prefer_read_reserve: bool,
+    ) -> Result<Digest, &'static str> {
         let target = roots.path(crate::roots::TARGET).ok_or("no_attempt")?;
         path.strip_prefix(target).map_err(|_| "no_attempt")?;
         if let Some(digest) = self.stamps.get(&stamp) {
             return Ok(digest);
         }
         let size = usize::try_from(stamp.size).map_err(|_| "budget")?;
-        reserve_snapshot(&self.cargo, size.max(4096)).ok_or("budget")?;
+        let charge = size.max(4096);
+        let reserved = if prefer_read_reserve && stamp.size <= Self::REPLACED_METADATA_FILE_LIMIT {
+            reserve_snapshot(&self.cargo_reads, charge)
+                .or_else(|| reserve_snapshot(&self.cargo, charge))
+        } else {
+            reserve_snapshot(&self.cargo, charge)
+        };
+        reserved.ok_or("budget")?;
         let digest = self.snapshot(stamp, || {
             crate::target_cleanup::Target::open(target)
                 .and_then(|root| root.open_predecessor(path))
@@ -9961,6 +10019,65 @@ mod tests {
         let stamp = Stamp::of(&fs::metadata(&outside).unwrap());
         assert_eq!(
             probes.capture_rewrite(&roots, &outside, stamp),
+            Err("no_attempt")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_rewrite_read_uses_metadata_reserve_when_cargo_budget_is_empty() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let fp = target.join("own/release/fingerprint");
+        fs::create_dir_all(&fp).unwrap();
+        let roots = Roots {
+            work: None,
+            target: Some(crate::roots::Root::at(target.clone())),
+        };
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let probes = Predecessors::new(store.stamps());
+        // Simulate 2 GiB of unread binary/archive removals exhausting the main
+        // nested-Cargo budget.
+        probes.cargo.store(0, Relaxed);
+        let small = fp.join("lib-foo.json");
+        fs::write(&small, b"{\"rustc\":1}").unwrap();
+        crate::stamps::wait_for_stable_stamp(&small);
+        let stamp = Stamp::of(&fs::metadata(&small).unwrap());
+        assert_eq!(probes.capture_rewrite(&roots, &small, stamp), Err("budget"));
+        let digest = probes.capture_rewrite_read(&roots, &small, stamp).unwrap();
+        assert_eq!(digest, *blake3::hash(b"{\"rustc\":1}").as_bytes());
+        assert_eq!(
+            probes.cargo_reads.load(Relaxed),
+            Predecessors::REPLACED_METADATA_BY_CARGO - 4096
+        );
+        // Files above the metadata size limit do not consume the metadata reserve.
+        let large = fp.join("large.bin");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(Predecessors::REPLACED_METADATA_FILE_LIMIT + 1)
+            .unwrap();
+        crate::stamps::wait_for_stable_stamp(&large);
+        let large_stamp = Stamp::of(&fs::metadata(&large).unwrap());
+        assert_eq!(
+            probes.capture_rewrite_read(&roots, &large, large_stamp),
+            Err("budget")
+        );
+        // Once the metadata reserve is also exhausted, capture_rewrite_read reports budget.
+        probes.cargo_reads.store(4095, Relaxed);
+        let small2 = fp.join("lib-bar.json");
+        fs::write(&small2, b"{\"rustc\":2}").unwrap();
+        crate::stamps::wait_for_stable_stamp(&small2);
+        let stamp2 = Stamp::of(&fs::metadata(&small2).unwrap());
+        assert_eq!(
+            probes.capture_rewrite_read(&roots, &small2, stamp2),
+            Err("budget")
+        );
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"x").unwrap();
+        let outside_stamp = Stamp::of(&fs::metadata(&outside).unwrap());
+        assert_eq!(
+            probes.capture_rewrite_read(&roots, &outside, outside_stamp),
             Err("no_attempt")
         );
     }

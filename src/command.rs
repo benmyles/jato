@@ -13272,6 +13272,10 @@ fn script_unit_dir(path: &Path) -> Option<&Path> {
     }
 }
 
+pub(crate) fn is_nested_cargo_metadata(path: &Path) -> bool {
+    path.ends_with(".rustc_info.json") || in_fingerprint_dir(path)
+}
+
 fn in_fingerprint_dir(path: &Path) -> bool {
     path.parent().is_some_and(|dir| {
         dir.ends_with("fingerprint")
@@ -16674,6 +16678,8 @@ struct TargetRewrites<'a> {
     // change times. Cargo removes the former before examining the latter.
     removed: HashMap<(u64, u64), (&'a Path, &'a observe::Access)>,
     remaining: u64,
+    remaining_reads: u64,
+    last_budgeted: bool,
 }
 
 impl<'a> TargetRewrites<'a> {
@@ -16691,7 +16697,9 @@ impl<'a> TargetRewrites<'a> {
         Self {
             report,
             removed,
-            remaining: crate::cas::Predecessors::REPLACED_BY_CARGO as u64,
+            remaining: crate::cas::Predecessors::cargo_rewrite_limit() as u64,
+            remaining_reads: crate::cas::Predecessors::cargo_metadata_limit() as u64,
+            last_budgeted: false,
         }
     }
 
@@ -16751,6 +16759,7 @@ impl<'a> TargetRewrites<'a> {
     /// Reuse a verified digest for a settled stamp, or re-read through
     /// a descriptor without following links. Count both misses and failed
     /// attempts against the build's verification budget.
+    #[cfg(test)]
     fn matches(
         &mut self,
         store: &Store,
@@ -16758,14 +16767,45 @@ impl<'a> TargetRewrites<'a> {
         now: Stamp,
         before: Digest,
     ) -> Result<(), &'static str> {
+        self.matches_with_reserve(store, path, now, before, false)
+    }
+
+    fn matches_with_reserve(
+        &mut self,
+        store: &Store,
+        path: &Path,
+        now: Stamp,
+        before: Digest,
+        prefer_read_reserve: bool,
+    ) -> Result<(), &'static str> {
+        self.last_budgeted = false;
         let stamps = store.stamps();
         let digest = if let Some(digest) = stamps.get(&now) {
             digest
         } else {
-            let Some(left) = self.remaining.checked_sub(now.size.max(4096)) else {
-                return Err("verify_failed_or_budgeted");
+            let charge = now.size.max(4096);
+            let reserved = if prefer_read_reserve
+                && now.size <= crate::cas::Predecessors::REPLACED_METADATA_FILE_LIMIT
+            {
+                if let Some(left) = self.remaining_reads.checked_sub(charge) {
+                    self.remaining_reads = left;
+                    true
+                } else if let Some(left) = self.remaining.checked_sub(charge) {
+                    self.remaining = left;
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(left) = self.remaining.checked_sub(charge) {
+                self.remaining = left;
+                true
+            } else {
+                false
             };
-            self.remaining = left;
+            if !reserved {
+                self.last_budgeted = true;
+                return Err("verify_failed_or_budgeted");
+            }
             let Some(digest) = crate::cas::after_update(stamps, path, now) else {
                 return Err("verify_failed_or_budgeted");
             };
@@ -16792,6 +16832,7 @@ impl<'a> TargetRewrites<'a> {
         meta: &fs::Metadata,
     ) -> Result<State, &'static str> {
         use std::os::unix::fs::MetadataExt;
+        self.last_budgeted = false;
         // A linker can unlink its old output and an archiver can
         // rename over it after reading. Require one script, one name and
         // identical contents and permissions. Remember the old file
@@ -16878,7 +16919,13 @@ impl<'a> TargetRewrites<'a> {
             (1, 1) => return Err("ownership_or_order"),
             _ => return Err("links"),
         };
-        self.matches(store, path, now, digest)?;
+        self.matches_with_reserve(
+            store,
+            path,
+            now,
+            digest,
+            a.nested_cargo && ((a.read && a.written) || is_nested_cargo_metadata(rel)),
+        )?;
         Ok(state)
     }
 }
@@ -17413,6 +17460,10 @@ fn record(
     let mut conditional_outputs = parts
         .map(|p| p.conditional_outputs.clone())
         .unwrap_or_default();
+    // Files that a script's own Cargo removed unread before an observed
+    // compiler wrote a fresh output at the same path, with the observer
+    // event when Cargo first touched the file.
+    let mut taken_away: HashMap<Place, u64> = HashMap::new();
     let mut rewritten = HashSet::new();
     let mut own: HashSet<Place> = HashSet::new();
     let mut asked: HashSet<Place> = HashSet::new();
@@ -18113,7 +18164,13 @@ fn record(
                         // other bytes: what it remembers of a compilation or
                         // of a script, when it made either again. The rule
                         // is the one for a file it only read, further down.
-                        let nested = matches!(proof, "size_or_mode" | "changed_bytes")
+                        // If the rewrite-check allowance ran out, keep the
+                        // rest of the build and force that script to run again.
+                        let budgeted = (proof == "no_predecessor"
+                            && access.capture_outcome() == "budget")
+                            || (proof == "verify_failed_or_budgeted" && rewrites.last_budgeted);
+                        let nested = (matches!(proof, "size_or_mode" | "changed_bytes")
+                            || budgeted)
                             && eligible
                             && access.rewritten_whole_by_nested_cargo()
                             // Cargo can unlink saved diagnostics without
@@ -18259,7 +18316,9 @@ fn record(
                 let one_link = now
                     .as_ref()
                     .is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(m) == 1);
-                let nested = matches!(reason, "size_or_mode" | "changed_bytes")
+                let budgeted = (reason == "no_predecessor" && access.capture_outcome() == "budget")
+                    || (reason == "verify_failed_or_budgeted" && rewrites.last_budgeted);
+                let nested = (matches!(reason, "size_or_mode" | "changed_bytes") || budgeted)
                     && eligible
                     && access.rewritten_whole_by_nested_cargo();
                 // What one build script and nothing else read outside the
@@ -18375,16 +18434,26 @@ fn record(
                         continue;
                     }
                     // Other bytes than before, as wherever the crate has
-                    // really changed. Nobody read the old file: that Cargo
-                    // asked whether it was there and took it away, as it
-                    // does with a library's archive before the compiler
-                    // writes the next. The build is the one that finds
-                    // none there, and the file is the compiler's alone.
-                    Err("changed_bytes" | "size_or_mode")
-                        if access.taken_away_unread(meta, report.cargo_links.contains(path)) =>
+                    // really changed, or when the per-build predecessor
+                    // capture/comparison allowance ran out. Nobody read the
+                    // old file: that Cargo asked whether it was there and
+                    // took it away, as it does with a library's archive or
+                    // binary before the compiler writes the next. The build
+                    // is the one that finds none there, and the file is the
+                    // compiler's alone.
+                    Err(
+                        why @ ("changed_bytes"
+                        | "size_or_mode"
+                        | "no_predecessor"
+                        | "verify_failed_or_budgeted"),
+                    ) if (matches!(why, "changed_bytes" | "size_or_mode")
+                        || (why == "no_predecessor" && access.capture_outcome() == "budget")
+                        || (why == "verify_failed_or_budgeted" && rewrites.last_budgeted))
+                        && access.taken_away_unread(meta, report.cargo_links.contains(path)) =>
                     {
                         did.0.push(place.clone());
                         conditional_outputs.insert(place.clone());
+                        taken_away.insert(place.clone(), access.first);
                         own.insert(place);
                         manifest.inputs.push(Input {
                             root,
@@ -19369,6 +19438,59 @@ fn record(
                         state: State::output_listing(dir.mode),
                     },
                 )?;
+                continue;
+            }
+            // A script's own Cargo removed an old compiler output unread before
+            // its compiler wrote a fresh one at the same path (`State::Absent`
+            // in `manifest.inputs`). Downstream compilers that only read or
+            // probed the fresh output afterwards must not collide with that
+            // pre-build absence condition.
+            if !prior_absence
+                && let Some(&first_event) = taken_away.get(place)
+                && link.is_none()
+                && !parts.differing.contains_key(place)
+                && !parts.removed.contains(place)
+                && let Some(out) = parts.outputs.get(place)
+                && out.encoding == Encoding::Raw
+                && let Some(&number) = parts.numbers.get(place)
+                && !parts.loose.contains(&number)
+                && {
+                    let mut writers = parts.units.iter().filter(|u| u.wrote.contains(place));
+                    match (writers.next(), writers.next()) {
+                        (Some(writer), None) => {
+                            first_event < writer.window.before
+                                && parts.units.iter().all(|u| {
+                                    !u.examined.contains(&number)
+                                        || (u.window.before >= writer.window.before
+                                            && !u.wrote.contains(place))
+                                })
+                        }
+                        _ => false,
+                    }
+                }
+                && match state {
+                    State::File(digest, mode, links) => {
+                        out.digest == *digest
+                            && out.mode & 0o7777 == u32::from(*mode)
+                            && (*links == 1
+                                || (*links == 2
+                                    && roots
+                                        .join(place.0, &place.1)
+                                        .is_some_and(|p| report.cargo_links.contains(&p))))
+                    }
+                    State::Probed(Some(file)) => {
+                        out.size == file.size
+                            && out.mode & 0o7777 == u32::from(file.mode)
+                            && (file.links == 1
+                                || (file.links == 2
+                                    && roots
+                                        .join(place.0, &place.1)
+                                        .is_some_and(|p| report.cargo_links.contains(&p))))
+                    }
+                    State::Probed(None) => out.needs_single_link(),
+                    _ => false,
+                }
+            {
                 continue;
             }
             if prior_absence || conditional_outputs.contains(place) || !was_made(place) {
@@ -24255,9 +24377,181 @@ mod tests {
             check.matches(&store, &path, now, old),
             Err("verify_failed_or_budgeted")
         );
+        assert!(check.last_budgeted);
         check.remaining = 4096;
         assert_eq!(check.matches(&store, &path, now, old), Err("changed_bytes"));
+        assert!(!check.last_budgeted);
         assert_eq!(check.remaining, 0);
+        // Read-metadata verification draws from remaining_reads even when remaining is 0.
+        assert_eq!(
+            check.matches_with_reserve(&store, &path, now, *blake3::hash(b"new").as_bytes(), true),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn nested_cargo_budget_exhaustion_and_taken_away_downstream_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let at = Path::new("nested/release/build/dep/1111111111111111/out/libdep.rmeta");
+        let file = target.join(at);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"old-rmeta").unwrap();
+        let old_meta = fs::metadata(&file).unwrap();
+        let old_stamp = Stamp::of(&old_meta);
+        fs::write(&file, b"new-rmeta-bytes").unwrap();
+        let new_bytes = b"new-rmeta-bytes";
+        let new_digest = *blake3::hash(new_bytes).as_bytes();
+        let new_mode = observe::file_mode(&fs::metadata(&file).unwrap());
+
+        let mut request = Request::current(OsStr::new("cargo"), &["build".into()]).unwrap();
+        request.cwd = tmp.path().to_owned();
+        let roots = Roots {
+            work: Some(roots::Root::at(request.cwd.clone())),
+            target: Some(roots::Root::at(target.clone())),
+        };
+        let job = Job::build(request, "cargo", roots.clone(), vec![]);
+        let mut store = Store::at(tmp.path().join("cache")).unwrap();
+        let ran = Ran {
+            code: 0,
+            success: true,
+            stdout: Some(vec![]),
+            stderr: Some(vec![]),
+            millis: 0,
+        };
+
+        // 1. Unread nested-Cargo removal hitting capture=budget falls back cleanly to State::Absent,
+        //    and a downstream pipelined compiler probing the freshly written output does not fail
+        //    with inconsistent observations.
+        let mut a = observe::test_access(2, true);
+        a.stamp = Some(old_stamp);
+        a.mode = observe::file_mode(&old_meta);
+        a.nested_cargo = true;
+        a.others = true;
+        a.by.push(1);
+        a.probed = true;
+        a.removed = true;
+        a.tried_removal = true;
+        a.appeared = true;
+        a.writer = Some("cargo build".into());
+        assert!(a.note_capture(Err("budget")).is_none());
+        let mut report = Report::default();
+        report.programs.push(target.join("private-script"));
+        report.paths.insert(file.clone(), a.clone());
+
+        let place = (roots::TARGET, at.to_owned());
+        let mut parts = Parts::default();
+        let out = Output {
+            root: roots::TARGET,
+            path: at.to_owned(),
+            digest: new_digest,
+            size: new_bytes.len() as u64,
+            mode: u32::from(new_mode),
+            encoding: Encoding::Raw,
+        };
+        parts.outputs.insert(place.clone(), out.clone());
+        parts.numbers.insert(place.clone(), 0);
+        parts.inputs.insert(
+            place.clone(),
+            (
+                None,
+                State::Probed(Some(crate::manifest::ProbedFile {
+                    size: new_bytes.len() as u64,
+                    mode: new_mode,
+                    links: 1,
+                })),
+            ),
+        );
+        parts.units.push(RecordedCompiler {
+            window: observe::ToolWindow {
+                before: 10,
+                after: 20,
+            },
+            examined: vec![],
+            wrote: vec![place.clone()],
+            names: false,
+            selection: false,
+            told: Told::default(),
+        });
+        parts.units.push(RecordedCompiler {
+            window: observe::ToolWindow {
+                before: 15,
+                after: 25,
+            },
+            examined: vec![0],
+            wrote: vec![],
+            names: false,
+            selection: false,
+            told: Told::default(),
+        });
+        let manifest = record(
+            &job,
+            &mut store,
+            &[0; 32],
+            &ran,
+            &report,
+            Recording::Build(&parts),
+            &mut RecordMetrics::new("record", Instant::now(), false),
+        )
+        .unwrap();
+        assert!(manifest.inputs.iter().any(|input| {
+            input.root == roots::TARGET && input.path == at && input.state == State::Absent
+        }));
+
+        // A reader that started BEFORE the writer still fails cleanly (soundness guard).
+        parts.units[1].window.before = 5;
+        let err = record(
+            &job,
+            &mut store,
+            &[0; 32],
+            &ran,
+            &report,
+            Recording::Build(&parts),
+            &mut RecordMetrics::new("record", Instant::now(), false),
+        )
+        .unwrap_err();
+        assert!(err.contains("inconsistent observations of"), "{err}");
+
+        // 2. Nested-Cargo read-then-replace hitting capture=budget falls back cleanly to
+        //    State::Replaced (keeping the rest of the build and forcing that script to rerun),
+        //    while non-budget capture failures still refuse.
+        let fp_rel =
+            Path::new("nested/release/build/dep/1111111111111111/fingerprint/lib-dep.json");
+        let fp = target.join(fp_rel);
+        fs::create_dir_all(fp.parent().unwrap()).unwrap();
+        fs::write(&fp, b"old-fp").unwrap();
+        let fp_meta = fs::metadata(&fp).unwrap();
+        let mut fpa = observe::test_access(1, true);
+        fpa.read = true;
+        fpa.stamp = Some(Stamp::of(&fp_meta));
+        fpa.mode = observe::file_mode(&fp_meta);
+        fpa.nested_cargo = true;
+        fpa.others = true;
+        fpa.by.push(1);
+        fpa.written = true;
+        fpa.created = true;
+        fpa.made = 2;
+        fpa.wrote = 1;
+        fpa.writer = Some("cargo build".into());
+        assert!(fpa.note_capture(Err("budget")).is_none());
+        fs::write(&fp, b"new-fp-different").unwrap();
+        let mut fp_report = Report::default();
+        fp_report.programs.push(target.join("private-script"));
+        fp_report.paths.insert(fp.clone(), fpa);
+        let fp_manifest = record(
+            &job,
+            &mut store,
+            &[0; 32],
+            &ran,
+            &fp_report,
+            Recording::Build(&Parts::default()),
+            &mut RecordMetrics::new("record", Instant::now(), false),
+        )
+        .unwrap();
+        assert!(fp_manifest.inputs.iter().any(|input| {
+            input.root == roots::TARGET && input.path == fp_rel && input.state == State::Replaced
+        }));
+        assert!(fp_manifest.output_at(roots::TARGET, fp_rel).is_none());
     }
 
     /// The mark of a directory that a Cargo made for itself goes where the
