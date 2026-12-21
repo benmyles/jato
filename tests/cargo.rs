@@ -63867,3 +63867,198 @@ fn whole_builds_share_across_target_dir_spellings_when_parts_are_kept_and_proved
         "set"
     );
 }
+
+#[test]
+fn preexisting_unexamined_entries_in_listed_out_dir_record_whole_builds() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"use std::{env, fs, path::PathBuf};
+        fn main() {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            fs::write(out.join("marker.txt"), "ok").unwrap();
+            println!("cargo:rustc-link-search=native={}", out.display());
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+    );
+    write(p.root.join("leaf/src/lib.rs"), "pub fn v() -> u32 { 7 }\n");
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { println!(\"{}\", leaf::v()); }\n",
+    );
+    let target = p.root.join("target");
+    let why = || String::from_utf8(p.run(&["why"]).stdout).unwrap();
+
+    // Discover leaf's exact OUT_DIR path via a quick Cargo build, then wipe
+    // the target directory so ONLY OUT_DIR with the three pre-existing
+    // unexamined entries exists (no pre-existing Cargo depfiles like app.d).
+    success(
+        p.command()
+            .env("JATO_DISABLE", "1")
+            .args(["cargo", "build", "-q"]),
+    );
+    let out_dir = find_out_dir(&target, "marker.txt");
+    fs::remove_dir_all(target.join("debug")).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    let probe = out_dir.join("7428084109614912770detect_compiler_family.c");
+    let empty = out_dir.join("old-empty");
+    let link = out_dir.join("old-link");
+    fs::write(&probe, "int probe = 1;\n").unwrap();
+    fs::create_dir(&empty).unwrap();
+    std::os::unix::fs::symlink("missing-target", &link).unwrap();
+    let run_app = |t: &Path| {
+        String::from_utf8(success(&mut Command::new(t.join("debug/app"))).stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let settles = |expected: &str| {
+        let hits = p.count("build_hit");
+        for _ in 0..4 {
+            p.run(&["build", "-q"]);
+            assert_eq!(run_app(&target), expected);
+            assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+            if p.count("build_hit") > hits {
+                return;
+            }
+        }
+        panic!("build with unexamined OUT_DIR entries never hit: {}", why());
+    };
+    settles("7");
+    assert!(p.count("build_stored") >= 1, "{}", why());
+    assert!(
+        why().contains("Cargo needed pre-existing target directory entries in"),
+        "{}",
+        why()
+    );
+    // Changing only the contents of the unexamined probe file still hits.
+    fs::write(&probe, "int probe = 999;\n").unwrap();
+    let hits = p.count("build_hit");
+    p.run(&["build", "-q"]);
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+
+    // An unrelated source edit continues cleanly and hits again.
+    let main = p.root.join("src/main.rs");
+    write(&main, "fn main() { println!(\"v={}\", leaf::v()); }\n");
+    make_old(&main);
+    settles("v=7");
+
+    // An empty target elsewhere does NOT falsely hit the record that depends on
+    // the pre-existing OUT_DIR entries.
+    let empty_target = p.temp.path().join("empty-target");
+    let hits = p.count("build_hit");
+    success(
+        p.command()
+            .env("CARGO_TARGET_DIR", &empty_target)
+            .args(["build", "-q"]),
+    );
+    assert_eq!(run_app(&empty_target), "v=7");
+    assert_eq!(
+        p.count("build_hit"),
+        hits,
+        "empty target must not hit record requiring pre-existing OUT_DIR entries:\n{}",
+        why()
+    );
+
+    // Removing the symlink invalidates the listing digest immediately.
+    let hits = p.count("build_hit");
+    fs::remove_file(&link).unwrap();
+    p.run(&["build", "-q"]);
+    assert_eq!(
+        p.count("build_hit"),
+        hits,
+        "removing old-link must miss:\n{}",
+        why()
+    );
+    assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+
+    // Once all pre-existing entries are gone and rebuilt from empty, the clean
+    // record hits in an empty target and matches a build from nothing.
+    p.clean();
+    p.run(&["build", "-q"]);
+    p.clean();
+    let hits = p.count("build_hit");
+    p.run(&["build", "-q"]);
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+    assert_as_from_nothing(&p, &target, "nothing-cache-unexamined");
+
+    // Negative check: an empty directory or symlink CREATED BY THIS BUILD'S
+    // script inside OUT_DIR (with no kept output file below it) must still be
+    // refused and named.
+    for (case, body, expected_name, expected_why) in [
+        (
+            "created-empty",
+            "let _ = fs::create_dir(out.join(\"made_empty\"));",
+            "made_empty",
+            "created it without writing a kept file",
+        ),
+        (
+            "created-link",
+            "let _ = std::os::unix::fs::symlink(\"nowhere\", out.join(\"made_link\"));",
+            "made_link",
+            "not a file",
+        ),
+    ] {
+        let neg = Project::whole();
+        write(
+            neg.root.join("leaf/Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            neg.root.join("leaf/build.rs"),
+            &format!(
+                r#"use std::{{env, fs, path::PathBuf}};
+                fn main() {{
+                    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+                    fs::write(out.join("marker.txt"), "ok").unwrap();
+                    {body}
+                    println!("cargo:rustc-link-search=native={{}}", out.display());
+                    println!("cargo:rerun-if-changed=build.rs");
+                }}"#
+            ),
+        );
+        write(
+            neg.root.join("leaf/src/lib.rs"),
+            "pub fn v() -> u32 { 7 }\n",
+        );
+        write(
+            neg.root.join("src/main.rs"),
+            "fn main() { println!(\"{}\", leaf::v()); }\n",
+        );
+        neg.run(&["build", "-q"]);
+        let neg_why = String::from_utf8(neg.run(&["why"]).stdout).unwrap();
+        assert_eq!(neg.count("build_stored"), 0, "{case}: {neg_why}");
+        assert!(neg.count("build_uncacheable") >= 1, "{case}: {neg_why}");
+        assert!(
+            neg_why.contains(expected_name) && neg_why.contains(expected_why),
+            "{case}: {neg_why}"
+        );
+    }
+}
+
+fn find_out_dir(target: &Path, marker: &str) -> PathBuf {
+    fn walk(dir: &Path, marker: &str) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name() == Some(OsStr::new("out")) && path.join(marker).is_file() {
+                    return Some(path);
+                }
+                if let Some(found) = walk(&path, marker) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    let build_dir = target.join("debug/build");
+    walk(&build_dir, marker)
+        .unwrap_or_else(|| panic!("no out dir with {marker} under {}", build_dir.display()))
+}

@@ -1,5 +1,31 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.317
+
+Measured on the shared host from harvested `jato why` logs (`2026-12-19T18:10Z`–`2026-12-20T14:55Z`):
+
+- `38` deduplicated whole-build refusals (`not stored: a compiler listed other entries in ...: <name> is there, and the build neither wrote it nor examined it as a file`) hit `aws-lc-sys`, `zstd-sys`, `openh264-sys2`, and `rav1d` targets whenever an earlier interrupted `cc` probe (`<rand>detect_compiler_family.c`), `ar` temp file (`stwZOoZg`, `stf9yGp4`), or pre-existing file sat inside `OUT_DIR` while a compiler listed it via `-L native=`, permanently blocking whole-build caching in that target directory until `cargo clean`.
+
+What changed:
+
+- Added `ListingProof::unexamined` and updated `Parts::listing_dependencies` (`src/command.rs`): when `entries + found` does not match the compiler's listing digest, inspect non-output entries on disk (`fs::read_dir`) and accept them if every extra entry is pre-existing and untouched by the build (not in `writers`, `parts.outputs`, `carried`, `parts.removed`, `parts.differing`; not `Absent`/`RequiresAbsence`/`Failed` in `parts.inputs`; no `written`/`created`/`updated`/`removed`/`tried_removal`/`exclusive_create`/`appeared`/`origin` in `report.paths`, and known `d_type != DT_UNKNOWN`) AND `observe::listing_digest(entries + found + extras) == digest` across every reader. Record their `(name, d_type)` entries in `listed.found` (`State::Dir(Some(found_digest), mode)`).
+- Updated `BuildRequirements::new` (`src/command.rs`) to report `only_there` (`Cargo needed pre-existing target directory entries in ...`) when `target_files=0` and a non-empty target `observed_listing` exists. Zero `EPOCH` bump; existing caches remain directly reusable.
+
+Real-workspace A/B check (`0.22.310` vs `0.22.317` on a Cargo project whose `leaf` `OUT_DIR` holds a stranded `7428detect_compiler_family.c` probe file, an empty directory, and a symlink):
+
+| step | 0.22.310 | 0.22.317 |
+|---|---|---|
+| `build1` | `not stored: 7428detect_compiler_family.c is there, and the build neither wrote it nor examined it as a file, with 2 more` | **`stored` (`only_there`: pre-existing target directory entries)** |
+| `build2` (repeat) | `miss: not stored` again | **`restored the complete build` (`build_hit`)** |
+| `rm old-link` | `miss: not stored` again | **clean miss (`entries of .../out changed`) -> rebuilt & stored cleanly** |
+
+Tests added/updated:
+
+| test | without the change | with it |
+|---|---|---|
+| `command::tests::a_listing_needs_every_name_and_type_from_one_script_before_the_first_compiler` | refuses any pre-existing unexamined `stray` entry | accepts pre-existing unexamined file, empty directory, and symlink into `listed.found` while still refusing build-created empty directories (`created it without writing a kept file`) and wrong `d_type` |
+| `preexisting_unexamined_entries_in_listed_out_dir_record_whole_builds` | drops whole builds whenever an unexamined entry sits in listed `OUT_DIR` | verifies recording, `only_there` notice, repeat hit, unexamined content edit hit, unrelated edit continuation, empty-target non-hit, removal invalidation, clean-rebuild empty-target hit (`assert_as_from_nothing`), and refusal of build-created empty directory and symlink across `default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89 |
+
 ## 2026-12-20 · Jato 0.22.316
 
 Measured on the shared host from harvested `jato why` logs (`2026-12-19T18:10Z`–`2026-12-20T14:03Z`):

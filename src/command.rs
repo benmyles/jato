@@ -7621,6 +7621,55 @@ impl ListingProof<'_> {
         Err(why)
     }
 
+    /// An entry already sitting in a listed directory before the build that
+    /// nothing of the build wrote, created, removed, or changed: a file left
+    /// by an earlier build or interrupted tool (such as cc's probe file or
+    /// ar's temp file), a pre-existing symlink, or a pre-existing empty
+    /// directory. Because the compiler only listed its `(name, kind)`,
+    /// recording that `(name, kind)` in the directory's non-output listing
+    /// digest holds wherever the directory carries the same pre-existing
+    /// entries.
+    fn unexamined(&self, file: &Place, kind: u8) -> Result<(), &'static str> {
+        let parts = self.parts;
+        if kind == libc::DT_UNKNOWN {
+            return Err("its entry kind could not be determined");
+        }
+        if self.writers.contains_key(file)
+            || parts.outputs.contains_key(file)
+            || self.carried.contains_key(file)
+        {
+            return Err("a part of the build wrote it and nothing is kept of that");
+        }
+        if parts.removed.contains(file) {
+            return Err("a part of the build removed it");
+        }
+        if parts.differing.contains_key(file) {
+            return Err("two parts of the build found it in different states");
+        }
+        if parts
+            .inputs
+            .get(file)
+            .is_some_and(|(_, state)| state.absent() || matches!(state, State::Failed(_)))
+        {
+            return Err("a part of the build found it missing");
+        }
+        if let Some(a) = self.access(file) {
+            if a.removed || a.tried_removal {
+                return Err("a part of the build removed it");
+            }
+            if a.created {
+                return Err("a part of the build created it without writing a kept file");
+            }
+            if a.written || a.updated || a.exclusive_create || a.appeared || a.origin.is_some() {
+                return Err("it was there before the build and the build changed it");
+            }
+            if a.kind.missing() && a.link.is_none() {
+                return Err("a part of the build found it missing");
+            }
+        }
+        Ok(())
+    }
+
     /// Say what is in the directory now that the outputs do not explain.
     fn unexplained(&self, place: &Place, entries: &HashSet<&OsStr>, found: &[&OsStr]) -> String {
         let Some(path) = self.roots.join(place.0, &place.1) else {
@@ -8445,6 +8494,8 @@ impl Parts {
                 .filter(|name| !entries.contains(name))
                 .collect();
             others.sort_unstable();
+            let mut extra_entries: Option<Vec<observe::ListedEntry>> = None;
+            let mut used_extra: Option<bool> = None;
             for &reader in &self.directory_readers[&number] {
                 let proof = ListingProof {
                     parts: self,
@@ -8504,22 +8555,91 @@ impl Parts {
                         kind: libc::DT_REG,
                     });
                 }
-                if observe::listing_digest(seen) != digest {
+                let needed_extra = if observe::listing_digest(seen.clone()) == digest {
+                    false
+                } else {
+                    let extras = match &extra_entries {
+                        Some(extras) => extras,
+                        None => {
+                            let mut read = Vec::new();
+                            if let Some(path) = roots.join(place.0, &place.1)
+                                && let Ok(dir) = fs::read_dir(&path)
+                            {
+                                for entry in dir {
+                                    let Ok(entry) = entry else {
+                                        continue;
+                                    };
+                                    let name = entry.file_name();
+                                    if entries.contains(name.as_os_str())
+                                        || others.contains(&name.as_os_str())
+                                    {
+                                        continue;
+                                    }
+                                    if let Ok(listed_entry) =
+                                        observe::ListedEntry::read(&entry, name)
+                                    {
+                                        read.push(listed_entry);
+                                    }
+                                }
+                            }
+                            read.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                            extra_entries.insert(read)
+                        }
+                    };
+                    if extras.is_empty() {
+                        return Err(format!(
+                            "a compiler listed other entries in {}{}",
+                            place.1.display(),
+                            proof.unexplained(place, entries, &others)
+                        ));
+                    }
+                    for entry in extras {
+                        let file = (place.0, place.1.join(&entry.name));
+                        proof.unexamined(&file, entry.kind).map_err(|why| {
+                            format!(
+                                "a compiler listed {} without a single prior writer for {}: {why}",
+                                place.1.display(),
+                                file.1.display()
+                            )
+                        })?;
+                    }
+                    seen.extend(extras.iter().cloned());
+                    if observe::listing_digest(seen) != digest {
+                        return Err(format!(
+                            "a compiler listed other entries in {}{}",
+                            place.1.display(),
+                            proof.unexplained(place, entries, &others)
+                        ));
+                    }
+                    true
+                };
+                if let Some(prior) = used_extra
+                    && prior != needed_extra
+                {
                     return Err(format!(
                         "a compiler listed other entries in {}{}",
                         place.1.display(),
                         proof.unexplained(place, entries, &others)
                     ));
                 }
+                used_extra = Some(needed_extra);
             }
-            if !others.is_empty() {
-                let others = others.iter().map(|name| observe::ListedEntry {
+            let mut found_entries: Vec<observe::ListedEntry> = others
+                .iter()
+                .map(|name| observe::ListedEntry {
                     name: (*name).to_owned(),
                     kind: libc::DT_REG,
-                });
+                })
+                .collect();
+            if used_extra == Some(true)
+                && let Some(extras) = extra_entries
+            {
+                found_entries.extend(extras);
+            }
+            if !found_entries.is_empty() {
                 listed
                     .found
-                    .insert(place.clone(), observe::listing_digest(others.collect()));
+                    .insert(place.clone(), observe::listing_digest(found_entries));
             }
         }
         Ok(listed)
@@ -23298,12 +23418,32 @@ impl BuildRequirements {
         let first = files.next();
         let count = usize::from(first.is_some()) + files.count();
         let example = first.map_or_else(String::new, |input| format!(" example={:?}", input.path));
-        let only_there = first.map(|input| {
-            format!(
-                "Cargo needed pre-existing target data (files={count}), including {}",
-                input.path.display()
-            )
-        });
+        let nothing_found = observe::listing_digest(Vec::new());
+        let only_there = first
+            .map(|input| {
+                format!(
+                    "Cargo needed pre-existing target data (files={count}), including {}",
+                    input.path.display()
+                )
+            })
+            .or_else(|| {
+                manifest
+                    .inputs
+                    .iter()
+                    .find(|input| {
+                        input.root == roots::TARGET
+                            && input
+                                .state
+                                .observed_listing()
+                                .is_some_and(|found| *found != nothing_found)
+                    })
+                    .map(|input| {
+                        format!(
+                            "Cargo needed pre-existing target directory entries in {}",
+                            input.path.display()
+                        )
+                    })
+            });
         Self {
             prerequisites: format!("whole-build prerequisites target_files={count}{example}"),
             only_there,
@@ -24995,19 +25135,51 @@ mod tests {
             "{why}"
         );
         report.paths.remove(&path.join("found.c"));
-        // A name nothing accounts for is named.
+        // A pre-existing untouched file, empty directory, or symlink that
+        // nothing of the build examined is recorded in the directory's
+        // non-output listing digest (`listed.found`).
         fs::write(path.join("stray"), "").unwrap();
+        fs::create_dir(path.join("old_empty")).unwrap();
+        std::os::unix::fs::symlink("nowhere", path.join("old_link")).unwrap();
         let other = observe::listing_digest(vec![
             entry("flag_check", libc::DT_REG),
             entry("found.c", libc::DT_REG),
             entry("include", libc::DT_DIR),
+            entry("old_empty", libc::DT_DIR),
+            entry("old_link", libc::DT_LNK),
             entry("stray", libc::DT_REG),
         ]);
+        let explained = explain(&parts, &report, other).unwrap();
+        assert_eq!(
+            explained.found[&at],
+            observe::listing_digest(vec![
+                entry("found.c", libc::DT_REG),
+                entry("old_empty", libc::DT_DIR),
+                entry("old_link", libc::DT_LNK),
+                entry("stray", libc::DT_REG),
+            ])
+        );
+        // An entry created during THIS build without a kept file below it is
+        // still refused and named.
+        made(&mut report, &place("old_empty"), 6);
         let why = refused(&parts, &report, other);
         assert!(
-            why.contains("listed other entries") && why.contains("stray is there"),
+            why.contains("old_empty") && why.contains("created it without writing a kept file"),
             "{why}"
         );
+        report.paths.remove(&path.join("old_empty"));
+        // A mismatching entry kind (or an entry absent from disk) is refused.
+        let wrong_kind = observe::listing_digest(vec![
+            entry("flag_check", libc::DT_REG),
+            entry("found.c", libc::DT_REG),
+            entry("include", libc::DT_DIR),
+            entry("old_empty", libc::DT_REG),
+            entry("old_link", libc::DT_LNK),
+            entry("stray", libc::DT_REG),
+        ]);
+        let why = refused(&parts, &report, wrong_kind);
+        assert!(why.contains("listed other entries"), "{why}");
+        // Listing without the extra entries still passes on the fast path.
         assert!(explain(&parts, &report, seen(libc::DT_DIR)).is_ok());
     }
 
