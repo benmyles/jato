@@ -22029,10 +22029,37 @@ fn main() {
         run(false, "regularoldold");
         let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
         if !checked {
-            assert_eq!(p.count("build_stored"), 0, "{}", why());
-            assert_eq!(p.count("script_stored"), 0, "{}", why());
+            // Even when the first writer overwrites unconditionally without
+            // checking the original file, the script's readlink-only probe is
+            // guarded directly by `State::Probed(None)`: regular files with any
+            // bytes still hit, while missing files and symlinks miss.
+            assert_eq!(p.count("build_stored"), 1, "scripts {scripts}: {}", why());
+            if scripts == "1" {
+                assert_eq!(p.count("script_stored"), 1, "{}", p.stats());
+            }
+            run(false, "regularoldold");
+            assert_eq!(p.count("build_hit"), 1, "{}", why());
+            let dummy = object.parent().unwrap().join("symlink-target");
             p.clean();
+            write(&dummy, "other");
+            std::os::unix::fs::symlink(&dummy, &object).unwrap();
+            let hits = p.count("build_hit");
+            assert!(
+                !p.command()
+                    .env("PATH", &search)
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_NEAR", "0")
+                    .args(["build", "-q"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert_eq!(p.count("build_hit"), hits, "symlink must miss: {}", why());
+            p.clean();
+            let hits = p.count("build_hit");
             run(false, "missingoldold");
+            assert_eq!(p.count("build_hit"), hits, "missing must miss: {}", why());
             continue;
         }
         assert_eq!(p.count("build_stored"), 1, "scripts {scripts}: {}", why());
@@ -64061,4 +64088,314 @@ fn find_out_dir(target: &Path, marker: &str) -> PathBuf {
     let build_dir = target.join("debug/build");
     walk(&build_dir, marker)
         .unwrap_or_else(|| panic!("no out dir with {marker} under {}", build_dir.display()))
+}
+
+#[test]
+fn script_created_out_subdir_filled_by_c_tools_records_whole_builds() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("leaf/lapi.c"),
+        "int leaf_c_value(void) { return 42; }\n",
+    );
+    write(p.root.join("leaf/lua.h"), "int leaf_c_value(void);\n");
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+        fn main() {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("lua-build");
+            let lib = out.join("lib");
+            let inc = out.join("include");
+            if lib.exists() {
+                fs::remove_dir_all(&lib).unwrap();
+            }
+            fs::create_dir_all(&lib).unwrap();
+            if inc.exists() {
+                fs::remove_dir_all(&inc).unwrap();
+            }
+            fs::create_dir_all(&inc).unwrap();
+            let obj = lib.join("lapi.o");
+            assert!(Command::new("cc")
+                .args(["-O2", "-fPIC", "-c", "lapi.c", "-o"])
+                .arg(&obj)
+                .status()
+                .unwrap()
+                .success());
+            assert!(Command::new("ar")
+                .args(["crsD"])
+                .arg(lib.join("libleafc.a"))
+                .arg(&obj)
+                .status()
+                .unwrap()
+                .success());
+            fs::copy("lua.h", inc.join("lua.h")).unwrap();
+            println!("cargo:rustc-link-search=native={}", lib.display());
+            println!("cargo:rustc-link-lib=static=leafc");
+            println!("cargo:rerun-if-changed=lapi.c");
+            println!("cargo:rerun-if-changed=lua.h");
+            println!("cargo:rerun-if-env-changed=BUMP");
+        }"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        "extern \"C\" { fn leaf_c_value() -> i32; }\npub fn v() -> i32 { unsafe { leaf_c_value() } }\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { println!(\"{}\", leaf::v()); }\n",
+    );
+    let target = p.root.join("target");
+    let why = || String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    let run_app = |t: &Path| {
+        String::from_utf8(success(&mut Command::new(t.join("debug/app"))).stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+
+    // 1. Empty target: build script creates OUT_DIR/lua-build/lib and populates
+    //    it via cc + ar tools while rustc lists -L native=.../lua-build/lib.
+    success(p.command().args(["build", "-q"]));
+    assert_eq!(run_app(&target), "42");
+    assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+    assert_eq!(p.count("build_stored"), 1, "{}", why());
+
+    // 2. Clean empty target restores the recorded build whole and matches a
+    //    build from nothing, and unit-only lookup in another target hits too.
+    p.clean();
+    let hits = p.count("build_hit");
+    success(p.command().args(["build", "-q"]));
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+    assert_eq!(run_app(&target), "42");
+    assert_as_from_nothing(&p, &target, "nothing-cache-subdir-tools");
+    let unit_target = p.temp.path().join("unit-only-target");
+    let unit_hits = p.count("hit");
+    success(
+        p.command()
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("CARGO_TARGET_DIR", &unit_target)
+            .args(["build", "-q"]),
+    );
+    assert!(p.count("hit") > unit_hits, "{}", why());
+    assert_eq!(run_app(&unit_target), "42");
+
+    // 3. Populated target with BUMP=2 forces live remove_dir_all + create_dir_all
+    //    + cc + ar repopulation over lua-build/lib; must record and hit on repeat.
+    success(p.command().env("BUMP", "2").args(["build", "-q"]));
+    assert_eq!(run_app(&target), "42");
+    assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+    let hits = p.count("build_hit");
+    success(p.command().env("BUMP", "2").args(["build", "-q"]));
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+
+    // 4. Unrelated source edit continues cleanly without re-running the script.
+    let main = p.root.join("src/main.rs");
+    write(&main, "fn main() { println!(\"v={}\", leaf::v()); }\n");
+    make_old(&main);
+    success(p.command().env("BUMP", "2").args(["build", "-q"]));
+    assert_eq!(run_app(&target), "v=42");
+    assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+    let hits = p.count("build_hit");
+    success(p.command().env("BUMP", "2").args(["build", "-q"]));
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+
+    // 5. Dropping an unexpected stray file into lua-build/lib invalidates the
+    //    whole-build hit.
+    let lib_dir = find_out_dir(&target, "lua-build/lib/libleafc.a").join("lua-build/lib");
+    let stray = lib_dir.join("stray.txt");
+    fs::write(&stray, "extra").unwrap();
+    let hits = p.count("build_hit");
+    success(p.command().env("BUMP", "2").args(["build", "-q"]));
+    assert_eq!(
+        p.count("build_hit"),
+        hits,
+        "stray file in lua-build/lib must invalidate whole build:\n{}",
+        why()
+    );
+}
+
+#[test]
+fn failed_flag_probe_before_c_output_records_script_and_whole_builds() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+        fn main() {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            let src = out.join("flag_check.cpp");
+            if !src.exists() {
+                fs::write(&src, "int main(void) { return 0; }\n").unwrap();
+            }
+            let obj = out.join("flag_check");
+            // Call 1 fails on g++ after a readlink probe of OUT_DIR/flag_check.
+            let first = Command::new("c++")
+                .current_dir(&out)
+                .args(["-stdlib=libc++", "-o"])
+                .arg(&obj)
+                .arg("-c")
+                .arg(&src)
+                .output()
+                .unwrap();
+            assert!(!first.status.success(), "expected unsupported -stdlib=libc++");
+            // Call 2 succeeds with -c -o OUT_DIR/flag_check (c_output omits obj
+            // from the compiler's own inputs).
+            assert!(Command::new("c++")
+                .current_dir(&out)
+                .args(["-fPIC", "-o"])
+                .arg(&obj)
+                .arg("-c")
+                .arg(&src)
+                .status()
+                .unwrap()
+                .success());
+            println!("cargo:rerun-if-env-changed=BUMP");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { println!(\"ok\"); }\n",
+    );
+    let target = p.root.join("target");
+    let why = || String::from_utf8(p.run(&["why"]).stdout).unwrap();
+
+    // 1. Empty target: records whole build cleanly and hits in an empty target.
+    success(
+        p.command()
+            .env("BUMP", "1")
+            .env("JATO_CACHE_SCRIPTS", "1")
+            .args(["build", "-q"]),
+    );
+    assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+    assert_eq!(p.count("build_stored"), 1, "{}", why());
+    p.clean();
+    let hits = p.count("build_hit");
+    success(
+        p.command()
+            .env("BUMP", "1")
+            .env("JATO_CACHE_SCRIPTS", "1")
+            .args(["build", "-q"]),
+    );
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+
+    // 2. Populated target with BUMP=2: failing c++ probes existing flag_check
+    //    via readlink before succeeding c++ overwrites it. Both the script
+    //    record and the whole build must store with State::Probed(None).
+    let scripts_stored = p.count("script_stored");
+    success(
+        p.command()
+            .env("BUMP", "2")
+            .env("JATO_CACHE_SCRIPTS", "1")
+            .args(["build", "-q"]),
+    );
+    assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+    assert!(p.count("script_stored") > scripts_stored, "{}", why());
+    assert!(why().contains("flag_check"), "{}", why());
+
+    // 3. Repeat in populated target hits whole build; overwriting flag_check
+    //    with different regular-file bytes still hits (readlink only sees a
+    //    non-symlink regular file).
+    let hits = p.count("build_hit");
+    success(
+        p.command()
+            .env("BUMP", "2")
+            .env("JATO_CACHE_SCRIPTS", "1")
+            .args(["build", "-q"]),
+    );
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+
+    let out_dir = find_out_dir(&target, "flag_check");
+    let flag_check = out_dir.join("flag_check");
+    fs::write(&flag_check, b"different-regular-bytes").unwrap();
+    let hits = p.count("build_hit");
+    success(
+        p.command()
+            .env("BUMP", "2")
+            .env("JATO_CACHE_SCRIPTS", "1")
+            .args(["build", "-q"]),
+    );
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+
+    // 4. Cleaning the target while keeping pre-existing flag_check.cpp and
+    //    flag_check forces Cargo to invoke the build script, reusing the
+    //    cached script record for BUMP=2 with a different Cargo output format.
+    let cpp_bytes = fs::read(out_dir.join("flag_check.cpp")).unwrap();
+    p.clean();
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::write(out_dir.join("flag_check.cpp"), &cpp_bytes).unwrap();
+    fs::write(&flag_check, b"another-regular-file").unwrap();
+    let script_hits = p.count("script_hit");
+    success(
+        p.command()
+            .env("BUMP", "2")
+            .env("JATO_CACHE_SCRIPTS", "1")
+            .args(["build", "--message-format=json"]),
+    );
+    assert!(p.count("script_hit") > script_hits, "{}", p.stats());
+    assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
+
+    // 5. Replacing flag_check with a symlink or removing it must miss the
+    //    populated-target whole-build record.
+    let dummy = out_dir.join("symlink-target");
+    fs::write(&dummy, b"target").unwrap();
+    fs::remove_file(&flag_check).unwrap();
+    std::os::unix::fs::symlink(&dummy, &flag_check).unwrap();
+    let hits = p.count("build_hit");
+    success(
+        p.command()
+            .env("BUMP", "2")
+            .env("JATO_CACHE_SCRIPTS", "1")
+            .args(["build", "-q"]),
+    );
+    assert_eq!(
+        p.count("build_hit"),
+        hits,
+        "symlink at flag_check must invalidate State::Probed(None):\n{}",
+        why()
+    );
+
+    // 6. Negative check: if the build script explicitly stats flag_check (not
+    //    link_only) before c++ replaces it, recording must still refuse.
+    let neg = Project::whole();
+    write(
+        neg.root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+        fn main() {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            let src = out.join("flag_check.cpp");
+            if !src.exists() {
+                fs::write(&src, "int main(void) { return 0; }\n").unwrap();
+            }
+            let obj = out.join("flag_check");
+            let _ = fs::metadata(&obj);
+            assert!(Command::new("c++")
+                .current_dir(&out)
+                .args(["-fPIC", "-o"])
+                .arg(&obj)
+                .arg("-c")
+                .arg(&src)
+                .status()
+                .unwrap()
+                .success());
+            println!("cargo:rerun-if-env-changed=BUMP");
+        }"#,
+    );
+    write(neg.root.join("src/main.rs"), "fn main() {}\n");
+    success(neg.command().env("BUMP", "1").args(["build", "-q"]));
+    assert_eq!(neg.count("build_uncacheable"), 0);
+    success(neg.command().env("BUMP", "2").args(["build", "-q"]));
+    let neg_why = String::from_utf8(neg.run(&["why"]).stdout).unwrap();
+    assert_eq!(neg.count("build_uncacheable"), 1, "{neg_why}");
+    assert!(
+        neg_why.contains("before a nested compiler replaced it"),
+        "{neg_why}"
+    );
 }

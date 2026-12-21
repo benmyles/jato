@@ -889,10 +889,24 @@ pub fn record(
         }
     }
 
-    if let Some((_, path)) = link_probes.keys().next() {
+    for (place, _) in link_probes {
+        if !child_inputs.contains_key(&place)
+            && !prior_absence.contains(&place)
+            && writers.get(&place).is_some_and(|w| {
+                w.output.root == roots::TARGET && w.output.encoding == Encoding::Raw
+            })
+            && roots
+                .join(place.0, &place.1)
+                .and_then(|p| fs::symlink_metadata(p).ok())
+                .is_some_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(&m) == 1)
+        {
+            child_inputs.insert(place.clone(), (None, State::Probed(None)));
+            prior_files.insert(place);
+            continue;
+        }
         return Err(format!(
             "a compiler replaced {} without checking the file probed earlier",
-            path.display()
+            place.1.display()
         ));
     }
     let mut listings: HashMap<Place, Vec<observe::ListedEntry>> = HashMap::new();

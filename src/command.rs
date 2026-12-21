@@ -7423,6 +7423,7 @@ struct ListingProof<'a> {
     writers: &'a HashMap<&'a Place, Vec<ListedWriter<'a>>>,
     names: &'a crate::manifest::OutputNames<'a>,
     carried: &'a HashMap<Place, &'a Output>,
+    repopulated: &'a HashMap<Place, &'a Output>,
     reader: usize,
     before: u64,
 }
@@ -7509,7 +7510,11 @@ impl ListingProof<'_> {
                 if !kept {
                     return Err("nothing is kept of what was written there");
                 }
-                if self.access(file).is_some_and(|a| a.written || a.removed) {
+                if self.access(file).is_some_and(|a| {
+                    a.written
+                        || (a.removed
+                            && !(self.repopulated.contains_key(file) && a.by.as_slice() == [under]))
+                }) {
                     return Err("its build script changed it as well as a tool it started");
                 }
                 ListedOwner::Script(under)
@@ -8445,6 +8450,7 @@ impl Parts {
     /// its record), or a verified file retained from the previous build.
     /// A name that is a directory is explained by such a file below it.
     /// If any name or type differs, the digest alone cannot explain why.
+    #[allow(clippy::too_many_arguments)]
     fn listing_dependencies(
         &self,
         roots: &Roots,
@@ -8452,6 +8458,7 @@ impl Parts {
         listings: HashMap<&Place, (u32, Digest)>,
         names: &crate::manifest::OutputNames<'_>,
         carried: &HashMap<Place, &Output>,
+        repopulated: &HashMap<Place, &Output>,
         found: &crate::manifest::OutputNames<'_>,
     ) -> Result<ListedDirectories, String> {
         let mut listed = ListedDirectories::default();
@@ -8504,6 +8511,7 @@ impl Parts {
                     writers: &writers,
                     names,
                     carried,
+                    repopulated,
                     reader,
                     before: self.units[reader].window.before,
                 };
@@ -8749,10 +8757,25 @@ impl Parts {
             .map(|script| script.window)
     }
 
+    /// Whether every non-Cargo-compiler part that examined `number` is a tool
+    /// started by `script` strictly after `ready` (with no stray readers and no
+    /// non-compiler listings of the directory).
+    fn only_script_tools(&self, number: u32, script: u16, ready: u64) -> bool {
+        !self.strayed.contains(&number)
+            && !self.other_listings.contains(&number)
+            && (!self.loose.contains(&number)
+                || self.scripted.iter().all(|child| {
+                    !child.numbers.contains(&number)
+                        || (child.under == script
+                            && child.window.before > ready
+                            && child.window.before <= child.window.after)
+                }))
+    }
+
     /// A script supplied a directory's contents before rustc listed it. Check the
     /// compiler's observed names and types against the actual outputs.
-    /// Only files that the same script supplied before the first reader
-    /// count. One of them identifies the writer for every reader.
+    /// Only files that the same script (or tools it started) supplied before
+    /// the first reader count. One of them identifies the writer for every reader.
     fn supplied_listing(
         &self,
         roots: &Roots,
@@ -8770,7 +8793,6 @@ impl Parts {
         let path = roots.join(place.0, &place.1)?;
         let parent = report.paths.get(&path)?;
         if parent.kind != initial
-            || self.loose.contains(&number)
             || self.outputs.contains_key(place)
             || self.differing.contains_key(place)
             || self.removed.contains(place)
@@ -8792,6 +8814,7 @@ impl Parts {
         {
             return None;
         }
+        let script = parent.by[0];
         let ready = if initial == Kind::Dir {
             // The script probed the directory without changing it. It
             // must stay a directory input, even in an empty target.
@@ -8817,7 +8840,7 @@ impl Parts {
                 || !parent.exclusive_create
                 || !parent.created
                 || !parent.written
-                || parent.wrote != parent.by[0]
+                || parent.wrote != script
                 || parent.made == 0
                 || parent.made >= before
                 || u32::from(dir.mode) != 0o777 & !umask()
@@ -8826,28 +8849,78 @@ impl Parts {
             }
             parent.made
         };
+        if !self.only_script_tools(number, script, ready) {
+            return None;
+        }
         let mut entries = Vec::with_capacity(names.len());
         for &name in names {
+            let child_place = (place.0, place.1.join(name));
             let child = path.join(name);
-            let file = report.paths.get(&child)?;
-            let replaced = initial == Kind::Dir
-                && file.kind == Kind::File
-                && rewritten.contains(child.as_path());
-            if file.wrote != parent.by[0]
-                || file.by != parent.by
-                || !(file.kind == Kind::Absent || replaced)
-                || file.appeared
-                || file.stray
-                || file.own_wrote
-                || file.nested_cargo
-                || !file.written
-                || !file.created
-                || file.made <= ready
-                || file.made >= before
-                || file.removed
-                || file.link.is_some()
-                || file.origin.is_some()
-            {
+            let direct = report.paths.get(&child).is_some_and(|file| {
+                let replaced = initial == Kind::Dir
+                    && file.kind == Kind::File
+                    && rewritten.contains(child.as_path());
+                !self.outputs.contains_key(&child_place)
+                    && !self.differing.contains_key(&child_place)
+                    && !self.removed.contains(&child_place)
+                    && file.wrote == script
+                    && file.by == parent.by
+                    && (file.kind == Kind::Absent || replaced)
+                    && !file.appeared
+                    && !file.stray
+                    && !file.own_wrote
+                    && !file.nested_cargo
+                    && file.written
+                    && file.created
+                    && file.made > ready
+                    && file.made < before
+                    && !file.removed
+                    && file.link.is_none()
+                    && file.origin.is_none()
+            });
+            let by_tool = !direct && {
+                let mut tool_writers = 0usize;
+                let mut max_after = 0u64;
+                let mut ok = self.outputs.contains_key(&child_place)
+                    && !self.differing.contains_key(&child_place)
+                    && !self.removed.contains(&child_place)
+                    && !self.units.iter().any(|u| u.wrote.contains(&child_place));
+                if ok {
+                    for writer in &self.scripted {
+                        if writer.wrote.contains(&child_place) {
+                            tool_writers += 1;
+                            if writer.under != script
+                                || writer.window.before <= ready
+                                || writer.window.before > writer.window.after
+                                || writer.window.after >= before
+                            {
+                                ok = false;
+                                break;
+                            }
+                            max_after = max_after.max(writer.window.after);
+                        }
+                    }
+                }
+                ok && tool_writers > 0
+                    && report.paths.get(&child).is_none_or(|file| {
+                        let replaced = initial == Kind::Dir
+                            && file.kind == Kind::File
+                            && rewritten.contains(child.as_path());
+                        !file.written
+                            && !file.removed
+                            && !file.appeared
+                            && !file.stray
+                            && !file.own_wrote
+                            && !file.nested_cargo
+                            && file.link.is_none()
+                            && file.origin.is_none()
+                            && file.by == parent.by
+                            && (file.kind == Kind::Absent
+                                || replaced
+                                || (file.kind == Kind::File && file.first > max_after))
+                    })
+            };
+            if !direct && !by_tool {
                 return None;
             }
             entries.push(observe::ListedEntry {
@@ -8903,7 +8976,7 @@ impl Parts {
             });
             if before <= writer.after
                 || link.is_some()
-                || !matches!(state, State::File(_, _, 1))
+                || !matches!(state, State::File(_, _, 1) | State::Probed(None))
                 || self.differing.contains_key(place)
                 || self.strayed.contains(&number)
                 || !cargo_probe
@@ -9099,7 +9172,8 @@ impl Parts {
                     && at.0 == roots::TARGET
                     && input.link.is_none()
                     && (input.state == State::RequiresAbsence
-                        || (child.is_none() && matches!(input.state, State::File(_, _, 1))))
+                        || (child.is_none()
+                            && matches!(input.state, State::File(_, _, 1) | State::Probed(None))))
                     && !self.removed.contains(&at)
                     && window.before != 0
                     && window.before <= window.after
@@ -9192,7 +9266,10 @@ impl Parts {
                     && !self.differing.contains_key(&at)
                     && matches!(
                         self.inputs.get(&at),
-                        Some((None, State::RequiresAbsence | State::File(_, _, 1)))
+                        Some((
+                            None,
+                            State::RequiresAbsence | State::File(_, _, 1) | State::Probed(None)
+                        ))
                     )
                     && let Some(output) = self.outputs.get(&at)
                     && match &input.state {
@@ -9211,7 +9288,10 @@ impl Parts {
                 }
                 // Even a read equal to the predecessor must not merge
                 // away a disagreement with the restored file.
-                if matches!(self.inputs.get(&at), Some((None, State::File(..)))) {
+                if matches!(
+                    self.inputs.get(&at),
+                    Some((None, State::File(..) | State::Probed(None)))
+                ) {
                     self.differing.entry(at.clone()).or_insert(Disagreement {
                         contributor,
                         before: "restored",
@@ -17787,6 +17867,9 @@ fn record(
         // The first nested writer can cover a readlink from an earlier
         // unsuccessful probe. Its exact original file remains in
         // conditional_outputs and is merged into the script's inputs below.
+        // Where a C/C++ compiler replaced its own `-c -o` output without
+        // recording the previous file as an input, keep the non-symlink
+        // regular-file condition (`State::Probed(None)`) for that readlink.
         if root == roots::TARGET
             && !access.stray
             && !access.own_read
@@ -17797,17 +17880,42 @@ fn record(
             && child.window.earlier_link_probe(access)
             && let Some(parts) = parts
             && let place = (root, rel.to_owned())
-            && conditional_outputs.contains(&place)
             && !parts.differing.contains_key(&place)
             && !parts.removed.contains(&place)
-            && let Some((None, State::File(_, mode, 1))) = parts.inputs.get(&place)
-            && *mode == access.mode
-            && let Some(first) = parts.script_reads.get(&place)
-            && first.under == child.under
-            && first.read.window.before == child.window.before
-            && first.read.window.after == child.window.after
         {
-            continue;
+            if conditional_outputs.contains(&place)
+                && let Some((None, State::File(_, mode, 1))) = parts.inputs.get(&place)
+                && *mode == access.mode
+                && let Some(first) = parts.script_reads.get(&place)
+                && first.under == child.under
+                && first.read.window.before == child.window.before
+                && first.read.window.after == child.window.after
+            {
+                continue;
+            }
+            if job.scope == Scope::Build
+                && Manifest::is_build_script_out_path(rel)
+                && !parts.inputs.contains_key(&place)
+                && parts
+                    .outputs
+                    .get(&place)
+                    .is_some_and(|out| out.encoding == Encoding::Raw)
+                && now
+                    .as_ref()
+                    .is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(m) == 1)
+                && let Some(did) = scripts_did.get_mut(usize::from(child.under) - 1)
+            {
+                did.0.push(place.clone());
+                conditional_outputs.insert(place.clone());
+                own.insert(place);
+                manifest.inputs.push(Input {
+                    root,
+                    path: rel.to_owned(),
+                    link: None,
+                    state: State::Probed(None),
+                });
+                continue;
+            }
         }
         let mut prior_absence = match tool {
             Some(child) => child
@@ -20151,12 +20259,17 @@ fn record(
                 && !parts.other_listings.contains(&number)
                 && !parts.differing.contains_key(&place)
                 && !parts.removed.contains(&place)
-                && !parts.loose.contains(&number)
                 && let Some(&before) = parts.compiler_reads.get(&number)
                 && roots
                     .join(place.0, &place.1)
                     .and_then(|path| report.paths.get(&path))
-                    .is_some_and(|a| a.made != 0 && a.made < before)
+                    .is_some_and(|a| {
+                        a.made != 0
+                            && a.made < before
+                            && a.wrote != 0
+                            && a.by.as_slice() == [a.wrote]
+                            && parts.only_script_tools(number, a.wrote, a.made)
+                    })
             {
                 listed_after_creation.remove(&place);
                 compiler_listings.insert(at, (number, *c_digest));
@@ -20275,7 +20388,15 @@ fn record(
                 found.entry((input.root, dir)).or_default().insert(name);
             }
         }
-        parts.listing_dependencies(roots, report, compiler_listings, &dir_own, &carried, &found)?
+        parts.listing_dependencies(
+            roots,
+            report,
+            compiler_listings,
+            &dir_own,
+            &carried,
+            &repopulated,
+            &found,
+        )?
     } else {
         ListedDirectories::default()
     };
@@ -20314,6 +20435,35 @@ fn record(
                 ));
             }
             input.state = State::directory(Some(found), dir.mode);
+        }
+        if !explained
+            && let State::Dir(_, dir) = &input.state
+            && input.state.is_output_listing()
+            && let Some(State::Dir(earlier, was)) = earlier_listings.remove(&place)
+        {
+            if earlier != Some(nothing_found) || was.mode != dir.mode {
+                return Err(format!(
+                    "inconsistent observations of {}",
+                    input.path.display()
+                ));
+            }
+            if listings.contains_key(&place) {
+                return Err(format!("a second command listed {}", place.1.display()));
+            }
+            if listed_earlier.contains(&place)
+                && let Some(start) = start
+            {
+                let old = prior_names.get_or_insert_with(|| start.manifest.index_dir_own());
+                let dir = (place.0, place.1.as_path());
+                if old.get(&dir).is_some() && old.get(&dir) != dir_own.get(&dir) {
+                    return Err(format!(
+                        "outputs changed under an earlier compiler listing: {}",
+                        place.1.display()
+                    ));
+                }
+            }
+            input.state = State::directory(Some(nothing_found), dir.mode);
+            continue;
         }
         // What an earlier build found beside its own files in a directory
         // one of its compilers listed still says what that compiler saw
@@ -25077,6 +25227,7 @@ mod tests {
                 HashMap::from([(&at, (0, digest))]),
                 &names,
                 &HashMap::new(),
+                &HashMap::new(),
                 &found,
             )
         };
@@ -28662,5 +28813,44 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn only_script_tools_accepts_same_script_after_ready_and_rejects_others() {
+        let mut parts = Parts::default();
+        assert!(parts.only_script_tools(0, 1, 10));
+
+        // Same script's tool strictly after ready is allowed.
+        parts.loose.insert(0);
+        parts.scripted.push(Scripted {
+            under: 1,
+            numbers: vec![0],
+            wrote: Vec::new(),
+            names: false,
+            window: observe::ToolWindow {
+                before: 11,
+                after: 20,
+            },
+            contributor: 0,
+            role: "cc",
+        });
+        assert!(parts.only_script_tools(0, 1, 10));
+
+        // Tool that started at or before ready is rejected.
+        assert!(!parts.only_script_tools(0, 1, 11));
+        assert!(!parts.only_script_tools(0, 1, 15));
+
+        // Another script's tool touching the directory is rejected.
+        assert!(!parts.only_script_tools(0, 2, 10));
+
+        // A non-compiler listing of the directory is rejected.
+        parts.other_listings.insert(0);
+        assert!(!parts.only_script_tools(0, 1, 10));
+        parts.other_listings.remove(&0);
+        assert!(parts.only_script_tools(0, 1, 10));
+
+        // A stray reader is rejected.
+        parts.strayed.insert(0);
+        assert!(!parts.only_script_tools(0, 1, 10));
     }
 }

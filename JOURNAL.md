@@ -1,5 +1,28 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.318
+
+Measured on the shared host from harvested `jato why` logs (`2026-12-19T18:10Z`–`2026-12-20T15:35Z`):
+
+- `18` whole-build refusals (`not stored: a compiler listed .../out/lua-build/lib, where the build writes` and `.../libz-sys/.../out/lib, where the build writes`) hit `mlua-sys` and `libz-sys` whenever a build script created (or removed and recreated) a subdirectory under `OUT_DIR` and populated it via Jato-intercepted `cc`/`ar` tools before `rustc` listed it via `-L native=`.
+- `8` whole-build refusals on `2026-12-20` (`not stored: .../unrar_sys/.../build_script_build examined .../out/flag_check before a nested compiler replaced it`) hit `unrar_sys` across `olo-bug-1`, `olo-bug-2`, `olo-ux1`, and `olo-prepush` because `0.22.305` (`c_output`) omitted `-c -o` outputs from the succeeding `c++` command's recorded inputs, preventing `earlier_link_probe` from discharging an earlier failing `c++ -stdlib=libc++` flag probe's `readlink` on `OUT_DIR/flag_check`.
+- `2` whole-build refusals (`not stored: inconsistent observations of debug/build/libgit2-sys/.../out/build`, also hit when continuing in place after a recreated `OUT_DIR` subdirectory) occurred when a downstream compiler listed a carried directory whose `base.inputs` held `State::Dir(Some(nothing_found), mode)` while the new build merged `State::output_listing(mode)` without consuming `earlier_listings`.
+
+What changed:
+
+- Added `Parts::only_script_tools` (`src/command.rs`) and updated `Parts::supplied_listing`, `recreated_compiler_listings`, and `ListingProof::file` (`repopulated` check) so a build script's own Jato-intercepted tools (`cc`/`ar`, `writer.under == script`, strictly after `ready` and before `before`, with no stray readers, other scripts' tools, or non-compiler listings) satisfy listed `OUT_DIR` subdirectories on both clean creation and populated `remove_dir_all` + `create_dir_all` reruns.
+- Reconciled `earlier_listings` in `record()` (`src/command.rs`) when a downstream compiler's `State::output_listing` matches a carried `State::Dir(Some(nothing_found), mode)` with unchanged mode and outputs, preserving the stricter carried `State::Dir(Some(nothing_found), mode)` condition instead of failing with `inconsistent observations`.
+- Restored `earlier_link_probe` discharge after `0.22.305` `c_output` in both `src/command.rs` (including `restored_probes`/`restored_files` script-hit support) and `src/scripts_cache.rs`: when an earlier failing flag check only called `readlink` on a pre-existing regular `OUT_DIR` file that a succeeding `-c -o` compiler overwrote without recording it as an input, record `State::Probed(None)` so both script caching and whole builds store and hit when a regular file is present while missing if it is removed or replaced by a symlink. Zero `EPOCH` bump; existing caches remain directly reusable.
+
+Tests added/updated:
+
+| test | without the change | with it |
+|---|---|---|
+| `command::tests::only_script_tools_accepts_same_script_after_ready_and_rejects_others` | missing helper; `parts.loose` blocked all `cc`/`ar` tools | same-script post-`ready` tools accepted; pre-`ready`, other-script, non-compiler listing, and stray rejected |
+| `cargo::script_created_out_subdir_filled_by_c_tools_records_whole_builds` | failed (`a compiler listed .../lua-build/lib, where the build writes`, then `inconsistent observations` on continuation) | stores on empty target (matches `assert_as_from_nothing` and `JATO_WHOLE_BUILDS=0`), stores and hits on populated `remove_dir_all` + `cc`/`ar` rerun, continues cleanly after edit, misses on stray file |
+| `cargo::failed_flag_probe_before_c_output_records_script_and_whole_builds` | failed (`examined .../flag_check before a nested compiler replaced it`) | stores both script cache and whole build with `State::Probed(None)`, hits on repeat and regular-file rewrite, reuses `script_hit` on format switch, misses on symlink, refuses explicit `stat` probe |
+| `cargo::a_script_link_probe_can_use_its_compilers_first_file_check` | `!checked` branch required refusing build when first writer didn't check file | updated `!checked` branch to verify direct `State::Probed(None)` recording/hit on regular files and miss on symlink or missing file |
+
 ## 2026-12-20 · Jato 0.22.317
 
 Measured on the shared host from harvested `jato why` logs (`2026-12-19T18:10Z`–`2026-12-20T14:55Z`):
