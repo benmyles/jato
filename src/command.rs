@@ -21876,7 +21876,7 @@ fn record(
     }
     timing.next("publish");
     let mut stored = Err("an output was evicted while it was being recorded".into());
-    for attempt in 0..3 {
+    for attempt in 0..MAX_COMMIT_ATTEMPTS {
         match store.commit_queued(
             producer,
             recipe,
@@ -21895,7 +21895,9 @@ fn record(
                 stored = Ok(None);
                 break;
             }
-            Ok(crate::cas::CommitOutcome::Missing(missing)) if attempt < 2 => {
+            Ok(crate::cas::CommitOutcome::Missing(missing))
+                if attempt + 1 < MAX_COMMIT_ATTEMPTS =>
+            {
                 #[cfg(target_os = "linux")]
                 if let Some(recorder) = &mut linked {
                     recorder.resume();
@@ -22019,6 +22021,10 @@ fn record(
         Err(msg) => Err(msg),
     }
 }
+
+/// Bounded recovery attempts when concurrent capacity eviction drops borrowed
+/// objects while a command or whole build is being recorded.
+const MAX_COMMIT_ATTEMPTS: usize = 6;
 
 /// A concurrent eviction can drop thousands of objects shared with an
 /// earlier build. For a large batch scan each list once. For a few missing
@@ -26648,6 +26654,103 @@ mod tests {
         for file in &staged {
             assert_eq!(file.has_temp(), missing.contains(&file.digest));
         }
+    }
+
+    #[test]
+    fn commit_recovers_across_four_eviction_waves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::at(tmp.path().join("cache")).unwrap();
+        let roots = Roots::default();
+        let detail = encode_detail(0, b"ok", b"");
+        // Seed four separate unit entries whose objects the whole build will
+        // borrow (no private temp copies), then evict them one wave per commit
+        // attempt across four consecutive rounds.
+        let mut outputs = Vec::new();
+        let mut unit_keys = Vec::new();
+        for wave in 0..4_u8 {
+            let path = tmp.path().join(format!("wave-{wave}.o"));
+            fs::write(&path, format!("wave-object-payload-{wave}")).unwrap();
+            let file = store.stage(&path, &roots).unwrap();
+            let out = Output {
+                root: roots::ABSOLUTE,
+                path,
+                digest: file.digest,
+                mode: file.mode,
+                size: file.size,
+                encoding: file.encoding,
+            };
+            let unit_manifest = Manifest {
+                outputs: vec![out.clone()],
+                detail: *blake3::hash(&detail).as_bytes(),
+                ..Default::default()
+            };
+            let mut unit_staged = [file];
+            let key = store
+                .commit(
+                    "Rust compiler",
+                    &[wave + 10; 32],
+                    &unit_manifest,
+                    &detail,
+                    5,
+                    &mut unit_staged,
+                )
+                .unwrap()
+                .expect("unit stored");
+            unit_keys.push(key);
+            outputs.push(out);
+        }
+        let whole_manifest = Manifest {
+            outputs: outputs.clone(),
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let mut staged: Vec<Staged> = Vec::new();
+        let mut waves_recovered = 0_usize;
+        let mut stored_key = None;
+        for attempt in 0..MAX_COMMIT_ATTEMPTS {
+            if let Some(key) = unit_keys.get(attempt) {
+                store.retire(key);
+            }
+            match store
+                .commit_with_missing(
+                    "whole build",
+                    &[77; 32],
+                    &whole_manifest,
+                    &detail,
+                    20,
+                    &mut staged,
+                    crate::cas::RecordIndex::Plans(&[]),
+                )
+                .unwrap()
+            {
+                crate::cas::CommitOutcome::Stored(key) => {
+                    stored_key = Some(key);
+                    break;
+                }
+                crate::cas::CommitOutcome::Missing(missing)
+                    if attempt + 1 < MAX_COMMIT_ATTEMPTS =>
+                {
+                    assert_eq!(
+                        missing,
+                        vec![outputs.get(attempt).expect("expected wave output").digest]
+                    );
+                    assert!(restage_evicted(
+                        &mut store,
+                        &roots,
+                        &whole_manifest.outputs,
+                        &missing,
+                        &mut staged,
+                    ));
+                    waves_recovered += 1;
+                }
+                other => panic!(
+                    "unexpected commit outcome on attempt {attempt}: {:?}",
+                    std::mem::discriminant(&other)
+                ),
+            }
+        }
+        assert_eq!(waves_recovered, 4);
+        assert!(stored_key.is_some());
     }
 
     #[test]

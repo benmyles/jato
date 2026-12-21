@@ -64946,3 +64946,103 @@ fn main() {
     assert_eq!(p.count("build_hit"), hits_before + 1, "{why_hit}");
     assert_eq!(app_out(), b"43\n");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn whole_build_recovers_after_mid_build_cache_eviction() {
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        p.root.join("dep/Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        p.root.join("dep/src/lib.rs"),
+        "pub fn value() -> u32 { 42 }\n",
+    );
+    write(
+        p.root.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\ndep = { path = \"../dep\" }\n\
+         [build-dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    // Once `dep` has already been compiled/restored as a build-dependency,
+    // `app`'s build script runs `jato gc 0` on the isolated test cache to
+    // simulate concurrent capacity eviction wiping borrowed unit objects before
+    // the enclosing whole build publishes.
+    write(
+        p.root.join("app/build.rs"),
+        &format!(
+            "fn main() {{\n\
+                 let _ = dep::value();\n\
+                 let status = std::process::Command::new({:?})\n\
+                     .args([\"gc\", \"0\"])\n\
+                     .env_remove(\"JATO_SESSION\")\n\
+                     .status()\n\
+                     .expect(\"run jato gc 0\");\n\
+                 assert!(status.success(), \"jato gc 0 failed: {{status}}\");\n\
+             }}\n",
+            env!("CARGO_BIN_EXE_jato")
+        ),
+    );
+    write(
+        p.root.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", dep::value()); }\n",
+    );
+
+    // 1. Warm `dep`'s unit record without storing a whole build yet.
+    let warm_target = p.root.join("target-warm");
+    success(
+        p.command()
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("CARGO_TARGET_DIR", &warm_target)
+            .args(["build", "-q", "-p", "dep"]),
+    );
+
+    // 2. Build the workspace with whole builds enabled. `dep` hits from cache
+    //    (borrowed output, no private staged copy), then `app/build.rs` evicts
+    //    the entire cache before whole-build publication. Jato must detect the
+    //    evicted borrowed outputs, restage them from disk, and store the whole
+    //    build cleanly.
+    let log = p.temp.path().join("evict-whole.log");
+    let target = p.root.join("target-evict");
+    success(
+        p.command()
+            .env("CARGO_TARGET_DIR", &target)
+            .env("JATO_LOG", &log)
+            .args(["build", "-q"]),
+    );
+    let log_text = fs::read_to_string(&log).unwrap();
+    let why =
+        String::from_utf8(success(p.command().env("CARGO_TARGET_DIR", &target).arg("why")).stdout)
+            .unwrap();
+    assert_eq!(
+        success(&mut Command::new(target.join("debug/app"))).stdout,
+        b"42\n"
+    );
+    assert_eq!(p.count("build_uncacheable"), 0, "{why}\n{log_text}");
+    assert_eq!(p.count("build_stored"), 1, "{why}\n{log_text}");
+    assert!(
+        log_text.contains("re-staged ")
+            && log_text.contains("concurrently evicted object(s) from disk"),
+        "expected restage recovery in log:\n{log_text}"
+    );
+
+    // 3. Clearing the target and repeating must restore the whole build from
+    //    cache without running Cargo or `app/build.rs` again.
+    fs::remove_dir_all(&target).unwrap();
+    let hits_before = p.count("build_hit");
+    success(
+        p.command()
+            .env("CARGO_TARGET_DIR", &target)
+            .args(["build", "-q"]),
+    );
+    assert_eq!(p.count("build_hit"), hits_before + 1, "{why}");
+    assert_eq!(
+        success(&mut Command::new(target.join("debug/app"))).stdout,
+        b"42\n"
+    );
+}

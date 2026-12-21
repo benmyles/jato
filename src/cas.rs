@@ -798,6 +798,70 @@ impl PreparedObject {
     }
 }
 
+fn unlink_identity(objects: &Directory, path: &Path, identity: (u64, u64)) {
+    use std::os::unix::fs::MetadataExt;
+    let _ = in_object_shard(objects, path, false, |dest| {
+        let m = fs::symlink_metadata(dest)?;
+        if (m.dev(), m.ino()) == identity {
+            fs::remove_file(dest)?;
+        }
+        Ok(())
+    });
+}
+
+/// Remove unclaimed, unindexed pre-publication hard links outside the index
+/// writer lock if publication declines or aborts before committing.
+struct PreparedCleanup<'a> {
+    env: &'a Env,
+    tables: &'a Tables,
+    objects: &'a Directory,
+    prepared: &'a [PreparedObject],
+    active: bool,
+}
+
+impl Drop for PreparedCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.active || self.prepared.is_empty() {
+            return;
+        }
+        // Never unlink a prepared link that validly refilled a live indexed
+        // object row with the same encoding. Keep read snapshots short and
+        // drop them before unlinking files.
+        let mut unindexed = Vec::new();
+        for (base, chunk) in self.prepared.chunks(1024).enumerate() {
+            let Ok(ro) = self.env.begin_ro() else {
+                return;
+            };
+            for (offset, obj) in chunk.iter().enumerate() {
+                let stale = match ro.get(self.tables.objects, &obj.digest) {
+                    Ok(Some(bytes)) => {
+                        index::ObjectRow::decode(bytes).is_some_and(|row| row.packed != obj.packed)
+                    }
+                    Ok(None) => true,
+                    Err(_) => false,
+                };
+                if stale {
+                    unindexed.push(base * 1024 + offset);
+                }
+            }
+        }
+        if unindexed.is_empty() {
+            return;
+        }
+        if std::thread::panicking() {
+            for i in unindexed {
+                let obj = &self.prepared[i];
+                unlink_identity(self.objects, &obj.path, obj.identity);
+            }
+        } else {
+            let _ = process_files(unindexed.len(), |pos| {
+                let obj = &self.prepared[unindexed[pos]];
+                unlink_identity(self.objects, &obj.path, obj.identity);
+            });
+        }
+    }
+}
+
 /// Remove newly moved object files if a commit transaction rolls back before
 /// publishing them in `libmdbx`, preventing orphaned files under `objects/`.
 struct CommitGuard<'a> {
@@ -850,15 +914,15 @@ impl<'a> CommitGuard<'a> {
 
 impl Drop for CommitGuard<'_> {
     fn drop(&mut self) {
-        use std::os::unix::fs::MetadataExt;
-        if !self.committed {
-            for (path, identity) in &self.moved {
-                let _ = in_object_shard(self.objects, path, false, |dest| {
-                    let m = fs::symlink_metadata(dest)?;
-                    if (m.dev(), m.ino()) == *identity {
-                        fs::remove_file(dest)?;
-                    }
-                    Ok(())
+        if !self.committed && !self.moved.is_empty() {
+            if std::thread::panicking() {
+                for (path, identity) in &self.moved {
+                    unlink_identity(self.objects, path, *identity);
+                }
+            } else {
+                let _ = process_files(self.moved.len(), |i| {
+                    let (path, identity) = &self.moved[i];
+                    unlink_identity(self.objects, path, *identity);
                 });
             }
         }
@@ -7298,25 +7362,41 @@ impl Store {
                 }
             })
             .collect();
-        // Reject oversized entries before linking any files. A private
-        // copy can already have been published by another command. Check
-        // the index only if those copies could change the decision.
+        // Reject oversized entries and already-evicted borrowed outputs before
+        // linking any files or waiting on the index writer. A private copy can
+        // already have been published by another command.
         let object_limit = limit / 2 - metadata_bytes;
         let private_count = outputs.partition_point(|&i| staged[i].has_temp());
         let private = &outputs[..private_count];
         let staged_bytes = private
             .iter()
             .fold(0u64, |sum, &i| sum.saturating_add(staged[i].stored));
-        if staged_bytes > object_limit {
+        let need_missing_precheck = private_count < linked_set.len();
+        if staged_bytes > object_limit || need_missing_precheck {
             let ro = self.env.begin_ro()?;
-            let mut bytes = 0u64;
-            for &i in &outputs {
-                let output = &staged[i];
-                if output.has_temp() && !ro.exists(self.tables.objects, &output.digest)? {
-                    bytes = bytes.saturating_add(output.stored);
-                    if bytes > object_limit {
-                        return Ok(CommitOutcome::TooLarge);
+            if staged_bytes > object_limit {
+                let mut bytes = 0u64;
+                for &i in private {
+                    let output = &staged[i];
+                    if !ro.exists(self.tables.objects, &output.digest)? {
+                        bytes = bytes.saturating_add(output.stored);
+                        if bytes > object_limit {
+                            return Ok(CommitOutcome::TooLarge);
+                        }
                     }
+                }
+            }
+            if need_missing_precheck && !ro.exists(self.tables.entries, &key)? {
+                let mut missing = Vec::new();
+                for digest in linked.as_chunks::<32>().0 {
+                    if !unique.get(digest).is_some_and(|&i| staged[i].has_temp())
+                        && !ro.exists(self.tables.objects, digest)?
+                    {
+                        missing.push(*digest);
+                    }
+                }
+                if !missing.is_empty() {
+                    return Ok(CommitOutcome::Missing(missing));
                 }
             }
         }
@@ -7334,25 +7414,22 @@ impl Store {
                 None
             }
         };
-        let prepared: Vec<_> = if matches!(secondary, RecordIndex::State { .. }) {
-            let started = std::time::Instant::now();
-            let (workers, links) = process_files(private.len(), |i| link(&private[i]));
-            let prepared: Vec<_> = links.into_iter().flatten().collect();
-            if env::var_os("JATO_LOG").is_some() {
-                crate::command::log(
-                    "state-links",
-                    format_args!(
-                        "temps={} linked={} workers={workers} link_us={}",
-                        private.len(),
-                        prepared.len(),
-                        started.elapsed().as_micros()
-                    ),
-                );
-            }
-            prepared
-        } else {
-            private.iter().filter_map(link).collect()
-        };
+        let started = matches!(secondary, RecordIndex::State { .. }).then(std::time::Instant::now);
+        let (workers, links) = process_files(private.len(), |i| link(&private[i]));
+        let prepared: Vec<_> = links.into_iter().flatten().collect();
+        if let Some(started) = started
+            && env::var_os("JATO_LOG").is_some()
+        {
+            crate::command::log(
+                "state-links",
+                format_args!(
+                    "temps={} linked={} workers={workers} link_us={}",
+                    private.len(),
+                    prepared.len(),
+                    started.elapsed().as_micros()
+                ),
+            );
+        }
         // Authenticate the selection against the final manifest key before
         // taking the writer. No separate publication can race eviction.
         let markers = match secondary {
@@ -7391,6 +7468,13 @@ impl Store {
             markers,
             launch,
         };
+        let mut prepared_cleanup = PreparedCleanup {
+            env: &self.env,
+            tables: &self.tables,
+            objects: &self.objects,
+            prepared: &entry.prepared,
+            active: true,
+        };
         let item = Submission {
             entry: &entry,
             producer,
@@ -7406,6 +7490,8 @@ impl Store {
         if let Publication::Declined(outcome) = result {
             return Ok(outcome);
         }
+        prepared_cleanup.active = false;
+        drop(prepared_cleanup);
         self.counts.clear();
         self.used.clear();
         self.noted.clear();
@@ -7591,12 +7677,22 @@ impl Store {
     /// direction, apply followers in order under one rollback guard.
     fn group(
         &self,
-        mut wg: WriteGuard<'_>,
+        wg: WriteGuard<'_>,
         leader: Option<Submission<'_>>,
         others: Vec<JointWrite>,
         restored: &[PlanWrite],
         queue: &mut Option<crate::ofd_lock::OfdLock>,
     ) -> Result<Option<Publication>> {
+        // Keep follower reply senders outliving `wg` and `guard` so any
+        // rollback unlinks claimed/installed files under the writer lock
+        // before waking followers to retry.
+        let mut replies = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut refreshed = Vec::new();
+        let mut abandoned = Vec::new();
+        let mut remaining = others;
+        remaining.reverse();
+        let mut wg = wg;
         let mut guard = CommitGuard::new(&self.objects);
         let mut limit = leader.as_ref().map(|item| item.entry.limit);
         // Only plans, scripts and saved state can join a group.
@@ -7607,20 +7703,20 @@ impl Store {
         if matches!(first, Some(Publication::Declined(_))) {
             return Ok(first);
         }
-        let mut replies = Vec::new();
-        #[cfg(target_os = "linux")]
-        let mut refreshed = Vec::new();
-        for queued in others {
-            let (budget, apply, reply) = match queued {
+        while let Some(queued) = remaining.pop() {
+            let (budget, apply) = match queued {
                 JointWrite::Publish {
                     limit,
                     apply,
                     reply,
-                } => (limit, apply, reply),
+                } => {
+                    abandoned.push(reply);
+                    (limit, apply)
+                }
                 #[cfg(target_os = "linux")]
                 JointWrite::Refresh(update, done) => {
-                    update.apply(self, &mut wg.tx)?;
                     refreshed.push(done);
+                    update.apply(self, &mut wg.tx)?;
                     continue;
                 }
             };
@@ -7648,6 +7744,7 @@ impl Store {
                 !matches!(result, Publication::Declined(_)),
                 "queued item lost an object or exceeded the budget"
             );
+            let reply = abandoned.pop().expect("reply pushed before apply");
             replies.push((reply, result));
         }
         self.write_plans(&mut wg.tx, restored)?;
@@ -7674,17 +7771,18 @@ impl Store {
             force = evicted.force_sync;
             wg.record_group_eviction(evicted);
         }
-        wg.finish_unit(&self.env, &self.stamps, force, sync, move || {
+        wg.finish_unit(&self.env, &self.stamps, force, sync, || {
             guard.commit();
             drop(queue.take());
             // The rows are visible and no rollback can touch the files.
             // Wake joined workers before the periodic sync and cleanup.
-            // An aborted transaction drops these senders without a reply.
-            for (reply, result) in replies {
+            // On an aborted commit, `guard` drops here under the writer lock
+            // while `replies` and `refreshed` drop only after `wg` releases it.
+            for (reply, result) in replies.drain(..) {
                 let _ = reply.send(result);
             }
             #[cfg(target_os = "linux")]
-            for done in refreshed {
+            for done in refreshed.drain(..) {
                 let _ = done.send(());
             }
         })?;
@@ -7814,17 +7912,6 @@ impl Store {
         // reader is about to retire. Give a repair a fresh entry ID even
         // if every byte of the recorded result is unchanged.
         let supplied = recheck || !entry.prepared.is_empty();
-        let mut placed = HashSet::with_capacity(entry.prepared.len());
-        for object in &entry.prepared {
-            let digest = object.digest;
-            // Check before validating our unindexed link. A retiring
-            // writer can still be unlinking that name after commit.
-            wg.protect_new(&digest)?;
-            if object.claim(&wg.tx, &self.tables, guard)? {
-                placed.insert(digest);
-            }
-        }
-        wg.mark(|p| &mut p.claim);
         // A key covers the observations, not the files this invocation
         // wrote. Cargo can refresh .rustc_info.json under the same key.
         // If just the metadata changed, leave the object references alone.
@@ -7852,6 +7939,45 @@ impl Store {
                 } else {
                     false
                 });
+        // Check for concurrently evicted borrowed outputs and oversized new
+        // payloads before claiming prepared links. Declining early avoids
+        // statting or tracking prepared objects under the writer lock;
+        // `PreparedCleanup` unlinks unindexed links in parallel after `wg`
+        // drops.
+        if !existing {
+            let mut missing = Vec::new();
+            let mut new_bytes = 0u64;
+            for digest in digests {
+                if !wg.tx.exists(self.tables.objects, digest)? {
+                    if let Some(&i) = unique.get(digest)
+                        && files.info(i).private
+                    {
+                        new_bytes = new_bytes.saturating_add(files.info(i).stored);
+                    } else {
+                        missing.push(*digest);
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                wg.mark(|p| &mut p.check);
+                return Ok(Publication::Declined(CommitOutcome::Missing(missing)));
+            }
+            if new_bytes > object_limit {
+                wg.mark(|p| &mut p.check);
+                return Ok(Publication::Declined(CommitOutcome::TooLarge));
+            }
+        }
+        let mut placed = HashSet::with_capacity(entry.prepared.len());
+        for object in &entry.prepared {
+            let digest = object.digest;
+            // Check before validating our unindexed link. A retiring
+            // writer can still be unlinking that name after commit.
+            wg.protect_new(&digest)?;
+            if object.claim(&wg.tx, &self.tables, guard)? {
+                placed.insert(digest);
+            }
+        }
+        wg.mark(|p| &mut p.claim);
         // Decide which objects need index rows before consuming any
         // temporary files. On a miss, roll back the prepared links and
         // retain the temporary names for the retry.
@@ -17130,6 +17256,635 @@ mod tests {
         assert!(
             remote_candidates.contains(&promoted_key) && !remote_candidates.contains(&first_key),
             "remote must hold only promoted key, got {remote_candidates:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn declined_missing_prechecks_and_cleans_prepared_links_outside_writer_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache.clone())?;
+        let roots = Roots::default();
+        let detail = crate::command::encode_detail(0, b"ok", b"");
+
+        // 1. Read-only pre-check returns CommitOutcome::Missing without waiting
+        // on index-writer.lock or linking any prepared object files.
+        let borrowed_path = dir.path().join("borrowed");
+        fs::write(&borrowed_path, b"borrowed-object-bytes")?;
+        let borrowed_digest = *blake3::hash(b"borrowed-object-bytes").as_bytes();
+        let mut staged = Vec::new();
+        let mut outputs = Vec::new();
+        for i in 0..40_u32 {
+            let path = dir.path().join(format!("priv-{i}"));
+            fs::write(&path, format!("private-payload-{i:04}"))?;
+            let file = store.stage(&path, &roots)?;
+            assert!(file.has_temp());
+            outputs.push(crate::manifest::Output {
+                root: crate::roots::ABSOLUTE,
+                path,
+                digest: file.digest,
+                size: file.size,
+                mode: file.mode,
+                encoding: file.encoding,
+            });
+            staged.push(file);
+        }
+        outputs.push(crate::manifest::Output {
+            root: crate::roots::ABSOLUTE,
+            path: borrowed_path.clone(),
+            digest: borrowed_digest,
+            size: b"borrowed-object-bytes".len() as u64,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        });
+        let manifest = Manifest {
+            outputs: outputs.clone(),
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let recipe = [91; 32];
+        let obj_paths: Vec<PathBuf> = staged
+            .iter()
+            .map(|s| object_path(&store.dir, &s.digest, s.packed))
+            .collect();
+
+        // Hold index-writer.lock while calling commit_with_missing. A writer
+        // acquisition here would deadlock; the RO pre-check must return at once.
+        let gate = crate::ofd_lock::OfdLock::lock(&cache, "index-writer", 0)?;
+        let precheck = store.commit_with_missing(
+            "whole build",
+            &recipe,
+            &manifest,
+            &detail,
+            10,
+            &mut staged,
+            RecordIndex::Plans(&[]),
+        )?;
+        drop(gate);
+        assert!(
+            matches!(precheck, CommitOutcome::Missing(ref m) if m == &[borrowed_digest]),
+            "RO pre-check must report the missing borrowed digest immediately"
+        );
+        for (file, obj) in staged.iter().zip(&obj_paths) {
+            assert!(file.has_temp(), "private temp must survive RO Missing");
+            assert!(
+                !obj.exists(),
+                "RO Missing must not create prepared link {}",
+                obj.display()
+            );
+        }
+
+        // 2. Racing eviction after RO pre-check (while waiting on the writer):
+        // commit the borrowed object first so the publisher passes RO pre-check,
+        // parallel-links all 40 prepared files, and queues on index-writer.lock.
+        let mut borrowed_staged = [store.stage(&borrowed_path, &roots)?];
+        let borrowed_manifest = Manifest {
+            outputs: vec![outputs.last().unwrap().clone()],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let borrowed_key = store
+            .commit(
+                "Rust compiler",
+                &[92; 32],
+                &borrowed_manifest,
+                &detail,
+                5,
+                &mut borrowed_staged,
+            )?
+            .expect("borrowed entry stored");
+        assert!(store.has_object(&borrowed_digest));
+
+        // Hold the writer transaction while a worker passes RO pre-check and
+        // creates all 40 prepared hard links, then retire the borrowed object
+        // inside that writer transaction before releasing the lock.
+        let mut wg = WriteGuard::begin(&store.env, &store.dir, "test-race")?;
+        let worker_cache = cache.clone();
+        let worker_manifest = manifest.clone();
+        let worker_detail = detail.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut worker_staged = staged;
+        let handle = std::thread::spawn(move || {
+            let mut worker = Store::at(worker_cache).unwrap();
+            let outcome = worker
+                .commit_with_missing(
+                    "whole build",
+                    &recipe,
+                    &worker_manifest,
+                    &worker_detail,
+                    10,
+                    &mut worker_staged,
+                    RecordIndex::Plans(&[]),
+                )
+                .unwrap();
+            let _ = done_tx.send((outcome, worker_staged));
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !obj_paths.iter().all(|p| p.exists()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not link prepared objects before waiting on writer"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Replace one prepared path with a distinct inode to prove
+        // PreparedCleanup never removes a concurrent publisher's file.
+        let replaced_path = obj_paths[0].clone();
+        fs::remove_file(&replaced_path)?;
+        fs::write(&replaced_path, b"concurrent-replacement")?;
+        // Retire the borrowed entry and its object row before releasing wg.
+        let removed =
+            index::Removals::retire(&mut wg.tx, &store.tables, &store.dir, &borrowed_key)?;
+        assert!(removed.entries > 0);
+        wg.record_removals(removed, Default::default());
+        wg.commit_synced(&store.env, &store.stamps)?;
+
+        let (raced, mut worker_staged) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker did not finish after writer release");
+        handle.join().unwrap();
+        assert!(
+            matches!(raced, CommitOutcome::Missing(ref m) if m == &[borrowed_digest]),
+            "racing eviction must return Missing without claiming or stalling writer"
+        );
+        assert_eq!(
+            fs::read(&replaced_path)?,
+            b"concurrent-replacement",
+            "PreparedCleanup must preserve a concurrent replacement inode"
+        );
+        for obj in &obj_paths[1..] {
+            assert!(
+                !obj.exists(),
+                "PreparedCleanup must remove unclaimed link {}",
+                obj.display()
+            );
+        }
+        for file in &worker_staged {
+            assert!(file.has_temp(), "private temps must remain for retry");
+        }
+        // Clean up the synthetic replacement, restage the borrowed file, and
+        // confirm the retry commits cleanly.
+        fs::remove_file(&replaced_path)?;
+        let restaged = store
+            .restage_many(&[borrowed_path.as_path()], &roots)
+            .pop()
+            .unwrap()?;
+        worker_staged.push(restaged);
+        let stored = store.commit_with_missing(
+            "whole build",
+            &recipe,
+            &manifest,
+            &detail,
+            10,
+            &mut worker_staged,
+            RecordIndex::Plans(&[]),
+        )?;
+        assert!(
+            matches!(stored, CommitOutcome::Stored(_)),
+            "retry after restaging must store cleanly"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn declined_too_large_cleans_prepared_links_outside_writer_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache.clone())?;
+        let roots = Roots::default();
+        let detail = crate::command::encode_detail(0, b"ok", b"");
+
+        // Commit a 12 KiB object first so the RO pre-check sees it already in
+        // `tables.objects` and estimates new bytes below half the 20 KiB budget.
+        let shared_path = dir.path().join("shared");
+        fs::write(&shared_path, vec![0x5a; 12 * 1024])?;
+        let mut shared_staged = [store.stage(&shared_path, &roots)?];
+        let shared_manifest = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::ABSOLUTE,
+                path: shared_path.clone(),
+                digest: shared_staged[0].digest,
+                size: shared_staged[0].size,
+                mode: shared_staged[0].mode,
+                encoding: shared_staged[0].encoding,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let shared_key = store
+            .commit(
+                "Rust compiler",
+                &[93; 32],
+                &shared_manifest,
+                &detail,
+                5,
+                &mut shared_staged,
+            )?
+            .expect("shared stored");
+
+        // Prepare a second entry carrying a private copy of `shared` plus a
+        // fresh 2 KiB private object. With `shared` present, new bytes = 2 KiB
+        // (<= 10 KiB half-budget). Once `shared` is evicted while waiting on
+        // the writer, new bytes = 14 KiB (> 10 KiB) -> TooLarge inside writer!
+        let fresh_path = dir.path().join("fresh");
+        fs::write(&fresh_path, vec![0x3c; 2 * 1024])?;
+        let shared_copy = store
+            .restage_many(&[shared_path.as_path()], &roots)
+            .pop()
+            .unwrap()?;
+        let fresh_copy = store
+            .restage_many(&[fresh_path.as_path()], &roots)
+            .pop()
+            .unwrap()?;
+        let fresh_obj = object_path(&store.dir, &fresh_copy.digest, fresh_copy.packed);
+        let manifest = Manifest {
+            outputs: vec![
+                crate::manifest::Output {
+                    root: crate::roots::ABSOLUTE,
+                    path: shared_path,
+                    digest: shared_copy.digest,
+                    size: shared_copy.size,
+                    mode: shared_copy.mode,
+                    encoding: shared_copy.encoding,
+                },
+                crate::manifest::Output {
+                    root: crate::roots::ABSOLUTE,
+                    path: fresh_path,
+                    digest: fresh_copy.digest,
+                    size: fresh_copy.size,
+                    mode: fresh_copy.mode,
+                    encoding: fresh_copy.encoding,
+                },
+            ],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+
+        let mut wg = WriteGuard::begin(&store.env, &store.dir, "test-toolarge")?;
+        let worker_cache = cache.clone();
+        let worker_manifest = manifest.clone();
+        let worker_detail = detail.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut worker = Store::at(worker_cache).unwrap();
+            worker.env_limit = Some(20 * 1024);
+            let mut batch = vec![shared_copy, fresh_copy];
+            let outcome = worker
+                .commit_with_missing(
+                    "whole build",
+                    &[94; 32],
+                    &worker_manifest,
+                    &worker_detail,
+                    10,
+                    &mut batch,
+                    RecordIndex::Plans(&[]),
+                )
+                .unwrap();
+            let _ = done_tx.send((outcome, batch));
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !fresh_obj.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not link fresh object before waiting on writer"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let removed = index::Removals::retire(&mut wg.tx, &store.tables, &store.dir, &shared_key)?;
+        assert!(removed.entries > 0);
+        wg.record_removals(removed, Default::default());
+        wg.commit_synced(&store.env, &store.stamps)?;
+
+        let (outcome, batch) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker did not finish TooLarge decline");
+        handle.join().unwrap();
+        assert!(
+            matches!(outcome, CommitOutcome::TooLarge),
+            "evicted shared object must trigger TooLarge inside writer"
+        );
+        assert!(
+            !fresh_obj.exists(),
+            "TooLarge rollback must remove prepared link outside writer lock"
+        );
+        assert!(batch.iter().all(Staged::has_temp));
+        Ok(())
+    }
+
+    #[test]
+    fn group_rollback_unlinks_claimed_objects_before_waking_followers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache.clone())?;
+        let roots = Roots::default();
+
+        // 1. A follower in `group()` that claims a prepared link into `guard`
+        // and then fails must never be woken before `guard` unlinks that link
+        // under the writer lock.
+        let file_path = dir.path().join("follower.d");
+        fs::write(&file_path, b"follower-dep-info-bytes")?;
+        let staged = store.stage(&file_path, &roots)?;
+        let prepared = PreparedObject::link(&store.objects, &cache, &staged)?;
+        let obj_path = prepared.path.clone();
+        assert!(obj_path.exists());
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let watcher_path = obj_path.clone();
+        let watcher_cache = cache.clone();
+        let watcher = std::thread::spawn(move || {
+            assert!(
+                reply_rx.recv().is_err(),
+                "rolled-back group must drop follower sender without replying"
+            );
+            // At the exact instant the follower wakes, the rollback unlink and
+            // writer lock release must both already have finished.
+            assert!(
+                !watcher_path.exists(),
+                "claimed prepared link must be unlinked before waking follower"
+            );
+            assert!(
+                crate::ofd_lock::OfdLock::try_lock(&watcher_cache, "index-writer", 0)
+                    .unwrap()
+                    .is_some(),
+                "index writer lock must be released before waking follower"
+            );
+            let _ = checked_tx.send(());
+        });
+
+        let wg = WriteGuard::begin(&store.env, &store.dir, "publish")?;
+        let mut queue = None;
+        let err = store.group(
+            wg,
+            None,
+            vec![JointWrite::Publish {
+                limit: store.budget()?,
+                apply: Box::new(move |store, wg, guard| {
+                    assert!(prepared.claim(&wg.tx, &store.tables, guard)?);
+                    anyhow::bail!("simulated follower failure after claiming link")
+                }),
+                reply: reply_tx,
+            }],
+            &[],
+            &mut queue,
+        );
+        assert!(err.is_err());
+        checked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("follower wakeup check did not complete");
+        watcher.join().unwrap();
+
+        // 2. Two concurrent `Plans` units sharing an identical output (such as
+        // two binary crates' 0-byte `.rmeta` files) must leave every committed
+        // object intact on disk even if a colliding pre-link triggers `group()`
+        // rollback and retry.
+        let detail = crate::command::encode_detail(0, b"ok", b"");
+        let empty = dir.path().join("empty.rmeta");
+        fs::write(&empty, b"")?;
+        let app_d = dir.path().join("app.d");
+        fs::write(&app_d, b"app-dep-info")?;
+        let tool_d = dir.path().join("tool.d");
+        fs::write(&tool_d, b"tool-dep-info")?;
+
+        let shared = Arc::new(SharedStamps::new());
+        let mut s_tool = Store::at(cache.clone())?;
+        s_tool.shared = Some(Arc::clone(&shared));
+        let mut s_app = Store::at(cache.clone())?;
+        s_app.shared = Some(Arc::clone(&shared));
+
+        let mut tool_staged = vec![
+            s_tool.stage(&tool_d, &roots)?,
+            s_tool.stage(&empty, &roots)?,
+        ];
+        let mut app_staged = vec![s_app.stage(&app_d, &roots)?, s_app.stage(&empty, &roots)?];
+        let make_manifest = |paths: &[&Path], staged: &[Staged]| Manifest {
+            outputs: paths
+                .iter()
+                .zip(staged)
+                .map(|(p, s)| crate::manifest::Output {
+                    root: crate::roots::ABSOLUTE,
+                    path: p.to_path_buf(),
+                    digest: s.digest,
+                    size: s.size,
+                    mode: s.mode,
+                    encoding: s.encoding,
+                })
+                .collect(),
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let tool_manifest = make_manifest(&[&tool_d, &empty], &tool_staged);
+        let app_manifest = make_manifest(&[&app_d, &empty], &app_staged);
+        let app_d_obj = object_path(&cache, &app_staged[0].digest, app_staged[0].packed);
+        let tool_d_obj = object_path(&cache, &tool_staged[0].digest, tool_staged[0].packed);
+        let empty_obj = object_path(&cache, &app_staged[1].digest, app_staged[1].packed);
+
+        let gate = crate::ofd_lock::OfdLock::lock(&cache, "index-writer", 0)?;
+        let d_tool = detail.clone();
+        let d_app = detail.clone();
+        let h_tool = std::thread::spawn(move || {
+            s_tool.commit_with_missing(
+                "Rust compiler",
+                &[101; 32],
+                &tool_manifest,
+                &d_tool,
+                10,
+                &mut tool_staged,
+                RecordIndex::Plans(&[]),
+            )
+        });
+        let h_app = std::thread::spawn(move || {
+            s_app.commit_with_missing(
+                "Rust compiler",
+                &[102; 32],
+                &app_manifest,
+                &d_app,
+                10,
+                &mut app_staged,
+                RecordIndex::Plans(&[]),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !(app_d_obj.exists() && tool_d_obj.exists() && empty_obj.exists()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "concurrent units did not prepare object links"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(gate);
+        assert!(matches!(h_tool.join().unwrap()?, CommitOutcome::Stored(_)));
+        assert!(matches!(h_app.join().unwrap()?, CommitOutcome::Stored(_)));
+        assert!(app_d_obj.exists(), "app.d object must stay on disk");
+        assert!(tool_d_obj.exists(), "tool.d object must stay on disk");
+        assert!(empty_obj.exists(), "shared empty object must stay on disk");
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_cleanup_preserves_refill_of_indexed_object() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache.clone())?;
+        let roots = Roots::default();
+        let detail = crate::command::encode_detail(0, b"ok", b"");
+
+        // Commit a live object `refill` and a borrowed object `borrowed`.
+        let refill_path = dir.path().join("refill");
+        fs::write(&refill_path, b"live-indexed-refill-bytes")?;
+        let mut refill_init = [store.stage(&refill_path, &roots)?];
+        let refill_obj = object_path(&cache, &refill_init[0].digest, refill_init[0].packed);
+        let refill_manifest = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::ABSOLUTE,
+                path: refill_path.clone(),
+                digest: refill_init[0].digest,
+                size: refill_init[0].size,
+                mode: refill_init[0].mode,
+                encoding: refill_init[0].encoding,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        store
+            .commit(
+                "Rust compiler",
+                &[103; 32],
+                &refill_manifest,
+                &detail,
+                5,
+                &mut refill_init,
+            )?
+            .expect("refill stored");
+
+        let borrowed_path = dir.path().join("borrowed");
+        fs::write(&borrowed_path, b"borrowed-bytes-to-evict")?;
+        let mut borrowed_init = [store.stage(&borrowed_path, &roots)?];
+        let borrowed_digest = borrowed_init[0].digest;
+        let borrowed_manifest = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::ABSOLUTE,
+                path: borrowed_path.clone(),
+                digest: borrowed_init[0].digest,
+                size: borrowed_init[0].size,
+                mode: borrowed_init[0].mode,
+                encoding: borrowed_init[0].encoding,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let borrowed_key = store
+            .commit(
+                "Rust compiler",
+                &[104; 32],
+                &borrowed_manifest,
+                &detail,
+                5,
+                &mut borrowed_init,
+            )?
+            .expect("borrowed stored");
+
+        // Simulate `discard_rejected` vacating `refill_obj` while keeping its
+        // live row in `tables.objects`.
+        fs::remove_file(&refill_obj)?;
+        assert!(!refill_obj.exists());
+
+        // Stage a fresh entry carrying a private copy of `refill`, an unindexed
+        // `fresh` object, and the borrowed object (no private copy).
+        let fresh_path = dir.path().join("fresh");
+        fs::write(&fresh_path, b"unindexed-fresh-bytes")?;
+        let refill_copy = store
+            .restage_many(&[refill_path.as_path()], &roots)
+            .pop()
+            .unwrap()?;
+        let fresh_copy = store
+            .restage_many(&[fresh_path.as_path()], &roots)
+            .pop()
+            .unwrap()?;
+        let fresh_obj = object_path(&cache, &fresh_copy.digest, fresh_copy.packed);
+        let manifest = Manifest {
+            outputs: vec![
+                crate::manifest::Output {
+                    root: crate::roots::ABSOLUTE,
+                    path: refill_path,
+                    digest: refill_copy.digest,
+                    size: refill_copy.size,
+                    mode: refill_copy.mode,
+                    encoding: refill_copy.encoding,
+                },
+                crate::manifest::Output {
+                    root: crate::roots::ABSOLUTE,
+                    path: fresh_path,
+                    digest: fresh_copy.digest,
+                    size: fresh_copy.size,
+                    mode: fresh_copy.mode,
+                    encoding: fresh_copy.encoding,
+                },
+                crate::manifest::Output {
+                    root: crate::roots::ABSOLUTE,
+                    path: borrowed_path,
+                    digest: borrowed_digest,
+                    size: b"borrowed-bytes-to-evict".len() as u64,
+                    mode: 0o644,
+                    encoding: Encoding::Raw,
+                },
+            ],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+
+        // Hold the writer while the worker passes RO pre-check and creates
+        // prepared links for both `refill` (filling the vacant indexed slot)
+        // and `fresh` (unindexed), then retire `borrowed` so the worker
+        // declines inside the writer and runs `PreparedCleanup` outside it.
+        let mut wg = WriteGuard::begin(&store.env, &store.dir, "test-refill")?;
+        let worker_cache = cache.clone();
+        let worker_manifest = manifest.clone();
+        let worker_detail = detail.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut worker = Store::at(worker_cache).unwrap();
+            let mut batch = vec![refill_copy, fresh_copy];
+            let outcome = worker
+                .commit_with_missing(
+                    "whole build",
+                    &[105; 32],
+                    &worker_manifest,
+                    &worker_detail,
+                    10,
+                    &mut batch,
+                    RecordIndex::Plans(&[]),
+                )
+                .unwrap();
+            let _ = done_tx.send(outcome);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !(refill_obj.exists() && fresh_obj.exists()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not link refill and fresh objects"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let removed =
+            index::Removals::retire(&mut wg.tx, &store.tables, &store.dir, &borrowed_key)?;
+        assert!(removed.entries > 0);
+        wg.record_removals(removed, Default::default());
+        wg.commit_synced(&store.env, &store.stamps)?;
+
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker did not finish decline");
+        handle.join().unwrap();
+        assert!(matches!(outcome, CommitOutcome::Missing(ref m) if m == &[borrowed_digest]));
+        assert!(
+            refill_obj.exists(),
+            "PreparedCleanup must preserve a link that refilled an indexed object"
+        );
+        assert!(
+            !fresh_obj.exists(),
+            "PreparedCleanup must still unlink unindexed prepared links"
         );
         Ok(())
     }

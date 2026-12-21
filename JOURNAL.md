@@ -1,5 +1,30 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.322
+
+Observed on the shared host in `shiftup-v2` `cargo test` builds (`11` builds in ~7.5 h, still reproducing on `0.22.312`):
+
+- Large whole builds failed to store with `not stored: an output was evicted while it was being recorded` after spending `26–135 s` in `publish_build_ms` and exhausting all 3 attempts. Each retry also held `index-writer.lock` for `1.95–6.88 s` (`committed=false`, `claim_us` up to `819 ms`, `check_us=0`) because `insert_submission` claimed all `PreparedObject` hard links before checking whether any borrowed outputs were missing, `CommitGuard` dropped before `WriteGuard` on decline so synchronous Btrfs unlinks ran inside the global writer lock, `PreparedObject::link` ran serially for whole builds, and `commit_queued` waited for the writer before noticing already-evicted borrowed outputs.
+
+Changes:
+
+- Added a read-only missing-object pre-check in `Store::commit_queued` (`src/cas.rs`) right after the `TooLarge` check (when any required digest lacks a private temp copy and the entry is not already indexed), returning `CommitOutcome::Missing` in milliseconds before creating any prepared hard links or waiting on `index-writer.lock`.
+- Parallelized `PreparedObject::link` across all publication types via `process_files`, and parallelized `CommitGuard` and `PreparedCleanup` rollback unlinks (`unlink_identity`) via `process_files`.
+- Moved the `!existing` missing-object and `new_bytes > object_limit` checks in `Store::insert_submission` ahead of `wg.protect_new` and `object.claim` so racing evictions and oversized payloads decline without statting or claiming prepared links under the writer lock.
+- Kept `CommitGuard` rollback unlinks inside `WriteGuard` (and kept follower `reply`/`refreshed` channels outliving `WriteGuard` and `CommitGuard` in `Store::group` so a rolled-back group finishes unlinking claimed links under the lock before waking followers to retry), and added a `PreparedCleanup` drop guard in `commit_queued` that skips live matching `tables.objects` refills in short read snapshots and removes unclaimed unindexed links by verified `(dev, ino)` identity under `in_object_shard` outside the writer lock on any decline or error.
+- Raised `record()`'s recovery budget (`MAX_COMMIT_ATTEMPTS`) from `3` to `6` in `src/command.rs` so large whole builds survive multiple concurrent eviction waves. Zero `EPOCH` bump; existing caches remain directly reusable.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `cas::tests::declined_missing_prechecks_and_cleans_prepared_links_outside_writer_lock` | blocked on `index-writer.lock` before returning `Missing` and unlinked prepared links inside the lock | returns `Missing` immediately while `index-writer.lock` is held without linking; on a racing eviction after RO pre-check, cleans 39 unclaimed links outside the lock, preserves a concurrent replacement inode, keeps temps, and commits on retry |
+| `cas::tests::declined_too_large_cleans_prepared_links_outside_writer_lock` | unlinked prepared links inside the writer lock on racing `TooLarge` | declines before claiming, releases writer lock before unlinking prepared links, and leaves no orphan object files |
+| `cas::tests::group_rollback_unlinks_claimed_objects_before_waking_followers` | waking a failed follower before `CommitGuard` unlinked under `index-writer.lock` let a retrying follower re-claim an inode that rollback then deleted | finishes rollback unlinks under `index-writer.lock` before waking followers, and keeps every object intact across concurrent shared-output `Plans` commits |
+| `cas::tests::prepared_cleanup_preserves_refill_of_indexed_object` | blindly unlinking every prepared link on decline deleted a link that had refilled a vacated live indexed object | checks `tables.objects` in short read snapshots, preserves live matching refills, and unlinks unindexed prepared links |
+| `command::tests::commit_recovers_across_four_eviction_waves` | gave up after 3 attempts (`an output was evicted while it was being recorded`) | recovers across 4 consecutive retirement waves via `restage_evicted` and commits cleanly within `MAX_COMMIT_ATTEMPTS = 6` |
+| `cargo::whole_build_recovers_after_mid_build_cache_eviction` | real whole build after mid-build cache eviction had to acquire writer lock before learning borrowed outputs were missing | detects evicted `dep` outputs, restages from disk, stores the whole build cleanly (`build_stored=1`, `build_uncacheable=0`), and hits whole in a fresh target (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`) |
+
 ## 2026-12-20 · Jato 0.22.321
 
 Observed on the shared host in `olo-prs4` (`13` whole-build refusals in 80 min):
