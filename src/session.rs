@@ -92,7 +92,8 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 argv.push(os(r.bytes()?));
             }
-            let place = place(r.byte()?)?;
+            let slot = r.byte()?;
+            let place = place(slot)?;
             let held = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_real = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_mp = r.optional()?.map(|dir| PathBuf::from(os(dir)));
@@ -162,22 +163,30 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 }
             }
             let kept = hidden.is_some();
+            let probe_mount = !tool && slot == 0 && mounted.is_some();
+            let lib_path_mount = !tool && hide == command::HIDE_LIB_PATH && mounted.is_some();
             // The supervisor is already watching this process's children.
             let ran = if let Some(ran) = hidden {
                 ran
-            } else if tool && let Some((real, mp)) = mounted {
-                let (mut ran, _, overflowed) = match command::run_piped_buffered(
+            } else if (tool || probe_mount || lib_path_mount)
+                && let Some((real, mp)) = mounted
+            {
+                let (mut ran, _, overflowed) = match command::run_piped_buffered_with_state(
                     &argv,
                     None,
                     (real, mp),
                     false,
                     place.as_ref(),
+                    state_dir.as_deref(),
                 ) {
                     Ok(done) => done,
                     Err(_) => return Ok(None),
                 };
+                let wrapper_retry = overflowed
+                    || (probe_mount && command::output_names_mp(&ran, mp))
+                    || (lib_path_mount && !ran.success);
                 wire::send(&mut stream, &[TOOL_CHECK])?;
-                wire::send(&mut stream, &[u8::from(overflowed)])?;
+                wire::send(&mut stream, &[u8::from(wrapper_retry)])?;
                 let reply = wire::receive(&mut stream)?;
                 if reply == [0] {
                     command::emit_demounted(&mut ran, Some((real, mp)))?;
@@ -188,6 +197,10 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                     for _ in 0..rr.count()? {
                         retry.push(os(rr.bytes()?));
                     }
+                    let unmounted_state = state_dir.as_deref().map(|s| {
+                        s.strip_prefix(mp)
+                            .map_or_else(|_| s.to_owned(), |rel| real.join(rel))
+                    });
                     command::run_piped_with_state(
                         &retry,
                         None,
@@ -195,7 +208,18 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                         None,
                         false,
                         place.as_ref(),
+                        unmounted_state.as_deref(),
+                    )?
+                    .0
+                } else if reply == [2] {
+                    command::run_piped_with_state(
+                        &argv,
                         None,
+                        held.as_deref(),
+                        mounted,
+                        false,
+                        place.as_ref(),
+                        state_dir.as_deref(),
                     )?
                     .0
                 } else {
@@ -334,7 +358,8 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 argv.push(os(r.bytes()?));
             }
-            let place = place(r.byte()?)?;
+            let slot = r.byte()?;
+            let place = place(slot)?;
             let held = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_real = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_mp = r.optional()?.map(|dir| PathBuf::from(os(dir)));
@@ -438,7 +463,11 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 }
             }
             let (ran, mut report) = match hidden.unwrap_or_else(|| {
-                if tool && let Some((real, mp)) = mounted {
+                let probe_mount = !tool && slot == 0 && mounted.is_some();
+                let lib_path_mount = !tool && hide == command::HIDE_LIB_PATH && mounted.is_some();
+                if (tool || probe_mount)
+                    && let Some((real, mp)) = mounted
+                {
                     let (mut ran, report, overflowed) = command::run_piped_buffered(
                         &argv,
                         Some(config.clone()),
@@ -448,18 +477,30 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                     )?;
                     let retry_why = if overflowed {
                         Some("output exceeded mount capture buffer".to_owned())
+                    } else if probe_mount && command::output_names_mp(&ran, mp) {
+                        Some(format!(
+                            "probe output named the target mountpoint {}",
+                            mp.display()
+                        ))
                     } else {
                         command::tool_needs_unmount(&report, real, mp)
                     };
                     if let Some(why) = retry_why {
                         log(
                             &program.to_string_lossy(),
-                            format_args!("retrying tool unmounted: {why}"),
+                            format_args!(
+                                "retrying {} unmounted: {why}",
+                                if tool { "tool" } else { "probe" }
+                            ),
                         );
                         command::clear_made(&report, real);
                         let mut retry_cfg = config;
                         retry_cfg.mount = None;
-                        let retry_argv = command::unmounted_tool_argv(&argv, real, mp);
+                        let retry_argv = if tool {
+                            command::unmounted_tool_argv(&argv, real, mp)
+                        } else {
+                            argv.clone()
+                        };
                         command::run_piped_config(
                             &retry_argv,
                             Some(retry_cfg),
@@ -468,6 +509,54 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                             true,
                             place.as_ref(),
                         )
+                    } else {
+                        command::emit_demounted(&mut ran, Some((real, mp)))?;
+                        Ok((ran, report))
+                    }
+                } else if lib_path_mount && let Some((real, mp)) = mounted {
+                    let (mut ran, report, overflowed) = command::run_piped_buffered(
+                        &argv,
+                        Some(config.clone()),
+                        (real, mp),
+                        true,
+                        place.as_ref(),
+                    )?;
+                    if let Some((unmount, why)) = command::rustc_lib_path_retry(
+                        &report,
+                        real,
+                        mp,
+                        None,
+                        &cwd,
+                        &argv,
+                        overflowed || !ran.success,
+                    ) {
+                        log(
+                            &program.to_string_lossy(),
+                            format_args!("retrying with original LD_LIBRARY_PATH: {why}"),
+                        );
+                        command::clear_made(&report, real);
+                        if unmount {
+                            let mut retry_cfg = config;
+                            retry_cfg.mount = None;
+                            let retry_argv = command::unmounted_rustc_argv(&argv, real, mp);
+                            command::run_piped_config(
+                                &retry_argv,
+                                Some(retry_cfg),
+                                None,
+                                None,
+                                true,
+                                place.as_ref(),
+                            )
+                        } else {
+                            command::run_piped_config(
+                                &argv,
+                                Some(config),
+                                held.as_deref(),
+                                mounted,
+                                true,
+                                place.as_ref(),
+                            )
+                        }
                     } else {
                         command::emit_demounted(&mut ran, Some((real, mp)))?;
                         Ok((ran, report))
@@ -1534,6 +1623,7 @@ impl Server {
                             .first()
                             .is_some_and(|a| !a.as_bytes().starts_with(b"-")))
                 {
+                    job.disable_mount();
                     self.return_store(store);
                     return continue_compiler(stream, &job, &job.argv()).map_err(Into::into);
                 }
@@ -1628,29 +1718,71 @@ impl Server {
                     }
                     if asked == TOOL_CHECK {
                         let over = wire::receive(&mut stream).unwrap_or_default();
-                        let overflowed = over.first().copied().unwrap_or(1) != 0;
+                        let wrapper_retry = over.first().copied().unwrap_or(1) != 0;
                         let first = scopes.end(pid).unwrap_or_default();
-                        let retry_why = if overflowed {
-                            Some("output exceeded mount capture buffer".to_owned())
-                        } else if let Some((real, mp)) = job.mounted() {
-                            command::tool_needs_unmount(&first, real, mp)
-                        } else {
-                            None
-                        };
-                        if let Some(why) = retry_why {
-                            log(job.name(), format_args!("retrying tool unmounted: {why}"));
+                        let retry_action: Option<(bool, String)> =
+                            if job.tool || !job.facts.compiles() {
+                                let why = if wrapper_retry {
+                                    Some(if job.tool {
+                                        "output exceeded mount capture buffer".to_owned()
+                                    } else {
+                                        "probe output named mountpoint or exceeded capture buffer"
+                                            .to_owned()
+                                    })
+                                } else if let Some((real, mp)) = job.mounted() {
+                                    command::tool_needs_unmount(&first, real, mp)
+                                } else {
+                                    None
+                                };
+                                why.map(|w| (true, w))
+                            } else if let Some((real, mp)) = job.mounted() {
+                                command::rustc_lib_path_retry(
+                                    &first,
+                                    real,
+                                    mp,
+                                    job.roots.path(crate::roots::WORK),
+                                    &job.request.cwd,
+                                    &argv,
+                                    wrapper_retry,
+                                )
+                            } else {
+                                None
+                            };
+                        if let Some((unmount, why)) = retry_action {
+                            log(
+                                job.name(),
+                                format_args!(
+                                    "retrying {}: {why}",
+                                    if unmount {
+                                        if job.tool {
+                                            "tool unmounted"
+                                        } else if !job.facts.compiles() {
+                                            "probe unmounted"
+                                        } else {
+                                            "unmounted"
+                                        }
+                                    } else {
+                                        "with original LD_LIBRARY_PATH"
+                                    }
+                                ),
+                            );
                             if let Some((real, _)) = job.mounted() {
                                 command::clear_made(&first, real);
                             }
-                            job.disable_mount();
-                            let retry = job.argv();
-                            let mut reply = Writer(vec![1]);
-                            reply.number(retry.len() as u64);
-                            for arg in &retry {
-                                reply.bytes(arg.as_bytes());
-                            }
+                            let reply = if unmount {
+                                job.disable_mount();
+                                let retry = job.argv();
+                                let mut reply = Writer(vec![1]);
+                                reply.number(retry.len() as u64);
+                                for arg in &retry {
+                                    reply.bytes(arg.as_bytes());
+                                }
+                                reply.0
+                            } else {
+                                vec![2]
+                            };
                             scopes.begin(pid, job.observer(&store), scope);
-                            done = wire::send(&mut stream, &reply.0)
+                            done = wire::send(&mut stream, &reply)
                                 .and_then(|()| wire::receive(&mut stream));
                         } else {
                             seen = Some(first);

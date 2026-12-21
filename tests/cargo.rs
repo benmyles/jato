@@ -65046,3 +65046,419 @@ fn whole_build_recovers_after_mid_build_cache_eviction() {
         b"42\n"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ld_library_path_mount_shares_probes_and_unhidden_rustc_and_retries_env_reads() {
+    if !observes() {
+        return;
+    }
+
+    // 1. Both non-compiling `rustc` probes (build scripts running `RUSTC --version`
+    //    and `___ --print=file-names`) and unhidden `rustc` compilations (`JATO_HIDE=0`)
+    //    must share across separate checkouts even after the first checkout's target
+    //    directory is deleted — in both unwatched (`RUN_OWN`) and whole-build (`RUN`) modes.
+    for whole in ["0", "1"] {
+        let p = Project::new();
+        let make_ws = |dir: &Path| {
+            write(
+                dir.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"liba\", \"app\"]\nresolver = \"2\"\n",
+            );
+            write(
+                dir.join("liba/Cargo.toml"),
+                "[package]\nname = \"liba\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write(
+                dir.join("liba/build.rs"),
+                r#"use std::{env, process::{Command, Stdio}};
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let rustc = env::var_os("RUSTC").unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = if let Some(wrapper) = env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
+            let mut c = Command::new(wrapper);
+            c.arg(&rustc);
+            c
+        } else {
+            Command::new(&rustc)
+        };
+        cmd.args(args).stdin(Stdio::null());
+        let out = cmd.output().expect("run rustc probe");
+        assert!(out.status.success(), "probe failed: {args:?} {:?}", out);
+        out
+    };
+    let v = run(&["--version"]);
+    assert!(String::from_utf8_lossy(&v.stdout).contains("rustc"));
+    let names = run(&["--crate-name", "___", "--print=file-names", "--crate-type", "bin", "-"]);
+    assert!(!names.stdout.is_empty());
+}
+"#,
+            );
+            write(
+                dir.join("liba/src/lib.rs"),
+                "pub fn answer() -> u32 { 42 }\n",
+            );
+            write(
+                dir.join("app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dependencies]\nliba = { path = \"../liba\" }\n",
+            );
+            write(
+                dir.join("app/src/main.rs"),
+                "fn main() { println!(\"{}\", liba::answer()); }\n",
+            );
+        };
+
+        let first = p.temp.path().join(format!("first_w{whole}"));
+        let second = p.temp.path().join(format!("second_w{whole}"));
+        make_ws(&first);
+        make_ws(&second);
+
+        let ld_for = |ws: &Path| {
+            let t = ws.join("target");
+            let inherited = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+            std::env::join_paths(
+                [t.join("debug/deps"), t.join("debug")]
+                    .into_iter()
+                    .chain(std::env::split_paths(&inherited)),
+            )
+            .unwrap()
+        };
+
+        // First checkout populates unit records under `JATO_HIDE=0` with `LD_LIBRARY_PATH`
+        // naming `first/target/debug`.
+        success(
+            p.command_in(&first)
+                .env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_HIDE", "0")
+                .env("LD_LIBRARY_PATH", ld_for(&first))
+                .args(["build", "-q"]),
+        );
+        assert_eq!(
+            success(&mut Command::new(first.join("target/debug/app"))).stdout,
+            b"42\n"
+        );
+
+        // Delete the first checkout's target directory completely so any recorded
+        // `(ORIGINAL, first/target/debug, Dir)` input would miss with `target/debug is gone`.
+        fs::remove_dir_all(first.join("target")).unwrap();
+
+        let misses_before = p.count("miss");
+        let query_misses_before = p.count("query_miss");
+        let hits_before = p.count("hit");
+        let query_hits_before = p.count("query_hit");
+        let log = p.temp.path().join(format!("second_w{whole}.log"));
+        // Force unit-by-unit lookup (`JATO_WHOLE_BUILDS=0`) in the second checkout so
+        // every probe (`rustc --version`, `___`) and every crate (`build-script-build`,
+        // `liba`, `app`) is individually verified as a unit hit.
+        success(
+            p.command_in(&second)
+                .env("JATO_WHOLE_BUILDS", "0")
+                .env("JATO_HIDE", "0")
+                .env("JATO_LOG", &log)
+                .env("LD_LIBRARY_PATH", ld_for(&second))
+                .args(["build", "-q"]),
+        );
+        let log_text = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            success(&mut Command::new(second.join("target/debug/app"))).stdout,
+            b"42\n"
+        );
+        assert!(
+            !log_text.contains("is gone"),
+            "whole={whole} should not miss on deleted first target:\n{log_text}"
+        );
+        assert_eq!(
+            p.count("miss"),
+            misses_before,
+            "whole={whole} expected zero unit misses on second checkout:\n{log_text}"
+        );
+        assert_eq!(
+            p.count("query_miss"),
+            query_misses_before,
+            "whole={whole} expected zero query misses on second checkout:\n{log_text}"
+        );
+        assert!(
+            p.count("hit") >= hits_before + 3,
+            "whole={whole} expected hits for unhidden crates on second checkout:\n{log_text}"
+        );
+        assert!(
+            p.count("query_hit") >= query_hits_before + 4,
+            "whole={whole} expected hits for rustc probes on second checkout:\n{log_text}"
+        );
+    }
+
+    // 2. Adversarial `env!("LD_LIBRARY_PATH")` (both passing and failing) under
+    //    `JATO_HIDE=0` must retry with the real `LD_LIBRARY_PATH` and never expose
+    //    the mountpoint path.
+    for whole in ["0", "1"] {
+        let p = Project::new();
+        let ws = p.temp.path().join(format!("env_read_w{whole}"));
+        let target = ws.join("target");
+        write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"envread\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            ws.join("src/main.rs"),
+            "fn main() { print!(\"{}\", env!(\"LD_LIBRARY_PATH\")); }\n",
+        );
+        let debug_dir = target.join("debug");
+        fs::create_dir_all(&debug_dir).unwrap();
+        let inherited = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+        let ld = std::env::join_paths(
+            std::iter::once(debug_dir.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        let log = p.temp.path().join(format!("env_read_w{whole}.log"));
+        success(
+            p.command_in(&ws)
+                .env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_HIDE", "0")
+                .env("JATO_LOG", &log)
+                .env("LD_LIBRARY_PATH", &ld)
+                .args(["build", "-q"]),
+        );
+        let printed =
+            String::from_utf8(success(&mut Command::new(target.join("debug/envread"))).stdout)
+                .unwrap();
+        let log_text = fs::read_to_string(&log).unwrap();
+        assert!(
+            printed.contains(debug_dir.to_str().unwrap()),
+            "whole={whole} expected real target dir in env!(\"LD_LIBRARY_PATH\"): {printed:?}\n{log_text}"
+        );
+        assert!(
+            !printed.contains("mnt/target"),
+            "whole={whole} mountpoint leaked into env!(\"LD_LIBRARY_PATH\"): {printed:?}\n{log_text}"
+        );
+
+        // Failing crate with `compile_error!(env!("LD_LIBRARY_PATH"))` must also report
+        // the real `LD_LIBRARY_PATH` in stderr, never the mountpoint.
+        write(
+            ws.join("src/main.rs"),
+            "compile_error!(env!(\"LD_LIBRARY_PATH\"));\nfn main() {}\n",
+        );
+        let fail = p
+            .command_in(&ws)
+            .env("JATO_WHOLE_BUILDS", whole)
+            .env("JATO_HIDE", "0")
+            .env("LD_LIBRARY_PATH", &ld)
+            .args(["build", "-q"])
+            .output()
+            .unwrap();
+        assert!(!fail.status.success());
+        let stderr = String::from_utf8_lossy(&fail.stderr);
+        assert!(
+            stderr.contains(debug_dir.to_str().unwrap()),
+            "whole={whole} expected real target dir in compile_error stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("mnt/target"),
+            "whole={whole} mountpoint leaked into compile_error stderr:\n{stderr}"
+        );
+    }
+
+    // 3. Adversarial transitive proc-macro reading `std::env::var("LD_LIBRARY_PATH")`
+    //    under `JATO_HIDE=0` (where `pm` is NOT a direct dependency of `app`) must
+    //    retry with the original `LD_LIBRARY_PATH` and emit the real target path.
+    for whole in ["0", "1"] {
+        let p = Project::new();
+        let ws = p.temp.path().join(format!("trans_pm_w{whole}"));
+        let target = ws.join("target");
+        write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"pm\", \"mid\", \"app\"]\nresolver = \"2\"\n",
+        );
+        write(
+            ws.join("pm/Cargo.toml"),
+            "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [lib]\nproc-macro = true\n",
+        );
+        write(
+            ws.join("pm/src/lib.rs"),
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn ld_path(_input: TokenStream) -> TokenStream {
+    let val = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+    format!("{val:?}").parse().unwrap()
+}
+"#,
+        );
+        write(
+            ws.join("mid/Cargo.toml"),
+            "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\npm = { path = \"../pm\" }\n",
+        );
+        write(ws.join("mid/src/lib.rs"), "pub use pm::ld_path;\n");
+        write(
+            ws.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nmid = { path = \"../mid\" }\n",
+        );
+        write(
+            ws.join("app/src/main.rs"),
+            "fn main() { print!(\"{}\", mid::ld_path!()); }\n",
+        );
+        let debug_dir = target.join("debug");
+        fs::create_dir_all(&debug_dir).unwrap();
+        let inherited = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+        let ld = std::env::join_paths(
+            std::iter::once(debug_dir.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        success(
+            p.command_in(&ws)
+                .env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_HIDE", "0")
+                .env("LD_LIBRARY_PATH", &ld)
+                .args(["build", "-q"]),
+        );
+        let printed =
+            String::from_utf8(success(&mut Command::new(target.join("debug/app"))).stdout).unwrap();
+        assert!(
+            printed.contains(debug_dir.to_str().unwrap()),
+            "whole={whole} transitive proc-macro missed real target dir: {printed:?}"
+        );
+        assert!(
+            !printed.contains("mnt/target"),
+            "whole={whole} mountpoint leaked into transitive proc-macro: {printed:?}"
+        );
+    }
+
+    // 4. Adversarial probe literally named `rustc` echoing `LD_LIBRARY_PATH` must
+    //    mount, detect the mountpoint leak in stdout, retry unmounted, and never
+    //    print the target mountpoint.
+    for whole in ["0", "1"] {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Project::new();
+        let ws = p.temp.path().join(format!("probe_echo_w{whole}"));
+        let target = ws.join("target");
+        let fake = p.temp.path().join(format!("fake-probe-w{whole}/rustc"));
+        write(&fake, "#!/bin/sh\necho \"$LD_LIBRARY_PATH\"\n");
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"probeecho\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            ws.join("build.rs"),
+            &format!(
+                r#"use std::{{env, process::Command}};
+fn main() {{
+    println!("cargo:rerun-if-changed=build.rs");
+    let wrapper = env::var_os("RUSTC_WRAPPER").expect("RUSTC_WRAPPER");
+    let out = Command::new(wrapper)
+        .args([{:?}, "--version"])
+        .output()
+        .expect("run fake probe");
+    assert!(out.status.success());
+    let printed = String::from_utf8(out.stdout).unwrap();
+    let out_dir = env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{{out_dir}}/probe.txt"), printed).unwrap();
+}}
+"#,
+                fake.to_str().unwrap()
+            ),
+        );
+        write(
+            ws.join("src/main.rs"),
+            "fn main() { print!(\"{}\", include_str!(concat!(env!(\"OUT_DIR\"), \"/probe.txt\"))); }\n",
+        );
+        let debug_dir = target.join("debug");
+        fs::create_dir_all(&debug_dir).unwrap();
+        let inherited = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+        let ld = std::env::join_paths(
+            std::iter::once(debug_dir.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        let log = p.temp.path().join(format!("probe_echo_w{whole}.log"));
+        success(
+            p.command_in(&ws)
+                .env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_HIDE", "0")
+                .env("JATO_LOG", &log)
+                .env("LD_LIBRARY_PATH", &ld)
+                .args(["build", "-q"]),
+        );
+        let log_text = fs::read_to_string(&log).unwrap();
+        let printed =
+            String::from_utf8(success(&mut Command::new(target.join("debug/probeecho"))).stdout)
+                .unwrap();
+        assert!(
+            log_text.contains("retrying probe unmounted"),
+            "whole={whole} expected echoing probe named rustc to trigger unmounted retry:\n{log_text}"
+        );
+        assert!(
+            printed.contains(debug_dir.to_str().unwrap()),
+            "whole={whole} fake probe missed real target dir: {printed:?}"
+        );
+        assert!(
+            !printed.contains("mnt/target"),
+            "whole={whole} mountpoint leaked into fake probe output: {printed:?}"
+        );
+    }
+
+    // 5. Custom `RUSTC` wrapper scripts must never enter `HIDE_LIB_PATH`: they
+    //    must see the real `LD_LIBRARY_PATH` and run once on a compile error.
+    for whole in ["0", "1"] {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Project::new();
+        let ws = p.temp.path().join(format!("wrapper_err_w{whole}"));
+        let target = ws.join("target");
+        let trace = p.temp.path().join(format!("trace-rustc-w{whole}"));
+        let seen_ld = p.temp.path().join(format!("trace-ld-w{whole}.txt"));
+        let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        write(
+            &trace,
+            &format!(
+                "#!/bin/sh\nfor a do case \"$a\" in --crate-name) ;; *) ;; esac; done\n\
+                 case \" $* \" in *\" --crate-name wraperr \"*) printf '%s\\n' \"$LD_LIBRARY_PATH\" >>'{}' ;; esac\n\
+                 exec '{}' \"$@\"\n",
+                seen_ld.display(),
+                compiler.to_str().unwrap(),
+            ),
+        );
+        fs::set_permissions(&trace, fs::Permissions::from_mode(0o755)).unwrap();
+        write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"wraperr\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            ws.join("src/main.rs"),
+            "fn main() { let _ = missing_ident; }\n",
+        );
+        let debug_dir = target.join("debug");
+        fs::create_dir_all(&debug_dir).unwrap();
+        let inherited = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+        let ld = std::env::join_paths(
+            std::iter::once(debug_dir.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        let fail = p
+            .command_in(&ws)
+            .env("JATO_WHOLE_BUILDS", whole)
+            .env("JATO_HIDE", "0")
+            .env("RUSTC", &trace)
+            .env("LD_LIBRARY_PATH", &ld)
+            .args(["check", "-q"])
+            .output()
+            .unwrap();
+        assert!(!fail.status.success());
+        let recorded = fs::read_to_string(&seen_ld).unwrap();
+        assert_eq!(
+            recorded.lines().count(),
+            1,
+            "whole={whole} custom RUSTC wrapper should run once on failure, got: {recorded:?}"
+        );
+        assert!(
+            recorded.contains(debug_dir.to_str().unwrap()),
+            "whole={whole} custom RUSTC wrapper missed real LD_LIBRARY_PATH: {recorded:?}"
+        );
+        assert!(
+            !recorded.contains("mnt/target"),
+            "whole={whole} mountpoint leaked into custom RUSTC wrapper LD_LIBRARY_PATH: {recorded:?}"
+        );
+    }
+}

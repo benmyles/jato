@@ -981,6 +981,12 @@ fn asks_target_dir(text: &[u8]) -> bool {
 
 const ASKS_TARGET_DIR: &str = "its source asks for CARGO_TARGET_DIR, which the compiler was given otherwise than the build was started with";
 
+/// Marker in `RUN` / `RUN_OWN`'s trailing hide byte (bit 0 clear so `Hide::of`
+/// returns `None`) asking an unhidden mounted `rustc` compilation to rewrite
+/// `LD_LIBRARY_PATH` to the target mountpoint and verify via dep-info/plugins
+/// that only the dynamic loader consulted it.
+pub const HIDE_LIB_PATH: u8 = 2;
+
 impl<'a> Hide<'a> {
     /// As it is said to the process that starts the compiler.
     pub fn byte(&self) -> u8 {
@@ -1001,7 +1007,7 @@ impl<'a> Hide<'a> {
         mp: &'a Path,
         work: Option<(&'a Path, &'a Path)>,
     ) -> Option<Self> {
-        (byte != 0).then_some(Hide {
+        (byte & 1 != 0).then_some(Hide {
             real,
             mp,
             packed: byte & 2 != 0,
@@ -1294,7 +1300,24 @@ impl Job {
             .iter()
             .find_map(|name| request.env.get(OsStr::new(name)))
             .map(|path| request.cwd.join(path));
-        let roots = Roots::detect(&request.cwd, hint.as_deref(), target.or(named.as_deref()));
+        let known_target = target.or(named.as_deref());
+        // Non-compiling probes (`rustc --version`, `-vV`, `___ --print=file-names`)
+        // have no `--out-dir` and may lack `OUT_DIR`, yet Cargo or a parent build
+        // can pass `TARGET` in `LD_LIBRARY_PATH`. Supply `known_target` as the hint
+        // so the probe can bind-mount `TARGET` and record `<TARGET>/debug` portably
+        // instead of pinning an absolute `(ORIGINAL, <target>/debug)` path.
+        let hint = hint.or_else(|| {
+            if facts.compiles() {
+                return None;
+            }
+            let target = known_target?;
+            let ld = request
+                .env
+                .get(OsStr::from_bytes(crate::manifest::LIBRARY_PATH))?;
+            crate::mount::names_root(ld.as_bytes(), target.as_os_str().as_bytes())
+                .then(|| target.to_path_buf())
+        });
+        let roots = Roots::detect(&request.cwd, hint.as_deref(), known_target);
         let aliases = facts.compiles()
             && !facts.keeps_real_paths
             && cfg!(target_os = "linux")
@@ -2000,6 +2023,90 @@ impl Job {
         self.hidden.store(false, HIDDEN_ORDER);
     }
 
+    fn lib_path_names_target(&self, target: &Path, mp: &Path) -> bool {
+        self.request
+            .env
+            .get(OsStr::from_bytes(crate::manifest::LIBRARY_PATH))
+            .is_some_and(|ld| {
+                crate::mount::replace_root(
+                    ld.as_bytes(),
+                    target.as_os_str().as_bytes(),
+                    mp.as_os_str().as_bytes(),
+                )
+                .is_some()
+            })
+    }
+
+    fn is_direct_rustc(&self) -> bool {
+        let name = Path::new(&self.request.program).file_name();
+        let rustc = name == Some(OsStr::new("rustc"));
+        let clippy = name == Some(OsStr::new("clippy-driver"));
+        if !rustc && !clippy {
+            return false;
+        }
+        self.request.args.first().is_some_and(|first| {
+            first.as_bytes().starts_with(b"-")
+                || (clippy && Path::new(first).file_name() == Some(OsStr::new("rustc")))
+        })
+    }
+
+    /// Whether a non-compiling `rustc` probe (such as `--version`, `-vV`, or
+    /// `--crate-name ___ --print=file-names`) can bind-mount `TARGET` solely
+    /// to rewrite `LD_LIBRARY_PATH`, keeping `argv` untouched.
+    fn can_mount_probe(&self, mp: &Path) -> bool {
+        if self.tool
+            || self.facts.compiles()
+            || self.scope != Scope::Unit
+            || !self.is_direct_rustc()
+        {
+            return false;
+        }
+        let Some(target) = self.roots.path(roots::TARGET) else {
+            return false;
+        };
+        if !crate::mount::plain(target)
+            || !crate::mount::plain(mp)
+            || !target.is_dir()
+            || !self.lib_path_names_target(target, mp)
+        {
+            return false;
+        }
+        let target_bytes = target.as_os_str().as_bytes();
+        let mp_bytes = mp.as_os_str().as_bytes();
+        !self.request.args.iter().any(|arg| {
+            let b = arg.as_bytes();
+            memchr::memmem::find(b, target_bytes).is_some()
+                || memchr::memmem::find(b, mp_bytes).is_some()
+        })
+    }
+
+    /// Whether an unhidden mounted `rustc` compilation should rewrite
+    /// `LD_LIBRARY_PATH` to the target mountpoint and verify afterward that
+    /// neither `env!`/`option_env!` nor a loaded build `.so` observed it.
+    pub fn wants_lib_path_mount(&self) -> bool {
+        if self.tool
+            || !self.facts.compiles()
+            || !self.remap
+            || !self.facts.dep_info
+            || self.scope != Scope::Unit
+            || self.hidden()
+            || self.remembered.load(HIDDEN_ORDER) != 0
+            || !self.is_direct_rustc()
+        {
+            return false;
+        }
+        let Some((real, mp)) = self.mounted() else {
+            return false;
+        };
+        if !crate::mount::plain(real) || !crate::mount::plain(mp) {
+            return false;
+        }
+        if self.facts.externs.iter().any(|p| shared_library(p)) {
+            return false;
+        }
+        self.lib_path_names_target(real, mp)
+    }
+
     pub fn enable_mount(&mut self, cache: &Path) {
         if self.tool {
             if let Some(mp) = crate::mount::available(cache)
@@ -2010,7 +2117,16 @@ impl Job {
             }
             return;
         }
-        if !self.remap || !self.facts.compiles() || self.roots.path(roots::TARGET).is_none() {
+        if !self.facts.compiles() {
+            if let Some(mp) = crate::mount::available(cache)
+                && self.can_mount_probe(&mp)
+            {
+                self.mount = Some(mp);
+                self.descriptor = false;
+            }
+            return;
+        }
+        if !self.remap || self.roots.path(roots::TARGET).is_none() {
             return;
         }
         if let Some(mp) = crate::mount::available(cache) {
@@ -2066,6 +2182,9 @@ impl Job {
     /// it wrote the directory's other name into that. With the place its
     /// workspace is shown at, where it is kept from learning that too.
     fn can_hide(&self) -> Option<HidePlan> {
+        if !self.facts.compiles() {
+            return None;
+        }
         let (real, mp) = self.mounted()?;
         let wanted = env::var_os("JATO_HIDE");
         let args = &self.request.args;
@@ -3053,7 +3172,13 @@ impl Job {
     /// What the process that starts the compiler is told of this: nothing,
     /// to hide the directory, and that what is written cannot be looked at.
     pub fn hide_byte(&self) -> u8 {
-        self.hide().map_or(0, |hide| hide.byte())
+        if let Some(hide) = self.hide() {
+            hide.byte()
+        } else if self.wants_lib_path_mount() {
+            HIDE_LIB_PATH
+        } else {
+            0
+        }
     }
 
     /// The compiler ran again knowing where its target directory is: what
@@ -5586,18 +5711,29 @@ fn run_recorded(
     recipe: &Digest,
     place: Option<&crate::jobs::Place>,
 ) -> Result<(Ran, Report)> {
-    if job.tool
+    if (job.tool || !job.facts.compiles())
         && let Some((real, mp)) = job.mounted().map(|(r, m)| (r.to_owned(), m.to_owned()))
     {
         let (mut ran, report, overflowed) =
             run_piped_buffered(argv, Some(job.observer(store)), (&real, &mp), false, place)?;
         let retry_why = if overflowed {
             Some("output exceeded mount capture buffer".to_owned())
+        } else if !job.tool && output_names_mp(&ran, &mp) {
+            Some(format!(
+                "probe output named the target mountpoint {}",
+                mp.display()
+            ))
         } else {
             tool_needs_unmount(&report, &real, &mp)
         };
         if let Some(why) = retry_why {
-            log(job.name(), format_args!("retrying tool unmounted: {why}"));
+            log(
+                job.name(),
+                format_args!(
+                    "retrying {} unmounted: {why}",
+                    if job.tool { "tool" } else { "probe" }
+                ),
+            );
             clear_made(&report, &real);
             job.disable_mount();
             let retry_argv = job.argv();
@@ -5634,6 +5770,34 @@ fn run_recorded(
                 restate_own_state(job, store);
             }
         }
+    } else if job.wants_lib_path_mount()
+        && let Some((real, mp)) = job.mounted().map(|(r, m)| (r.to_owned(), m.to_owned()))
+    {
+        let (mut ran, report, overflowed) =
+            run_piped_buffered(argv, Some(job.observer(store)), (&real, &mp), false, place)?;
+        if let Some((unmount, why)) = rustc_lib_path_retry(
+            &report,
+            &real,
+            &mp,
+            job.roots.path(roots::WORK),
+            &job.request.cwd,
+            argv,
+            overflowed || !ran.success,
+        ) {
+            log(
+                job.name(),
+                format_args!("retrying with original LD_LIBRARY_PATH: {why}"),
+            );
+            clear_made(&report, &real);
+            if unmount {
+                job.disable_mount();
+                let retry_argv = job.argv();
+                return run_piped(&retry_argv, Some((job, store)), None, None, place);
+            }
+            return run_piped(argv, Some((job, store)), job.held(), job.mounted(), place);
+        }
+        emit_demounted(&mut ran, Some((&real, &mp)))?;
+        return Ok((ran, report));
     }
     run_piped(argv, Some((job, store)), job.held(), job.mounted(), place)
 }
@@ -5747,14 +5911,180 @@ pub fn tool_needs_unmount(report: &Report, real: &Path, mp: &Path) -> Option<Str
     None
 }
 
-/// Start a mounted native tool with buffered stdout/stderr (capped at
-/// `2 * CAPTURE_LIMIT`) so a retry unmounted leaks nothing to the caller.
+/// Check whether captured stdout or stderr names the target mountpoint.
+pub(crate) fn output_names_mp(ran: &Ran, mp: &Path) -> bool {
+    let mp = mp.as_os_str().as_bytes();
+    [ran.stdout.as_deref(), ran.stderr.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|bytes| memchr::memmem::find(bytes, mp).is_some())
+}
+
+/// Restore original target paths in a mounted `rustc` command line when
+/// retrying unmounted after `LEFT_MOUNT` in `RUN_OWN`.
+pub fn unmounted_rustc_argv(argv: &[OsString], real: &Path, mp: &Path) -> Vec<OsString> {
+    let mp_bytes = mp.as_os_str().as_bytes();
+    let real_bytes = real.as_os_str().as_bytes();
+    let mut mp_remap = b"--remap-path-prefix=".to_vec();
+    mp_remap.extend_from_slice(mp_bytes);
+    mp_remap.push(b'=');
+    let mut out = Vec::with_capacity(argv.len());
+    for (i, arg) in argv.iter().enumerate() {
+        let b = arg.as_bytes();
+        if i > 0 && b.starts_with(&mp_remap) {
+            continue;
+        }
+        if i > 0
+            && let Some(restored) = crate::mount::replace_root(b, mp_bytes, real_bytes)
+        {
+            out.push(OsString::from_vec(restored));
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+/// Verify whether an unhidden mounted `rustc` run whose `LD_LIBRARY_PATH` was
+/// rewritten to the target mountpoint must be retried with the original
+/// `LD_LIBRARY_PATH` (or unmounted on `LEFT_MOUNT`).
+///
+/// Returns `Some((disable_mount, reason))` when a retry is required.
+pub fn rustc_lib_path_retry(
+    report: &Report,
+    real: &Path,
+    mp: &Path,
+    work: Option<&Path>,
+    cwd: &Path,
+    argv: &[OsString],
+    wrapper_retry: bool,
+) -> Option<(bool, String)> {
+    if let Some(why) = report.incomplete.as_deref().and_then(observe::left_how) {
+        return Some((true, why.to_owned()));
+    }
+    if wrapper_retry {
+        return Some((
+            false,
+            "compilation failed or exceeded capture buffer".to_owned(),
+        ));
+    }
+    // Check whether the compiler loaded any build-local, `--extern`, or `-L`
+    // shared library (such as a proc-macro), which could inspect `LD_LIBRARY_PATH`.
+    let normalize_arg_path = |raw: &Path| -> PathBuf {
+        let abs = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            cwd.join(raw)
+        };
+        if let Ok(rel) = abs.strip_prefix(mp) {
+            real.join(rel)
+        } else {
+            abs
+        }
+    };
+    let extern_sos: Vec<PathBuf> = argv
+        .iter()
+        .enumerate()
+        .filter_map(|(i, arg)| {
+            let val = arg
+                .as_bytes()
+                .strip_prefix(b"--extern=")
+                .or_else(|| (i > 0 && argv[i - 1] == "--extern").then_some(arg.as_bytes()))?;
+            let eq = val.iter().position(|&b| b == b'=')?;
+            let path_bytes = &val[eq + 1..];
+            let path = Path::new(OsStr::from_bytes(path_bytes));
+            shared_library(path).then(|| normalize_arg_path(path))
+        })
+        .collect();
+    let search_dirs: Vec<PathBuf> = argv
+        .iter()
+        .enumerate()
+        .filter_map(|(i, arg)| {
+            let raw = if let Some(rest) = arg.as_bytes().strip_prefix(b"-L") {
+                (!rest.is_empty()).then_some(rest)
+            } else {
+                (i > 0 && argv[i - 1] == "-L").then_some(arg.as_bytes())
+            }?;
+            let dir = raw
+                .strip_prefix(b"dependency=")
+                .or_else(|| raw.strip_prefix(b"all="))
+                .or_else(|| raw.strip_prefix(b"native="))
+                .or_else(|| raw.strip_prefix(b"crate="))
+                .or_else(|| raw.strip_prefix(b"framework="))
+                .unwrap_or(raw);
+            (!dir.is_empty()).then(|| normalize_arg_path(Path::new(OsStr::from_bytes(dir))))
+        })
+        .collect();
+    let loaded_plugin = report.paths.iter().any(|(path, a)| {
+        a.kind == Kind::File
+            && a.read
+            && !a.created
+            && shared_library(path)
+            && (path.starts_with(real)
+                || path.starts_with(cwd)
+                || work.is_some_and(|w| path.starts_with(w))
+                || extern_sos.iter().any(|ext| ext == path)
+                || search_dirs.iter().any(|dir| path.starts_with(dir)))
+    });
+    if loaded_plugin {
+        return Some((
+            false,
+            "compiler loaded a shared library from the build".to_owned(),
+        ));
+    }
+    // Confirm from the compiler's dep-info output that `env!`/`option_env!`
+    // did not read `LD_LIBRARY_PATH`.
+    let mut saw_dep = false;
+    for (path, access) in &report.paths {
+        if access.written && !access.removed && path.extension() == Some(OsStr::new("d")) {
+            saw_dep = true;
+            match env_deps(path) {
+                Ok(names) => {
+                    if names
+                        .iter()
+                        .any(|name| name.as_slice() == crate::manifest::LIBRARY_PATH)
+                    {
+                        return Some((
+                            false,
+                            "crate read LD_LIBRARY_PATH via env!/option_env!".to_owned(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    return Some((false, format!("could not check {}: {e}", path.display())));
+                }
+            }
+        }
+    }
+    if !saw_dep {
+        return Some((
+            false,
+            "compiler wrote no dep-info file to verify LD_LIBRARY_PATH".to_owned(),
+        ));
+    }
+    None
+}
+
+/// Start a mounted native tool, probe, or `LD_LIBRARY_PATH`-rewritten compiler
+/// with buffered stdout/stderr (capped at `2 * CAPTURE_LIMIT`) so a retry
+/// leaks nothing to the caller.
 pub fn run_piped_buffered(
     argv: &[OsString],
     observed: Option<observe::Config>,
     mounted: (&Path, &Path),
     strip_session: bool,
     place: Option<&crate::jobs::Place>,
+) -> Result<(Ran, Report, bool)> {
+    run_piped_buffered_with_state(argv, observed, mounted, strip_session, place, None)
+}
+
+pub fn run_piped_buffered_with_state(
+    argv: &[OsString],
+    observed: Option<observe::Config>,
+    mounted: (&Path, &Path),
+    strip_session: bool,
+    place: Option<&crate::jobs::Place>,
+    state_dir: Option<&Path>,
 ) -> Result<(Ran, Report, bool)> {
     const LIMIT: usize = 2 * CAPTURE_LIMIT;
     let begun = Instant::now();
@@ -5765,7 +6095,7 @@ pub fn run_piped_buffered(
         Some(mounted),
         strip_session,
         place,
-        None,
+        state_dir,
         None,
         true,
     )?;
@@ -29568,5 +29898,381 @@ mod tests {
         // A stray reader is rejected.
         parts.strayed.insert(0);
         assert!(!parts.only_script_tools(0, 1, 10));
+    }
+
+    #[test]
+    fn lib_path_mount_eligibility_for_probes_and_unhidden_rustc() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let work = root.join("work");
+        let target = work.join("target");
+        let mp = root.join("cache/mnt/target");
+        fs::create_dir_all(target.join("debug/deps")).unwrap();
+        fs::create_dir_all(&mp).unwrap();
+
+        // HIDE_LIB_PATH keeps bit 0 clear so Hide::of ignores it.
+        assert_eq!(HIDE_LIB_PATH & 1, 0);
+        assert!(Hide::of(HIDE_LIB_PATH, &target, &mp, None).is_none());
+
+        let ld_with_target = OsString::from(format!(
+            "{}:{}:/usr/lib",
+            target.join("debug/deps").display(),
+            target.join("debug").display()
+        ));
+
+        let make_job = |args: &[&str], ld: Option<&OsStr>, tgt: Option<&Path>| {
+            let mut env = BTreeMap::new();
+            if let Some(v) = ld {
+                env.insert(OsString::from("LD_LIBRARY_PATH"), v.to_os_string());
+            }
+            let req = Request {
+                program: OsString::from("/usr/bin/rustc"),
+                args: args.iter().map(OsString::from).collect(),
+                cwd: work.clone(),
+                env,
+                spare: false,
+            };
+            Job::unit(req, tgt)
+        };
+
+        // Non-compiling probes with LD_LIBRARY_PATH naming an existing TARGET are eligible.
+        let version = make_job(&["--version"], Some(&ld_with_target), Some(&target));
+        assert!(version.can_mount_probe(&mp));
+        let filenames = make_job(
+            &[
+                "--crate-name",
+                "___",
+                "--print=file-names",
+                "--crate-type",
+                "bin",
+                "-",
+            ],
+            Some(&ld_with_target),
+            Some(&target),
+        );
+        assert!(filenames.can_mount_probe(&mp));
+
+        // Without LD_LIBRARY_PATH naming TARGET, or with target in args, or missing target dir: ineligible.
+        let no_ld = make_job(&["-vV"], Some(OsStr::new("/usr/lib")), Some(&target));
+        assert!(!no_ld.can_mount_probe(&mp));
+        let arg_mentions_target = make_job(
+            &["--out-dir", target.to_str().unwrap(), "--print=file-names"],
+            Some(&ld_with_target),
+            Some(&target),
+        );
+        assert!(!arg_mentions_target.can_mount_probe(&mp));
+        let missing_target = work.join("does-not-exist");
+        let missing_ld = OsString::from(format!("{}/debug", missing_target.display()));
+        let probe_missing = make_job(&["--version"], Some(&missing_ld), Some(&missing_target));
+        assert!(!probe_missing.can_mount_probe(&mp));
+
+        // Unhidden mounted compiling rustc with dep-info & LD_LIBRARY_PATH naming TARGET.
+        let mut compile = make_job(
+            &[
+                "--crate-name",
+                "demo",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata",
+                "--out-dir",
+                target.join("debug/deps").to_str().unwrap(),
+            ],
+            Some(&ld_with_target),
+            Some(&target),
+        );
+        compile.mount = Some(mp.clone());
+        assert!(compile.wants_lib_path_mount());
+        assert_eq!(compile.hide_byte(), HIDE_LIB_PATH);
+
+        // Remembered `stay_real` disables `wants_lib_path_mount` so crates that
+        // already failed hiding do not double-compile under `HIDE_LIB_PATH`.
+        compile.remembered.store(1, HIDDEN_ORDER);
+        assert!(!compile.wants_lib_path_mount());
+        assert_eq!(compile.hide_byte(), 0);
+        compile.remembered.store(0, HIDDEN_ORDER);
+
+        // Custom `RUSTC` wrapper scripts must never receive rewritten `LD_LIBRARY_PATH`.
+        let make_program_job = |program: &str, args: &[&str]| {
+            let mut env = BTreeMap::new();
+            env.insert(OsString::from("LD_LIBRARY_PATH"), ld_with_target.clone());
+            let mut job = Job::unit(
+                Request {
+                    program: OsString::from(program),
+                    args: args.iter().map(OsString::from).collect(),
+                    cwd: work.clone(),
+                    env,
+                    spare: false,
+                },
+                Some(&target),
+            );
+            job.mount = Some(mp.clone());
+            job
+        };
+        let trace_probe = make_program_job("/tmp/trace-rustc", &["--version"]);
+        assert!(!trace_probe.can_mount_probe(&mp));
+        let trace_compile = make_program_job(
+            "/tmp/trace-rustc",
+            &[
+                "--crate-name",
+                "demo",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata",
+                "--out-dir",
+                target.join("debug/deps").to_str().unwrap(),
+            ],
+        );
+        assert!(!trace_compile.wants_lib_path_mount());
+        assert_eq!(trace_compile.hide_byte(), 0);
+
+        // Direct `clippy-driver rustc --...` is eligible; wrapping another binary is not.
+        let clippy_ok = make_program_job(
+            "/usr/bin/clippy-driver",
+            &[
+                "/usr/bin/rustc",
+                "--crate-name",
+                "demo",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata",
+                "--out-dir",
+                target.join("debug/deps").to_str().unwrap(),
+            ],
+        );
+        assert!(clippy_ok.wants_lib_path_mount());
+        let clippy_wrapped = make_program_job(
+            "/usr/bin/clippy-driver",
+            &[
+                "/tmp/trace-rustc",
+                "--crate-name",
+                "demo",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata",
+                "--out-dir",
+                target.join("debug/deps").to_str().unwrap(),
+            ],
+        );
+        assert!(!clippy_wrapped.wants_lib_path_mount());
+
+        // Missing dep-info or direct proc-macro `--extern *.so` disables wants_lib_path_mount.
+        let mut no_dep = make_job(
+            &[
+                "--crate-name",
+                "demo",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=metadata",
+                "--out-dir",
+                target.join("debug/deps").to_str().unwrap(),
+            ],
+            Some(&ld_with_target),
+            Some(&target),
+        );
+        no_dep.mount = Some(mp.clone());
+        assert!(!no_dep.wants_lib_path_mount());
+
+        let pm_arg = format!("pm={}", target.join("debug/deps/libpm.so").display());
+        let mut with_pm = make_job(
+            &[
+                "--crate-name",
+                "demo",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata",
+                "--extern",
+                &pm_arg,
+                "--out-dir",
+                target.join("debug/deps").to_str().unwrap(),
+            ],
+            Some(&ld_with_target),
+            Some(&target),
+        );
+        with_pm.mount = Some(mp.clone());
+        assert!(!with_pm.wants_lib_path_mount());
+
+        // unmounted_rustc_argv strips the mount remap and restores mp -> real paths.
+        let mounted_argv = vec![
+            OsString::from("/usr/bin/rustc"),
+            OsString::from(format!(
+                "--remap-path-prefix={}={TARGET_ALIAS}",
+                mp.display()
+            )),
+            OsString::from("--out-dir"),
+            OsString::from(format!("{}/debug/deps", mp.display())),
+            OsString::from(format!("-Ldependency={}/debug/deps", mp.display())),
+        ];
+        assert_eq!(
+            unmounted_rustc_argv(&mounted_argv, &target, &mp),
+            vec![
+                OsString::from("/usr/bin/rustc"),
+                OsString::from("--out-dir"),
+                OsString::from(format!("{}/debug/deps", target.display())),
+                OsString::from(format!("-Ldependency={}/debug/deps", target.display())),
+            ]
+        );
+
+        // output_names_mp detects mountpoint in stdout or stderr only.
+        let clean_ran = Ran {
+            code: 0,
+            success: true,
+            stdout: Some(b"rustc 1.90.0\n".to_vec()),
+            stderr: Some(Vec::new()),
+            millis: 1,
+        };
+        assert!(!output_names_mp(&clean_ran, &mp));
+        let leaked_ran = Ran {
+            stderr: Some(format!("warning: {}/debug\n", mp.display()).into_bytes()),
+            ..clean_ran
+        };
+        assert!(output_names_mp(&leaked_ran, &mp));
+    }
+
+    #[test]
+    fn rustc_lib_path_retry_checks_dep_info_plugins_and_mount_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let real = root.join("target");
+        let mp = root.join("cache/mnt/target");
+        let work = root.join("work");
+        let extra_l = root.join("other-libs");
+        fs::create_dir_all(real.join("debug/deps")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&extra_l).unwrap();
+
+        let dep_path = real.join("debug/deps/libdemo.d");
+        fs::write(&dep_path, "libdemo.rlib: src/lib.rs\n# env-dep:FOO=1\n").unwrap();
+
+        let argv = vec![
+            OsString::from("rustc"),
+            OsString::from(format!("-Ldependency={}", extra_l.display())),
+        ];
+        let base_report = || {
+            let mut report = Report::default();
+            // Existing depfile overwritten in place (`created: false`) must still verify cleanly.
+            let mut dep = observe::test_access(1, true);
+            dep.kind = Kind::File;
+            dep.written = true;
+            dep.created = false;
+            report.paths.insert(dep_path.clone(), dep);
+            // Sysroot shared libraries outside build roots are allowed.
+            let mut sysroot_so = observe::test_access(1, true);
+            sysroot_so.kind = Kind::File;
+            sysroot_so.read = true;
+            report
+                .paths
+                .insert(PathBuf::from("/usr/lib/librustc_driver.so"), sysroot_so);
+            report
+        };
+        let clean_report = base_report();
+        assert!(
+            rustc_lib_path_retry(&clean_report, &real, &mp, Some(&work), &work, &argv, false)
+                .is_none()
+        );
+
+        // Brand-new depfile (`kind: Kind::Absent`, `created: true`) must also verify cleanly.
+        let mut fresh_dep_report = Report::default();
+        let mut fresh_dep = observe::test_access(1, false);
+        fresh_dep.written = true;
+        fresh_dep.created = true;
+        fresh_dep_report.paths.insert(dep_path.clone(), fresh_dep);
+        assert!(
+            rustc_lib_path_retry(
+                &fresh_dep_report,
+                &real,
+                &mp,
+                Some(&work),
+                &work,
+                &argv,
+                false
+            )
+            .is_none()
+        );
+
+        // `wrapper_retry` forces mounted retry with original LD_LIBRARY_PATH.
+        assert_eq!(
+            rustc_lib_path_retry(&clean_report, &real, &mp, Some(&work), &work, &argv, true)
+                .map(|(u, _)| u),
+            Some(false)
+        );
+
+        // `LEFT_MOUNT` forces unmounted retry (`unmount == true`).
+        let mut left = base_report();
+        left.incomplete = Some(format!("{} escaped", observe::LEFT_MOUNT));
+        assert_eq!(
+            rustc_lib_path_retry(&left, &real, &mp, Some(&work), &work, &argv, false)
+                .map(|(u, _)| u),
+            Some(true)
+        );
+
+        // Loaded `.so` in `-L` search directory triggers mounted retry.
+        let mut with_search_so = base_report();
+        let mut search_so = observe::test_access(1, true);
+        search_so.kind = Kind::File;
+        search_so.read = true;
+        with_search_so
+            .paths
+            .insert(extra_l.join("libpm.so"), search_so);
+        assert_eq!(
+            rustc_lib_path_retry(
+                &with_search_so,
+                &real,
+                &mp,
+                Some(&work),
+                &work,
+                &argv,
+                false
+            )
+            .map(|(u, _)| u),
+            Some(false)
+        );
+
+        // Loaded `.so` in `real` target directory triggers mounted retry.
+        let mut with_target_so = base_report();
+        let mut target_so = observe::test_access(1, true);
+        target_so.kind = Kind::File;
+        target_so.read = true;
+        with_target_so
+            .paths
+            .insert(real.join("debug/deps/libtrans_pm.so"), target_so);
+        assert_eq!(
+            rustc_lib_path_retry(
+                &with_target_so,
+                &real,
+                &mp,
+                Some(&work),
+                &work,
+                &argv,
+                false
+            )
+            .map(|(u, _)| u),
+            Some(false)
+        );
+
+        // Missing `.d` file triggers mounted retry.
+        let no_dep_report = Report::default();
+        assert_eq!(
+            rustc_lib_path_retry(&no_dep_report, &real, &mp, Some(&work), &work, &argv, false)
+                .map(|(u, _)| u),
+            Some(false)
+        );
+
+        // Depfile with `# env-dep:LD_LIBRARY_PATH=...` triggers mounted retry.
+        fs::write(
+            &dep_path,
+            "libdemo.rlib: src/lib.rs\n# env-dep:LD_LIBRARY_PATH=/x\n",
+        )
+        .unwrap();
+        assert_eq!(
+            rustc_lib_path_retry(&clean_report, &real, &mp, Some(&work), &work, &argv, false)
+                .map(|(u, _)| u),
+            Some(false)
+        );
     }
 }

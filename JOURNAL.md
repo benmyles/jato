@@ -1,5 +1,27 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.323
+
+Observed on the shared host from harvested `jato why` logs (`2026-12-20T12:00Z`–`18:50Z`):
+
+- `136` deduplicated unit misses totaling `200.1 s` across `olo_crash`, `olo_sync`, `olo_rex_sync`, `___`, `rustc`, `libc`, and `rustversion` missed with `.../target/debug is gone` or `.../target/release is gone` after another checkout's target directory was deleted. Two unrewritten `LD_LIBRARY_PATH` paths caused `ld.so` to stat `<target>/debug` (or `release`) directly and record `(roots::ORIGINAL, <target>/debug, State::Dir)`:
+  1. Non-compiling `rustc` probes (`--version`, `-vV`, `___ --print=file-names`), where `enable_mount` returned early on `!self.facts.compiles()` and `Job::unit` left `roots.target` unset when neither `--out-dir` nor `OUT_DIR` was present.
+  2. Unhidden mounted `rustc` compilations (first-checkout crates without proc-macros and `JATO_HIDE=0` runs), where `run_piped_with_state` ran with `rewrite_lib_path = false` even though `TARGET` was already bind-mounted.
+
+Changes:
+
+- Supplied `known_target` as the target hint in `Job::unit` (`src/command.rs`) for non-compiling probes when neither `--out-dir` nor `OUT_DIR` is set and `LD_LIBRARY_PATH` names `known_target`, and added `Job::can_mount_probe` + `enable_mount` support for probes with an existing plain `TARGET` directory and no target/mountpoint arguments, buffering output and retrying unmounted via `output_names_mp` and `tool_needs_unmount` if anything leaks or escapes.
+- Added `HIDE_LIB_PATH = 2` (bit 0 clear so `Hide::of` returns `None`, keeping wire compatibility with `Hide::byte`), `Job::is_direct_rustc` (shared with `can_mount_probe`, rejecting custom `RUSTC` wrappers), `Job::wants_lib_path_mount` (requiring direct `rustc`/`clippy-driver` and no remembered `stay_real` state), `unmounted_rustc_argv`, `rustc_lib_path_retry`, and `run_piped_buffered_with_state` (`src/command.rs`), and wired both `probe_mount` and `lib_path_mount` across standalone `run_recorded`, watched `RUN` / `TOOL_CHECK` (restoring `state_dir` from `mp` to `real` on unmounted retry), and unwatched `RUN_OWN` (`src/session.rs`).
+- Verified every `HIDE_LIB_PATH` run afterward via `rustc_lib_path_retry`: checks for `LEFT_MOUNT` (retrying unmounted), compilation failure or buffer overflow, loaded shared libraries inside `real`/`cwd`/`work`/`--extern`/`-L` (catching transitive proc-macros), and written `.d` depfiles (both newly created `Kind::Absent` and in-place overwritten `Kind::File`) confirming `LD_LIBRARY_PATH` is absent from `env_deps`, retrying with the original `LD_LIBRARY_PATH` otherwise. Zero `EPOCH` bump; existing caches remain directly reusable.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `command::tests::lib_path_mount_eligibility_for_probes_and_unhidden_rustc` | probes and unhidden `rustc` never rewrote `LD_LIBRARY_PATH` | validates `HIDE_LIB_PATH` encoding, `can_mount_probe`, `wants_lib_path_mount`, `unmounted_rustc_argv`, and `output_names_mp` |
+| `command::tests::rustc_lib_path_retry_checks_dep_info_plugins_and_mount_escape` | no post-run `LD_LIBRARY_PATH` verifier | accepts clean brand-new and overwritten `.d` files + sysroot `.so`; retries mounted on `env-dep:LD_LIBRARY_PATH`, build/`-L` `.so` plugins, missing `.d`, or `wrapper_retry`, and retries unmounted on `LEFT_MOUNT` |
+| `cargo::ld_library_path_mount_shares_probes_and_unhidden_rustc_and_retries_env_reads` | second checkout missed with `first/target/debug is gone` on probes and `JATO_HIDE=0` crates | 100% cache hits (`miss=0`, `query_miss=0`) across deleted first target in both `JATO_WHOLE_BUILDS=0` and `1`; passing/failing `env!("LD_LIBRARY_PATH")`, transitive proc-macro `std::env::var("LD_LIBRARY_PATH")`, and echoing probe all see the real target dir and never leak `mnt/target` (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`) |
+
 ## 2026-12-20 · Jato 0.22.322
 
 Observed on the shared host in `shiftup-v2` `cargo test` builds (`11` builds in ~7.5 h, still reproducing on `0.22.312`):
