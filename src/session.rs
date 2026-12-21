@@ -676,6 +676,10 @@ struct Server {
     template: Store,
     stop: AtomicBool,
     recorders: Recorders,
+    /// Library `.rlib` archives currently being compiled in-flight in this
+    /// session, so pipelined downstream crates whose cached record depends on
+    /// `.rlib` can wait for the archive instead of missing while it finishes.
+    in_flight: InFlightRlibs,
     /// Nested compiler/tool manifests produced inside active build-script scopes,
     /// keyed by the build-script wrapper PID.
     script_children: Mutex<std::collections::HashMap<u32, crate::scripts_cache::ScriptChildren>>,
@@ -692,6 +696,63 @@ struct Recorders {
     /// Active workers and their limit while Cargo is running.
     workers: Mutex<(usize, usize)>,
     available: Condvar,
+}
+
+#[derive(Default)]
+struct InFlightRlibs {
+    active: Mutex<std::collections::HashMap<PathBuf, usize>>,
+    changed: Condvar,
+}
+
+struct InFlightGuard<'a> {
+    tracker: &'a InFlightRlibs,
+    path: Option<PathBuf>,
+}
+
+impl InFlightRlibs {
+    fn track(&self, path: Option<PathBuf>) -> InFlightGuard<'_> {
+        if let Some(ref rel) = path {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            *active.entry(rel.clone()).or_insert(0) += 1;
+        }
+        InFlightGuard {
+            tracker: self,
+            path,
+        }
+    }
+
+    fn snapshot(&self) -> std::collections::HashSet<PathBuf> {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.keys().cloned().collect()
+    }
+
+    fn wait_all(&self, paths: &[PathBuf]) -> std::time::Duration {
+        let start = std::time::Instant::now();
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while paths.iter().any(|path| active.contains_key(path)) {
+            active = self.changed.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        start.elapsed()
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(rel) = self.path.take() {
+            let mut active = self
+                .tracker
+                .active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = active.get_mut(&rel) {
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&rel);
+                    self.tracker.changed.notify_all();
+                }
+            }
+        }
+    }
 }
 
 struct RecorderSlot<'a> {
@@ -1265,7 +1326,7 @@ impl Server {
             (Mode::Watched { scopes, .. }, None) if !cargo => scopes.under_program(pid),
             _ => 0,
         };
-        let before = match &self.mode {
+        let mut before = match &self.mode {
             Mode::Watched { scopes, .. } => scopes.events(),
             _ => 0,
         };
@@ -1343,6 +1404,9 @@ impl Server {
             && std::env::var_os("JATO_ASYNC_RECORD").is_none_or(|v| v != "0");
         let mut pending = async_cargo.then(Default::default);
         let mut checked = command::UnitLookup::default();
+        if !job.tool && job.facts.compiles() {
+            checked.in_flight = self.in_flight.snapshot();
+        }
         let mut found =
             match command::reuse_unit(&job, &mut store, &recipe, &mut checked, pending.as_mut()) {
                 Ok(found) => found,
@@ -1351,6 +1415,47 @@ impl Server {
                     None
                 }
             };
+        if found.is_none() && !checked.wait_rlibs.is_empty() {
+            let wait_for = std::mem::take(&mut checked.wait_rlibs);
+            // Release the pooled store before blocking so we hold no reader
+            // transaction, singleflight lock, or compute slot while waiting.
+            self.return_store(store);
+            let waited = self.in_flight.wait_all(&wait_for);
+            store = self.store();
+            store.count("pipelined_rlib_waits", 1);
+            if waited.as_millis() > 0 {
+                store.count("pipelined_rlib_wait_ms", waited.as_millis() as u64);
+            }
+            if let Mode::Watched { scopes, .. } = &self.mode {
+                before = scopes.events();
+            }
+            checked = command::UnitLookup::default();
+            found = match command::reuse_unit(
+                &job,
+                &mut store,
+                &recipe,
+                &mut checked,
+                pending.as_mut(),
+            ) {
+                Ok(found) => {
+                    if found.is_some() {
+                        store.count("pipelined_rlib_hits", 1);
+                        log(
+                            job.name(),
+                            format_args!(
+                                "hit after waiting {} ms for in-flight library archive",
+                                waited.as_millis()
+                            ),
+                        );
+                    }
+                    found
+                }
+                Err(e) => {
+                    log(job.name(), format_args!("lookup failed: {e:#}"));
+                    None
+                }
+            };
+        }
         let mut lock = None;
         if found.is_none() {
             (lock, found) =
@@ -1470,6 +1575,7 @@ impl Server {
                 } else {
                     OutputScope::Compiler
                 };
+                let in_flight = self.in_flight.track(job.expected_rlib());
                 scopes.begin(pid, job.observer(&store), scope);
                 let mut done =
                     wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
@@ -1689,6 +1795,7 @@ impl Server {
                     report.absent_verified = true;
                     let _ = wire::send(&mut stream, &[0]);
                     let _ = stream.shutdown(std::net::Shutdown::Both);
+                    drop(in_flight);
                     let mut slot = self.recorders.acquire();
                     let result = std::thread::scope(|scope| {
                         if store.supports_clones()
@@ -1759,6 +1866,7 @@ impl Server {
                         }
                     };
                     drop(lock);
+                    drop(in_flight);
                     if sent.is_none() {
                         let _ = wire::send(&mut stream, &[0]);
                     }
@@ -1808,8 +1916,10 @@ impl Server {
                         w.optional(held);
                         w.optional(mount_real);
                         w.optional(mount_mp);
+                        let in_flight = self.in_flight.track(job.expected_rlib());
                         let done =
                             wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
+                        drop(in_flight);
                         if let Ok(msg) = &done
                             && let Some(status @ (0 | 1)) = msg.first().copied()
                         {
@@ -3585,6 +3695,7 @@ fn supervise_unwatched(
         template: store.for_worker(),
         stop: AtomicBool::new(false),
         recorders: Recorders::new(),
+        in_flight: InFlightRlibs::default(),
         script_children: Mutex::new(std::collections::HashMap::new()),
         parent_env: command::own_environment().collect(),
     });
@@ -4228,6 +4339,7 @@ fn supervise_once(
         template: store.for_worker(),
         stop: AtomicBool::new(false),
         recorders: Recorders::new(),
+        in_flight: InFlightRlibs::default(),
         script_children: Mutex::new(std::collections::HashMap::new()),
         parent_env: command::own_environment().collect(),
     });
@@ -4857,5 +4969,34 @@ mod tests {
             restored_custom,
             "  Executable tests/bdd.rs (custom/out/debug/build/shiftup-bdd/67f4a04e5ac073ec/out/bdd-67f4a04e5ac073ec)\n"
         );
+    }
+
+    #[test]
+    fn in_flight_rlibs_tracks_refcounts_and_wakes_waiters_on_drop() {
+        let tracker = Arc::new(InFlightRlibs::default());
+        let rel = PathBuf::from("debug/build/base/1111/out/libbase-1111.rlib");
+        let g1 = tracker.track(Some(rel.clone()));
+        let g2 = tracker.track(Some(rel.clone()));
+        assert!(tracker.snapshot().contains(&rel));
+
+        let done = Arc::new(AtomicBool::new(false));
+        let t_tracker = Arc::clone(&tracker);
+        let t_rel = rel.clone();
+        let t_done = Arc::clone(&done);
+        let waiter = std::thread::spawn(move || {
+            let _ = t_tracker.wait_all(&[t_rel]);
+            t_done.store(true, Ordering::SeqCst);
+        });
+
+        drop(g1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "second refcount must keep waiter blocked"
+        );
+        drop(g2);
+        waiter.join().unwrap();
+        assert!(done.load(Ordering::SeqCst));
+        assert!(tracker.snapshot().is_empty());
     }
 }

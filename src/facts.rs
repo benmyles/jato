@@ -49,6 +49,8 @@ pub struct Facts {
     /// Whether `--emit` includes `link` (code generation / archive / binary)
     /// rather than metadata-only `cargo check` / `clippy`.
     pub emits_link: bool,
+    /// Whether `--crate-type` requests a Rust library archive (`lib` or `rlib`).
+    pub emits_rlib: bool,
     /// rustc was asked to compile a test harness. Used for storage reporting.
     pub test_harness: bool,
     pub unpacked_debug: bool,
@@ -150,7 +152,10 @@ impl Facts {
                 "--crate-name" => facts.name = value.to_owned(),
                 "--crate-type" => {
                     facts.has_crate_type = true;
-                    facts.links |= !matches!(value, "lib" | "rlib");
+                    for kind in value.split(',') {
+                        facts.emits_rlib |= matches!(kind, "lib" | "rlib");
+                        facts.links |= !matches!(kind, "lib" | "rlib");
+                    }
                 }
                 "--emit" => {
                     facts.has_emit = true;

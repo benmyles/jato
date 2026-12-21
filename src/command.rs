@@ -1514,6 +1514,46 @@ impl Job {
         &self.facts.name
     }
 
+    /// Target-relative `.rlib` path this compilation is expected to emit when
+    /// Cargo runs a linked library crate (`--crate-type lib|rlib`,
+    /// `--emit=...link`, `--out-dir ...`). Used only as a session-local
+    /// scheduling hint so pipelined downstream crates can wait for an
+    /// in-flight archive instead of missing with `.rlib is gone`.
+    pub fn expected_rlib(&self) -> Option<PathBuf> {
+        if self.tool
+            || !self.facts.compiles()
+            || !self.facts.emits_link
+            || !self.facts.emits_rlib
+            || self.facts.out_dir_at.is_none()
+            || self.facts.name.is_empty()
+        {
+            return None;
+        }
+        let out_dir = self.facts.hint.as_deref()?;
+        let full = out_dir.join(format!(
+            "lib{}{}.rlib",
+            self.facts.name, self.facts.extra_filename
+        ));
+        let (root, rel) = self.roots.split(&full);
+        (root == roots::TARGET).then_some(rel.to_path_buf())
+    }
+
+    fn rlib_in_search(&self, rel: &Path) -> bool {
+        let Some(parent) = rel.parent() else {
+            return false;
+        };
+        if self.facts.search.iter().any(|dir| {
+            let (root, dir_rel) = self.roots.split(dir);
+            root == roots::TARGET && dir_rel == parent
+        }) {
+            return true;
+        }
+        self.facts.externs.iter().any(|ext| {
+            let (root, ext_rel) = self.roots.split(ext);
+            root == roots::TARGET && (ext_rel == rel || ext_rel.with_extension("rlib") == rel)
+        })
+    }
+
     fn explain(&self, decision: &str) {
         // Cargo gives every package's build script the same crate name.
         if self.scope == Scope::Unit
@@ -3750,6 +3790,12 @@ pub struct UnitLookup {
     // Hidden result (`MOUNT_AT` / `WORK_AT`) with the opposite CARGO_TARGET_DIR
     // presence (set vs unset) to compare against for `SAID_ALIKE` invariance.
     said_proof: Option<SaidProof>,
+    // Target-relative `.rlib` archives currently being compiled in-flight in
+    // this session. Consumed by lookup.
+    pub in_flight: HashSet<PathBuf>,
+    // Target-relative `.rlib` archives whose in-flight compilation was the
+    // only reason a candidate manifest missed.
+    pub wait_rlibs: Vec<PathBuf>,
 }
 
 impl UnitLookup {
@@ -4411,13 +4457,15 @@ fn search(
     forget: &mut Vec<crate::cas::Rejected>,
     lookup_start: Instant,
 ) -> Result<Option<(Outcome, Manifest)>> {
-    let mut cache = match lookup {
-        Lookup::Build(c) => Some(&mut **c),
+    let (mut cache, in_flight) = match lookup {
+        Lookup::Build(c) => (Some(&mut **c), HashSet::new()),
         Lookup::Unit(checked) => {
+            let in_flight = std::mem::take(&mut checked.in_flight);
             **checked = UnitLookup::default();
-            None
+            (None, in_flight)
         }
     };
+    let mut wait_rlibs: Vec<PathBuf> = Vec::new();
     let tree = cache.is_some();
     if !tree {
         job.measured_by(None);
@@ -4699,7 +4747,16 @@ fn search(
                 result
             }
         };
+        let in_flight_rlib_miss = !tree
+            && !job.tool
+            && !in_flight.is_empty()
+            && matches!(&matched, Err((_, Some(change))) if {
+                change
+                    .missing_target_rlib(&manifest, &job.roots)
+                    .is_some_and(|rel| in_flight.contains(rel))
+            });
         if (tree || (here.compiler && !job.tool))
+            && !in_flight_rlib_miss
             && let Err((_, Some(change))) = &matched
         {
             edits.learn(store, &candidate.key, &manifest, *change, job.scope);
@@ -4707,6 +4764,15 @@ fn search(
         if live.is_none()
             && let Err((why, detail)) = matched
         {
+            if in_flight_rlib_miss
+                && wait_rlibs.is_empty()
+                && let Some(waiting) =
+                    manifest.missing_in_flight_rlibs(&mut here, store, &in_flight, |rel| {
+                        job.rlib_in_search(rel)
+                    })
+            {
+                wait_rlibs = waiting;
+            }
             if nearest.is_none() {
                 nearest = Some(why);
                 input_mismatch = detail;
@@ -5094,6 +5160,19 @@ fn search(
     }
     if let Some(c) = cache {
         c.seen = here.into_seen();
+    }
+    if !tree && !wait_rlibs.is_empty() {
+        log(
+            job.name(),
+            format_args!(
+                "waiting for {} in-flight library archive(s) before declaring a miss",
+                wait_rlibs.len()
+            ),
+        );
+        if let Lookup::Unit(checked) = lookup {
+            checked.wait_rlibs = wait_rlibs;
+        }
+        return Ok(None);
     }
     let why = nearest.unwrap_or_else(|| "recorded output unavailable".into());
     if let Some(detail) = input_mismatch {

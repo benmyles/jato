@@ -751,6 +751,36 @@ pub(crate) struct InputMismatch {
     position: usize,
 }
 
+fn rlib_in_target<'a>(input: &'a Input, roots: &Roots) -> Option<&'a Path> {
+    if input.link.is_some() {
+        return None;
+    }
+    let rel = if input.root == crate::roots::TARGET {
+        input.path.as_path()
+    } else if input.root == crate::roots::ORIGINAL {
+        roots
+            .path(crate::roots::TARGET)
+            .and_then(|target| input.path.strip_prefix(target).ok())?
+    } else {
+        return None;
+    };
+    (rel.extension() == Some(OsStr::new("rlib"))).then_some(rel)
+}
+
+impl InputMismatch {
+    pub(crate) fn missing_target_rlib<'a>(
+        &self,
+        manifest: &'a Manifest,
+        roots: &Roots,
+    ) -> Option<&'a Path> {
+        if self.change != Changed::Removed {
+            return None;
+        }
+        let input = manifest.inputs.get(self.position)?;
+        rlib_in_target(input, roots)
+    }
+}
+
 pub(crate) fn path_kind(path: &Path) -> &'static str {
     match path.extension().and_then(OsStr::to_str) {
         Some("rmeta") => "rmeta",
@@ -2657,6 +2687,49 @@ impl Manifest {
                 })?;
         }
         Ok(())
+    }
+
+    /// When a compiler candidate failed solely because one or more target
+    /// `.rlib` inputs currently being compiled in-flight in this session are
+    /// absent on disk, return those target-relative `.rlib` paths so the
+    /// session can wait for them and recheck before treating this as a miss.
+    ///
+    /// Returns `None` if any other input or condition fails to match.
+    pub(crate) fn missing_in_flight_rlibs(
+        &self,
+        here: &mut Here<'_>,
+        store: &mut Store,
+        in_flight: &std::collections::HashSet<PathBuf>,
+        allowed: impl Fn(&Path) -> bool,
+    ) -> Option<Vec<PathBuf>> {
+        if in_flight.is_empty() || self.settled(here).is_err() {
+            return None;
+        }
+        let by_root = |root: u8| self.inputs.iter().filter(move |input| input.root == root);
+        let ordered = by_root(crate::roots::WORK)
+            .chain(by_root(crate::roots::TARGET))
+            .chain(by_root(crate::roots::ABSOLUTE))
+            .chain(by_root(crate::roots::ORIGINAL));
+        let mut waiting = Vec::new();
+        for input in ordered {
+            match self.as_recorded(input, here, store) {
+                Ok(()) => {}
+                Err((_, Changed::Removed)) => {
+                    if let Some(rel) = rlib_in_target(input, here.roots)
+                        && in_flight.contains(rel)
+                        && allowed(rel)
+                    {
+                        if !waiting.iter().any(|p: &PathBuf| p == rel) {
+                            waiting.push(rel.to_path_buf());
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        (!waiting.is_empty()).then_some(waiting)
     }
 
     /// A plain Cargo may have acquired the target while a candidate was
@@ -9391,5 +9464,98 @@ mod tests {
             Some(Some(b"target".to_vec())),
             true
         ));
+    }
+
+    #[test]
+    fn missing_in_flight_rlibs_waits_only_when_every_other_input_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let target = dir.path().join("target");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(work.join("src")).unwrap();
+        fs::create_dir_all(target.join("debug/build/base/1111/out")).unwrap();
+        fs::create_dir_all(target.join("debug/build/mid/2222/out")).unwrap();
+        let src = work.join("src/lib.rs");
+        let mid_rmeta = target.join("debug/build/mid/2222/out/libmid-2222.rmeta");
+        fs::write(&src, b"pub fn x() -> u32 { 1 }\n").unwrap();
+        fs::write(&mid_rmeta, b"mid-rmeta-bytes").unwrap();
+
+        let src_meta = fs::symlink_metadata(&src).unwrap();
+        let mid_meta = fs::symlink_metadata(&mid_rmeta).unwrap();
+        let src_digest = *blake3::hash(b"pub fn x() -> u32 { 1 }\n").as_bytes();
+        let mid_digest = *blake3::hash(b"mid-rmeta-bytes").as_bytes();
+        let rlib_rel = PathBuf::from("debug/build/base/1111/out/libbase-1111.rlib");
+
+        let manifest = Manifest {
+            inputs: vec![
+                Input {
+                    root: crate::roots::WORK,
+                    path: PathBuf::from("src/lib.rs"),
+                    link: None,
+                    state: State::File(
+                        src_digest,
+                        crate::observe::file_mode(&src_meta),
+                        src_meta.nlink(),
+                    ),
+                },
+                Input {
+                    root: crate::roots::TARGET,
+                    path: rlib_rel.clone(),
+                    link: None,
+                    state: State::File([9; 32], 0o644, 1),
+                },
+                Input {
+                    root: crate::roots::TARGET,
+                    path: PathBuf::from("debug/build/mid/2222/out/libmid-2222.rmeta"),
+                    link: None,
+                    state: State::File(
+                        mid_digest,
+                        crate::observe::file_mode(&mid_meta),
+                        mid_meta.nlink(),
+                    ),
+                },
+            ],
+            ..Manifest::default()
+        };
+
+        let roots = Roots {
+            work: Some(crate::roots::Root::at(work)),
+            target: Some(crate::roots::Root::at(target)),
+        };
+        let env = Env::new();
+        let mut store = Store::at(cache).unwrap();
+        let mut in_flight = std::collections::HashSet::new();
+        in_flight.insert(rlib_rel.clone());
+
+        // 1. Only the in-flight .rlib is missing -> returns that .rlib to wait on.
+        let mut here = Here::new(&roots, &env, &[], None, false);
+        assert_eq!(
+            manifest.missing_in_flight_rlibs(&mut here, &mut store, &in_flight, |_| true),
+            Some(vec![rlib_rel.clone()])
+        );
+
+        // 2. Disallowed by search/extern filter -> never waits.
+        let mut here = Here::new(&roots, &env, &[], None, false);
+        assert_eq!(
+            manifest.missing_in_flight_rlibs(&mut here, &mut store, &in_flight, |_| false),
+            None
+        );
+
+        // 3. Another target input also mismatches -> never waits.
+        fs::write(&mid_rmeta, b"changed-mid-rmeta").unwrap();
+        let mut here = Here::new(&roots, &env, &[], None, false);
+        assert_eq!(
+            manifest.missing_in_flight_rlibs(&mut here, &mut store, &in_flight, |_| true),
+            None
+        );
+
+        // 4. Restore mid_rmeta, edit workspace source -> never waits.
+        fs::write(&mid_rmeta, b"mid-rmeta-bytes").unwrap();
+        fs::write(&src, b"pub fn x() -> u32 { 2 }\n").unwrap();
+        let mut here = Here::new(&roots, &env, &[], None, false);
+        assert_eq!(
+            manifest.missing_in_flight_rlibs(&mut here, &mut store, &in_flight, |_| true),
+            None
+        );
     }
 }

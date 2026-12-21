@@ -64606,3 +64606,130 @@ fn main() {
     assert_eq!(p2.count("build_hit"), 0, "{why2_next}");
     assert_as_from_nothing(&p2, &target2, "fresh-cache-2");
 }
+
+#[test]
+fn pipelined_downstream_library_waits_for_in_flight_rlib_and_hits_cache() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"base\", \"mid\", \"top\"]\ndefault-members = [\"top\"]\nresolver = \"2\"\n\
+         [profile.dev]\nincremental = false\ncodegen-units = 1\n",
+    );
+    write(
+        p.root.join("base/Cargo.toml"),
+        "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        p.root.join("base/src/lib.rs"),
+        &format!(
+            "pub struct B(pub usize);\n#[inline]\npub fn mk(x: usize) -> B {{ B(x) }}\n{}",
+            slow_library(0)
+        ),
+    );
+    write(
+        p.root.join("mid/Cargo.toml"),
+        "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nbase = { path = \"../base\" }\n",
+    );
+    write(
+        p.root.join("mid/src/lib.rs"),
+        "pub use base::B;\n#[inline]\npub fn val() -> B { base::mk(base::count(3)) }\n",
+    );
+    write(
+        p.root.join("top/Cargo.toml"),
+        "[package]\nname = \"top\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nmid = { path = \"../mid\" }\n",
+    );
+    write(
+        p.root.join("top/src/lib.rs"),
+        "pub fn val() -> usize { mid::val().0 + 1 }\n",
+    );
+
+    // Build `base` into a throwaway cache so its Jato-remapped `.rlib` and
+    // `.rmeta` are already on disk while `base` is absent from `p.cache`
+    // (simulating an evicted upstream library).
+    let base_cache = p.temp.path().join("base-cache");
+    success(
+        p.command()
+            .env("JATO_CACHE_DIR", &base_cache)
+            .env("JATO_WHOLE_BUILDS", "0")
+            .args(["build", "-p", "base"]),
+    );
+
+    // Now build `top` (the sole default member) with `p.cache` (unit mode):
+    // `mid` and `top` compile while `libbase-*.rlib` is already present, so
+    // `top` records `base`'s `.rlib` as an observed input.
+    success(p.command().env("JATO_WHOLE_BUILDS", "0").arg("build"));
+
+    // Clean the target and build `top` again with `p.cache` (whole builds on):
+    // `base` misses (not in `p.cache`) and pipelines its `.rmeta` before LLVM
+    // finishes `libbase-*.rlib`. `mid` hits on `.rmeta`, and `top` waits for
+    // `base`'s in-flight `.rlib` instead of missing with `.rlib is gone`.
+    p.clean();
+    let waits_before = p.count("pipelined_rlib_waits");
+    let hits_before = p.count("pipelined_rlib_hits");
+    let (hits, misses) = p.during(|| {
+        success(p.command().arg("build"));
+    });
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert_eq!(misses, 1, "only base should miss:\n{why}");
+    assert!(hits >= 2, "mid and top should both hit:\n{why}");
+    assert!(
+        p.count("pipelined_rlib_waits") > waits_before,
+        "top should wait for in-flight libbase.rlib:\n{why}"
+    );
+    assert!(
+        p.count("pipelined_rlib_hits") > hits_before,
+        "top should hit after waiting for in-flight libbase.rlib:\n{why}"
+    );
+    assert_eq!(p.count("build_stored"), 1, "{why}");
+
+    // The recorded whole build restores cleanly into an empty target and
+    // matches a build from nothing.
+    p.clean();
+    success(p.command().arg("build"));
+    let why_whole = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert_eq!(p.count("build_hit"), 1, "{why_whole}");
+    let target = p.root.join("target");
+    assert_as_from_nothing(&p, &target, "fresh-cache");
+
+    // When `top` itself was edited, `top` must not wait for an in-flight `.rlib`.
+    let p2 = Project::new();
+    for rel in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "base/Cargo.toml",
+        "base/src/lib.rs",
+        "mid/Cargo.toml",
+        "mid/src/lib.rs",
+        "top/Cargo.toml",
+        "top/src/lib.rs",
+    ] {
+        let dest = p2.root.join(rel);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(p.root.join(rel), dest).unwrap();
+    }
+    let base_cache2 = p2.temp.path().join("base-cache");
+    success(
+        p2.command()
+            .env("JATO_CACHE_DIR", &base_cache2)
+            .args(["build", "-p", "base"]),
+    );
+    success(p2.command().arg("build"));
+    write(
+        p2.root.join("top/src/lib.rs"),
+        "pub fn val() -> usize { mid::val().0 + 2 }\n",
+    );
+    p2.clean();
+    let waits2 = p2.count("pipelined_rlib_waits");
+    success(p2.command().arg("build"));
+    let why2 = String::from_utf8(p2.run(&["why"]).stdout).unwrap();
+    assert_eq!(
+        p2.count("pipelined_rlib_waits"),
+        waits2,
+        "edited top must not wait for in-flight libbase.rlib:\n{why2}"
+    );
+}

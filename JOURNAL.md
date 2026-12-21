@@ -1,5 +1,25 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.320
+
+Measured on the shared host from harvested `jato why` logs (`2026-12-20T12:00Z`–`17:17Z`, 5 hours):
+
+- `117` deduplicated unit misses totaling `1,299.3 s` (21.6 CPU-minutes) missed with `.../lib<dep>-<hash>.rlib is gone` across `shiftup_llm` (`58.4 s`), `olo_mail` (`24.0 s`), `olo_kit_base` (`18.3 s`), `shiftup_evaltools` (`8.6 s`), `olo_diskbackup_ui` (`7.6 s`), `quinn_proto` (`6.3 s`), `ureq` (`4.3 s`), and `p256`/`p384`/`p521`. When a transitive dependency library (`base -> mid -> top`) was already built on disk during an earlier build, `rustc` for `top` opened `libbase-*.rlib` from `-L dependency=...` and recorded it as an input. On a later build where `base` missed (for example after eviction), Cargo pipelined `mid` and `top` as soon as `base` emitted `.rmeta` while LLVM was still generating `libbase-*.rlib`, causing `top` to miss immediately even though `base` finished writing the exact expected `.rlib` bytes seconds later.
+
+What changed:
+
+- Added `Facts::emits_rlib` (`src/facts.rs`), `Job::expected_rlib`, and `Job::rlib_in_search` (`src/command.rs`) to identify target-relative `.rlib` archives produced by linked Rust library compilations (`--crate-type lib|rlib`, `--emit=...link`, `--out-dir`) and verify that a missing `.rlib` belongs to a downstream unit's own `-L` search directories or `--extern` arguments.
+- Added `InputMismatch::missing_target_rlib` and `Manifest::missing_in_flight_rlibs` (`src/manifest.rs`), and wired `UnitLookup::{in_flight, wait_rlibs}` through `search()` (`src/command.rs`): when a candidate fails solely on one or more missing `.rlib` inputs currently compiling in-flight in the session and reachable via `rlib_in_search`, skip `edits.learn` on that provisional absence (so later candidates can still hit immediately) and collect all missing in-flight `.rlib`s without emitting a provisional miss explanation.
+- Added `InFlightRlibs` / `InFlightGuard` on `Server` (`src/session.rs`), tracking live library compilations across both watched and unwatched (`Seeding`/`Continued`) paths and waking waiters as soon as the compiler finishes writing `.rlib` (`drop(in_flight)` right when Cargo is woken on `async_record` and right after `used_unit` on synchronous paths, with RAII cleanup on any early exit). Waiting units return their pooled `Store` before blocking (holding no MDBX transaction, singleflight lock, or compute slot), refresh `before = scopes.events()` after waking so whole-build happens-before windows remain exact, and re-run `reuse_unit` with full byte-for-byte verification (`pipelined_rlib_waits`, `pipelined_rlib_hits`, `pipelined_rlib_wait_ms`). Zero `EPOCH` bump; existing caches remain directly reusable.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `manifest::tests::missing_in_flight_rlibs_waits_only_when_every_other_input_matches` | missing helper | returns missing in-flight `.rlib` only when every other input and search filter match; returns `None` when disallowed or when any source or target input differs |
+| `session::tests::in_flight_rlibs_tracks_refcounts_and_wakes_waiters_on_drop` | missing tracker | holds waiter until all refcounted guards drop, then wakes and clears tracker |
+| `cargo::pipelined_downstream_library_waits_for_in_flight_rlib_and_hits_cache` | `top` missed with `libbase-*.rlib is gone` when evicted slow `base` pipelined `.rmeta` ahead of `.rlib` | `top` waits for in-flight `libbase-*.rlib` (`pipelined_rlib_waits >= 1`, `pipelined_rlib_hits >= 1`), hits cache (only `base` misses), records a clean whole build matching `assert_as_from_nothing`, and does not wait when `top` itself was edited (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`) |
+
 ## 2026-12-20 · Jato 0.22.319
 
 Measured on the shared host from live `jato why` logs on `0.22.310` (`2026-12-20T00:00Z`–`16:16Z`):
