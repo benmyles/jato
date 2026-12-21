@@ -7038,6 +7038,19 @@ impl Store {
         kept: &Digest,
         record: &Manifest,
     ) -> Result<Option<Digest>> {
+        self.commit_beside_plans(producer, recipe, kept, record, RecordIndex::Plans(&[]))
+    }
+
+    /// As [`Self::commit_beside`], publishing `secondary` index entries (such
+    /// as unit plans for `jato diag`) atomically with `record`.
+    pub fn commit_beside_plans(
+        &mut self,
+        producer: &str,
+        recipe: &Digest,
+        kept: &Digest,
+        record: &Manifest,
+        secondary: RecordIndex<'_>,
+    ) -> Result<Option<Digest>> {
         let (detail, cost) = {
             let ro = self.env.begin_ro()?;
             let Some(detail) = ro.get(self.tables.entry_detail, kept)?.map(<[u8]>::to_vec) else {
@@ -7058,7 +7071,7 @@ impl Store {
             &detail,
             cost,
             &mut [],
-            RecordIndex::Plans(&[]),
+            secondary,
         )? {
             CommitOutcome::Stored(key) => Ok(Some(key)),
             CommitOutcome::TooLarge | CommitOutcome::Missing(_) => Ok(None),

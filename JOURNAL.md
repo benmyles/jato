@@ -1,5 +1,22 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.325
+
+Completed `TODO.md` item: leave out the redundant pinned second-run record when `first_look` (Run 1) is proved portable (`place_proved_here`).
+
+- Previously, whenever a compiler ran twice under `first_look` (for example after incremental state made metadata differ from another checkout) and Run 2 confirmed Run 1, `record()` still committed Run 2's checkout-pinned record and its duplicate `.rlib` archive (the same objects under different CGU names) before `settle_first()` promoted Run 1's portable `WORK_AT` record and dropped `#first`. That stored two entries and two full `.rlib` copies for every proved `first_look` compilation even though Run 1's believed record already answers every checkout, including the recording one.
+- Added `Store::commit_beside_plans` (`src/cas.rs`) so promoting `believed(&first.manifest)` publishes Run 2's `jato diag` / `direct_test` `PlanWrite`s in the same MDBX write transaction.
+- Updated `Job::settle_first` / `Job::settle_first_in_record` and `record()` (`src/command.rs`) to verify matching deterministic outputs (`first.made`), diagnostics (`detail`, `width`, `ansi`), empty `first.manifest.pins`, and no Run-2-only `PRIMARY_ALIKE`/`SAID_ALIKE` or promotions, commit `believed(&first.manifest)` with `plans`, drop `#first`, discard Run 2's staged temps without calling `store.commit_queued`, and log `"left the second run's record out: what the first run made answers every checkout"`.
+- Tracked Run 2's unstored temp digests through `Job::remember_omitted_outputs` / `Job::take_omitted_outputs` -> `Server::used_unit` (`src/session.rs`) -> `Parts::unstored_objects` (`src/command.rs`), skipping `From::Part` for those digests during whole-build `record()` so enclosing whole builds stage Run 2's live on-disk archive straight from disk via `From::Read` with zero `CommitOutcome::Missing` retry. Zero `EPOCH` bump; existing caches remain directly reusable.
+
+Tests added / extended:
+
+| test | without the change | with it |
+|---|---|---|
+| `command::tests::settle_first_in_record_omits_redundant_second_run_and_keeps_guards` | `settle_first` ran after Run 2 had already committed, ignored `detail`, and did not carry `PlanWrite`s | omits Run 2 and writes unit plans atomically with `believed(&first.manifest)`; rejects mismatched diagnostics (`detail`); falls back to committing Run 2 when `can_omit == false` or `first.manifest.pins` is non-empty; hands omitted digests to `Parts::unstored_objects` |
+| `cargo::a_library_made_otherwise_after_an_edit_is_every_checkouts_once_its_second_run_agrees` | stored Run 2's pinned duplicate alongside Run 1's believed record across all four modes | asserts `"left the second run's record out"`, zero `"re-staged"` retries in whole-build mode, and clean-target cache hit on Checkout 2 across `units/build`, `whole/build`, `wrapper/build`, and `whole/check` |
+| `cargo::proved_first_run_omits_duplicate_second_run_record_and_archive` | stored 4 new entries (+3 pinned) when Checkout 2 proved `lib` | stores exactly 3 new entries (portable `lib` + `top` + `app`) and only 2 pinned entries (`top` + `app`), and both Checkout 3 and a clean-target rebuild of Checkout 2 hit `lib` (`default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`) |
+
 ## 2026-12-20 · Jato 0.22.324
 
 Observed on the shared host from harvested `jato why` logs (`2026-12-20T06:00Z`–`19:45Z`) and confirmed by local reproduction:

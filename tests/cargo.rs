@@ -5537,6 +5537,15 @@ fn a_library_made_otherwise_after_an_edit_is_every_checkouts_once_its_second_run
                     .any(|d| d.ends_with("what it made there is every checkout's")),
                 "{mode} {command}: {said:?}"
             );
+            assert!(
+                said.iter()
+                    .any(|d| d.starts_with("left the second run's record out")),
+                "{mode} {command}: {said:?}"
+            );
+            assert!(
+                !decided.contains("re-staged"),
+                "{mode} {command} should not re-stage omitted second-run objects: {decided}"
+            );
             assert_eq!(p.count("place_proved_here"), 1, "{}", p.stats());
             assert_eq!(p.count("told_unlike"), 0, "{}", p.stats());
         } else {
@@ -5569,6 +5578,22 @@ fn a_library_made_otherwise_after_an_edit_is_every_checkouts_once_its_second_run
                 metadata_of(&roots[3].join("target"), name),
                 metadata_of(&roots[2].join("target"), name),
                 "{mode} {command} {name}"
+            );
+        }
+        // Removing the second checkout's target and rebuilding there still hits
+        // the proved first-run record for `lib` even though the second run's
+        // pinned record was left out.
+        if twice {
+            fs::remove_dir_all(roots[1].join("target")).unwrap();
+            let rebuilt = run(&roots[1], &[]);
+            assert!(
+                !compiled(&rebuilt, "lib"),
+                "{mode} {command} clean rebuild of second checkout should hit proved first run: {rebuilt}"
+            );
+            assert_eq!(
+                metadata_of(&roots[1].join("target"), "lib"),
+                second,
+                "{mode} {command} clean rebuild metadata"
             );
         }
     }
@@ -65651,4 +65676,84 @@ pub fn make_fn(_input: TokenStream) -> TokenStream {
             "allscope whole={whole} expected unit hit with --remap-path-scope=all"
         );
     }
+}
+
+#[test]
+fn proved_first_run_omits_duplicate_second_run_record_and_archive() {
+    if !observes() || !metadata_goes_by_saved_state() {
+        return;
+    }
+    let p = Project::new();
+    let roots = ["one/co", "two/further/deeper/co", "three/x/co"].map(|at| p.temp.path().join(at));
+    let log = p.temp.path().join("decisions.log");
+    let run = |root: &Path| -> String {
+        let _ = fs::remove_file(&log);
+        success(p.command_in(root).args(["build"]).env("JATO_LOG", &log));
+        fs::read_to_string(&log).unwrap_or_default()
+    };
+
+    // Checkout 1 compiles `calls = 2` from nothing.
+    checkout_going_by_saved_state(&roots[0], 2);
+    run(&roots[0]);
+
+    // Checkout 2 first compiles `calls = 1` so it has saved incremental state.
+    checkout_going_by_saved_state(&roots[1], 1);
+    run(&roots[1]);
+
+    let entries_before = p.stats()["entries"].as_u64().unwrap();
+    let pinned_before = p.count("pinned");
+
+    // Checkout 2 edits to `calls = 2`: `lib` runs first_look, then told, proves
+    // first_look, and leaves the second run's pinned record out.
+    checkout_going_by_saved_state(&roots[1], 2);
+    let decided = run(&roots[1]);
+    let said = logged(&decided, "lib");
+    if !said.iter().any(|d| d.contains("is compared with that")) {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{said:?}");
+        return;
+    }
+    assert!(
+        said.iter()
+            .any(|d| d.starts_with("left the second run's record out")),
+        "{said:?}"
+    );
+    assert_eq!(p.count("place_proved_here"), 1, "{}", p.stats());
+
+    // Only 1 new entry for `lib` (the portable believed first run, NOT 2) plus
+    // `top` and `app` (3 total), and `lib` itself did NOT add a pinned entry.
+    let entries_after = p.stats()["entries"].as_u64().unwrap();
+    let pinned_after = p.count("pinned");
+    assert_eq!(
+        entries_after - entries_before,
+        3,
+        "expected exactly 3 new unit entries (believed lib + top + app), got {} -> {}: {}",
+        entries_before,
+        entries_after,
+        p.stats()
+    );
+    assert_eq!(
+        pinned_after - pinned_before,
+        2,
+        "expected lib's omitted second run not to add a pinned record (only top + app): {}",
+        p.stats()
+    );
+
+    // Both Checkout 3 and a fresh rebuild of Checkout 2 hit `lib` without
+    // compiling it again.
+    checkout_going_by_saved_state(&roots[2], 2);
+    let third = run(&roots[2]);
+    assert!(
+        !logged(&third, "lib")
+            .iter()
+            .any(|d| d.starts_with("stored") || d.starts_with("runs again")),
+        "{third}"
+    );
+    fs::remove_dir_all(roots[1].join("target")).unwrap();
+    let second_clean = run(&roots[1]);
+    assert!(
+        !logged(&second_clean, "lib")
+            .iter()
+            .any(|d| d.starts_with("stored") || d.starts_with("runs again")),
+        "{second_clean}"
+    );
 }

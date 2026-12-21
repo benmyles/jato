@@ -1062,6 +1062,13 @@ impl Server {
                     .push((manifest.clone(), job.roots.clone(), window, reads.clone()));
             }
         }
+        let omitted = job.take_omitted_outputs();
+        if !omitted.is_empty()
+            && let Mode::Watched { parts, .. } = &self.mode
+        {
+            let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
+            parts.note_unstored_objects(omitted);
+        }
         self.used(
             &job.roots,
             manifest,

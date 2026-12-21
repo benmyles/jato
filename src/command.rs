@@ -1208,6 +1208,9 @@ pub struct Job {
     /// The record of that run, until the next one is done: see
     /// [`first_look`].
     first: std::sync::Mutex<Option<Box<First>>>,
+    /// Digests of a second run's outputs whose unit record was intentionally
+    /// omitted because the proved first run answers every checkout.
+    omitted_outputs: std::sync::Mutex<Vec<Digest>>,
     /// Why this compiler is told where its workspace is although it may
     /// run code that is not its own: what keeps its result from being
     /// one of every checkout. Said when the cache holds what another
@@ -1371,6 +1374,7 @@ impl Job {
             proof: Default::default(),
             first_look: Default::default(),
             first: Default::default(),
+            omitted_outputs: Default::default(),
             told: Default::default(),
             tool: false,
             salt: Vec::new(),
@@ -1491,6 +1495,7 @@ impl Job {
             proof: Default::default(),
             first_look: Default::default(),
             first: Default::default(),
+            omitted_outputs: Default::default(),
             told: Default::default(),
             tool: true,
             salt,
@@ -1532,6 +1537,7 @@ impl Job {
             proof: Default::default(),
             first_look: Default::default(),
             first: Default::default(),
+            omitted_outputs: Default::default(),
             told: Default::default(),
             tool: false,
             salt,
@@ -3309,6 +3315,22 @@ impl Job {
         counted
     }
 
+    fn remember_omitted_outputs(&self, digests: Vec<Digest>) {
+        if let Ok(mut slot) = self.omitted_outputs.lock() {
+            *slot = digests;
+        }
+    }
+
+    /// Take digests of any outputs whose unit record was omitted (so an
+    /// enclosing whole build stages them from disk instead of assuming they
+    /// were committed to CAS by the unit).
+    pub fn take_omitted_outputs(&self) -> Vec<Digest> {
+        self.omitted_outputs
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default()
+    }
+
     /// After the run that followed a first run whose record was kept:
     /// `told` is the record of this one, made where the workspace is, or
     /// nothing where it failed or could not be recorded. Where the
@@ -3321,11 +3343,40 @@ impl Job {
     /// the first record to be taken away and the command to be compiled
     /// where it is for a while, as it was before a first run was kept.
     fn settle_first(&self, store: &mut Store, recipe: &Digest, told: Option<&Manifest>) {
+        let _ = self.settle_first_inner(store, recipe, told, None, false);
+    }
+
+    /// Settle a kept first run before committing the second run's record.
+    /// Returns `true` when the first run was proved, committed with `plans`,
+    /// and answers every checkout so the redundant pinned second run's record
+    /// can be left out.
+    fn settle_first_in_record(
+        &self,
+        store: &mut Store,
+        recipe: &Digest,
+        told: &Manifest,
+        plans: &[crate::cas::PlanWrite],
+        can_omit: bool,
+    ) -> bool {
+        self.settle_first_inner(store, recipe, Some(told), Some(plans), can_omit)
+    }
+
+    fn settle_first_inner(
+        &self,
+        store: &mut Store,
+        recipe: &Digest,
+        told: Option<&Manifest>,
+        plans: Option<&[crate::cas::PlanWrite]>,
+        can_omit: bool,
+    ) -> bool {
         let Some(first) = self.first.lock().ok().and_then(|mut first| first.take()) else {
-            return;
+            return false;
         };
         let same = told.is_some_and(|told| {
             !first.made.is_empty()
+                && first.manifest.detail == told.detail
+                && first.manifest.width == told.width
+                && first.manifest.ansi == told.ansi
                 && first.made.iter().all(|(path, size, digest)| {
                     told.outputs.iter().any(|out| {
                         out.root == roots::TARGET
@@ -3336,10 +3387,21 @@ impl Job {
                     })
                 })
         });
+        let omit_second = same && can_omit && first.manifest.pins.is_empty();
+        let secondary = match plans {
+            Some(plans) if omit_second => crate::cas::RecordIndex::Plans(plans),
+            _ => crate::cas::RecordIndex::Plans(&[]),
+        };
         let proved = same
             && believed(&first.manifest).is_some_and(|record| {
                 matches!(
-                    store.commit_beside(self.producer(), recipe, &first.key, &record),
+                    store.commit_beside_plans(
+                        self.producer(),
+                        recipe,
+                        &first.key,
+                        &record,
+                        secondary,
+                    ),
                     Ok(Some(_))
                 )
             });
@@ -3361,7 +3423,7 @@ impl Job {
                 store.put_aux(crate::index::AUX_KIND_PROBE, &key, b"no");
             }
             self.remembered.store(0, HIDDEN_ORDER);
-            return;
+            return omit_second;
         }
         let said = match (told.is_some(), self.told_like_there()) {
             (false, _) => None,
@@ -3385,6 +3447,7 @@ impl Job {
             None => self.remember_real(store, recipe, why),
         }
         self.remembered.store(0, HIDDEN_ORDER);
+        false
     }
 
     /// `(real_target, canonical_mountpoint)` when this compilation runs inside
@@ -8466,6 +8529,11 @@ pub struct Parts {
     /// Raw, already published bytes of observed scripts, never evidence
     /// of which paths were written or what a script examined.
     script_objects: HashSet<Digest>,
+    /// Digests of unit outputs whose record was intentionally omitted (such
+    /// as a second run whose proved first run answers every checkout), so
+    /// whole-build recording stages them from disk instead of borrowing
+    /// them from CAS via `From::Part`.
+    unstored_objects: HashSet<Digest>,
     removed: BTreeSet<Place>,
     conditional_outputs: HashSet<Place>,
     /// A script hit verified an absence or an old file and restored a
@@ -8564,6 +8632,10 @@ pub struct Parts {
 }
 
 impl Parts {
+    pub fn note_unstored_objects(&mut self, digests: impl IntoIterator<Item = Digest>) {
+        self.unstored_objects.extend(digests);
+    }
+
     /// Whether every part that examined `place` started strictly after `made`
     /// (when `script` recreated this `OUT_DIR` subdirectory under another mode)
     /// and no stray, loose, other-script, or differing observation saw it.
@@ -21380,7 +21452,9 @@ fn record(
             && let Some(digest) = store.recall(&Stamp::of(meta))
         {
             let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
-            if let Some(output) = known.get(&digest).filter(|o| !o.encoding.is_marked()) {
+            if let Some(output) = known.get(&digest).filter(|o| !o.encoding.is_marked())
+                && !parts.is_some_and(|p| p.unstored_objects.contains(&digest))
+            {
                 from.push(From::Part(output, mode));
                 continue;
             }
@@ -22261,6 +22335,33 @@ fn record(
         );
     }
     timing.next("publish");
+    if job.scope == Scope::Unit && !job.first_look.load(HIDDEN_ORDER) && job.keeps_first() {
+        let can_omit = promote_primary.is_none()
+            && promote_said.is_none()
+            && !manifest.env.iter().any(|(known, _)| {
+                known == crate::manifest::PRIMARY_ALIKE || known == crate::manifest::SAID_ALIKE
+            });
+        if job.settle_first_in_record(store, recipe, &manifest, plans, can_omit) {
+            let unstored: Vec<Digest> = staged
+                .iter()
+                .filter(|file| file.has_temp())
+                .map(|file| file.digest)
+                .collect();
+            if !unstored.is_empty() {
+                job.remember_omitted_outputs(unstored);
+            }
+            drop(staged);
+            timing.next("cleanup");
+            if job.shares_umask() {
+                remember_umask(store, umask());
+            }
+            log(
+                job.name(),
+                "left the second run's record out: what the first run made answers every checkout",
+            );
+            return Ok(manifest);
+        }
+    }
     let mut stored = Err("an output was evicted while it was being recorded".into());
     for attempt in 0..MAX_COMMIT_ATTEMPTS {
         match store.commit_queued(
@@ -30505,5 +30606,203 @@ mod tests {
             knows_mount_from_dep(None, mp_dep.as_bytes(), hide, resolve, true),
             Knows::Name(_)
         ));
+    }
+
+    #[test]
+    fn settle_first_in_record_omits_redundant_second_run_and_keeps_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let target = work.join("target");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(target.join("debug/deps")).unwrap();
+        let rmeta_path = target.join("debug/deps/libsample-1.rmeta");
+        let rlib1_path = target.join("debug/deps/libsample-1.rlib");
+        fs::write(&rmeta_path, b"deterministic-rmeta").unwrap();
+        fs::write(&rlib1_path, b"first-run-rlib-objects").unwrap();
+
+        let roots = Roots::detect(&work, Some(&target), Some(&target));
+        let mut store = Store::at(cache).unwrap();
+
+        let make_job = || {
+            Job::unit(
+                Request {
+                    program: OsString::from("/usr/bin/rustc"),
+                    args: vec![
+                        OsString::from("--crate-name"),
+                        OsString::from("sample"),
+                        OsString::from("src/lib.rs"),
+                        OsString::from("--crate-type"),
+                        OsString::from("lib"),
+                    ],
+                    cwd: work.clone(),
+                    env: BTreeMap::new(),
+                    spare: false,
+                },
+                Some(target.as_path()),
+            )
+        };
+
+        let stage_first = |store: &mut Store,
+                           recipe: &Digest,
+                           detail: &[u8],
+                           pins: Vec<(u8, PathBuf)>|
+         -> (First, Output) {
+            let mut staged = store
+                .stage_many_with(&[rmeta_path.as_path(), rlib1_path.as_path()], &roots, true)
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>();
+            let rmeta = Output {
+                root: roots::TARGET,
+                path: PathBuf::from("debug/deps/libsample-1.rmeta"),
+                digest: staged[0].digest,
+                size: staged[0].size,
+                mode: staged[0].mode,
+                encoding: staged[0].encoding,
+            };
+            let rlib = Output {
+                root: roots::TARGET,
+                path: PathBuf::from("debug/deps/libsample-1.rlib"),
+                digest: staged[1].digest,
+                size: staged[1].size,
+                mode: staged[1].mode,
+                encoding: staged[1].encoding,
+            };
+            let mut manifest = Manifest {
+                detail: *blake3::hash(detail).as_bytes(),
+                env: vec![
+                    (
+                        crate::manifest::MOUNT_AT.to_vec(),
+                        Some(b"/cache/mnt/target".to_vec()),
+                    ),
+                    (
+                        crate::manifest::WORK_AT.to_vec(),
+                        Some(b"/cache/mnt/work#first".to_vec()),
+                    ),
+                ],
+                pins,
+                outputs: vec![rmeta.clone(), rlib],
+                ..Default::default()
+            };
+            manifest.normalize();
+            let outcome = store
+                .commit_with_missing(
+                    "unit",
+                    recipe,
+                    &manifest,
+                    detail,
+                    42,
+                    &mut staged,
+                    crate::cas::RecordIndex::Plans(&[]),
+                )
+                .unwrap();
+            let crate::cas::CommitOutcome::Stored(key) = outcome else {
+                panic!("expected first look to store");
+            };
+            let made = manifest.made_alike();
+            (
+                First {
+                    manifest,
+                    key,
+                    made,
+                },
+                rmeta,
+            )
+        };
+
+        let make_told = |rmeta: &Output, detail: &[u8]| {
+            let mut m = Manifest {
+                detail: *blake3::hash(detail).as_bytes(),
+                outputs: vec![
+                    rmeta.clone(),
+                    Output {
+                        root: roots::TARGET,
+                        path: PathBuf::from("debug/deps/libsample-1.rlib"),
+                        digest: [0xAB; 32],
+                        size: 99,
+                        mode: 0o644,
+                        encoding: Encoding::Raw,
+                    },
+                ],
+                ..Default::default()
+            };
+            m.normalize();
+            m
+        };
+
+        // 1. Matching deterministic output + matching detail + empty pins + can_omit:
+        //    omits the second run, promotes the first run with unit plans, and drops `#first`.
+        let recipe1 = [1u8; 32];
+        let detail1 = encode_detail(0, b"", b"");
+        let (first1, rmeta1) = stage_first(&mut store, &recipe1, &detail1, Vec::new());
+        let told1 = make_told(&rmeta1, &detail1);
+        let job1 = make_job();
+        *job1.first.lock().unwrap() = Some(Box::new(first1));
+        let plan_key = b"unit-plan-test-key".to_vec();
+        let plan_val = b"unit-plan-payload".to_vec();
+        let plans = [crate::cas::PlanWrite {
+            keys: vec![plan_key.clone()],
+            encoded: plan_val.clone(),
+            deletes: Vec::new(),
+        }];
+        assert!(job1.settle_first_in_record(&mut store, &recipe1, &told1, &plans, true));
+        let cands = store.candidates(&recipe1).unwrap();
+        assert_eq!(cands.len(), 1);
+        let stored_raw = store.record(&cands[0]).unwrap();
+        let stored_manifest =
+            Manifest::decode_verified(&stored_raw, &recipe1, &cands[0].key).unwrap();
+        assert!(!stored_manifest.is_first_look());
+        assert_eq!(
+            stored_manifest
+                .env
+                .iter()
+                .find(|(k, _)| k == crate::manifest::WORK_AT)
+                .and_then(|(_, v)| v.as_deref()),
+            Some(b"/cache/mnt/work".as_slice())
+        );
+        assert_eq!(store.get_check_plan(&plan_key), Some(plan_val));
+
+        // 2. Different diagnostics (`detail`) reject promotion, drop `#first`, and do not omit.
+        let recipe2 = [2u8; 32];
+        let detail2a = encode_detail(0, b"", b"warning in /cache/mnt/work\n");
+        let detail2b = encode_detail(0, b"", b"warning in <WORK>\n");
+        let (first2, rmeta2) = stage_first(&mut store, &recipe2, &detail2a, Vec::new());
+        let told2 = make_told(&rmeta2, &detail2b);
+        let job2 = make_job();
+        *job2.first.lock().unwrap() = Some(Box::new(first2));
+        assert!(!job2.settle_first_in_record(&mut store, &recipe2, &told2, &[], true));
+        assert!(store.candidates(&recipe2).unwrap().is_empty());
+
+        // 3. `can_omit = false` still promotes the first run and drops `#first`, while
+        //    returning `false` so the caller still commits the second run.
+        let recipe3 = [3u8; 32];
+        let (first3, rmeta3) = stage_first(&mut store, &recipe3, &detail1, Vec::new());
+        let told3 = make_told(&rmeta3, &detail1);
+        let job3 = make_job();
+        *job3.first.lock().unwrap() = Some(Box::new(first3));
+        assert!(!job3.settle_first_in_record(&mut store, &recipe3, &told3, &[], false));
+        assert_eq!(store.candidates(&recipe3).unwrap().len(), 1);
+
+        // 4. Non-empty pins on the first run also keep the second run from being omitted.
+        let recipe4 = [4u8; 32];
+        let (first4, rmeta4) = stage_first(
+            &mut store,
+            &recipe4,
+            &detail1,
+            vec![(roots::WORK, work.clone())],
+        );
+        let told4 = make_told(&rmeta4, &detail1);
+        let job4 = make_job();
+        *job4.first.lock().unwrap() = Some(Box::new(first4));
+        assert!(!job4.settle_first_in_record(&mut store, &recipe4, &told4, &[], true));
+        assert_eq!(store.candidates(&recipe4).unwrap().len(), 1);
+
+        // 5. Omitted outputs hand off cleanly from `Job` to `Parts::unstored_objects`.
+        let omitted_digest = [0xCD; 32];
+        job1.remember_omitted_outputs(vec![omitted_digest]);
+        let mut parts = Parts::default();
+        parts.note_unstored_objects(job1.take_omitted_outputs());
+        assert!(parts.unstored_objects.contains(&omitted_digest));
+        assert!(job1.take_omitted_outputs().is_empty());
     }
 }
