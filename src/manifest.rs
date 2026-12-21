@@ -2184,8 +2184,15 @@ pub struct Here<'a> {
     /// The `CARGO_TARGET_DIR` the build was started with, as a record
     /// keeps one, where the compiler here is given the variable naming
     /// the place its target directory is shown at instead
-    /// (`Job::target_dir_said`), which is what `env` then says.
+    /// (`Job::target_dir_said`), which is what `env` then says. For a whole
+    /// build (`Job::build_target_dir_said`), holds the marked `CARGO_TARGET_DIR`
+    /// when it says no more than which directory Cargo uses.
     pub target_dir_said: Option<Option<Vec<u8>>>,
+    /// True for a whole build whose `CARGO_TARGET_DIR` is a relative spelling
+    /// (`names_from`), so whole builds whose `CARGO_HOME` crates watched
+    /// `CARGO_TARGET_DIR` (`SAID_ALIKE = "full"`) stay separate from relative
+    /// spellings.
+    pub target_dir_relative: bool,
     /// What each path was found to be, kept across the candidates of one
     /// lookup so no file is examined twice.
     seen: HashMap<PathBuf, Seen>,
@@ -2335,6 +2342,7 @@ impl<'a> Here<'a> {
             primary_elsewhere: false,
             said_elsewhere: false,
             target_dir_said: None,
+            target_dir_relative: false,
             seen: HashMap::new(),
         }
     }
@@ -2359,6 +2367,7 @@ impl<'a> Here<'a> {
             primary_elsewhere: false,
             said_elsewhere: false,
             target_dir_said: None,
+            target_dir_relative: false,
             seen: seen.0,
         }
     }
@@ -4470,10 +4479,10 @@ impl Manifest {
     /// A script can turn a watched path into a number or a hash. Preserve
     /// its literal location even if no output contains the path as text.
     pub fn pin_watched_env(&mut self, roots: &Roots) -> bool {
-        self.pin_build_env(roots, false)
+        self.pin_build_env(roots, false, false)
     }
 
-    pub fn pin_build_env(&mut self, roots: &Roots, placed_targets: bool) -> bool {
+    pub fn pin_build_env(&mut self, roots: &Roots, placed_targets: bool, said_alike: bool) -> bool {
         let mut any = false;
         for (name, value) in &self.env {
             if placed_targets
@@ -4482,6 +4491,9 @@ impl Manifest {
                     b"CARGO_TARGET_DIR" | b"CARGO_BUILD_TARGET_DIR"
                 )
             {
+                continue;
+            }
+            if said_alike && name == TARGET_DIR {
                 continue;
             }
             if self.loader_only && name == LIBRARY_PATH {
@@ -4810,6 +4822,15 @@ impl Manifest {
                 "its diagnostics were rendered with different colour settings".into(),
             ));
         }
+        let build_said_mode = self
+            .is_build_manifest()
+            .then(|| {
+                self.env
+                    .iter()
+                    .find(|(entry, _)| entry == SAID_ALIKE)
+                    .and_then(|(_, v)| v.as_deref())
+            })
+            .flatten();
         for (name, recorded) in &self.env {
             let variable = OsStr::from_bytes(name);
             if name == PRIMARY_ALIKE && !here.primary_alike {
@@ -4820,6 +4841,24 @@ impl Manifest {
                         variable.to_string_lossy()
                     ),
                 ));
+            }
+            // Pre-0.22.316 whole builds could inherit `(SAID_ALIKE, None)` from
+            // `Parts::absorb`, and pinned builds may carry an advisory
+            // `"pinned:*"` tag describing their unpinned parts for later
+            // cross-checkout continuations (never enabling cross-spelling on
+            // the pinned build itself). Match explicit portable build modes
+            // (`"either"`, `"full"`, `"set"`) against the caller's spelling.
+            if name == SAID_ALIKE && self.is_build_manifest() {
+                let ok = match recorded.as_deref() {
+                    None | Some(b"pinned:either" | b"pinned:full" | b"pinned:set") => true,
+                    Some(b"either") => here.target_dir_said.is_some(),
+                    Some(b"full") => here.target_dir_said.is_some() && !here.target_dir_relative,
+                    Some(b"set") => matches!(here.target_dir_said, Some(Some(_))),
+                    _ => false,
+                };
+                if ok {
+                    continue;
+                }
             }
             let mut current = here.env.get(variable).map(|v| here.roots.mark_os(v));
             if name == PRIMARY_PACKAGE
@@ -4837,35 +4876,52 @@ impl Manifest {
             // directory Cargo uses: not set, the directory's name, or
             // the end of it. The last two say the same to such a
             // compiler, which is given the place the directory is shown
-            // at for either, and `env` says the name.
+            // at for either, and `env` says the name. For a whole build,
+            // `SAID_ALIKE` records whether every target-watching part proved
+            // invariance across all three (`"either"`), unset/full (`"full"`),
+            // or full/relative (`"set"`).
+            let mut build_said_target = false;
             if name == TARGET_DIR
                 && let Some(said) = &here.target_dir_said
             {
-                let has = |entry: &[u8]| self.env.iter().any(|(name, _)| name == entry);
-                let kept = has(MOUNT_AT);
-                let taken = if !kept {
-                    // A compiler that was told where its directory is saw
-                    // the variable as its build had it. Somewhere else,
-                    // with a variable that said no more, it is one to
-                    // measure this compiler by: only where both make the
-                    // same is anything kept, and what is kept says
-                    // whether the two differed in having the variable.
-                    here.elsewhere && self.said_no_more(recorded.as_deref())
+                if self.is_build_manifest() {
+                    let alike = match build_said_mode {
+                        Some(b"either") => true,
+                        Some(b"full") => !here.target_dir_relative,
+                        Some(b"set") => said.is_some(),
+                        _ => false,
+                    };
+                    if alike && self.said_no_more(recorded.as_deref()) {
+                        current = recorded.as_deref().map(std::borrow::Cow::Borrowed);
+                        build_said_target = true;
+                    }
                 } else {
-                    // One that was kept from it and given what its build
-                    // said, by a Jato that left the variable alone,
-                    // answers a build that says the same, as it did. One
-                    // that came out the same whether the variable was
-                    // set or not says so.
-                    said.as_deref() == recorded.as_deref()
-                        || ((has(SAID_ALIKE) || here.said_elsewhere)
-                            && self.said_no_more(recorded.as_deref()))
-                };
-                if taken {
-                    current = recorded.as_deref().map(std::borrow::Cow::Borrowed);
-                } else if !kept {
-                    // Here it answers a build that says the same.
-                    current = said.as_deref().map(std::borrow::Cow::Borrowed);
+                    let has = |entry: &[u8]| self.env.iter().any(|(name, _)| name == entry);
+                    let kept = has(MOUNT_AT);
+                    let taken = if !kept {
+                        // A compiler that was told where its directory is saw
+                        // the variable as its build had it. Somewhere else,
+                        // with a variable that said no more, it is one to
+                        // measure this compiler by: only where both make the
+                        // same is anything kept, and what is kept says
+                        // whether the two differed in having the variable.
+                        here.elsewhere && self.said_no_more(recorded.as_deref())
+                    } else {
+                        // One that was kept from it and given what its build
+                        // said, by a Jato that left the variable alone,
+                        // answers a build that says the same, as it did. One
+                        // that came out the same whether the variable was
+                        // set or not says so.
+                        said.as_deref() == recorded.as_deref()
+                            || ((has(SAID_ALIKE) || here.said_elsewhere)
+                                && self.said_no_more(recorded.as_deref()))
+                    };
+                    if taken {
+                        current = recorded.as_deref().map(std::borrow::Cow::Borrowed);
+                    } else if !kept {
+                        // Here it answers a build that says the same.
+                        current = said.as_deref().map(std::borrow::Cow::Borrowed);
+                    }
                 }
             }
             // Pre-0.22.308 whole builds recorded `(WORK_AT, None)` whenever a
@@ -4882,22 +4938,23 @@ impl Manifest {
                 // A compiler-only target variable is covered by the
                 // parts we will leave out on a move. A script or an
                 // unassigned pin would have cleared the whole part map.
-                let assigned_target = matches!(
-                    name.as_slice(),
-                    b"CARGO_TARGET_DIR" | b"CARGO_BUILD_TARGET_DIR"
-                ) && self.scripts.is_empty()
-                    && (self
-                        .pinned
-                        .iter()
-                        .any(|&part| self.parts[part as usize].selection)
-                        || (self.is_build_manifest()
-                            && self.env.iter().any(|(entry, at)| {
-                                entry == WORK_AT
-                                    && at.as_ref().is_some_and(|at| {
-                                        !crate::roots::marks_root(at, crate::roots::TARGET)
-                                            && !crate::roots::marks_root(at, WORK)
-                                    })
-                            })));
+                let assigned_target = build_said_target
+                    || (matches!(
+                        name.as_slice(),
+                        b"CARGO_TARGET_DIR" | b"CARGO_BUILD_TARGET_DIR"
+                    ) && self.scripts.is_empty()
+                        && (self
+                            .pinned
+                            .iter()
+                            .any(|&part| self.parts[part as usize].selection)
+                            || (self.is_build_manifest()
+                                && self.env.iter().any(|(entry, at)| {
+                                    entry == WORK_AT
+                                        && at.as_ref().is_some_and(|at| {
+                                            !crate::roots::marks_root(at, crate::roots::TARGET)
+                                                && !crate::roots::marks_root(at, WORK)
+                                        })
+                                }))));
                 // A compiler that was shown its target directory at a
                 // place of Jato's own never saw where the directory is:
                 // the variable said that place to it. The result names
@@ -9211,5 +9268,128 @@ mod tests {
             other_dir.holds_but_for_target_dir_said(&mut here, &mut store),
             None
         );
+    }
+
+    #[test]
+    fn build_manifest_shares_target_dir_by_said_alike_mode() {
+        use crate::roots::Root;
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("ws");
+        let target = work.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let roots = Roots {
+            work: Some(Root::at(work)),
+            target: Some(Root::at(target.clone())),
+        };
+        let target_mark = roots.mark_os(target.as_os_str()).into_owned();
+        let mut store = Store::at(tmp.path().join("cache")).unwrap();
+
+        let make_build = |recorded: Option<Vec<u8>>, mode: Option<Option<&[u8]>>| {
+            let mut env = vec![(TARGET_DIR.to_vec(), recorded)];
+            if let Some(m) = mode {
+                env.push((SAID_ALIKE.to_vec(), m.map(<[u8]>::to_vec)));
+            }
+            Manifest {
+                env,
+                parts: vec![Part::default()],
+                ..Manifest::default()
+            }
+        };
+        let mut check =
+            |m: &Manifest, caller_val: Option<&OsStr>, said: Option<Option<Vec<u8>>>, rel: bool| {
+                let mut env = Env::new();
+                if let Some(v) = caller_val {
+                    env.insert(OsStr::from_bytes(TARGET_DIR).to_owned(), v.to_owned());
+                }
+                let mut here = Here::new(&roots, &env, &[], None, false);
+                here.target_dir_said = said;
+                here.target_dir_relative = rel;
+                m.holds(&mut here, &mut store).is_ok()
+            };
+
+        // 1. "either" matches unset, full, and relative; rejects JATO_SAY_TARGET=0 (said=None).
+        let either_full = make_build(Some(target_mark.clone()), Some(Some(b"either")));
+        assert!(check(&either_full, None, Some(None), false));
+        assert!(check(
+            &either_full,
+            Some(target.as_os_str()),
+            Some(Some(target_mark.clone())),
+            false
+        ));
+        assert!(check(
+            &either_full,
+            Some(OsStr::new("target")),
+            Some(Some(b"target".to_vec())),
+            true
+        ));
+        assert!(!check(&either_full, None, None, false));
+        assert!(!check(&either_full, Some(target.as_os_str()), None, false));
+
+        // 2. "full" matches unset and full, but keeps relative separate.
+        let full_only = make_build(Some(target_mark.clone()), Some(Some(b"full")));
+        assert!(check(&full_only, None, Some(None), false));
+        assert!(check(
+            &full_only,
+            Some(target.as_os_str()),
+            Some(Some(target_mark.clone())),
+            false
+        ));
+        assert!(!check(
+            &full_only,
+            Some(OsStr::new("target")),
+            Some(Some(b"target".to_vec())),
+            true
+        ));
+
+        // 3. "set" matches full and relative, but keeps unset separate.
+        let set_only = make_build(Some(target_mark.clone()), Some(Some(b"set")));
+        assert!(!check(&set_only, None, Some(None), false));
+        assert!(check(
+            &set_only,
+            Some(target.as_os_str()),
+            Some(Some(target_mark.clone())),
+            false
+        ));
+        assert!(check(
+            &set_only,
+            Some(OsStr::new("target")),
+            Some(Some(b"target".to_vec())),
+            true
+        ));
+
+        // 4. Pre-0.22.316 leaked (SAID_ALIKE, None) and advisory "pinned:*"
+        // tags match exact value only (never cross-spelling).
+        let legacy_unset = make_build(None, Some(None));
+        assert!(check(&legacy_unset, None, Some(None), false));
+        assert!(!check(
+            &legacy_unset,
+            Some(target.as_os_str()),
+            Some(Some(target_mark.clone())),
+            false
+        ));
+        assert!(!check(
+            &legacy_unset,
+            Some(OsStr::new("target")),
+            Some(Some(b"target".to_vec())),
+            true
+        ));
+        let mut pinned_advisory =
+            make_build(Some(target_mark.clone()), Some(Some(b"pinned:either")));
+        pinned_advisory
+            .pins
+            .push((crate::roots::TARGET, target.clone()));
+        assert!(check(
+            &pinned_advisory,
+            Some(target.as_os_str()),
+            Some(Some(target_mark)),
+            false
+        ));
+        assert!(!check(&pinned_advisory, None, Some(None), false));
+        assert!(!check(
+            &pinned_advisory,
+            Some(OsStr::new("target")),
+            Some(Some(b"target".to_vec())),
+            true
+        ));
     }
 }

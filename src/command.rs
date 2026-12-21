@@ -2528,6 +2528,41 @@ impl Job {
             .then(|| said.map(|said| self.roots.mark_os(said).into_owned()))
     }
 
+    /// For a whole build (`Scope::Build`), the `CARGO_TARGET_DIR` this build
+    /// was started with and whether it is a relative spelling (`names_from`),
+    /// when `JATO_SAY_TARGET != 0` and the variable says no more than which
+    /// directory Cargo uses. Relative spellings require `cwd == WORK` so
+    /// workspace compilers and Cargo resolve the relative path identically.
+    pub fn build_target_dir_said(&self) -> Option<(Option<Vec<u8>>, bool)> {
+        if self.scope != Scope::Build || !says_alike() {
+            return None;
+        }
+        let target = self.roots.path(roots::TARGET)?;
+        let said = self.request.env.get(OsStr::new(TARGET_DIR));
+        if !says_no_more(said.map(|v| v.as_os_str()), &self.request.cwd, target) {
+            return None;
+        }
+        let relative = said.is_some_and(|v| v.as_os_str() != target.as_os_str());
+        if relative && self.roots.path(roots::WORK) != Some(self.request.cwd.as_path()) {
+            return None;
+        }
+        let marked = said.map(|v| self.roots.mark_os(v).into_owned());
+        Some((marked, relative))
+    }
+
+    /// Populate `here.target_dir_said` and `here.target_dir_relative` for both
+    /// unit lookups and whole-build lookups / continuations / seeds.
+    pub fn apply_target_dir_said(&self, here: &mut Here<'_>) {
+        if self.scope == Scope::Build {
+            if let Some((said, relative)) = self.build_target_dir_said() {
+                here.target_dir_said = Some(said);
+                here.target_dir_relative = relative;
+            }
+        } else {
+            here.target_dir_said = self.target_dir_said();
+        }
+    }
+
     /// The lookup found a result to measure this compiler by, made by a
     /// compiler that was told where its target directory is: whether
     /// `CARGO_TARGET_DIR` was set for that one, where its record says.
@@ -4048,7 +4083,7 @@ fn lookup(
             job.facts.ansi,
         );
         here.compiler = job.scope == Scope::Unit;
-        here.target_dir_said = job.target_dir_said();
+        job.apply_target_dir_said(&mut here);
         if store.pull_remote(recipe, &mut here, &job.roots, true) {
             if let Lookup::Build(c) = &mut lookup {
                 c.candidates = None;
@@ -4498,7 +4533,7 @@ fn search(
     );
     here.compiler = job.scope == Scope::Unit;
     here.primary_alike = !tree && job.primary_alike_enabled();
-    here.target_dir_said = job.target_dir_said();
+    job.apply_target_dir_said(&mut here);
     let mut nearest = None;
     let mut input_mismatch = None;
     // Taken before anything is looked at: a source edited while a build
@@ -5129,6 +5164,7 @@ pub fn verify_live_run<T>(
         job.facts.width,
         job.facts.ansi,
     );
+    job.apply_target_dir_said(&mut here);
     let mut edits = crate::manifest::InputEdits::default();
     let mut checked = 0;
     let mut skipped_edits = 0;
@@ -5283,6 +5319,7 @@ pub(crate) fn edited_part(
         job.facts.width,
         job.facts.ansi,
     );
+    job.apply_target_dir_said(&mut here);
     let differences = manifest
         .differences_with_seen(&mut here, store, MAX_EDITS, false)
         .ok()?;
@@ -7964,6 +8001,21 @@ pub struct Parts {
     /// `CARGO_TARGET_DIR`/`CARGO_BUILD_TARGET_DIR` marking `TARGET` without
     /// being kept from its target directory (`JATO_MOUNT_AT`).
     target_dir_unhidden: bool,
+    /// True if any absorbed command watched `CARGO_TARGET_DIR` without
+    /// proving `SAID_ALIKE = "either"` behind `MOUNT_AT`.
+    target_dir_unproved: bool,
+    /// True if any absorbed command (pinned or not) watched `CARGO_TARGET_DIR`
+    /// without being kept from its target directory (`MOUNT_AT`).
+    target_dir_any_unhidden: bool,
+    /// True if any absorbed crate compiled outside `WORK` (e.g. `CARGO_HOME`)
+    /// watched `CARGO_TARGET_DIR`.
+    target_dir_outside: bool,
+    /// Same three flags restricted to non-pinned parts (`!(apart && names)`),
+    /// so a cross-checkout continuation that drops all pinned parts knows
+    /// whether the retained unpinned parts allow `SAID_ALIKE`.
+    unpinned_target_dir_unproved: bool,
+    unpinned_target_dir_any_unhidden: bool,
+    unpinned_target_dir_outside: bool,
     /// Only for checking split debug replacements on a successful build
     /// which cannot be cached. Never used for freshness or publication.
     declined_units: Vec<Vec<Place>>,
@@ -9148,7 +9200,11 @@ impl Parts {
             }
         }
         for (name, value) in &manifest.env {
-            if name == crate::manifest::PRIMARY_ALIKE || name == crate::manifest::WORK_AT {
+            if name == crate::manifest::PRIMARY_ALIKE
+                || name == crate::manifest::WORK_AT
+                || name == crate::manifest::SAID_ALIKE
+                || name == crate::manifest::MOUNT_AT
+            {
                 continue;
             }
             let value = match value {
@@ -9216,6 +9272,36 @@ impl Parts {
                     .and_then(&text)
                     .is_some_and(|at| !roots::marks_root(&at, roots::TARGET))
         });
+        if manifest
+            .env
+            .iter()
+            .any(|(name, _)| name == crate::manifest::TARGET_DIR)
+        {
+            let has_said_alike = manifest.env.iter().any(|(name, value)| {
+                name == crate::manifest::SAID_ALIKE && value.as_deref() == Some(b"either")
+            });
+            let is_outside = from.path(roots::WORK) != to.path(roots::WORK);
+            let unpinned = !(apart && names);
+            if !target_hidden {
+                self.target_dir_any_unhidden = true;
+                self.target_dir_unproved = true;
+                if unpinned {
+                    self.unpinned_target_dir_any_unhidden = true;
+                    self.unpinned_target_dir_unproved = true;
+                }
+            } else if !has_said_alike {
+                self.target_dir_unproved = true;
+                if unpinned {
+                    self.unpinned_target_dir_unproved = true;
+                }
+            }
+            if is_outside {
+                self.target_dir_outside = true;
+                if unpinned {
+                    self.unpinned_target_dir_outside = true;
+                }
+            }
+        }
         if !target_hidden
             && !(apart && names)
             && manifest.env.iter().any(|(name, value)| {
@@ -10184,6 +10270,7 @@ pub(crate) fn verified_script_markers(
         job.facts.width,
         job.facts.ansi,
     );
+    job.apply_target_dir_said(&mut here);
     let changes = manifest
         .differences_with_seen(&mut here, store, MOST, false)
         .ok()?;
@@ -11188,6 +11275,7 @@ fn try_near(
         job.facts.ansi,
         seen,
     );
+    job.apply_target_dir_said(&mut here);
     // The one with the fewest compilations to make again.
     struct Near {
         count: usize,
@@ -12864,6 +12952,7 @@ fn continue_in_target(
         job.facts.ansi,
         seen,
     );
+    job.apply_target_dir_said(&mut here);
     continue_live_edit(job, store, &mut manifest, &mut here, reuse, time)
 }
 
@@ -14957,6 +15046,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         job.facts.width,
         job.facts.ansi,
     );
+    job.apply_target_dir_said(&mut here);
     struct Local {
         there: usize,
         asked: usize,
@@ -15402,6 +15492,7 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
         job.facts.width,
         job.facts.ansi,
     );
+    job.apply_target_dir_said(&mut here);
     store.begin_read();
     let seeded = seed_from_in_read(job, store, recipe, None, &mut here, begun);
     store.end_read();
@@ -15808,6 +15899,7 @@ pub fn seed_target_for_workspace(
         job.facts.width,
         job.facts.ansi,
     );
+    job.apply_target_dir_said(&mut here);
     struct SeedPick {
         at: usize,
         count: usize,
@@ -18764,6 +18856,8 @@ fn record(
     // and directories that build recorded the entries of.
     let mut kept: Vec<(&Part, bool, bool, Option<Told>)> = Vec::new();
     let mut base_work_at: Option<Vec<u8>> = None;
+    let mut base_said_alike: Option<Vec<u8>> = None;
+    let mut base_had_target_dir = false;
     // Output that names where the build is, by what it holds, among what
     // the build's own programs wrote; and whether any of it, or any such
     // output of a build this one started from, is no compiler's of
@@ -19321,12 +19415,36 @@ fn record(
                 }
             }
             manifest.replans = base.replans + u32::from(!start.replanned.is_empty());
+            base_said_alike = base
+                .env
+                .iter()
+                .find(|(n, _)| n == crate::manifest::SAID_ALIKE)
+                .and_then(|(_, v)| v.clone());
+            let base_said_portable = matches!(
+                base_said_alike.as_deref(),
+                Some(b"either" | b"full" | b"set")
+            );
             for (name, value) in &base.env {
                 if name == crate::manifest::WORK_AT {
                     if let Some(at) = value {
                         base_work_at = Some(at.clone());
                     }
                     continue;
+                }
+                if name == crate::manifest::SAID_ALIKE || name == crate::manifest::MOUNT_AT {
+                    continue;
+                }
+                if name == crate::manifest::TARGET_DIR {
+                    base_had_target_dir = true;
+                    if base_said_portable {
+                        let ours = job
+                            .request
+                            .env
+                            .get(OsStr::new(TARGET_DIR))
+                            .map(|v| roots.mark_os(v).into_owned());
+                        manifest.env.push((name.clone(), ours));
+                        continue;
+                    }
                 }
                 manifest.env.push((name.clone(), value.clone()));
             }
@@ -19480,7 +19598,8 @@ fn record(
             .map(|dir| roots.mark_os(dir.as_os_str()).into_owned());
         for (name, values) in &parts.env {
             let ours = job.request.env.get(OsStr::from_bytes(name));
-            let said_alike = name == TARGET_DIR.as_bytes()
+            let is_target_dir = name == TARGET_DIR.as_bytes();
+            let said_alike = is_target_dir
                 && whole.is_some()
                 && values.contains(&whole)
                 && ours.is_some_and(|said| {
@@ -19489,7 +19608,13 @@ fn record(
                         .is_some_and(|dir| roots::ends_as(dir, said.as_bytes()))
                 });
             let ours = ours.map(|v| roots.mark_os(v).into_owned());
-            if ours.is_none() || values.contains(&ours) || name == b"PATH" || said_alike {
+            if (is_target_dir
+                || ours.is_none()
+                || values.contains(&ours)
+                || name == b"PATH"
+                || said_alike)
+                && !manifest.env.iter().any(|(n, _)| n == name)
+            {
                 manifest.env.push((name.clone(), ours));
             }
         }
@@ -19743,6 +19868,7 @@ fn record(
         }) && report.programs.is_empty()
             && !watched.contains(b"CARGO_TARGET_DIR".as_slice())
             && !watched.contains(b"CARGO_BUILD_TARGET_DIR".as_slice());
+        let watched_target_dir = watched.contains(crate::manifest::TARGET_DIR);
         for name in watched {
             if !manifest.env.iter().any(|(n, _)| *n == name) {
                 let value = job.request.env.get(OsStr::from_bytes(&name));
@@ -19750,7 +19876,94 @@ fn record(
                 manifest.env.push((name, value));
             }
         }
-        unplaced |= manifest.pin_build_env(roots, placed_targets);
+        let (build_said_mode, pinned_said_mode): (Option<&'static [u8]>, Option<&'static [u8]>) =
+            if manifest
+                .env
+                .iter()
+                .any(|(n, _)| n == crate::manifest::TARGET_DIR)
+                && !watched_target_dir
+                && let Some(parts) = parts
+                && let Some((said, relative)) = job.build_target_dir_said()
+            {
+                let mut unproved = parts.target_dir_unproved;
+                let mut any_unhidden = parts.target_dir_any_unhidden;
+                let mut outside = parts.target_dir_outside;
+                let mut unpinned_unproved = parts.unpinned_target_dir_unproved;
+                let mut unpinned_any_unhidden = parts.unpinned_target_dir_any_unhidden;
+                let mut unpinned_outside = parts.unpinned_target_dir_outside;
+                let kept_pinned = kept.iter().any(|(_, _, pinned, _)| *pinned);
+                let apply_mode =
+                    |tag: Option<&[u8]>, u: &mut bool, a: &mut bool, o: &mut bool| match tag {
+                        Some(b"either") => {}
+                        Some(b"full") => *o = true,
+                        Some(b"set") => *u = true,
+                        _ => {
+                            *u = true;
+                            *a = true;
+                        }
+                    };
+                if !kept.is_empty() && base_had_target_dir {
+                    let unpinned_tag = base_said_alike
+                        .as_deref()
+                        .map(|v| v.strip_prefix(b"pinned:").unwrap_or(v));
+                    let all_tag = if kept_pinned {
+                        base_said_alike.as_deref()
+                    } else {
+                        unpinned_tag
+                    };
+                    apply_mode(all_tag, &mut unproved, &mut any_unhidden, &mut outside);
+                    apply_mode(
+                        unpinned_tag,
+                        &mut unpinned_unproved,
+                        &mut unpinned_any_unhidden,
+                        &mut unpinned_outside,
+                    );
+                }
+                let mode = if !unproved && !outside {
+                    Some(b"either".as_slice())
+                } else if !unproved && outside && !relative {
+                    Some(b"full".as_slice())
+                } else if !any_unhidden && !outside && said.is_some() {
+                    Some(b"set".as_slice())
+                } else {
+                    None
+                };
+                let pinned_mode =
+                    if mode.is_none() && (kept_pinned || parts.units.iter().any(|u| u.names)) {
+                        if !unpinned_unproved && !unpinned_outside {
+                            Some(b"pinned:either".as_slice())
+                        } else if !unpinned_unproved && unpinned_outside && !relative {
+                            Some(b"pinned:full".as_slice())
+                        } else if !unpinned_any_unhidden && !unpinned_outside && said.is_some() {
+                            Some(b"pinned:set".as_slice())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                (mode, pinned_mode)
+            } else {
+                (None, None)
+            };
+        if let Some(mode) = build_said_mode {
+            if let Some(target) = roots.path(roots::TARGET) {
+                let marked = roots.mark_os(target.as_os_str()).into_owned();
+                for (name, value) in &mut manifest.env {
+                    if name == crate::manifest::TARGET_DIR && value.is_some() {
+                        *value = Some(marked.clone());
+                    }
+                }
+            }
+            manifest
+                .env
+                .push((crate::manifest::SAID_ALIKE.to_vec(), Some(mode.to_vec())));
+        } else if let Some(mode) = pinned_said_mode {
+            manifest
+                .env
+                .push((crate::manifest::SAID_ALIKE.to_vec(), Some(mode.to_vec())));
+        }
+        unplaced |= manifest.pin_build_env(roots, placed_targets, build_said_mode.is_some());
         if let Some(at) = portable_work_at {
             manifest
                 .env

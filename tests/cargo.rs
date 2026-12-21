@@ -63502,3 +63502,368 @@ fn size_indexed_eviction_surfaces_large_artifacts_and_cleans_on_gc() {
         "expected cache hit after rebuild: before={hits_before} after={hits_after}"
     );
 }
+
+#[test]
+fn whole_builds_share_across_target_dir_spellings_when_parts_are_kept_and_proved() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let cache = p.temp.path().join("cache-wb");
+    let cargo_home = p.temp.path().join("cargo-home");
+    let reg_root = cargo_home.join("registry/src/test-registry");
+
+    let write_plain_macro = |dir: &Path| {
+        write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"plain-macro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        );
+        write(
+            dir.join("src/lib.rs"),
+            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn tag(_: TokenStream) -> TokenStream { \"42u32\".parse().unwrap() }\n",
+        );
+    };
+
+    let reg_plain_macro = reg_root.join("reg-macro-0.1.0");
+    write(
+        reg_plain_macro.join("Cargo.toml"),
+        "[package]\nname = \"reg-macro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        reg_plain_macro.join("src/lib.rs"),
+        "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn tag(_: TokenStream) -> TokenStream { \"42u32\".parse().unwrap() }\n",
+    );
+
+    let fetched_dep = reg_root.join("fetched-dep-0.1.0");
+    write(
+        fetched_dep.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"fetched-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nreg-macro = {{ path = {:?} }}\n",
+            reg_plain_macro
+        ),
+    );
+    write(
+        fetched_dep.join("src/lib.rs"),
+        "pub fn val() -> u32 { reg_macro::tag!() }\n",
+    );
+
+    let stats = |c: &Path| -> Value {
+        let out = success(
+            Command::new(env!("CARGO_BIN_EXE_jato"))
+                .env("JATO_CACHE_DIR", c)
+                .args(["stats", "--json"]),
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let counter = |s: &Value, k: &str| s["counters"][k].as_u64().unwrap_or(0);
+
+    let run_wb_in = |ws: &Path, cwd: &Path, c: &Path, mode: &str, extra: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(cwd)
+            .env("JATO_CACHE_DIR", c)
+            .env("CARGO_HOME", &cargo_home)
+            .env("JATO_WHOLE_BUILDS", "1")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env("CARGO_INCREMENTAL", "0")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR");
+        match mode {
+            "unset" => {}
+            "full" => {
+                cmd.env("CARGO_TARGET_DIR", ws.join("target"));
+            }
+            "rel" => {
+                cmd.env("CARGO_TARGET_DIR", "target");
+            }
+            "subrel" => {
+                cmd.env("CARGO_TARGET_DIR", "../target");
+            }
+            _ => panic!("unknown mode {mode}"),
+        }
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        success(cmd.args(["run", "-q"]))
+    };
+    let run_wb =
+        |ws: &Path, c: &Path, mode: &str, extra: &[(&str, &str)]| run_wb_in(ws, ws, c, mode, extra);
+
+    // Part A: Pure workspace proc-macro -> whole build proves SAID_ALIKE = "either"
+    // and answers unset, full, and relative across fresh checkouts, while respecting
+    // JATO_SAY_TARGET=0 and rejecting subdirectory relative CARGO_TARGET_DIR.
+    let make_ws_only = |ws: &Path| {
+        write_plain_macro(&ws.join("plain-macro"));
+        write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"ws-only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nplain-macro = { path = \"plain-macro\" }\n",
+        );
+        write(
+            ws.join("src/main.rs"),
+            "fn main() { println!(\"{}\", plain_macro::tag!()); }\n",
+        );
+    };
+    let a1 = p.temp.path().join("a1");
+    let a2 = p.temp.path().join("nested/a2-longer");
+    let a3 = p.temp.path().join("a3-unset");
+    let a4 = p.temp.path().join("nested/deep/a4-rel");
+    let a5 = p.temp.path().join("a5-full");
+    let a6 = p.temp.path().join("a6-optout");
+    let a7 = p.temp.path().join("a7-subdir");
+    for d in [&a1, &a2, &a3, &a4, &a5, &a6, &a7] {
+        make_ws_only(d);
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&a1, &cache, "unset", &[]).stdout).trim(),
+        "42"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&a2, &cache, "full", &[]).stdout).trim(),
+        "42"
+    );
+
+    // Fresh checkouts in unset, rel, and full all get whole-build hits from a2's build.
+    for (dir, mode) in [(&a3, "unset"), (&a4, "rel"), (&a5, "full")] {
+        let before = stats(&cache);
+        let out = run_wb(dir, &cache, mode, &[]);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+        let after = stats(&cache);
+        assert_eq!(
+            counter(&after, "build_hit") - counter(&before, "build_hit"),
+            1,
+            "expected whole-build hit for workspace-only crate in mode={mode}"
+        );
+        assert_eq!(
+            counter(&after, "miss") - counter(&before, "miss"),
+            0,
+            "expected zero unit misses for mode={mode}"
+        );
+    }
+
+    // JATO_SAY_TARGET=0 must reject the SAID_ALIKE whole build.
+    let before = stats(&cache);
+    let out = run_wb(&a6, &cache, "unset", &[("JATO_SAY_TARGET", "0")]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+    let after = stats(&cache);
+    assert_eq!(
+        counter(&after, "build_hit") - counter(&before, "build_hit"),
+        0,
+        "JATO_SAY_TARGET=0 must not hit SAID_ALIKE whole build"
+    );
+
+    // Subdirectory invocation with relative CARGO_TARGET_DIR (cwd != WORK) must
+    // not reuse the SAID_ALIKE whole build.
+    let a7_sub = a7.join("src");
+    let before = stats(&cache);
+    let out = run_wb_in(&a7, &a7_sub, &cache, "subrel", &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+    let after = stats(&cache);
+    assert_eq!(
+        counter(&after, "build_hit") - counter(&before, "build_hit"),
+        0,
+        "subdirectory relative CARGO_TARGET_DIR must not hit SAID_ALIKE whole build"
+    );
+
+    // Part B: Workspace + fetched CARGO_HOME proc-macro -> whole build gets
+    // SAID_ALIKE = "full" (hits unset and full, keeps relative separate).
+    let cache_b = p.temp.path().join("cache-wb-fetched");
+    let make_with_fetched = |ws: &Path| {
+        write_plain_macro(&ws.join("plain-macro"));
+        write(
+            ws.join("Cargo.toml"),
+            &format!(
+                "[package]\nname = \"with-fetched\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfetched-dep = {{ path = {:?} }}\nplain-macro = {{ path = \"plain-macro\" }}\n",
+                fetched_dep
+            ),
+        );
+        write(
+            ws.join("src/main.rs"),
+            "fn main() { println!(\"{}:{}\", fetched_dep::val(), plain_macro::tag!()); }\n",
+        );
+    };
+    let b1 = p.temp.path().join("b1");
+    let b2 = p.temp.path().join("nested/b2-longer");
+    let b3 = p.temp.path().join("b3-unset");
+    let b4 = p.temp.path().join("nested/deep/b4-full");
+    let b5 = p.temp.path().join("b5-rel");
+    for d in [&b1, &b2, &b3, &b4, &b5] {
+        make_with_fetched(d);
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&b1, &cache_b, "unset", &[]).stdout).trim(),
+        "42:42"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&b2, &cache_b, "full", &[]).stdout).trim(),
+        "42:42"
+    );
+    for (dir, mode) in [(&b3, "unset"), (&b4, "full")] {
+        let before = stats(&cache_b);
+        let out = run_wb(dir, &cache_b, mode, &[]);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42:42");
+        let after = stats(&cache_b);
+        assert_eq!(
+            counter(&after, "build_hit") - counter(&before, "build_hit"),
+            1,
+            "expected whole-build hit with fetched proc-macro in mode={mode}"
+        );
+    }
+    let before = stats(&cache_b);
+    let out = run_wb(&b5, &cache_b, "rel", &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42:42");
+    let after = stats(&cache_b);
+    assert_eq!(
+        counter(&after, "build_hit") - counter(&before, "build_hit"),
+        0,
+        "relative CARGO_TARGET_DIR must stay separate when a CARGO_HOME crate watched CARGO_TARGET_DIR"
+    );
+
+    // Part C: Unproved hidden full -> relative (SAID_ALIKE = "set"): full builds
+    // share with relative without requiring an unset build, while unset misses.
+    let cache_c = p.temp.path().join("cache-wb-set");
+    let c1 = p.temp.path().join("c1-full");
+    let c2 = p.temp.path().join("nested/c2-full");
+    let c3 = p.temp.path().join("c3-rel");
+    let c4 = p.temp.path().join("nested/deep/c4-unset");
+    for d in [&c1, &c2, &c3, &c4] {
+        make_ws_only(d);
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&c1, &cache_c, "full", &[]).stdout).trim(),
+        "42"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&c2, &cache_c, "full", &[]).stdout).trim(),
+        "42"
+    );
+    let before = stats(&cache_c);
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&c3, &cache_c, "rel", &[]).stdout).trim(),
+        "42"
+    );
+    let after = stats(&cache_c);
+    assert_eq!(
+        counter(&after, "build_hit") - counter(&before, "build_hit"),
+        1,
+        "SAID_ALIKE=set whole build must answer relative CARGO_TARGET_DIR"
+    );
+    let before = stats(&cache_c);
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&c4, &cache_c, "unset", &[]).stdout).trim(),
+        "42"
+    );
+    let after = stats(&cache_c);
+    assert_eq!(
+        counter(&after, "build_hit") - counter(&before, "build_hit"),
+        0,
+        "SAID_ALIKE=set whole build must not answer unset CARGO_TARGET_DIR"
+    );
+
+    // Part D: Negative checks — branching macro, option_env!, and build script
+    // rerun-if-env-changed=CARGO_TARGET_DIR must all stay strictly separate.
+    let cache_d = p.temp.path().join("cache-wb-neg");
+    let d1 = p.temp.path().join("d1");
+    let d2 = p.temp.path().join("nested/d2-longer");
+    let d3 = p.temp.path().join("d3");
+    let d4 = p.temp.path().join("nested/deep/d4");
+    for d in [&d1, &d2, &d3, &d4] {
+        let bm = d.join("branch-macro");
+        write(
+            bm.join("Cargo.toml"),
+            "[package]\nname = \"branch-macro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        );
+        write(
+            bm.join("src/lib.rs"),
+            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn pick(_: TokenStream) -> TokenStream {\n    if std::env::var_os(\"CARGO_TARGET_DIR\").is_some() { \"100u32\" } else { \"200u32\" }.parse().unwrap()\n}\n",
+        );
+        write(
+            d.join("Cargo.toml"),
+            "[package]\nname = \"neg-branch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbranch-macro = { path = \"branch-macro\" }\n",
+        );
+        write(
+            d.join("src/main.rs"),
+            "fn main() { println!(\"{}\", branch_macro::pick!()); }\n",
+        );
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&d1, &cache_d, "unset", &[]).stdout).trim(),
+        "200"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&d2, &cache_d, "full", &[]).stdout).trim(),
+        "100"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&d3, &cache_d, "unset", &[]).stdout).trim(),
+        "200"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&d4, &cache_d, "full", &[]).stdout).trim(),
+        "100"
+    );
+
+    // option_env!("CARGO_TARGET_DIR") stays strictly separate across unset, full, and rel.
+    let cache_f = p.temp.path().join("cache-wb-optenv");
+    let f1 = p.temp.path().join("f1");
+    let f2 = p.temp.path().join("nested/f2");
+    let f3 = p.temp.path().join("f3");
+    for d in [&f1, &f2, &f3] {
+        write(
+            d.join("Cargo.toml"),
+            "[package]\nname = \"optenv-td\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            d.join("src/main.rs"),
+            "fn main() { println!(\"{}\", option_env!(\"CARGO_TARGET_DIR\").unwrap_or(\"NONE\")); }\n",
+        );
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&f1, &cache_f, "unset", &[]).stdout).trim(),
+        "NONE"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&f2, &cache_f, "full", &[]).stdout).trim(),
+        f2.join("target").to_string_lossy()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&f3, &cache_f, "rel", &[]).stdout).trim(),
+        "target"
+    );
+
+    // Build script watching CARGO_TARGET_DIR via rerun-if-env-changed stays separate.
+    let cache_e = p.temp.path().join("cache-wb-script");
+    let e1 = p.temp.path().join("e1");
+    let e2 = p.temp.path().join("nested/e2-longer");
+    let e3 = p.temp.path().join("e3");
+    let e4 = p.temp.path().join("nested/deep/e4");
+    for d in [&e1, &e2, &e3, &e4] {
+        write(
+            d.join("Cargo.toml"),
+            "[package]\nname = \"script-env\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            d.join("build.rs"),
+            "fn main() {\n    println!(\"cargo:rerun-if-env-changed=CARGO_TARGET_DIR\");\n    let tag = if std::env::var_os(\"CARGO_TARGET_DIR\").is_some() { \"set\" } else { \"unset\" };\n    println!(\"cargo:rustc-env=TAG={tag}\");\n}\n",
+        );
+        write(
+            d.join("src/main.rs"),
+            "fn main() { println!(\"{}\", env!(\"TAG\")); }\n",
+        );
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&e1, &cache_e, "unset", &[]).stdout).trim(),
+        "unset"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&e2, &cache_e, "full", &[]).stdout).trim(),
+        "set"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&e3, &cache_e, "unset", &[]).stdout).trim(),
+        "unset"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_wb(&e4, &cache_e, "full", &[]).stdout).trim(),
+        "set"
+    );
+}

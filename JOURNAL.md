@@ -1,5 +1,35 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.316
+
+Measured on the shared host from harvested `jato why` logs (`2026-12-19T18:10Z`–`2026-12-20T14:03Z`):
+
+- `17` deduplicated whole-build misses failed directly on `the environment variable CARGO_TARGET_DIR changed` (`15` unset -> workspace-relative, `2` workspace-relative -> unset), falling back to Cargo and answering every compilation one by one even when every target-watching compilation inside the build had already been hidden behind `MOUNT_AT` and proved `CARGO_TARGET_DIR`-invariant.
+
+What changed:
+
+- Added `Here.target_dir_relative`, whole-build `SAID_ALIKE` matching (`"either"`, `"full"`, `"set"`) in `Manifest::settled_anywhere`, and `pin_build_env(..., said_alike: bool)` (`src/manifest.rs`), ignoring pre-`0.22.316` leaked `(SAID_ALIKE, None)` and advisory `"pinned:*"` tags for cross-spelling while rejecting `JATO_SAY_TARGET=0` (`target_dir_said = None`) and keeping `env_location` strict on all other build variables.
+- Added `Job::build_target_dir_said` (requiring `cwd == WORK` for relative spellings and `JATO_SAY_TARGET != 0`) and `Job::apply_target_dir_said` wired across all whole-build lookup, continuation, seeding, and remote sites (`src/command.rs`).
+- Updated `Parts::add` (`src/command.rs`) to stop leaking unit `SAID_ALIKE`/`MOUNT_AT` onto whole builds and to track both all-part and unpinned-part (`!(apart && names)`) target-dir flags (`unproved`, `any_unhidden`, `outside` via `from.path(roots::WORK) != to.path(roots::WORK)`).
+- Updated whole-build `record()` (`src/command.rs`) to normalize relative `CARGO_TARGET_DIR` to `<TARGET>`, record `"either"` (all watchers proved inside `WORK`), `"full"` (all proved, at least one outside `WORK`, non-relative build), `"set"` (all hidden inside `WORK`, `CARGO_TARGET_DIR` set), or advisory `"pinned:*"` on pinned builds so a cross-checkout continuation that drops all pinned units (`!kept_pinned`) can still emit `"either"` / `"full"` / `"set"`. Zero `EPOCH` bump; existing caches remain directly reusable and pre-`0.22.316` callers stay safely separate on `SAID_ALIKE` whole builds.
+
+Real-workspace A/B check (8-crate workspace with proc-macro across `c1(unset)` -> `c2(full)` -> `c3(unset)` / `c4(rel)` / `c5(full)`, release binaries `0.22.309` vs `0.22.316`):
+
+| checkout | 0.22.309 | 0.22.316 |
+|---|---|---|
+| `c3(unset)` | `2,077.9 ms` (`build_hit=+0`, `unit_hit=+7`) | **`396.2 ms` (`5.2x` faster, `build_hit=+1`, `0` unit calls)** |
+| `c4(rel)` | `861.0 ms` (`build_hit=+0`, `unit_hit=+8`) | **`451.2 ms` (`1.9x` faster, `build_hit=+1`, `0` unit calls)** |
+| `c5(full)` | `530.4 ms` (`build_hit=+1`) | **`558.6 ms` (`build_hit=+1`)** |
+
+Qualified `c4(rel)` restored target directory file-for-file via `bench/same.py` against a fresh build from nothing (`58/58` build files identical, only Cargo's `.cargo-build-lock` extra in the fresh run) and under `JATO_WHOLE_BUILDS=0` (`unit_hit=+8`, `unit_miss=+0`).
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `manifest::tests::build_manifest_shares_target_dir_by_said_alike_mode` | no whole-build `SAID_ALIKE` mode handling | validates `"either"`, `"full"`, `"set"`, `JATO_SAY_TARGET=0`, legacy `(SAID_ALIKE, None)`, and advisory `"pinned:*"` non-cross-spelling |
+| `whole_builds_share_across_target_dir_spellings_when_parts_are_kept_and_proved` | whole builds miss whenever `CARGO_TARGET_DIR` spelling changes | verifies `"either"` (unset/rel/full + `JATO_SAY_TARGET=0` + subdir relative), `"full"` (fetched `CARGO_HOME` proc-macro rejecting rel), `"set"` (full -> rel via `pinned:*` continuation, rejecting unset), and negative separation for branching proc-macro, `option_env!("CARGO_TARGET_DIR")`, and `rerun-if-env-changed=CARGO_TARGET_DIR` build script across `default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`, Rust 1.89 |
+
 ## 2026-12-20 · Jato 0.22.315
 
 Measured live on the 220 GiB shared host cache (`67,828` entries on `0.22.309`, `12:19Z`–`13:27Z`):
