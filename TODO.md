@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- [x] Keep large files packed in the cache where files can be cloned: files of 4 MB and more were 93% of a cache of 220 GiB on one host, which replaced all it held every half hour (0.22.331).
+- [x] Have large archives and programs of a build written in a dozen pieces where Btrfs would compress them into thousands (0.22.331).
+- [x] Leave the number of names a file outside the workspace has out of what a result depends on (0.22.331).
+- [x] Find out whether a mount is possible without making a directory for it: 27 of 36 waiting Jato threads of one host waited for that directory (0.22.331).
+- [ ] Remember that a mount is possible here: every process that starts a compiler on its own finds out again, 4.6 ms on a busy host.
+- [ ] Give the cache’s objects a Btrfs subvolume of their own in a cache that exists, and the index a file that is written in place: every store, every removal and each of the index’s commits changes the tree that all of `/home` shares.
+- [ ] Notice that the index’s file was replaced, so that it can be compacted or moved while other processes have it open: one of 26 GB held 3.2 GB of rows.
+- [ ] Remember the listings of large directories within one lookup.
+- [ ] Take away the debug files (`.dwo`) an earlier compilation of a crate left in a target directory: rustc does not, and 50,000 of them lay in each of 25 worktrees.
 - [x] Keep a build’s record in its target directory, where the cache can give it up minutes after it was made: on one host every command in 25 worktrees started from another checkout’s build and had 220 to 300 of 700 compilations made again (0.22.330).
 - [x] Leave builds that went on in place and name their checkout out of the index: 243 an hour were stored there, each with up to 17,000 rows, for one that was ever put back (0.22.330).
 - [ ] Take a build made in this target directory under another umask for the same command where every file is in its place, instead of resting on it.

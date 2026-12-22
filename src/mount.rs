@@ -280,27 +280,15 @@ mod imp {
         result.get_or_init(|| probe(cache)).clone()
     }
 
-    fn probe(cache: &Path) -> Option<PathBuf> {
-        let mnt = cache.join("mnt");
-        fs::create_dir_all(&mnt).ok()?;
-        let mp = mnt.join("target");
-        // Two PID namespaces may see the same process number. Only remove
-        // the empty directory we created, even on an unsupported kernel.
-        let src = tempfile::Builder::new()
-            .prefix("probe-")
-            .tempdir_in(&mnt)
-            .ok()?
-            .keep();
-        let plan = match Plan::new(&src, &mp) {
-            Ok(plan) => plan,
-            Err(_) => {
-                let _ = fs::remove_dir(&src);
-                return None;
-            }
-        };
+    /// Whether a directory can be bound over another here. The mountpoint is
+    /// bound over itself: a directory made for this and taken away again by
+    /// every process has all of them, in every build of the host, wait for
+    /// the one lock on `mnt`.
+    pub(super) fn probe(cache: &Path) -> Option<PathBuf> {
+        let mp = cache.join("mnt").join("target");
+        let plan = Plan::new(&mp, &mp).ok()?;
         let pid = unsafe { libc::fork() };
         if pid < 0 {
-            let _ = fs::remove_dir(&src);
             return None;
         }
         if pid == 0 {
@@ -315,7 +303,6 @@ mod imp {
             }
             break r == pid && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
         };
-        let _ = fs::remove_dir(&src);
         ok.then_some(mp)
     }
 }
@@ -1423,6 +1410,36 @@ mod tests {
             }
         });
         assert!(sibling.is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_probe_makes_nothing_where_the_mountpoint_is_there() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let first = imp::probe(dir.path());
+        let mnt = dir.path().join("mnt");
+        let seen = || {
+            let meta = fs::metadata(&mnt).unwrap();
+            (
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )
+        };
+        // Its times would not show a directory made within the same tick.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let before = seen();
+        assert_eq!(imp::probe(dir.path()), first);
+        assert_eq!(seen(), before);
+        assert_eq!(
+            fs::read_dir(&mnt)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            ["target"]
+        );
     }
 
     #[test]

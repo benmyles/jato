@@ -275,6 +275,266 @@ fn large_input(
     )
 }
 
+/// What one worker takes of a large file at a time. BLAKE3 hashes a run of
+/// a power of two of its chunks that starts at a multiple of its length as
+/// one subtree, so each piece can be hashed on its own.
+pub(crate) const PIECE: u64 = 8 << 20;
+
+/// What the workers of `digest_in_pieces` share: which piece is next, how
+/// many have been written, and those that are ready and wait for their turn.
+struct Pieces {
+    next: usize,
+    written: usize,
+    ready: std::collections::BTreeMap<usize, Vec<u8>>,
+    ranges: Vec<Option<Range>>,
+    spare: Vec<Vec<u8>>,
+    failed: Option<io::Error>,
+    stop: bool,
+}
+
+/// Hash and scan a large file with a few workers, turn each piece of it
+/// into something else with `pack` and hand the results to `write` in the
+/// order of the file. The bytes that are packed are the very bytes that
+/// were hashed. `worker` makes what each worker keeps from one piece to the
+/// next. Few pieces are in memory at once, however far one falls behind.
+pub(crate) fn digest_in_pieces<S>(
+    file: &File,
+    len: u64,
+    needles: &[&[u8]],
+    workers: usize,
+    worker: impl Fn() -> io::Result<S> + Sync,
+    pack: impl Fn(&mut S, &[u8], &mut Vec<u8>) -> io::Result<()> + Sync,
+    mut write: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<(Digest, u64, Vec<bool>)> {
+    use std::os::unix::fs::FileExt;
+    use std::sync::{Condvar, Mutex, MutexGuard};
+    let paths = Paths::new(needles);
+    let count = len.div_ceil(PIECE).max(1) as usize;
+    let workers = workers.clamp(1, count);
+    let window = workers * 2;
+    let state = Mutex::new(Pieces {
+        next: 0,
+        written: 0,
+        ready: Default::default(),
+        ranges: (0..count).map(|_| None).collect(),
+        spare: Vec::new(),
+        failed: None,
+        stop: false,
+    });
+    let changed = Condvar::new();
+    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
+    let wait = |guard| changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+    let take = |state: &mut MutexGuard<'_, Pieces>| {
+        (state.next < count && state.next < state.written + window).then(|| {
+            state.next += 1;
+            (state.next - 1, state.spare.pop().unwrap_or_default())
+        })
+    };
+    let one = |own: &mut S, buf: &mut Vec<u8>, at: usize, mut out: Vec<u8>| -> io::Result<()> {
+        let start = at as u64 * PIECE;
+        let size = (len - start).min(PIECE) as usize;
+        if buf.len() < size {
+            buf.resize(size, 0);
+        }
+        let data = &mut buf[..size];
+        file.read_exact_at(data, start)?;
+        let range = digest_piece(data, start, count == 1, &paths);
+        out.clear();
+        pack(own, data, &mut out)?;
+        let mut state = lock();
+        state.ranges[at] = Some(range);
+        state.ready.insert(at, out);
+        changed.notify_all();
+        Ok(())
+    };
+    // Whoever leaves early, by an error or a panic, lets everybody go.
+    struct Leaving<'a>(&'a Mutex<Pieces>, &'a Condvar, bool);
+    impl Drop for Leaving<'_> {
+        fn drop(&mut self) {
+            if !self.2 {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+                self.1.notify_all();
+            }
+        }
+    }
+    let help = || {
+        let mut leaving = Leaving(&state, &changed, false);
+        let run = || -> io::Result<()> {
+            let mut own = worker()?;
+            let mut buf = Vec::new();
+            loop {
+                let mut state = lock();
+                let (at, out) = loop {
+                    if state.stop || state.next == count {
+                        return Ok(());
+                    }
+                    if let Some(piece) = take(&mut state) {
+                        break piece;
+                    }
+                    state = wait(state);
+                };
+                drop(state);
+                one(&mut own, &mut buf, at, out)?;
+            }
+        };
+        match run() {
+            Ok(()) => leaving.2 = true,
+            Err(e) => lock().failed = Some(e),
+        }
+    };
+    std::thread::scope(|scope| -> io::Result<()> {
+        let mut leaving = Leaving(&state, &changed, false);
+        for _ in 1..workers {
+            // What nobody else can be started for is done here.
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, help)
+                .is_err()
+            {
+                break;
+            }
+        }
+        let mut own = worker()?;
+        let mut buf = Vec::new();
+        loop {
+            let mut state = lock();
+            let (at, out, ready) = loop {
+                if let Some(e) = state.failed.take() {
+                    return Err(e);
+                }
+                if state.stop {
+                    return Err(io::Error::other("a worker gave up on the file"));
+                }
+                let at = state.written;
+                if at == count {
+                    leaving.2 = true;
+                    return Ok(());
+                }
+                if let Some(out) = state.ready.remove(&at) {
+                    break (at, out, true);
+                }
+                if let Some((at, out)) = take(&mut state) {
+                    break (at, out, false);
+                }
+                state = wait(state);
+            };
+            drop(state);
+            if ready {
+                write(&out)?;
+                let mut state = lock();
+                state.written += 1;
+                state.spare.push(out);
+                changed.notify_all();
+            } else {
+                one(&mut own, &mut buf, at, out)?;
+            }
+        }
+    })?;
+    if file.read_at(&mut [0], len)? != 0 {
+        return Err(io::Error::other("file changed while it was read"));
+    }
+    let mut ranges = state.into_inner().unwrap_or_else(|e| e.into_inner()).ranges;
+    let whole = join_pieces(&mut ranges, len, true, &paths)
+        .ok_or_else(|| io::Error::other("a piece of the file was left out"))?;
+    Ok((whole.hash, len, whole.found))
+}
+
+/// Write a large file from pieces that `unpack` makes, with a few workers,
+/// and say what the digest of everything written is.
+pub(crate) fn write_in_pieces<S>(
+    file: &File,
+    len: u64,
+    workers: usize,
+    worker: impl Fn() -> io::Result<S> + Sync,
+    unpack: impl Fn(&mut S, usize, &mut [u8]) -> io::Result<()> + Sync,
+) -> io::Result<Digest> {
+    use std::os::unix::fs::FileExt;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let paths = Paths::new(&[]);
+    let count = len.div_ceil(PIECE).max(1) as usize;
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let ranges = Mutex::new((0..count).map(|_| None).collect::<Vec<Option<Range>>>());
+    let run = || -> io::Result<()> {
+        let mut own = worker()?;
+        let mut buf = vec![0; len.min(PIECE) as usize];
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            if at >= count || stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let start = at as u64 * PIECE;
+            let data = &mut buf[..(len - start).min(PIECE) as usize];
+            unpack(&mut own, at, data)?;
+            let range = digest_piece(data, start, count == 1, &paths);
+            file.write_all_at(data, start)?;
+            ranges.lock().unwrap_or_else(|e| e.into_inner())[at] = Some(range);
+        }
+    };
+    let work = || run().inspect_err(|_| stop.store(true, Ordering::Relaxed));
+    std::thread::scope(|scope| -> io::Result<()> {
+        let helpers: Vec<_> = (1..workers.min(count))
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut result = work();
+        for helper in helpers {
+            let theirs = helper
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("a worker panicked")));
+            result = result.and(theirs);
+        }
+        result
+    })?;
+    let mut ranges = ranges.into_inner().unwrap_or_else(|e| e.into_inner());
+    join_pieces(&mut ranges, len, true, &paths)
+        .map(|whole| whole.hash)
+        .ok_or_else(|| io::Error::other("a piece of the file was left out"))
+}
+
+fn digest_piece(data: &[u8], start: u64, root: bool, paths: &Paths<'_>) -> Range {
+    use blake3::hazmat::HasherExt;
+    let mut hasher = blake3::Hasher::new();
+    hasher.set_input_offset(start);
+    hasher.update(data);
+    let mut found = vec![false; paths.finders.len()];
+    paths.scan(data, &mut found);
+    let keep = paths.overlap.min(data.len());
+    Range {
+        hash: if root {
+            *hasher.finalize().as_bytes()
+        } else {
+            hasher.finalize_non_root()
+        },
+        found,
+        first: data[..keep].to_vec(),
+        last: data[data.len() - keep..].to_vec(),
+    }
+}
+
+/// Put the digests of all pieces together as BLAKE3 does, and look for a
+/// path at every place where two of them meet.
+fn join_pieces(
+    ranges: &mut [Option<Range>],
+    len: u64,
+    root: bool,
+    paths: &Paths<'_>,
+) -> Option<Range> {
+    use blake3::hazmat::{self, Mode};
+    if let [only] = ranges {
+        return only.take();
+    }
+    let left = hazmat::left_subtree_len(len);
+    let (a, b) = ranges.split_at_mut((left / PIECE) as usize);
+    let a = join_pieces(a, left, false, paths)?;
+    let b = join_pieces(b, len - left, false, paths)?;
+    let hash = if root {
+        *hazmat::merge_subtrees_root(&a.hash, &b.hash, Mode::Hash).as_bytes()
+    } else {
+        hazmat::merge_subtrees_non_root(&a.hash, &b.hash, Mode::Hash)
+    };
+    Some(a.join(b, paths, hash))
+}
+
 /// Scan a whole file just opened or cloned. Unlike digest_open_with,
 /// callers never rely on the final seek position.
 pub fn digest_whole(
@@ -912,6 +1172,213 @@ mod tests {
             interpreter(&path).unwrap(),
             Some(Interpreter::Loader("/ld".into()))
         );
+    }
+
+    /// Bytes of which no two pieces of a large file are alike.
+    fn many_bytes(len: u64) -> Vec<u8> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut bytes = Vec::with_capacity(len as usize + 8);
+        while bytes.len() < len as usize {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        bytes.truncate(len as usize);
+        bytes
+    }
+
+    /// The digest, the length and which needles were found.
+    type Seen = (Digest, u64, Vec<bool>);
+
+    /// Takes a file in pieces that are handed on as they are.
+    fn in_pieces(
+        file: &File,
+        len: u64,
+        needles: &[&[u8]],
+        workers: usize,
+    ) -> io::Result<(Seen, Vec<u8>)> {
+        let mut written = Vec::new();
+        let seen = digest_in_pieces(
+            file,
+            len,
+            needles,
+            workers,
+            || Ok(()),
+            |(), piece, out| {
+                out.extend_from_slice(piece);
+                Ok(())
+            },
+            |piece| {
+                written.extend_from_slice(piece);
+                Ok(())
+            },
+        )?;
+        Ok((seen, written))
+    }
+
+    #[test]
+    fn a_file_taken_in_pieces_is_hashed_and_scanned_as_a_whole() {
+        use std::os::unix::fs::FileExt;
+        let needles: [&[u8]; 2] = [b"/work/of/this/checkout", b"/target/of/it"];
+        // Every shape BLAKE3's tree takes: one piece, a power of two of
+        // them, one more, and a last one that is not full.
+        for len in [
+            0,
+            1,
+            1023,
+            PIECE - 1,
+            PIECE,
+            PIECE + 1,
+            2 * PIECE,
+            3 * PIECE - 5,
+            4 * PIECE + 1025,
+            7 * PIECE,
+        ] {
+            let mut bytes = many_bytes(len);
+            // Across the place where the last two pieces meet, and before it.
+            let last = (len.div_ceil(PIECE).max(1) - 1) * PIECE;
+            let mut expected = [false; 2];
+            for (i, needle) in needles.iter().enumerate() {
+                let at = last.wrapping_sub(3 + 40 * i as u64);
+                if last > 0 && at + (needle.len() as u64) < len {
+                    bytes[at as usize..][..needle.len()].copy_from_slice(needle);
+                    bytes[at as usize + needle.len()] = b'/';
+                    expected[i] = true;
+                }
+            }
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&bytes).unwrap();
+            file.rewind().unwrap();
+            let digest = *blake3::hash(&bytes).as_bytes();
+            let mut buf = Vec::new();
+            let whole = digest_whole(&mut file, len, &needles, &mut buf).unwrap();
+            assert_eq!(whole, (digest, len, expected.to_vec()), "{len}");
+            for workers in [1, 3, 8] {
+                let (seen, written) = in_pieces(&file, len, &needles, workers).unwrap();
+                assert_eq!(seen, whole, "{len} bytes, {workers} workers");
+                assert!(written == bytes, "{len} bytes, {workers} workers");
+                let out = tempfile::tempfile().unwrap();
+                let made = write_in_pieces(
+                    &out,
+                    len,
+                    workers,
+                    || Ok(()),
+                    |(), at, piece| {
+                        piece.copy_from_slice(&bytes[at * PIECE as usize..][..piece.len()]);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(made, digest);
+                assert_eq!(out.metadata().unwrap().len(), len);
+                let mut read = vec![0; len as usize];
+                out.read_exact_at(&mut read, 0).unwrap();
+                assert!(read == bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_changes_its_length_is_not_taken_in_pieces() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&many_bytes(2 * PIECE + 9)).unwrap();
+        for workers in [1, 4] {
+            assert!(in_pieces(&file, 2 * PIECE + 9, &[], workers).is_ok());
+            for len in [PIECE, 2 * PIECE + 8, 2 * PIECE + 10, 5 * PIECE] {
+                assert!(in_pieces(&file, len, &[], workers).is_err(), "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_waits_for_a_piece_that_failed() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let len = 12 * PIECE;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&many_bytes(len)).unwrap();
+        let fails = || io::Error::other("the third");
+        for workers in [1, 4] {
+            for panics in [false, true] {
+                // While packing, wherever the third piece is packed.
+                let packed = AtomicUsize::new(0);
+                let ended = catch_unwind(AssertUnwindSafe(|| {
+                    digest_in_pieces(
+                        &file,
+                        len,
+                        &[],
+                        workers,
+                        || Ok(()),
+                        |(), _, _| {
+                            if packed.fetch_add(1, Ordering::Relaxed) == 2 {
+                                assert!(!panics, "the third");
+                                return Err(fails());
+                            }
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                }));
+                match ended {
+                    Ok(result) => assert_eq!(result.unwrap_err().to_string(), "the third"),
+                    Err(_) => assert!(panics),
+                }
+                // The same for a file that is written in pieces.
+                let unpacked = AtomicUsize::new(0);
+                let out = tempfile::tempfile().unwrap();
+                let ended = catch_unwind(AssertUnwindSafe(|| {
+                    write_in_pieces(
+                        &out,
+                        len,
+                        workers,
+                        || Ok(()),
+                        |(), _, _| {
+                            if unpacked.fetch_add(1, Ordering::Relaxed) == 2 {
+                                assert!(!panics, "the third");
+                                return Err(fails());
+                            }
+                            Ok(())
+                        },
+                    )
+                }));
+                match ended {
+                    Ok(result) => {
+                        let error = result.unwrap_err().to_string();
+                        assert!(panics || error == "the third", "{error}");
+                    }
+                    Err(_) => assert!(panics),
+                }
+            }
+            // While writing, and before a worker could start.
+            let mut written = 0;
+            let ended = digest_in_pieces(
+                &file,
+                len,
+                &[],
+                workers,
+                || Ok(()),
+                |(), _, _| Ok(()),
+                |_| {
+                    written += 1;
+                    if written == 3 { Err(fails()) } else { Ok(()) }
+                },
+            );
+            assert_eq!(ended.unwrap_err().to_string(), "the third");
+            let none = || Err::<(), _>(io::Error::other("no worker"));
+            let ended = digest_in_pieces(
+                &file,
+                len,
+                &[],
+                workers,
+                none,
+                |(), _, _| Ok(()),
+                |_| Ok(()),
+            );
+            assert_eq!(ended.unwrap_err().to_string(), "no worker");
+            let ended = write_in_pieces(&file, len, workers, none, |(), _, _| Ok(()));
+            assert_eq!(ended.unwrap_err().to_string(), "no worker");
+        }
     }
 
     #[test]

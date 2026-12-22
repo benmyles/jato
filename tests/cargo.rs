@@ -1163,6 +1163,274 @@ fn a_new_target_directory_has_a_tree_of_its_own_and_is_else_as_cargo_makes_it() 
     assert_eq!(has_its_own_tree(&overlays[0].path()), can);
 }
 
+/// A profiler gives every program it has seen a second name in a store of
+/// its own, and stores of packages share their files that way. How many names
+/// a file outside the workspace has is no input: not between two builds and
+/// not while one runs. In the workspace it is one, as it was.
+#[test]
+fn another_name_for_a_file_outside_the_workspace_is_no_change() {
+    if !observes() {
+        return;
+    }
+    for whole in ["1", "0"] {
+        let p = Project::new();
+        let outside = p.temp.path().join("outside/number");
+        write(&outside, "7");
+        let checkout = |root: &Path| {
+            write(
+                root.join("Cargo.toml"),
+                "[workspace]\nresolver='2'\nmembers=['low','app']\n",
+            );
+            write(
+                root.join("low/Cargo.toml"),
+                "[package]\nname='low'\nversion='0.1.0'\nedition='2021'\n",
+            );
+            let reads = format!("include_str!({:?})", outside.to_str().unwrap());
+            write(
+                root.join("low/src/lib.rs"),
+                &format!("pub const LOW: &str = {reads};\n"),
+            );
+            write(root.join("low/number"), "8");
+            write(
+                root.join("app/Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlow={path='../low'}\n",
+            );
+            // Long enough for the other name to be there when the program
+            // is compiled.
+            write(
+                root.join("app/build.rs"),
+                &format!(
+                    "fn main() {{ let n = std::fs::read_to_string({:?}).unwrap(); std::thread::sleep(std::time::Duration::from_secs(3)); println!(\"cargo:rustc-env=N={{n}}\"); println!(\"cargo:rerun-if-changed=build.rs\"); }}\n",
+                    outside.to_str().unwrap()
+                ),
+            );
+            write(
+                root.join("app/src/main.rs"),
+                &format!(
+                    "fn main() {{ println!(\"{{}}{{}}{{}}{{}}\", low::LOW, env!(\"N\"), {reads}, include_str!(\"../../low/number\")); }}\n"
+                ),
+            );
+        };
+        let root = p.temp.path().join("checkout");
+        checkout(&root);
+        let build = |cmd: &mut Command| {
+            let out = success(
+                cmd.args(["run", "-q"])
+                    .env("JATO_WHOLE_BUILDS", whole)
+                    .env("JATO_LOG", "debug"),
+            );
+            assert_eq!(out.stdout, b"7778\n");
+            String::from_utf8(out.stderr).unwrap()
+        };
+        let names = |path: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(path).unwrap().nlink()
+        };
+        // The library has read the file when its metadata is there.
+        let second = outside.with_file_name("second");
+        let log = std::thread::scope(|scope| {
+            let linked = scope.spawn(|| {
+                fn library_in(dir: &Path) -> bool {
+                    fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+                        let name = e.file_name();
+                        let name = name.to_string_lossy();
+                        name.starts_with("liblow") && name.ends_with(".rlib")
+                            || e.file_type().is_ok_and(|kind| kind.is_dir())
+                                && library_in(&e.path())
+                    })
+                }
+                for _ in 0..3000 {
+                    if library_in(&root.join("target")) {
+                        return fs::hard_link(&outside, &second).unwrap();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                panic!("the library was not compiled");
+            });
+            let log = build(&mut p.command_in(&root));
+            linked.join().unwrap();
+            log
+        });
+        assert_eq!(names(&outside), 2);
+        let stored = p.count("build_stored");
+        assert_eq!(stored, u64::from(whole == "1"), "{log}");
+        // The same with the names it has now, with three and with one.
+        let answered = |what: &str| {
+            fs::remove_dir_all(root.join("target")).unwrap();
+            let before = p.count("build_hit");
+            let ((_, misses), log) = {
+                let mut log = String::new();
+                (p.during(|| log = build(&mut p.command_in(&root))), log)
+            };
+            let hit = p.count("build_hit") - before == u64::from(whole == "1");
+            (misses == 0 && hit)
+                .then_some(())
+                .ok_or(format!("{what}: {log}"))
+        };
+        answered("two names").unwrap();
+        fs::hard_link(&outside, outside.with_file_name("third")).unwrap();
+        answered("three names").unwrap();
+        fs::remove_file(&second).unwrap();
+        fs::remove_file(outside.with_file_name("third")).unwrap();
+        assert_eq!(names(&outside), 1);
+        answered("one name").unwrap();
+        // Another name for a file of the workspace is a change.
+        let inside = root.join("low/number");
+        fs::hard_link(&inside, p.temp.path().join("inside")).unwrap();
+        let log = answered("inside").unwrap_err();
+        assert!(log.contains("the hard-link count of"), "{log}");
+        // So is another file outside, with whatever names.
+        fs::remove_file(p.temp.path().join("inside")).unwrap();
+        answered("as it was").unwrap();
+        fs::set_permissions(
+            &outside,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        answered("another mode").unwrap_err();
+    }
+}
+
+/// Whether Btrfs was told to write this file as it is.
+fn is_written_plainly(path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(path).unwrap();
+    let mut flags: std::ffi::c_long = 0;
+    // FS_IOC_GETFLAGS and FS_NOCOMP_FL.
+    let read = unsafe { libc::ioctl(file.as_raw_fd(), 0x8008_6601u64 as _, &raw mut flags) };
+    read == 0 && flags & 0x400 != 0
+}
+
+/// Btrfs keeps what it compresses in pieces of 128 KiB, and a large archive
+/// is thousands of them. So one is written as it is, by the compiler as by a
+/// restore, and the cache holds it packed even where it could clone it.
+#[test]
+fn a_large_archive_is_written_in_few_pieces_and_kept_packed() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    const LARGE: u64 = 64 << 20;
+    let mut data = Vec::with_capacity(LARGE as usize + 64);
+    let mut i = 0u64;
+    while (data.len() as u64) < LARGE {
+        data.extend_from_slice(format!("core::ops::function::FnOnce::call{i:08x} ").as_bytes());
+        i += 1;
+    }
+    data.truncate(LARGE as usize);
+    let checkout = |root: &Path| {
+        write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver='2'\nmembers=['big','app']\n",
+        );
+        write(
+            root.join("big/Cargo.toml"),
+            "[package]\nname='big'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            root.join("big/src/lib.rs"),
+            "pub static DATA: &[u8] = include_bytes!(\"data\");\n",
+        );
+        fs::write(root.join("big/src/data"), &data).unwrap();
+        write(
+            root.join("app/Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nbig={path='../big'}\n",
+        );
+        write(
+            root.join("app/src/main.rs"),
+            "fn main() { println!(\"{}\", big::DATA[std::env::args().count()] as char); }\n",
+        );
+    };
+    fn find(dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Option<PathBuf> {
+        fs::read_dir(dir).unwrap().find_map(|entry| {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                return find(&path, wanted);
+            }
+            wanted(entry.file_name().to_str()?).then_some(path)
+        })
+    }
+    for whole in ["1", "0"] {
+        for on in ["1", "0"] {
+            let p = Project::new();
+            let first = p.temp.path().join("first");
+            let second = p.temp.path().join("the/second");
+            let build = |root: &Path| {
+                let mut cmd = p.command_in(root);
+                cmd.env("JATO_WHOLE_BUILDS", whole)
+                    .env("JATO_PACK_LARGE", on)
+                    .env("JATO_FEW_PIECES", on);
+                assert_eq!(success(cmd.args(["run", "-q"])).stdout, b"o\n");
+                let target = root.join("target");
+                assert_eq!(p.stale_for_cargo(root, &target), 0);
+                [
+                    find(&target, &|name| {
+                        name.starts_with("libbig") && name.ends_with(".rlib")
+                    }),
+                    find(&target, &|name| name == "app"),
+                ]
+                .map(Option::unwrap)
+            };
+            let btrfs = filesystem(p.temp.path()) == "btrfs";
+            // More room than it asks for, so that a test beside this one
+            // makes no difference.
+            let room = success(
+                Command::new("stat")
+                    .args(["-f", "-c", "%a %b"])
+                    .arg(p.temp.path()),
+            );
+            let room = String::from_utf8(room.stdout).unwrap();
+            let (free, all) = room.trim().split_once(' ').unwrap();
+            let room = free.parse::<u64>().unwrap() * 4 > all.parse::<u64>().unwrap();
+            let plain = |path: &Path| {
+                let len = fs::metadata(path).unwrap().len();
+                assert!(len >= LARGE, "{} has {len} bytes", path.display());
+                let is = is_written_plainly(path);
+                if on == "0" || !btrfs {
+                    assert!(!is, "{}", path.display());
+                } else if room {
+                    assert!(is, "{}", path.display());
+                }
+            };
+            checkout(&first);
+            let made = build(&first);
+            made.iter().for_each(|path| plain(path));
+            let stored = p.stats()["object_stored_bytes"].as_u64().unwrap();
+            assert!(
+                if on == "1" {
+                    stored < LARGE
+                } else {
+                    // The archive and the program, unless the cache packs
+                    // all it stores: where it is told to, and where files
+                    // cannot be cloned.
+                    stored > 2 * LARGE
+                        || !btrfs
+                        || std::env::var("JATO_STORAGE").is_ok_and(|how| how == "packed")
+                },
+                "{stored} bytes stored"
+            );
+            checkout(&second);
+            let (hits, misses) = p.during(|| {
+                let restored = build(&second);
+                for (made, restored) in made.iter().zip(&restored) {
+                    plain(restored);
+                    assert!(fs::read(made).unwrap() == fs::read(restored).unwrap());
+                    let mode = |path| fs::metadata(path).unwrap().permissions().mode();
+                    assert_eq!(mode(made), mode(restored));
+                }
+            });
+            assert_eq!(misses, 0, "whole={whole} on={on}: {}", p.stats());
+            assert_eq!(
+                (hits > 0, p.count("build_hit")),
+                if whole == "1" { (false, 1) } else { (true, 0) },
+                "{}",
+                p.stats()
+            );
+        }
+    }
+}
+
 /// Every checkout stores results in the cache, so a new one has a tree of
 /// its own as well. One kept in a private `TMPDIR` shares a file with the
 /// register of such caches there, and has to be in one tree with it.
@@ -9222,7 +9490,7 @@ fn moving_a_target_link_during_lock_contention_leaves_the_new_destination_alone(
             "{}",
             fs::read_to_string(&log).unwrap()
         );
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&next, &link).unwrap();
@@ -35425,7 +35693,7 @@ fn a_queued_test_survives_replacing_the_installed_wrapper() {
                 start.elapsed() < Duration::from_secs(60),
                 "waiting for {what}"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     };
     let gate_path = dir.join("gate");

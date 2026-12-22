@@ -36,6 +36,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Negative levels (--fast=5) compress ~40% faster and decompress ~33% faster
 /// than level 1 while still shrinking debug build artifacts by ~2.5-3x.
 const PACK_LEVEL: i32 = -5;
+/// Level for the large outputs that are packed where files can be cloned.
+/// On debug archives it is as fast as level -5 and packs them half as large
+/// again: 5.8 against 3.6 times on one of 867 MB.
+const LARGE_PACK_LEVEL: i32 = 1;
+/// Where files can be cloned, an output of this size or more is stored
+/// packed if it shrinks to half. Btrfs keeps a file it compresses in
+/// pieces of 128 KiB. A clone of a large one adds a reference to each of
+/// thousands, and each has to go again when the cache gives the clone up.
+/// Packed, the same archive is a few pieces and a fifth of the room.
+const PACK_FLOOR: u64 = 4 << 20;
 /// Compressed objects at or below this uncompressed size are decompressed in
 /// one bulk call instead of streaming frame by frame.
 const BULK_DECOMPRESS_LIMIT: u64 = 4 << 20;
@@ -2233,6 +2243,8 @@ struct StageScratch<'a> {
     /// Only learn what each file is. The record they are for stays where
     /// they are, and nothing is asked of the cache or copied to it.
     name_only: bool,
+    /// Whether large outputs that shrink are packed instead of cloned.
+    pack_large: bool,
     batch: Option<&'a Mutex<HashSet<Digest>>>,
     staging: Option<(Arc<Directory>, PathBuf)>,
     store: &'a Store,
@@ -2283,6 +2295,7 @@ impl<'a> StageScratch<'a> {
         Ok(Self {
             store,
             name_only: false,
+            pack_large: env::var_os("JATO_PACK_LARGE").is_none_or(|v| v != "0"),
             batch: None,
             staging: None,
             in_buf: vec![0u8; 256 * 1024],
@@ -2317,6 +2330,72 @@ fn read_bounded(source: impl Read, bytes: &mut Vec<u8>, limit: u64) -> io::Resul
     Ok(bytes.len() as u64 <= limit)
 }
 
+/// Unpack an output as one stream. Returns whether it is the one recorded.
+fn unpack_stream(
+    source: &mut File,
+    out: &mut File,
+    output: &crate::manifest::Output,
+    scratch: &mut RestoreScratch,
+) -> io::Result<bool> {
+    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+    let mut source = source.take(packed_size_limit(output.size).saturating_add(1));
+    scratch.stream.reinit()?;
+    if scratch.in_buf.len() < 256 * 1024 {
+        scratch.in_buf.resize(256 * 1024, 0);
+    }
+    if scratch.out_buf.len() < 256 * 1024 {
+        scratch.out_buf.resize(256 * 1024, 0);
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut written = 0u64;
+    let mut eof = false;
+    let mut frame_done = false;
+    let mut in_pos = 0usize;
+    let mut in_len = 0usize;
+    loop {
+        if in_pos == in_len && !eof {
+            in_pos = 0;
+            in_len = source.read(&mut scratch.in_buf[..256 * 1024])?;
+            if source.limit() == 0 {
+                return Ok(false);
+            }
+            if in_len == 0 {
+                eof = true;
+            } else {
+                frame_done = false;
+            }
+        }
+        if eof && in_pos == in_len && frame_done {
+            break;
+        }
+        let mut ib = InBuffer::around(&scratch.in_buf[in_pos..in_len]);
+        let mut ob = OutBuffer::around(&mut scratch.out_buf[..256 * 1024]);
+        let status = match scratch.stream.run(&mut ib, &mut ob) {
+            Ok(status) => status,
+            Err(_) => return Ok(false),
+        };
+        in_pos += ib.pos();
+        let produced = ob.pos();
+        if produced > 0 {
+            if produced as u64 > output.size - written {
+                return Ok(false);
+            }
+            let chunk = &scratch.out_buf[..produced];
+            hasher.update(chunk);
+            out.write_all(chunk)?;
+            written += produced as u64;
+        }
+        frame_done = status == 0;
+        if eof && in_pos == in_len && produced == 0 {
+            if !frame_done {
+                return Ok(false);
+            }
+            break;
+        }
+    }
+    Ok(written == output.size && hasher.finalize().as_bytes() == &output.digest)
+}
+
 /// Write one output either to a staging file beside its destination or
 /// directly into a fresh staging target directory (`work.direct`). Returns
 /// `(optional_staging_path, optional_direct_stamp, verdict)`.
@@ -2325,7 +2404,6 @@ fn place(
     how: &How<'_>,
     scratch: &mut RestoreScratch,
 ) -> (Option<PathBuf>, Option<Stamp>, Result<Option<bool>>) {
-    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
     let Work {
         output,
         dest,
@@ -2413,62 +2491,15 @@ fn place(
             };
             out.write_all(&restored)?;
         } else if packed {
-            let mut source = source.take(packed_size_limit(output.size).saturating_add(1));
-            scratch.stream.reinit()?;
-            if scratch.in_buf.len() < 256 * 1024 {
-                scratch.in_buf.resize(256 * 1024, 0);
+            // What a linker writes is in few pieces, whatever its size.
+            if output.size >= crate::own_tree::LARGE || output.mode & 0o111 != 0 {
+                crate::own_tree::in_few_pieces(&out);
             }
-            if scratch.out_buf.len() < 256 * 1024 {
-                scratch.out_buf.resize(256 * 1024, 0);
-            }
-            let mut hasher = blake3::Hasher::new();
-            let mut written = 0u64;
-            let mut eof = false;
-            let mut frame_done = false;
-            let mut in_pos = 0usize;
-            let mut in_len = 0usize;
-            loop {
-                if in_pos == in_len && !eof {
-                    in_pos = 0;
-                    in_len = source.read(&mut scratch.in_buf[..256 * 1024])?;
-                    if source.limit() == 0 {
-                        return Ok(None);
-                    }
-                    if in_len == 0 {
-                        eof = true;
-                    } else {
-                        frame_done = false;
-                    }
-                }
-                if eof && in_pos == in_len && frame_done {
-                    break;
-                }
-                let mut ib = InBuffer::around(&scratch.in_buf[in_pos..in_len]);
-                let mut ob = OutBuffer::around(&mut scratch.out_buf[..256 * 1024]);
-                let status = match scratch.stream.run(&mut ib, &mut ob) {
-                    Ok(status) => status,
-                    Err(_) => return Ok(None),
-                };
-                in_pos += ib.pos();
-                let produced = ob.pos();
-                if produced > 0 {
-                    if produced as u64 > output.size - written {
-                        return Ok(None);
-                    }
-                    let chunk = &scratch.out_buf[..produced];
-                    hasher.update(chunk);
-                    out.write_all(chunk)?;
-                    written += produced as u64;
-                }
-                frame_done = status == 0;
-                if eof && in_pos == in_len && produced == 0 {
-                    if !frame_done {
-                        return Ok(None);
-                    }
-                    break;
-                }
-            }
-            if written != output.size || hasher.finalize().as_bytes() != &output.digest {
+            let whole = match unpack_in_pieces(&mut source, &out, output)? {
+                Some(whole) => whole,
+                None => unpack_stream(&mut source, &mut out, output, scratch)?,
+            };
+            if !whole {
                 return Ok(None);
             }
         } else {
@@ -2605,6 +2636,128 @@ fn pack_output<T>(
             return Ok(result);
         }
     }
+}
+
+/// Pack a large output in pieces with a few workers, each piece a frame of
+/// its own: a reader takes frames that follow one another for one stream.
+fn pack_large(
+    out: &mut File,
+    source: &File,
+    size: u64,
+    needles: &[&[u8]],
+    level: i32,
+) -> io::Result<(Digest, u64, Vec<bool>)> {
+    // Several files are often stored at once. One at a time gets help.
+    static ACTIVE: Mutex<()> = Mutex::new(());
+    let alone = ACTIVE.try_lock();
+    scan::digest_in_pieces(
+        source,
+        size,
+        needles,
+        if alone.is_ok() { workers() } else { 1 },
+        || zstd::bulk::Compressor::new(level),
+        |enc, piece, packed| {
+            packed.reserve(zstd::zstd_safe::compress_bound(piece.len()));
+            enc.compress_to_buffer(piece, packed).map(drop)
+        },
+        |packed| out.write_all(packed),
+    )
+}
+
+/// From this size on, a packed output is unpacked with a few workers.
+const PARALLEL_UNPACK: u64 = 32 << 20;
+
+/// Where each piece of an output packed by `pack_large` begins and ends.
+/// None for one that was packed as a single stream.
+fn packed_pieces(packed: &[u8], size: u64) -> Option<Vec<std::ops::Range<usize>>> {
+    use zstd::zstd_safe::{find_frame_compressed_size, get_frame_content_size};
+    let mut at = 0;
+    let mut pieces = Vec::new();
+    for i in 0..size.div_ceil(scan::PIECE) {
+        let rest = packed.get(at..)?;
+        let want = (size - i * scan::PIECE).min(scan::PIECE);
+        if get_frame_content_size(rest).ok()? != Some(want) {
+            return None;
+        }
+        let end = at.checked_add(find_frame_compressed_size(rest).ok()?)?;
+        pieces.push(at..end);
+        at = end;
+    }
+    (at == packed.len()).then_some(pieces)
+}
+
+/// Unpack a large output with a few workers. Returns whether it is the one
+/// recorded, or None, with `source` at its beginning, where it has to be
+/// read as one stream: it was packed as one, it is small, or another file
+/// is being unpacked this way.
+fn unpack_in_pieces(
+    source: &mut File,
+    out: &File,
+    output: &crate::manifest::Output,
+) -> io::Result<Option<bool>> {
+    use std::io::Seek;
+    // This holds the whole packed file in memory, so one at a time.
+    static ACTIVE: Mutex<()> = Mutex::new(());
+    if output.size < PARALLEL_UNPACK {
+        return Ok(None);
+    }
+    let Ok(_turn) = ACTIVE.try_lock() else {
+        return Ok(None);
+    };
+    let mut packed = Vec::new();
+    if !read_bounded(&mut *source, &mut packed, packed_size_limit(output.size))? {
+        return Ok(Some(false));
+    }
+    let Some(pieces) = packed_pieces(&packed, output.size) else {
+        source.rewind()?;
+        return Ok(None);
+    };
+    let damaged = || io::Error::from(io::ErrorKind::InvalidData);
+    let written = scan::write_in_pieces(
+        out,
+        output.size,
+        workers(),
+        zstd::bulk::Decompressor::new,
+        |unpack, at, piece| match unpack.decompress_to_buffer(&packed[pieces[at].clone()], piece) {
+            Ok(length) if length == piece.len() => Ok(()),
+            _ => Err(damaged()),
+        },
+    );
+    match written {
+        Ok(digest) => Ok(Some(digest == output.digest)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(Some(false)),
+        Err(e) => Err(e),
+    }
+}
+
+/// How many threads take the pieces of one large file.
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+}
+
+/// Whether a large output is worth packing: samples from all over it have
+/// to shrink to half their length. What doesn't is cloned.
+fn worth_packing(source: &File, size: u64) -> bool {
+    use std::os::unix::fs::FileExt;
+    const SAMPLES: u64 = 8;
+    const SAMPLE: usize = 64 << 10;
+    let mut bytes = vec![0; SAMPLE];
+    let mut packed = Vec::with_capacity(zstd::zstd_safe::compress_bound(SAMPLE));
+    let mut total = 0;
+    let Ok(mut enc) = zstd::bulk::Compressor::new(LARGE_PACK_LEVEL) else {
+        return false;
+    };
+    let step = size.saturating_sub(SAMPLE as u64) / (SAMPLES - 1);
+    (0..SAMPLES).all(|i| {
+        packed.clear();
+        source.read_exact_at(&mut bytes, i * step).is_ok()
+            && enc
+                .compress_to_buffer(&bytes, &mut packed)
+                .is_ok_and(|length| {
+                    total += length;
+                    total <= SAMPLES as usize * SAMPLE / 2
+                })
+    })
 }
 
 /// Read at most one extra byte. A concurrently growing output must
@@ -2869,10 +3022,13 @@ fn stage_file(
         source.rewind()?;
     }
     let mut out = staged.create_temp(scratch)?;
+    let large = buffered.is_none() && before.size >= PACK_FLOOR;
+    let packs = clone && large && scratch.pack_large && worth_packing(&source, before.size);
     // A clone waits for the compiler's dirty pages to reach disk. Small
     // binaries are already in memory for root inspection. Use that same
     // verified buffer for new units and leave large files shared.
     let cloned = clone
+        && !packs
         && !(one_pass && before.size <= BUFFERED_COPY_LIMIT && buffered.is_some())
         && clone_file(&source, &out).is_ok();
     let (digest, length, names) = if let Some(bytes) = &buffered {
@@ -2894,6 +3050,10 @@ fn stage_file(
         (expected, bytes.len() as u64, names)
     } else if cloned {
         scan::digest_whole(&mut out, before.size, &needles, &mut scratch.in_buf)?
+    } else if packs || (large && !hot) {
+        staged.packed = true;
+        let level = if packs { LARGE_PACK_LEVEL } else { PACK_LEVEL };
+        pack_large(&mut out, &source, before.size, &needles, level)?
     } else if hot {
         scan::digest_and_copy(&mut source, &needles, &mut scratch.in_buf, |bytes| {
             out.write_all(bytes)
@@ -12179,6 +12339,194 @@ mod tests {
         assert!(restored.is_none());
     }
 
+    /// As compressible as a debug archive is, and no two pieces alike.
+    fn archive_like(len: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(len + 64);
+        let mut i = 0u64;
+        while bytes.len() < len {
+            let word = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+            bytes.extend_from_slice(format!("_ZN{word}4core3ops{i}E").as_bytes());
+            i += 1;
+        }
+        bytes.truncate(len);
+        bytes
+    }
+
+    /// Commits one file and gives back what its record says.
+    fn commit_one(store: &mut Store, src: &Path, out: &Path, recipe: Digest) -> Manifest {
+        let mut staged = vec![store.stage(src, &Roots::default()).unwrap()];
+        let mut manifest = Manifest::default();
+        manifest.outputs.push(crate::manifest::Output {
+            root: crate::roots::ABSOLUTE,
+            path: out.to_owned(),
+            digest: staged[0].digest,
+            size: staged[0].size,
+            mode: staged[0].mode,
+            encoding: staged[0].encoding,
+        });
+        let detail = crate::command::encode_detail(0, b"", b"");
+        manifest.detail = *blake3::hash(&detail).as_bytes();
+        assert!(
+            store
+                .commit("compiler", &recipe, &manifest, &detail, 1, &mut staged)
+                .unwrap()
+                .is_some()
+        );
+        manifest
+    }
+
+    /// Puts a result back. Returns whether that worked and whether what
+    /// the cache holds is damaged.
+    fn restore_one(store: &mut Store, manifest: &mut Manifest, recipe: Digest) -> (bool, bool) {
+        let cand = store.candidates(&recipe).unwrap().pop().unwrap();
+        let mut damaged = false;
+        let restored = store
+            .restore(
+                &cand,
+                manifest,
+                &Roots::default(),
+                Placing::default(),
+                &mut damaged,
+            )
+            .unwrap();
+        (restored.is_some(), damaged)
+    }
+
+    #[test]
+    fn large_outputs_that_shrink_are_packed_even_where_files_are_cloned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let src = dir.join("output");
+        let roots = Roots {
+            work: Some(crate::roots::Root::at("/work".into())),
+            target: None,
+        };
+        let store = Store::at(dir.join("cache")).unwrap();
+        let mut scratch = StageScratch::new(&store).unwrap();
+        assert!(scratch.pack_large);
+        let floor = PACK_FLOOR as usize;
+        let piece = scan::PIECE as usize;
+        for size in [floor - 1, floor, piece, piece + 1, 3 * piece + 77] {
+            let mut bytes = archive_like(size);
+            // Where two pieces meet, if there are two.
+            let at = if size > piece + 100 { piece - 2 } else { 1000 };
+            bytes[at..at + 6].copy_from_slice(b"/work/");
+            fs::write(&src, &bytes).unwrap();
+            for (packs, hot) in [(true, false), (true, true), (false, false), (false, true)] {
+                scratch.pack_large = packs;
+                let (staged, learned) =
+                    stage_file(true, hot, true, false, &src, &roots, &mut scratch).unwrap();
+                assert_eq!(staged.digest, *blake3::hash(&bytes).as_bytes());
+                assert_eq!(learned.unwrap().1, staged.digest);
+                assert_eq!((staged.size, &staged.names[..]), (size as u64, &[true][..]));
+                let stored = fs::read(staged.temp.as_ref().unwrap()).unwrap();
+                assert_eq!(stored.len() as u64, staged.stored);
+                if packs && size >= floor {
+                    assert!(staged.packed && staged.stored < staged.size / 2);
+                    let pieces = packed_pieces(&stored, staged.size).unwrap();
+                    assert_eq!(pieces.len(), size.div_ceil(piece));
+                }
+                let raw = if staged.packed {
+                    zstd::decode_all(&stored[..]).unwrap()
+                } else {
+                    stored
+                };
+                assert!(raw == bytes, "{size} packs={packs} hot={hot}");
+            }
+        }
+        // What doesn't shrink is cloned, where files can be.
+        scratch.pack_large = true;
+        let mut x = 1u64;
+        let noise: Vec<u8> = (0..floor + 5)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        fs::write(&src, &noise).unwrap();
+        assert!(!worth_packing(
+            &File::open(&src).unwrap(),
+            noise.len() as u64
+        ));
+        let (staged, _) = stage_file(true, true, true, false, &src, &roots, &mut scratch).unwrap();
+        assert!(!staged.packed);
+        assert!(fs::read(staged.temp.as_ref().unwrap()).unwrap() == noise);
+    }
+
+    #[test]
+    fn an_output_is_unpacked_whether_it_was_packed_in_pieces_or_as_one_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        store.force_packed = true;
+        let src = dir.path().join("big.rlib");
+        let out = dir.path().join("out/big.rlib");
+        let piece = scan::PIECE as usize;
+        for (n, size) in [
+            // Packed in pieces, unpacked as one stream.
+            PARALLEL_UNPACK as usize - 1,
+            // Unpacked in pieces, the last one full or not.
+            PARALLEL_UNPACK as usize,
+            4 * piece + 99,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bytes = archive_like(size);
+            fs::write(&src, &bytes).unwrap();
+            let recipe = [n as u8 + 1; 32];
+            let mut manifest = commit_one(&mut store, &src, &out, recipe);
+            let object = object_path(&store.dir, &manifest.outputs[0].digest, true);
+            fs::set_permissions(&object, fs::Permissions::from_mode(0o644)).unwrap();
+            let pieces = fs::read(&object).unwrap();
+            assert_eq!(
+                packed_pieces(&pieces, size as u64).unwrap().len(),
+                size.div_ceil(piece)
+            );
+            // As an earlier Jato packed it.
+            let stream = zstd::encode_all(&bytes[..], 1).unwrap();
+            assert!(packed_pieces(&stream, size as u64).is_none());
+            for packed in [&pieces, &stream] {
+                fs::write(&object, packed).unwrap();
+                assert_eq!(
+                    restore_one(&mut store, &mut manifest, recipe),
+                    (true, false)
+                );
+                assert!(fs::read(&out).unwrap() == bytes);
+                fs::remove_file(&out).unwrap();
+            }
+            // A piece too few or too many, half a piece, another piece in
+            // the place of one, and a byte that is another.
+            let ends = packed_pieces(&pieces, size as u64).unwrap();
+            let mut swapped = pieces[ends[1].clone()].to_vec();
+            swapped.extend_from_slice(&pieces[ends[0].clone()]);
+            swapped.extend_from_slice(&pieces[ends[1].end..]);
+            let mut other = pieces.clone();
+            let middle = (ends[1].start + ends[1].end) / 2;
+            other[middle] ^= 0x55;
+            let mut more = pieces.clone();
+            more.extend_from_slice(&pieces[ends[0].clone()]);
+            for damaged in [
+                &pieces[..ends[2].end],
+                &pieces[..middle],
+                &swapped[..],
+                &other[..],
+                &more[..],
+                &pieces[..0],
+            ] {
+                fs::write(&object, damaged).unwrap();
+                assert_eq!(
+                    restore_one(&mut store, &mut manifest, recipe),
+                    (false, true),
+                    "{size} {}",
+                    damaged.len()
+                );
+                assert!(!out.exists());
+            }
+        }
+    }
+
     #[test]
     fn a_target_created_during_staging_must_be_checked_before_publishing_files() {
         use std::os::unix::fs::symlink;
@@ -17069,8 +17417,15 @@ mod tests {
             .and_then(|n| n.parse().ok())
             .unwrap_or(12);
         let mut came_back = 0;
-        for round in 0..rounds {
-            let earlier = round % 2 == 1;
+        // What an earlier Jato left has to be met at all. On a busy machine
+        // the processes let in together can still come one after the other,
+        // so there are more rounds until some have met.
+        let met = |round: usize, came_back: usize| rounds < 12 || came_back > 0 || round >= 72;
+        for round in 0.. {
+            if round >= rounds && met(round, came_back) {
+                break;
+            }
+            let earlier = round % 2 == 1 || round >= rounds;
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("cache");
             let first = if earlier { "first-earlier" } else { "first" };
@@ -17157,7 +17512,6 @@ mod tests {
                 );
             }
         }
-        // What an earlier Jato left has to have been met at all.
         eprintln!("opened again after an earlier Jato's close: {came_back}");
         assert!(rounds < 12 || came_back > 0);
     }

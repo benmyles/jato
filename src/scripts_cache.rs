@@ -850,8 +850,10 @@ pub fn record(
                         place.1.display()
                     ));
                 }
-                if !state.merge(&input.state) {
-                    let Some(probed_size) = state.merge_probed_file(&input.state) else {
+                let mut seen = input.state.clone();
+                seen.take_names_of(state, place.0, &place.1, roots);
+                if !state.merge(&seen) {
+                    let Some(probed_size) = state.merge_probed_file(&seen) else {
                         return Err(format!(
                             "nested tools observed different inputs at {}",
                             place.1.display()
@@ -1186,7 +1188,8 @@ pub fn record(
         .map(|i| (i.root, i.path.clone()))
         .collect();
     for input in &mut manifest.inputs {
-        if let Some((link, state)) = child_inputs.remove(&(input.root, input.path.clone())) {
+        if let Some((link, mut state)) = child_inputs.remove(&(input.root, input.path.clone())) {
+            state.take_names_of(&input.state, input.root, &input.path, roots);
             if input.link != link {
                 return Err(format!(
                     "nested tool observed different input at {}",

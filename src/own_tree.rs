@@ -160,6 +160,39 @@ pub fn write_in_place(file: &std::fs::File) {
     let _ = sys::write_in_place(file);
 }
 
+/// From this size on, a file of a build is kept in few pieces.
+pub(crate) const LARGE: u64 = 64 << 20;
+
+/// Have Btrfs write a large file as it is where it would compress it. What
+/// it compresses lies in pieces of 128 KiB, each wherever a gap was free: an
+/// archive of 1.5 GB in 11,000 pieces and 7,000 places. Every one of them has
+/// to be entered in the filesystem's books when the file is written, cloned
+/// or removed, and on a shared host all other programs wait for that. Written
+/// as it is, the same archive is 12 pieces. It takes more room, so nothing is
+/// changed where less than a fifth of the filesystem is free.
+///
+/// The file's change time moves. What has reached the disk already stays as
+/// it is, so the time to ask is before the first write or just after the
+/// last, and before anybody else has looked at the file.
+pub(crate) fn in_few_pieces(file: &std::fs::File) -> bool {
+    std::env::var_os("JATO_FEW_PIECES").is_none_or(|v| v != "0")
+        && sys::write_plainly(file).unwrap_or(false)
+}
+
+/// The same for a file somebody else has just written.
+pub(crate) fn keep_in_few_pieces(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() >= LARGE)
+        && fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .is_ok_and(|file| {
+                file.metadata()
+                    .is_ok_and(|meta| meta.is_file() && in_few_pieces(&file))
+            })
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -227,6 +260,36 @@ mod sys {
     #[cfg(test)]
     pub(super) fn is_written_in_place(file: &File) -> bool {
         flags(file).is_ok_and(|flags| flags & NOCOW != 0)
+    }
+
+    /// From linux/fs.h: compressed, and never to be compressed.
+    const COMPRESSED: libc::c_long = 0x0000_0004;
+    const PLAIN: libc::c_long = 0x0000_0400;
+
+    /// Returns whether the file is one Btrfs writes as it is from now on.
+    // The field types differ between platforms.
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn write_plainly(file: &File) -> io::Result<bool> {
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        check(unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut stat) })?;
+        if stat.f_type != libc::BTRFS_SUPER_MAGIC {
+            return Ok(false);
+        }
+        let is = flags(file)?;
+        if is & (PLAIN | NOCOW) != 0 {
+            return Ok(true);
+        }
+        if (stat.f_bavail as u64) < stat.f_blocks as u64 / 5 {
+            return Ok(false);
+        }
+        let want = is & !COMPRESSED | PLAIN;
+        check(unsafe { libc::ioctl(file.as_raw_fd(), SETFLAGS as _, &raw const want) })?;
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_written_plainly(file: &File) -> bool {
+        flags(file).is_ok_and(|flags| flags & PLAIN != 0)
     }
 
     /// With quotas, every subvolume leaves a group behind that somebody has
@@ -401,6 +464,15 @@ mod sys {
         false
     }
 
+    pub(super) fn write_plainly(_: &std::fs::File) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_written_plainly(_: &std::fs::File) -> bool {
+        false
+    }
+
     pub(super) fn create(_: &Path) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
@@ -413,6 +485,11 @@ mod sys {
 #[cfg(test)]
 pub(crate) fn is_written_in_place(file: &std::fs::File) -> bool {
     sys::is_written_in_place(file)
+}
+
+#[cfg(test)]
+pub(crate) fn is_written_plainly(file: &std::fs::File) -> bool {
+    sys::is_written_plainly(file)
 }
 
 #[cfg(test)]
@@ -439,6 +516,44 @@ mod tests {
         assert!(can || !sys::on_btrfs(tmp) || cfg!(not(target_arch = "x86_64")));
         fs::remove_dir(dir).unwrap();
         can
+    }
+
+    #[test]
+    fn only_a_large_file_is_kept_in_few_pieces_and_never_by_a_link() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("lib.rlib");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(LARGE - 1).unwrap();
+        assert!(!keep_in_few_pieces(&path));
+        assert!(!is_written_plainly(&file));
+        file.set_len(LARGE).unwrap();
+        let link = tmp.path().join("link.rlib");
+        symlink(&path, &link).unwrap();
+        for not in [&link, &tmp.path().join("missing"), tmp.path()] {
+            assert!(!keep_in_few_pieces(not));
+        }
+        assert!(!is_written_plainly(&file));
+        let before = file.metadata().unwrap();
+        let kept = keep_in_few_pieces(&path);
+        // It takes room, and there has to be some.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        let name = std::ffi::CString::new(tmp.path().as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::statfs(name.as_ptr(), &raw mut stat) }, 0);
+        #[allow(clippy::unnecessary_cast)]
+        let room = stat.f_bavail as u64 > stat.f_blocks as u64 / 4;
+        assert_eq!(kept, is_written_plainly(&file));
+        assert!(kept || !room || !sys::on_btrfs(tmp.path()));
+        // Asked again, nothing changes any more.
+        let once = file.metadata().unwrap();
+        assert_eq!(keep_in_few_pieces(&path), kept);
+        let twice = file.metadata().unwrap();
+        assert_eq!(
+            (once.ctime(), once.ctime_nsec()),
+            (twice.ctime(), twice.ctime_nsec())
+        );
+        assert_eq!((once.len(), once.mtime()), (before.len(), before.mtime()));
+        assert_eq!(fs::read(&path).unwrap().len() as u64, LARGE);
     }
 
     #[test]

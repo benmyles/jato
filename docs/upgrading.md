@@ -1,5 +1,18 @@
 # Upgrading Jato
 
+## Large files are stored compressed in 0.22.331
+
+Keep your cache and target directories. Existing records still work, and results stored by 0.22.331 can be used by earlier versions.
+
+Files of 4 MB and more that shrink to half are now stored compressed, on every filesystem. Before, Jato did that only where files can’t share their contents (ext4), and cloned them on Btrfs and XFS. Two things change on those:
+
+- The cache’s limit holds about three times as many results from debug builds. Compressed files take the room they count. If the limit was set high because clones cost little, look at `jato stats` after a day and lower it with `jato limit` if your disk is small.
+- A large file that is put back is a copy of its own. Several target directories with the same large library no longer share its room on the disk.
+
+On Btrfs, archives and programs of 64 MB and more in your target directories are written without the filesystem’s compression, unless less than a fifth of the filesystem is free. `compsize` shows them as `none`.
+
+Set `JATO_PACK_LARGE=0` or `JATO_FEW_PIECES=0` to have either as it was.
+
 ## Records in the target directory in 0.22.330
 
 Keep your cache and target directories. Existing records still work, and the first command of each kind in a target directory leaves its record there.

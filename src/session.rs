@@ -1912,6 +1912,7 @@ impl Server {
                 // in the background. The supervisor joins recorders before
                 // publishing the whole build.
                 job.name_dep_outputs(&ran, &mut report);
+                job.keep_in_few_pieces(&ran, &report);
                 let async_record = async_cargo
                     && ran.success
                     && job.facts.emits_link
@@ -2203,6 +2204,7 @@ impl Server {
                             job.left_unsaid();
                         }
                         job.name_dep_outputs(&ran, &mut report);
+                        job.keep_in_few_pieces(&ran, &report);
                         command::waited(
                             &job,
                             &mut store,

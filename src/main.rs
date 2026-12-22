@@ -321,6 +321,13 @@ Environment
                       Keep compiler results apart by CARGO_PRIMARY_PACKAGE, as
                       before 0.22.303
   JATO_STORAGE=packed Keep compressed copies even where files can be cloned
+  JATO_PACK_LARGE=0   Where files can be cloned, clone the large ones too instead
+                      of storing them compressed
+  JATO_FEW_PIECES=0   Leave Btrfs to compress large archives and programs in
+                      the target directory
+  JATO_KEPT_BUILDS=0  Leave a build's record in the cache alone, not in the
+                      target directory as well
+  JATO_SUBVOLUME=0    Never make a Btrfs subvolume for a target directory
   JATO_VERIFY=1       Check restored bytes on filesystems that checksum them
   JATO_REMOTE         Shared/remote cache URL (file:///path or http://host[:port][/prefix])
   JATO_REMOTE_READONLY=1

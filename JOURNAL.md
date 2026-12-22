@@ -1,5 +1,42 @@
 # Work journal
 
+## 2026-12-22 · Jato 0.22.331
+
+On the shared host the cache replaced everything it held every 25 to 30 minutes, and what it gave up was asked for again.
+
+Findings (25 worktrees and one cache of 220 GiB on Btrfs with zstd):
+
+- In 25 minutes 580 entries with 166 GB went and 466 of the results made meanwhile were ones the cache had held, 90 minutes of compile time. In 57 minutes it was 2,417 entries with 377 GB and 92 minutes, in the 20 minutes after 221 GB and 55 minutes.
+- 4,595 of 137,065 objects had 4 MB or more, and 219 of 234 GB. zstd at level 1 leaves 14.7% of those over 256 MB, 27.7% from 64 to 256 MB, 29.1% from 16 to 64 MB and 26% from 4 to 16 MB. All in all the same contents would count 67 GB.
+- Btrfs compresses in pieces of 128 KB. One archive of 1.5 GB lay in 11,400 of them. 184 archives of 64 MB and more in the target directories had 607,819 pieces. Each has to be entered in the extent tree when it is written, cloned or removed, and most blocked threads of the host waited for locks and room there.
+- Of 36 Jato threads that waited at one moment 27 waited to make or remove `probe-XXXXXX` in the cache’s `mnt`. Every process that starts a compiler on its own did that once to see whether it may mount.
+- `perf record` as root had given mold, bash, git and zig a second name in its build-id cache. Records say how many names a file has, so what was made before no longer fitted, and the reverse once the names were gone.
+
+Changes:
+
+- Outputs of 4 MiB and more that shrink to half are stored packed where files can be cloned too (`worth_packing`, `pack_large`). Pieces of 8 MiB are packed, hashed and searched for the roots by up to four threads (`scan::digest_in_pieces`), each a frame of its own. `unpack_in_pieces` unpacks files of 32 MiB and more the same way. Every earlier version reads them.
+- Archives and programs of 64 MiB and more in a target directory get the attribute that has Btrfs write them as they are (`own_tree::in_few_pieces`), before the first byte where Jato writes them and right after the compiler otherwise.
+- `same_links` passes over the number of names of a file outside the workspace and the target directory, and `State::take_names_of` lets two parts of one build differ in it.
+- `mount::probe` mounts the mountpoint over itself and makes no directory.
+
+Measured:
+
+- 76 of ShiftUp’s own archives of 4 MB and more (7.7 GB) as the contents of 76 libraries, built with a cache of its own on `/home`: everything was stored 66 s after the start, and 115 s without packing. Storing had to wait for the disk there, because a clone of a file just written makes Btrfs write all of it first. The cache then counted 4.3 GB against 31.7 GB.
+- The same build put back (762 files, 36.8 GB) three times each in turn: 6.4, 12.6 and 5.8 s packed, 8.4, 8.0 and 11.9 s cloned. Unpacking takes 16 s of processor time.
+- A build of the whole ShiftUp workspace from nothing takes 8.9 GB of the cache and 19.7 GB in its target directory. On an idle disk its 14,046 files were written in 2.4 s. The installed 0.22.330 put the same record back, and all 13,375 files of the target directory it was made in had the same bytes.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `cargo::a_large_archive_is_written_in_few_pieces_and_kept_packed` | 128 MB stored, compressed by Btrfs in the target | under 64 MB stored, written as it is; a second checkout gets the same bytes and modes, as units and whole |
+| `cargo::another_name_for_a_file_outside_the_workspace_is_no_change` | the program is linked again | answered, and the build is put back whole |
+| `cas::tests::large_outputs_that_shrink_are_packed_even_where_files_are_cloned` | cloned | packed in frames of one piece each; noise is cloned |
+| `cas::tests::an_output_is_unpacked_whether_it_was_packed_in_pieces_or_as_one_stream` | – | both read; cut short, damaged and one frame too many are turned down |
+| `scan::tests::a_file_taken_in_pieces_is_hashed_and_scanned_as_a_whole` | – | the digest and the names found are those of one pass |
+| `manifest::tests::how_many_names_a_file_outside_has_stays_as_first_seen`, `own_tree::tests::only_a_large_file_is_kept_in_few_pieces_and_never_by_a_link` | – | the rules one by one |
+| `mount::tests::a_probe_makes_nothing_where_the_mountpoint_is_there` | the times of `mnt` move | nothing changes there |
+
 ## 2026-12-22 · Jato 0.22.330
 
 Every command in a ShiftUp worktree on the shared host compiled 220 to 300 crates again, whatever had been edited.

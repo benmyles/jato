@@ -487,6 +487,35 @@ impl State {
         }
     }
 
+    /// How many names a file has that is only read, run or asked about.
+    fn names(&self) -> Option<u64> {
+        match self {
+            Self::File(_, _, links) | Self::Program(_, _, links) => Some(*links),
+            Self::Probed(Some(file)) => Some(file.links),
+            _ => None,
+        }
+    }
+
+    /// How many names a file outside the workspace and the target directory
+    /// has is no input of a build: a profiler gives every program it has
+    /// seen a second name in a store of its own, and so do the stores of
+    /// package managers. Two parts of one build can see that change between
+    /// them. The count `earlier` saw stands for both. A file that is opened
+    /// to be changed is another matter: it changes under all of its names.
+    pub fn take_names_of(&mut self, earlier: &Self, root: u8, path: &Path, roots: &Roots) {
+        let (Some(now), Some(before)) = (self.names(), earlier.names()) else {
+            return;
+        };
+        if now == before || !roots.outside(root, path) {
+            return;
+        }
+        match self {
+            Self::File(_, _, links) | Self::Program(_, _, links) => *links = before,
+            Self::Probed(Some(file)) => file.links = before,
+            _ => (),
+        }
+    }
+
     /// Upgrade a `stat`/`access`-probed regular file when another observation
     /// of the same path read, executed, or updated it with matching permission
     /// bits and hard-link count. Returns the probed length, which the caller
@@ -2305,10 +2334,14 @@ fn is_target_metadata(input: &Input, roots: &Roots) -> bool {
 /// says it was. Cargo and rustc give a library's metadata additional names
 /// in the target directory (in incremental state and while assembling an
 /// archive), and a dependent compiler starts at either moment and reads
-/// only the file's bytes. Any other file, and everything a build script,
-/// test or recorded build examined, is still compared by exact link count.
+/// only the file's bytes. Outside the workspace and the target directory
+/// the count says what others keep (`State::take_names_of`). Any other
+/// file, and everything a build script, test or recorded build examined
+/// there, is still compared by exact link count.
 fn same_links(recorded: u64, seen: &Seen, input: &Input, roots: &Roots, compiler: bool) -> bool {
-    recorded == seen.links || (compiler && seen.owned && is_target_metadata(input, roots))
+    recorded == seen.links
+        || (compiler && seen.owned && is_target_metadata(input, roots))
+        || (!matches!(input.state, State::Update(..)) && roots.outside(input.root, &input.path))
 }
 
 /// Whether a file is to whoever asks now what a record's mode says it
@@ -6237,24 +6270,39 @@ mod tests {
                 }
             }
         }
-        // Non-.rmeta files in TARGET and .rmeta files outside TARGET still require
-        // exact link counts even for compilers.
-        for (root, path, rel) in [
+        // Any other file of the target directory or the workspace still needs
+        // its exact link count, for compilers too. What another program calls
+        // a file outside both is nothing to anybody.
+        for (root, path, rel, exact) in [
             (
                 TARGET,
                 other_target.as_path(),
                 PathBuf::from("generated.txt"),
+                true,
             ),
-            (ORIGINAL, outside_rmeta.as_path(), outside_rmeta.clone()),
+            (WORK, source.as_path(), PathBuf::from("lib.rs"), true),
+            (
+                ORIGINAL,
+                outside_rmeta.as_path(),
+                outside_rmeta.clone(),
+                false,
+            ),
         ] {
             let mut m = Manifest::default();
             m.inputs.push(input(root, path, rel));
             let extra = temp.path().join("extra-link");
             fs::hard_link(path, &extra).unwrap();
-            let mut here = Here::new(&roots, &env, &[], None, false);
-            here.compiler = true;
-            let err = m.holds_detailed(&mut here, &mut store).unwrap_err();
-            assert_eq!(err.1.unwrap().change, Changed::Links);
+            for compiler in [true, false] {
+                let mut here = Here::new(&roots, &env, &[], None, false);
+                here.compiler = compiler;
+                let held = m.holds_detailed(&mut here, &mut store);
+                if exact {
+                    let err = held.unwrap_err();
+                    assert_eq!(err.1.unwrap().change, Changed::Links);
+                } else {
+                    held.unwrap();
+                }
+            }
             assert!(m.with_the_modes_here(&roots).is_none());
             fs::remove_file(&extra).unwrap();
         }
@@ -7435,6 +7483,59 @@ mod tests {
         assert!(!read.merge(&State::File([8; 32], 0o755, 1)));
         assert!(!read.merge(&State::File([9; 32], 0o755, 2)));
         assert!(!State::File([8; 32], 0o755, 1).merge(&program));
+    }
+
+    #[test]
+    fn how_many_names_a_file_outside_has_stays_as_first_seen() {
+        let work = Path::new("/home/u/checkout");
+        let roots = Roots {
+            work: crate::roots::Root::new(work),
+            target: crate::roots::Root::target(&work.join("target")),
+        };
+        let names = |state: State, earlier: State, root: u8, path: &str| {
+            let mut state = state;
+            state.take_names_of(&earlier, root, Path::new(path), &roots);
+            state.names()
+        };
+        let read = |n| State::File([9; 32], 0o755, n);
+        let run = |n| State::Program([9; 32], 0o755, n);
+        let asked = |links| {
+            State::Probed(Some(ProbedFile {
+                size: 3,
+                mode: 0o755,
+                links,
+            }))
+        };
+        let absolute = crate::roots::ABSOLUTE;
+        for (now, before) in [
+            (read(2), read(1)),
+            (run(2), read(1)),
+            (read(2), run(1)),
+            (asked(2), run(1)),
+            (run(2), asked(1)),
+        ] {
+            let of = |root, path| names(now.clone(), before.clone(), root, path);
+            assert_eq!(of(absolute, "/usr/bin/ld"), Some(1));
+            assert_eq!(of(crate::roots::ORIGINAL, "/usr/bin/ld"), Some(1));
+            assert_eq!(of(WORK, "../beside/number"), Some(1));
+            // Both ways into the checkout, and its target directory.
+            assert_eq!(of(WORK, "src/lib.rs"), Some(2));
+            assert_eq!(of(WORK, "../checkout/src/lib.rs"), Some(2));
+            assert_eq!(of(absolute, "/home/u/other/../checkout/x"), Some(2));
+            assert_eq!(
+                of(crate::roots::ORIGINAL, "/home/u/checkout/src/lib.rs"),
+                Some(2)
+            );
+            assert_eq!(of(crate::roots::TARGET, "debug/x"), Some(2));
+        }
+        // One that is opened to be changed keeps its own, and what the
+        // earlier look says of anything else counts for nothing.
+        let mut update = State::Update([9; 32], 0o755, 2);
+        update.take_names_of(&read(1), absolute, Path::new("/etc/x"), &roots);
+        assert_eq!(update, State::Update([9; 32], 0o755, 2));
+        let update = State::Update([9; 32], 0o755, 1);
+        assert_eq!(names(read(2), update, absolute, "/etc/x"), Some(2));
+        assert_eq!(names(read(2), State::Absent, absolute, "/etc/x"), Some(2));
     }
 
     #[test]

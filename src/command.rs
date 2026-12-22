@@ -7553,6 +7553,30 @@ impl Job {
         (from != to).then_some((from, to))
     }
 
+    /// Have the archives and programs this command made written to the disk
+    /// in few pieces where they are large. Their change time moves, so
+    /// this comes before anybody else hears that the command is done.
+    pub(crate) fn keep_in_few_pieces(&self, ran: &Ran, report: &Report) {
+        if self.scope != Scope::Unit || !ran.success || !self.facts.emits_link {
+            return;
+        }
+        let Some(target) = self.roots.path(roots::TARGET) else {
+            return;
+        };
+        for (file, access) in &report.paths {
+            if access.written
+                && !access.removed
+                && !matches!(
+                    file.extension().map(OsStr::as_bytes),
+                    Some(b"d" | b"o" | b"dwo" | b"rmeta")
+                )
+                && file.starts_with(target)
+            {
+                crate::own_tree::keep_in_few_pieces(file);
+            }
+        }
+    }
+
     /// The stable --out-dir lets rustc reuse incremental state. It also
     /// distinguishes lookups under this target from literal absolute
     /// inputs, even for a script's short-lived, nonincremental probe.
@@ -10090,10 +10114,11 @@ impl Parts {
                     });
                 }
             }
-            let value = (link, input.state.clone());
+            let mut value = (link, input.state.clone());
             match self.inputs.get_mut(&at) {
                 None => drop(self.inputs.insert(at, value)),
                 Some(earlier) => {
+                    value.1.take_names_of(&earlier.1, at.0, &at.1, to);
                     if earlier.0 != value.0 {
                         self.differing.entry(at).or_insert_with(|| Disagreement {
                             contributor,
@@ -20167,12 +20192,15 @@ fn record(
         // A stat by Cargo cannot replace a readdir by a compiler, build
         // script, or retained part of the build this one started from.
         let mut probed_sizes: HashMap<Place, u64> = parts.probed_sizes.clone();
-        let mut merge = |inputs: &mut Vec<Input>, input: Input| -> Result<(), String> {
+        let mut merge = |inputs: &mut Vec<Input>, mut input: Input| -> Result<(), String> {
             let place = (input.root, input.path.clone());
             use std::collections::hash_map::Entry;
             match have.entry(place) {
                 Entry::Occupied(at) => {
                     let earlier = &mut inputs[*at.get()];
+                    input
+                        .state
+                        .take_names_of(&earlier.state, input.root, &input.path, roots);
                     let probed = matches!(earlier.state, State::Probed(..))
                         || matches!(input.state, State::Probed(..));
                     if matches!(
@@ -25044,6 +25072,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
     };
     drop(place);
     job.name_dep_outputs(&ran, &mut report);
+    job.keep_in_few_pieces(&ran, &report);
     if let Ok(manifest) = finish(
         &job,
         &mut store,

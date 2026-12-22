@@ -618,6 +618,14 @@ impl Roots {
             .unwrap_or((ABSOLUTE, path))
     }
 
+    /// Whether a recorded name leads to neither root, as far as its spelling
+    /// says: one from the top of the filesystem, or one that goes up out of
+    /// a root and does not come back.
+    pub fn outside(&self, id: u8, rest: &Path) -> bool {
+        self.join(id, rest)
+            .is_some_and(|path| self.split(&lexical(&path)).0 == ABSOLUTE)
+    }
+
     pub fn join(&self, id: u8, rest: &Path) -> Option<PathBuf> {
         if matches!(id, ABSOLUTE | ORIGINAL) {
             return Some(rest.to_owned());
