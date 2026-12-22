@@ -50,6 +50,10 @@ const BUILD_INPUT_DEV: u64 = 1u64 << 55;
 /// Per-recipe counter for 1-in-8 probe saves of compiler state whose saved
 /// state has never been given. Never used to validate files.
 const STATE_PROBE_DEV: u64 = 1u64 << 54;
+/// The names in a directory, by the directory's own stamp.
+const LISTING_DEV: u64 = 1u64 << 53;
+/// When a target directory was last looked through for files nothing names.
+const LEFTOVERS_DEV: u64 = 1u64 << 52;
 
 // Keep the static slots, runtime lookup and display names in one list.
 // Writers already know their slots and need no name lookup after commit.
@@ -286,6 +290,10 @@ const MORE_COUNTERS: &[&str] = &[
     "attic_stored",
     "attic_stored_bytes",
     "attic_removed",
+    "debug_leftovers",
+    "debug_leftovers_bytes",
+    "programs_packed",
+    "programs_packed_bytes",
 ];
 const MORE_SLOTS: usize = 24;
 const _: () = assert!(MORE_COUNTERS.len() <= MORE_SLOTS);
@@ -561,7 +569,7 @@ fn multigrain(dev: u64) -> bool {
     if COARSE_TEST.get() {
         return false;
     }
-    known_multigrain(dev & !crate::cas::RLIB_STAMP_BIT)
+    known_multigrain(dev & !(crate::cas::RLIB_STAMP_BIT | LISTING_DEV))
 }
 
 #[inline]
@@ -575,6 +583,7 @@ fn shared_key(mut stamp: Stamp) -> Option<Stamp> {
             | BUILD_INPUT_DEV
             | STATE_PROBE_DEV
             | SWEEP_DEV
+            | LEFTOVERS_DEV
             | PLACED_DEV
             | MARKED_OUTPUT_DEV
     ) || multigrain(stamp.dev)
@@ -639,6 +648,16 @@ pub fn rlib_by_raw_key(raw: &Digest) -> Stamp {
     digest_stamp(RLIB_RAW_MAP_DEV, raw)
 }
 
+/// The entries of a directory as they were when it had this stamp. The
+/// times stay in it: a directory that changed a moment ago is no more
+/// remembered than such a file.
+pub fn listing_key(directory: Stamp) -> Stamp {
+    Stamp {
+        dev: directory.dev | LISTING_DEV,
+        ..directory
+    }
+}
+
 /// The same bytes can be generated text for one build and literal
 /// input for another. Mirror the ordered substitutions in Roots::mark.
 /// Only a dep-* name permits rewriting a binary Cargo fingerprint.
@@ -701,16 +720,41 @@ pub fn state_probe_key(recipe: &Digest) -> Stamp {
 }
 
 pub fn sweep_key(target: &std::path::Path) -> Option<Stamp> {
+    target_key(SWEEP_DEV, "jato pending target usage v1", target)
+}
+
+pub fn leftovers_key(target: &std::path::Path) -> Option<Stamp> {
+    target_key(LEFTOVERS_DEV, "jato debug leftovers v1", target)
+}
+
+pub fn packed_key(target: &std::path::Path) -> Option<Stamp> {
+    target_key(LEFTOVERS_DEV, "jato packed programs v1", target)
+}
+
+/// A program as it was when it was to be compressed.
+pub fn tried_key(meta: &std::fs::Metadata) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    let mut hash = blake3::Hasher::new_derive_key("jato packed program v1");
+    for number in [meta.dev(), meta.ino(), meta.len()] {
+        hash.update(&number.to_le_bytes());
+    }
+    for number in [meta.ctime(), meta.ctime_nsec()] {
+        hash.update(&number.to_le_bytes());
+    }
+    digest_stamp(LEFTOVERS_DEV, hash.finalize().as_bytes())
+}
+
+fn target_key(dev: u64, context: &str, target: &std::path::Path) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
     let meta = target.symlink_metadata().ok()?;
     if !meta.is_dir() {
         return None;
     }
-    let mut hash = blake3::Hasher::new_derive_key("jato pending target usage v1");
+    let mut hash = blake3::Hasher::new_derive_key(context);
     hash.update(&meta.dev().to_le_bytes());
     hash.update(&meta.ino().to_le_bytes());
     hash.update(target.as_os_str().as_encoded_bytes());
-    Some(digest_stamp(SWEEP_DEV, hash.finalize().as_bytes()))
+    Some(digest_stamp(dev, hash.finalize().as_bytes()))
 }
 
 fn digest_stamp(dev: u64, raw: &Digest) -> Stamp {

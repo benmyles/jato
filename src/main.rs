@@ -164,6 +164,7 @@ mod tests_cache {
 }
 mod incremental;
 mod index;
+mod leftovers;
 mod mdbx;
 mod ofd_lock;
 #[cfg(target_os = "linux")]
@@ -1994,6 +1995,22 @@ fn report(stats: &cas::Stats) -> String {
             count("attic_stored"),
             attic.stored_bytes.map_or_else(|| "not counted".into(), mib),
             mib(attic.limit_bytes)
+        );
+    }
+    if count("debug_leftovers") != 0 {
+        let _ = writeln!(
+            out,
+            "Leftovers  {} files of debugging information that nothing named any more taken out of target directories ({})",
+            count("debug_leftovers"),
+            mib(count("debug_leftovers_bytes"))
+        );
+    }
+    if count("programs_packed") != 0 {
+        let _ = writeln!(
+            out,
+            "Programs   {} large programs compressed in their place in target directories ({})",
+            count("programs_packed"),
+            mib(count("programs_packed_bytes"))
         );
     }
     if let Some(remote) = &stats.remote {

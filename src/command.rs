@@ -14591,7 +14591,10 @@ fn continue_checked(
     }
     let existing = &existing[..];
     timing.next("profile_lock");
-    let cargo_locks = match crate::target_lock::Profiles::manifest(manifest).lock(target) {
+    let cargo_locks = match crate::target_lock::Profiles::manifest(manifest)
+        .filled_by(manifest, |i| outputs.leave[i])
+        .lock(target)
+    {
         Ok(locks) => locks,
         Err(_) => {
             store.end_read();
@@ -16349,7 +16352,9 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
                 .iter()
                 .any(|s| s.outputs.iter().any(|&i| !placed[i as usize]))
             && let Some(target) = job.roots.path(roots::TARGET)
-            && let Ok(_locks) = crate::target_lock::Profiles::manifest(&manifest).lock(target)
+            && let Ok(_locks) = crate::target_lock::Profiles::manifest(&manifest)
+                .filled_by(&manifest, |i| !placed[i])
+                .lock(target)
             && recheck_incomplete_scripts(job, store, &manifest, target, Some(&placed))
         {
             return None;
@@ -18565,7 +18570,6 @@ fn record(
                                     && !(root == roots::TARGET
                                         && rel == Path::new(".rustc_info.json"))
                                 {
-                                    let first = access.stamp.unwrap();
                                     file_digest = Some(match fs::metadata(path) {
                                         Err(_) => Err(format!(
                                             "{} went away while it ran",
@@ -18573,21 +18577,11 @@ fn record(
                                         )),
                                         Ok(meta) => {
                                             let stamp = Stamp::of(&meta);
-                                            let renamed = first.same_contents(&stamp)
-                                                && (std::os::unix::fs::MetadataExt::nlink(&meta)
-                                                    != access.links
-                                                    || (root == roots::TARGET
-                                                        && stamp.ctime >= first.ctime
-                                                        && matches!(
-                                                            path.extension()
-                                                                .and_then(OsStr::to_str),
-                                                            Some("rmeta" | "rlib" | "so")
-                                                        )));
-                                            if stamp != first
-                                                && (!renamed
-                                                    || crate::observe::file_mode(&meta)
-                                                        != access.mode)
-                                            {
+                                            if !access.still_holds(
+                                                path,
+                                                &meta,
+                                                root == roots::TARGET,
+                                            ) {
                                                 Err(format!(
                                                     "{} changed while it ran",
                                                     path.display()
@@ -19413,13 +19407,16 @@ fn record(
                     // took it away, as it does with a library's archive or
                     // binary before the compiler writes the next. The build
                     // is the one that finds none there, and the file is the
-                    // compiler's alone.
+                    // compiler's alone. A program can have lost the second
+                    // name Cargo gave it to another kind of that program,
+                    // and has it again now.
                     Err(
                         why @ ("changed_bytes"
                         | "size_or_mode"
+                        | "links"
                         | "no_predecessor"
                         | "verify_failed_or_budgeted"),
-                    ) if (matches!(why, "changed_bytes" | "size_or_mode")
+                    ) if (matches!(why, "changed_bytes" | "size_or_mode" | "links")
                         || (why == "no_predecessor" && access.capture_outcome() == "budget")
                         || (why == "verify_failed_or_budgeted" && rewrites.last_budgeted))
                         && access.taken_away_unread(meta, report.cargo_links.contains(path)) =>
@@ -19641,27 +19638,11 @@ fn record(
                 } else if let Some(ready) = prep_digest {
                     State::File(ready?, access.mode, access.links)
                 } else {
-                    let first = access.stamp.unwrap();
                     let Ok(meta) = fs::metadata(path) else {
                         return Err(format!("{} went away while it ran", path.display()));
                     };
                     let stamp = Stamp::of(&meta);
-                    // rustc and Cargo give a finished file a second name, which
-                    // moves its change time and nothing else. During pipelined
-                    // builds, Cargo can also hardlink + unlink a `.rmeta`/`.rlib`
-                    // artifact so `ctime` advances while `(dev, ino, size, mtime)`
-                    // stay identical and `nlink` returns to its starting value.
-                    let renamed = first.same_contents(&stamp)
-                        && (std::os::unix::fs::MetadataExt::nlink(&meta) != access.links
-                            || (root == roots::TARGET
-                                && stamp.ctime >= first.ctime
-                                && matches!(
-                                    path.extension().and_then(OsStr::to_str),
-                                    Some("rmeta" | "rlib" | "so")
-                                )));
-                    if stamp != first
-                        && (!renamed || crate::observe::file_mode(&meta) != access.mode)
-                    {
+                    if !access.still_holds(path, &meta, root == roots::TARGET) {
                         return Err(format!("{} changed while it ran", path.display()));
                     }
                     // A compiler that only asked about a regular file without
@@ -19684,7 +19665,7 @@ fn record(
                             State::Probed(None)
                         } else {
                             State::Probed(Some(crate::manifest::ProbedFile {
-                                size: first.size,
+                                size: stamp.size,
                                 mode: access.mode,
                                 links: access.links,
                             }))
@@ -20079,8 +20060,12 @@ fn record(
     // rustc may have copied a reused split codegen unit under a fresh
     // session name. Preserve the companion its actual DWARF identifies on
     // both the running filesystem and an eventual empty-target cache hit.
+    // The fresh name is nobody's then: every object of this run names the
+    // other one. It would only be one file more to store, to check and to
+    // leave behind.
     if job.scope == Scope::Unit && job.facts.compiles() {
         let mut companions = BTreeSet::new();
+        let mut repeated = HashSet::new();
         for (root, rel, path) in &outputs {
             if *root == roots::TARGET
                 && let Some((krate, _)) = crate::split_debug::unit_name(rel)
@@ -20114,9 +20099,15 @@ fn record(
                     if !made.contains(&(root, rel.to_owned())) {
                         companions.insert((root, rel.to_owned(), old));
                     }
+                    if crate::leftovers::wanted() {
+                        repeated.insert(path.clone());
+                    }
                 }
             }
         }
+        outputs.retain(|(_, _, path)| {
+            !repeated.contains(path) || fs::remove_file(path).is_err() && path.exists()
+        });
         outputs.extend(companions);
     }
     // Everything the parts wrote is this command's output too, and what
@@ -24049,6 +24040,7 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
     if !job.state_travels() {
         return SavedState::None;
     }
+    let _no_leftover_goes = crate::leftovers::putting_back();
     let kept = state_recipe(job, recipe);
     if crate::elsewhere::give(job, store, &kept) {
         store.note_state_given(&kept);

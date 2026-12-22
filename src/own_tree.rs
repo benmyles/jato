@@ -193,6 +193,98 @@ pub(crate) fn keep_in_few_pieces(path: &Path) -> bool {
             })
 }
 
+/// The way in which programs below `dir` are to be compressed, if they are:
+/// as their filesystem compresses everything else, and where less than a
+/// third of it is free. Anything on it can be read faster than it unpacks.
+#[cfg(target_os = "linux")]
+pub(crate) fn way_to_pack(dir: &Path) -> Option<u32> {
+    const ZSTD: u32 = 3;
+    match std::env::var_os("JATO_PACK_PROGRAMS") {
+        Some(v) if v == "0" => None,
+        Some(v) if v == "1" => sys::on_btrfs(dir).then_some(ZSTD),
+        _ => compression(dir).filter(|_| sys::is_short_of_room(dir)),
+    }
+}
+
+/// How the filesystem at `path` compresses what is written to it, as Btrfs
+/// numbers the ways, if it does.
+#[cfg(target_os = "linux")]
+fn compression(path: &Path) -> Option<u32> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = path.canonicalize().ok()?;
+    let mounts = fs::read("/proc/self/mountinfo").ok()?;
+    let mut found: Option<(usize, Option<u32>)> = None;
+    for line in mounts.split(|b| *b == b'\n') {
+        let mut fields = line.split(|b| *b == b' ');
+        let Some(at) = fields.nth(4).map(unescape) else {
+            continue;
+        };
+        let at = Path::new(std::ffi::OsStr::from_bytes(&at));
+        let mut rest = fields.skip_while(|field| *field != b"-").skip(1);
+        let (Some(kind), Some(options)) = (rest.next(), rest.nth(1)) else {
+            continue;
+        };
+        let long = at.as_os_str().len();
+        // What is mounted last hides what was there.
+        if path.starts_with(at) && found.is_none_or(|(before, _)| long >= before) {
+            let way = (kind == b"btrfs").then(|| way_of(options)).flatten();
+            found = Some((long, way));
+        }
+    }
+    found?.1
+}
+
+#[cfg(target_os = "linux")]
+fn way_of(options: &[u8]) -> Option<u32> {
+    options.split(|b| *b == b',').find_map(|option| {
+        let way = option
+            .strip_prefix(b"compress-force=")
+            .or_else(|| option.strip_prefix(b"compress="))?;
+        match way.split(|b| *b == b':').next()? {
+            b"zlib" => Some(1),
+            b"lzo" => Some(2),
+            b"zstd" => Some(3),
+            _ => None,
+        }
+    })
+}
+
+/// A blank and a few other bytes are written in octal there.
+#[cfg(target_os = "linux")]
+fn unescape(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut at = 0;
+    while at < field.len() {
+        let octal = field
+            .get(at + 1..at + 4)
+            .filter(|_| field[at] == b'\\')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        out.push(octal.unwrap_or(field[at]));
+        at += if octal.is_some() { 4 } else { 1 };
+    }
+    out
+}
+
+/// Have Btrfs write a file again, compressed in one of its ways. mold
+/// reserves the room of a whole program before it writes any of it, and what
+/// is written into such room never is compressed: a test program of 2.8 GB
+/// took 2.8 GB where 0.3 would do. What the file holds, its times and its
+/// number stay as they are, and it can be used meanwhile.
+///
+/// `go_on` hears how much is done after every piece, and says whether to
+/// go on. Returns how much was written again: nothing where the file is
+/// compressed already or would hardly shrink, and where another file shares
+/// its room.
+#[cfg(target_os = "linux")]
+pub(crate) fn pack(
+    file: &std::fs::File,
+    way: u32,
+    go_on: &mut dyn FnMut(u64) -> bool,
+) -> std::io::Result<u64> {
+    sys::pack(file, way, go_on)
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -290,6 +382,164 @@ mod sys {
     #[cfg(test)]
     pub(super) fn is_written_plainly(file: &File) -> bool {
         flags(file).is_ok_and(|flags| flags & PLAIN != 0)
+    }
+
+    // The field types differ between platforms.
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn is_short_of_room(dir: &Path) -> bool {
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        File::open(dir)
+            .and_then(|dir| check(unsafe { libc::fstatfs(dir.as_raw_fd(), &raw mut stat) }))
+            .is_ok_and(|()| (stat.f_bavail as u64) < stat.f_blocks as u64 / 3)
+    }
+
+    // From linux/fiemap.h.
+    const FIEMAP: u64 = 0xc020_660b;
+    const LAST: u32 = 0x1;
+    const WAITING: u32 = 0x4;
+    const ENCODED: u32 = 0x8;
+    const SHARED: u32 = 0x2000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Extent {
+        logical: u64,
+        physical: u64,
+        length: u64,
+        unused: [u64; 2],
+        flags: u32,
+        unused_too: [u32; 3],
+    }
+
+    #[repr(C)]
+    struct Extents {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped: u32,
+        count: u32,
+        unused: u32,
+        extents: [Extent; 256],
+    }
+
+    /// How much of a file lies on the disk as it is, or nothing where any of
+    /// it is another file's as well or is not on the disk yet: Btrfs passes
+    /// that over and writes it as it was going to.
+    pub(super) fn lies_plainly(file: &File) -> io::Result<Option<u64>> {
+        let length = file.metadata()?.len();
+        let (mut at, mut plain) = (0, 0);
+        while at < length {
+            let mut asked = Extents {
+                start: at,
+                length: length - at,
+                flags: 0,
+                mapped: 0,
+                count: 256,
+                unused: 0,
+                extents: [Extent::default(); 256],
+            };
+            check(unsafe { libc::ioctl(file.as_raw_fd(), FIEMAP as _, &raw mut asked) })?;
+            let got = &asked.extents[..(asked.mapped as usize).min(256)];
+            let Some(last) = got.last() else {
+                break;
+            };
+            if got.iter().any(|it| it.flags & (SHARED | WAITING) != 0) {
+                return Ok(None);
+            }
+            plain += got
+                .iter()
+                .filter(|extent| extent.flags & ENCODED == 0)
+                .map(|extent| extent.length)
+                .sum::<u64>();
+            at = last.logical + last.length;
+            if last.flags & LAST != 0 {
+                break;
+            }
+        }
+        Ok(Some(plain))
+    }
+
+    // From linux/btrfs.h.
+    const DEFRAG_RANGE: u64 = 0x4030_9410;
+    const COMPRESS: u64 = 1;
+    const START_IO: u64 = 2;
+
+    #[repr(C)]
+    struct DefragRange {
+        start: u64,
+        length: u64,
+        flags: u64,
+        smaller_than: u32,
+        way: u32,
+        unused: [u32; 4],
+    }
+
+    /// Whether more than half of a stretch of a file is in memory.
+    fn in_memory(file: &File, start: u64, length: u64) -> bool {
+        // From linux/mman.h, since Linux 6.5.
+        const CACHESTAT: libc::c_long = 451;
+        let (range, mut stat) = ([start, length], [0u64; 5]);
+        let asked = unsafe {
+            libc::syscall(
+                CACHESTAT,
+                file.as_raw_fd(),
+                range.as_ptr(),
+                stat.as_mut_ptr(),
+                0,
+            )
+        };
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        asked != 0 || stat[0] * page > length / 2
+    }
+
+    pub(super) fn pack(
+        file: &File,
+        way: u32,
+        go_on: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<u64> {
+        const STEP: u64 = 8 << 20;
+        let length = file.metadata()?.len();
+        if !is_btrfs(file)
+            || lies_plainly(file)?.is_none_or(|plain| plain < length / 2)
+            || !crate::cas::worth_packing(file, length)
+        {
+            return Ok(0);
+        }
+        let mut at = 0;
+        while at < length {
+            let step = STEP.min(length - at);
+            // Whoever uses the file finds as much of it in memory as before,
+            // and nobody else loses room there to a file nobody uses.
+            let was_there = in_memory(file, at, step);
+            let range = DefragRange {
+                start: at,
+                length: STEP,
+                flags: COMPRESS | START_IO,
+                smaller_than: u32::MAX,
+                way,
+                unused: [0; 4],
+            };
+            let fd = file.as_raw_fd();
+            check(unsafe { libc::ioctl(fd, DEFRAG_RANGE as _, &raw const range) })?;
+            // A second time, because the first can be over before the
+            // compressed pieces are on their way.
+            for _ in 0..2 {
+                let all = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                    | libc::SYNC_FILE_RANGE_WRITE
+                    | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+                check(unsafe { libc::sync_file_range(fd, at as i64, step as i64, all) })?;
+            }
+            if !was_there {
+                unsafe {
+                    libc::posix_fadvise(fd, at as i64, step as i64, libc::POSIX_FADV_DONTNEED)
+                };
+            }
+            at += step;
+            if !go_on(at) {
+                break;
+            }
+        }
+        Ok(at)
     }
 
     /// With quotas, every subvolume leaves a group behind that somebody has
@@ -468,6 +718,20 @@ mod sys {
         Ok(false)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_short_of_room(_: &Path) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn pack(
+        _: &std::fs::File,
+        _: u32,
+        _: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<u64> {
+        Ok(0)
+    }
+
     #[cfg(test)]
     pub(super) fn is_written_plainly(_: &std::fs::File) -> bool {
         false
@@ -504,6 +768,127 @@ mod tests {
 
     fn top(dir: &Path) -> bool {
         fs::symlink_metadata(dir).unwrap().ino() == 256
+    }
+
+    /// mold asks for the room of a whole program at once, and Btrfs writes
+    /// what comes into it as it is.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_program_whose_room_was_reserved_is_compressed_in_its_place() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("program");
+        let mut line = 0u64;
+        let mut bytes = Vec::new();
+        while bytes.len() < 20 << 20 {
+            line += 1;
+            bytes.extend_from_slice(format!("{line} is a line like any other\n").as_bytes());
+        }
+        let mut file = fs::File::create(&path).unwrap();
+        let room = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, bytes.len() as i64) };
+        file.write_all(&bytes).unwrap();
+        file.sync_all().unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let before = file.metadata().unwrap();
+        let mut heard = Vec::new();
+        let done = pack(&file, 3, &mut |done| {
+            heard.push(done);
+            true
+        });
+        let after = file.metadata().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        for m in [&before, &after] {
+            assert_eq!(m.len(), bytes.len() as u64);
+        }
+        assert_eq!(
+            (before.ino(), before.mtime(), before.mtime_nsec()),
+            (after.ino(), after.mtime(), after.mtime_nsec())
+        );
+        assert_eq!(
+            (before.mode(), before.ctime(), before.ctime_nsec()),
+            (after.mode(), after.ctime(), after.ctime_nsec())
+        );
+        if room != 0 || !is_on_btrfs(tmp.path()) {
+            assert_eq!(done.unwrap(), 0);
+            assert!(heard.is_empty());
+            return;
+        }
+        assert_eq!(done.unwrap(), bytes.len() as u64);
+        assert_eq!(heard, [8 << 20, 16 << 20, bytes.len() as u64]);
+        file.sync_all().unwrap();
+        assert!(sys::lies_plainly(&file).unwrap().unwrap() < bytes.len() as u64 / 10);
+        // Once is enough.
+        let again = pack(&file, 3, &mut |_| panic!("it is compressed already"));
+        assert_eq!(again.unwrap(), 0);
+        // And a stop is a stop.
+        let other = tmp.path().join("other");
+        let reserve = |bytes: &[u8]| {
+            let mut file = fs::File::create(&other).unwrap();
+            let length = bytes.len() as i64;
+            let room = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, length) };
+            assert_eq!(room, 0);
+            file.write_all(bytes).unwrap();
+            file.sync_all().unwrap();
+            fs::File::open(&other).unwrap()
+        };
+        let file = reserve(&bytes);
+        assert_eq!(pack(&file, 3, &mut |_| false).unwrap(), 8 << 20);
+        assert_eq!(fs::read(&other).unwrap(), bytes);
+        // What is packed already would not get any smaller.
+        let mut packed = vec![0; bytes.len()];
+        blake3::Hasher::new().finalize_xof().fill(&mut packed);
+        let file = reserve(&packed);
+        let done = pack(&file, 3, &mut |_| panic!("it does not shrink"));
+        assert_eq!(done.unwrap(), 0);
+    }
+
+    /// Written again, it would take room of its own beside the other's.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_program_that_shares_its_room_is_left_as_it_is() {
+        use std::os::fd::AsRawFd;
+        // From linux/fs.h.
+        const CLONE: u64 = 0x4004_9409;
+        let tmp = tempfile::tempdir().unwrap();
+        if !is_on_btrfs(tmp.path()) {
+            return;
+        }
+        let (one, two) = (tmp.path().join("one"), tmp.path().join("two"));
+        fs::write(&one, "all the same\n".repeat(1 << 20)).unwrap();
+        // What is compressed at once here has nothing to say.
+        let from = fs::File::open(&one).unwrap();
+        from.sync_all().unwrap();
+        let to = fs::File::create(&two).unwrap();
+        let cloned = unsafe { libc::ioctl(to.as_raw_fd(), CLONE as _, from.as_raw_fd()) };
+        assert_eq!(cloned, 0);
+        to.sync_all().unwrap();
+        assert_eq!(sys::lies_plainly(&from).unwrap(), None);
+        let done = pack(&from, 3, &mut |_| panic!("it is somebody else's too"));
+        assert_eq!(done.unwrap(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_way_a_filesystem_compresses_is_in_its_options() {
+        for (options, way) in [
+            (&b"rw,compress=zstd:1,ssd"[..], Some(3)),
+            (b"rw,compress-force=lzo", Some(2)),
+            (b"compress=zlib:3,rw", Some(1)),
+            (b"rw,ssd,space_cache=v2", None),
+            (b"rw,compress=no", None),
+        ] {
+            assert_eq!(way_of(options), way, "{options:?}");
+        }
+        assert_eq!(unescape(br"/a\040b\134c\"), br"/a b\c\");
+        assert_eq!(compression(Path::new("/proc")), None);
+        assert_eq!(compression(Path::new("/no/such/directory")), None);
     }
 
     /// Whether directories made here can have a tree. Everything below is

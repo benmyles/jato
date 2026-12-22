@@ -1124,17 +1124,11 @@ pub fn record(
                 if path == Path::new("/etc/ld.so.cache") {
                     continue;
                 }
-                let first = access.stamp.unwrap();
                 let Ok(meta) = fs::metadata(path) else {
                     return Err(format!("{} went away while it ran", path.display()));
                 };
                 let stamp = Stamp::of(&meta);
-                let renamed = Stamp {
-                    ctime: first.ctime,
-                    ..stamp
-                } == first
-                    && std::os::unix::fs::MetadataExt::nlink(&meta) != access.links;
-                if stamp != first && (!renamed || crate::observe::file_mode(&meta) != access.mode) {
+                if !access.still_holds(path, &meta, false) {
                     return Err(format!("{} changed while it ran", path.display()));
                 }
                 State::observed_file(store, path, stamp, roots, root, access)

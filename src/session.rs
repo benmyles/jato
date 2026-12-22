@@ -1132,6 +1132,21 @@ impl Server {
                         crate::attic::tend_until(&mut store, &tender.stop);
                         tender.return_store(store);
                     });
+                let leftovers = std::thread::Builder::new()
+                    .name("jato-leftovers".into())
+                    .spawn_scoped(scope, move || {
+                        // Somebody else's build may be at work in the target
+                        // directory of a build that runs inside another.
+                        let target = tender.roots.path(crate::roots::TARGET);
+                        if let Some(target) = target
+                            && std::env::var_os("JATO_SESSION").is_none()
+                        {
+                            let mut store = tender.store();
+                            let stop = &tender.stop;
+                            crate::leftovers::tend_until(&mut store, target, tender.cargo, stop);
+                            tender.return_store(store);
+                        }
+                    });
                 let mut active: Vec<std::sync::Weak<UnixStream>> = Vec::new();
                 for stream in listener.incoming().flatten() {
                     if server.stop.load(Ordering::Acquire) {
@@ -1150,8 +1165,8 @@ impl Server {
                         }
                     });
                 }
-                if let Ok(attic) = &attic {
-                    attic.thread().unpark();
+                for tender in [&attic, &leftovers].into_iter().flatten() {
+                    tender.thread().unpark();
                 }
                 // Cargo has exited. Release abandoned clients, then join even a
                 // recorder queued behind a long index write before using its parts.

@@ -2778,7 +2778,7 @@ fn pack_large_files() -> bool {
 
 /// Whether a large output is worth packing: samples from all over it have
 /// to shrink to half their length. What doesn't is cloned.
-fn worth_packing(source: &File, size: u64) -> bool {
+pub(crate) fn worth_packing(source: &File, size: u64) -> bool {
     use std::os::unix::fs::FileExt;
     const SAMPLES: u64 = 8;
     const SAMPLE: usize = 64 << 10;
@@ -6232,6 +6232,7 @@ impl Store {
         failure: &mut RestoreFailure,
         omit_missing: Option<crate::command::BorrowedOmissions<'_>>,
     ) -> Result<Option<Restored>> {
+        let _no_leftover_goes = crate::leftovers::putting_back();
         let damaged = &mut failure.damaged;
         failure.before_staging = true;
         let Placing {
@@ -6288,7 +6289,13 @@ impl Store {
             );
             return decline("output_directory", None);
         }
-        let profiles = tree.then(|| crate::target_lock::Profiles::manifest(manifest));
+        let profiles = tree.then(|| {
+            let profiles = crate::target_lock::Profiles::manifest(manifest);
+            match &leave {
+                Some(leave) => profiles.filled_by(manifest, |i| leave[i]),
+                None => profiles,
+            }
+        });
         let mut cargo_locks = crate::target_lock::CargoLocks::default();
         if !target_missing && let (Some(profiles), Some(target)) = (&profiles, target_root) {
             cargo_locks = profiles.lock(target)?;

@@ -1,5 +1,28 @@
 # Work journal
 
+## 2026-12-22 · Jato 0.22.333
+
+What builds had left behind on the shared host, and builds that were not recorded for reasons of no concern to them.
+
+Findings (25 worktrees of two large workspaces, `split-debuginfo=unpacked`, Btrfs with zstd):
+
+- 900,110 debug files (`.dwo`) in 16 target directories were named by nothing, 195.6 GB by their length. They were four of five files of that kind, and every compiler reads the names in those directories.
+- 436 programs of 64 MB and more took 130.4 GB. mold reserves the room of its output, and Btrfs doesn’t compress what is written into reserved room. In a sample of 318 of them, what was compressed afterwards takes 20% of its length.
+- Nine builds of 1.5 to 8.5 minutes in 18 hours were not recorded because a file in the repository’s `objects/pack` had changed while a build script read it. git gives a pack the time of now whenever it would have written an object the pack holds, in whichever worktree somebody commits.
+- Two builds were not recorded because a script’s Cargo made a program again that had lost its second name to another kind of the same program.
+- 75 threads of one lookup waited to read one directory, the one with the compiler’s own libraries. On Btrfs a directory is one reader’s at a time.
+
+Changes:
+
+- `src/leftovers.rs`: a thread of the supervisor takes away the debug files nothing names, while Cargo runs, once an hour for a profile this build’s Cargo has locked. Files of a run that only repeat another’s are taken away straight after the compilation and aren’t recorded.
+- `own_tree::pack`: the same thread has Btrfs compress programs that nobody linked for an hour.
+- `Access::still_holds`: one rule for whether a file is what it was when a command read it, for compilers, build scripts, tests and builds. A pack that still ends with the checksum in its name is.
+- `Access::ran_old`: whether anybody ran a program that was there before the build.
+- `Profiles::filled_by`: Jato no longer makes a profile directory for its lock alone. The new test for the second name found this on nightly: the directory of a script’s Cargo had no `CACHEDIR.TAG`. A script that looks for that directory found one where a build from nothing has none, on every toolchain.
+- `list_known`: the names in a directory are known by its stamp.
+
+The first version of the clean-up had a race that its own test found, once in 12 to 24 runs on Rust 1.89: rustc links the debug files of units it takes over from its last run into place under new names with their old times, reads them again for the archive and only then writes the library that names them. A run now stays if it got every one of its names since a compiler still at work on that crate was started.
+
 ## 2026-12-22 · Jato 0.22.332
 
 Two things were made again on the shared host that somebody there still had, or had had until that morning.

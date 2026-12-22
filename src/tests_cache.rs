@@ -1164,7 +1164,6 @@ fn record_test(
                 if path == Path::new("/etc/ld.so.cache") {
                     continue;
                 }
-                let first = access.stamp.unwrap();
                 let Ok(meta) = fs::metadata(path) else {
                     return Err((
                         "test_input",
@@ -1172,12 +1171,7 @@ fn record_test(
                     ));
                 };
                 let stamp = Stamp::of(&meta);
-                let renamed = Stamp {
-                    ctime: first.ctime,
-                    ..stamp
-                } == first
-                    && std::os::unix::fs::MetadataExt::nlink(&meta) != access.links;
-                if stamp != first && (!renamed || crate::observe::file_mode(&meta) != access.mode) {
+                if !access.still_holds(path, &meta, false) {
                     return Err((
                         "test_input",
                         format!("{} changed while it ran", path.display()),

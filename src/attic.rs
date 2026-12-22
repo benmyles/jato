@@ -615,7 +615,7 @@ impl Attic {
 
 /// This thread has less to say than any compiler.
 #[cfg(target_os = "linux")]
-fn step_back() {
+pub(crate) fn step_back() {
     const IOPRIO_WHO_PROCESS: libc::c_int = 1;
     const IDLE: libc::c_int = 3 << 13;
     // SAFETY: both calls take numbers alone, and zero names this thread.

@@ -2509,6 +2509,42 @@ pub fn list(dir: &Path, own: &[OsString]) -> io::Result<Digest> {
     })
 }
 
+/// The names in a directory that holds nothing of the command's own, known
+/// by its stamp as a file's bytes are: whatever comes, goes or gets another
+/// name in it changes the stamp. On Btrfs whoever opens or reads a directory
+/// has it to himself, and every result of a compiler was made after a look
+/// at the one with its toolchain's libraries. 75 threads of one lookup were
+/// seen waiting for that one directory.
+fn list_known(
+    dir: &Path,
+    stamp: Option<Stamp>,
+    stamps: &crate::stamps::StampCache,
+    shared: Option<&crate::cas::SharedStamps>,
+) -> io::Result<Digest> {
+    // One that may still change without a new stamp is read every time.
+    let key = stamp
+        .filter(|stamp| crate::stamps::stamp_at_rest(*stamp))
+        .map(crate::stamps::listing_key);
+    if let Some(known) = key.and_then(|key| {
+        shared
+            .and_then(|shared| shared.get(&key))
+            .or_else(|| stamps.get(&key))
+    }) {
+        return Ok(known);
+    }
+    let names = list(dir, &[])?;
+    // As it was before it was read, or the names are nobody's.
+    if let (Some(key), Some(before)) = (key, stamp)
+        && fs::metadata(dir).is_ok_and(|now| Stamp::of(&now) == before)
+    {
+        if let Some(shared) = shared {
+            shared.put(key, names);
+        }
+        stamps.put(&key, names);
+    }
+    Ok(names)
+}
+
 fn list_excluding(dir: &Path, own: impl Fn(&OsStr) -> bool) -> io::Result<Digest> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -3679,6 +3715,7 @@ impl Manifest {
                 Ok(())
             }
             (State::Dir(Some(recorded), _), Kind::Dir) => {
+                let stamp = seen.stamp;
                 push_seen(seen);
                 let own = dir_own.get(&(input.root, input.path.as_path()));
                 let target_child = roots
@@ -3686,9 +3723,14 @@ impl Manifest {
                     .and_then(|t| t.strip_prefix(path).ok())
                     .and_then(|rest| rest.components().next())
                     .map(|c| c.as_os_str());
-                match list_excluding(path, |name| {
-                    Some(name) == target_child || own.is_some_and(|set| set.contains(name))
-                }) {
+                let names = if target_child.is_none() && own.is_none_or(HashSet::is_empty) {
+                    list_known(path, stamp, stamps, shared)
+                } else {
+                    list_excluding(path, |name| {
+                        Some(name) == target_child || own.is_some_and(|set| set.contains(name))
+                    })
+                };
+                match names {
                     Ok(names) if names == *recorded => Ok(()),
                     Ok(_) => Err((
                         format!("the entries of {} changed", path.display()),
@@ -5412,7 +5454,13 @@ impl Manifest {
                     .iter()
                     .map(|out| (out.root, out.path.as_path()));
                 let own = own_names((input.root, &input.path), &path, outputs, here.roots);
-                match list(&path, &own) {
+                let names = if own.is_empty() {
+                    let shared = store.shared_stamps().map(|shared| &**shared);
+                    list_known(&path, seen.stamp, store.stamps(), shared)
+                } else {
+                    list(&path, &own)
+                };
+                match names {
                     Ok(names) if names == *recorded => Ok(()),
                     Ok(_) => Err((
                         format!("the entries of {} changed", path.display()),
@@ -5542,6 +5590,64 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_names_in_a_directory_are_known_by_its_stamp() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("libraries");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("libone.rlib"), b"1").unwrap();
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        let (roots, env) = (Roots::default(), Env::new());
+        let key = |dir: &Path| {
+            crate::stamps::wait_for_stable_stamp(dir);
+            crate::stamps::listing_key(Stamp::of(&fs::metadata(dir).unwrap()))
+        };
+        let changes: [&dyn Fn(); 5] = [
+            &|| (),
+            &|| fs::write(dir.join("libtwo.rlib"), b"2").unwrap(),
+            &|| fs::rename(dir.join("libtwo.rlib"), dir.join("libsix.rlib")).unwrap(),
+            &|| {
+                fs::remove_file(dir.join("libone.rlib")).unwrap();
+                fs::create_dir(dir.join("libone.rlib")).unwrap();
+            },
+            &|| fs::remove_dir(dir.join("libone.rlib")).unwrap(),
+        ];
+        let mut before = None;
+        for change in changes {
+            change();
+            let names = list(&dir, &[]).unwrap();
+            assert_ne!(before.replace(names), Some(names));
+            let mut manifest = Manifest::default();
+            manifest.inputs.push(Input {
+                root: crate::roots::ABSOLUTE,
+                path: dir.clone(),
+                link: None,
+                state: State::directory(
+                    Some(names),
+                    crate::observe::file_mode(&fs::metadata(&dir).unwrap()),
+                ),
+            });
+            let holds = |store: &mut Store, parallel: bool| {
+                let mut here = Here::new(&roots, &env, &[], None, false);
+                if parallel {
+                    manifest.holds_parallel(&mut here, store).is_ok()
+                } else {
+                    manifest.holds_detailed(&mut here, store).is_ok()
+                }
+            };
+            // Straight after the change, whatever was known before it, and
+            // once more when the directory has been left alone for a while.
+            for _ in 0..2 {
+                assert!(holds(&mut store, false) && holds(&mut store, true));
+                let _ = key(&dir);
+            }
+            assert_eq!(store.stamps().get(&key(&dir)), Some(names));
+            // From then on nobody reads it.
+            store.stamps().put(&key(&dir), [7; 32]);
+            assert!(!holds(&mut store, false) && !holds(&mut store, true));
+        }
+    }
 
     #[test]
     fn what_goes_by_one_run_is_the_one_archive_and_its_debug_files() {

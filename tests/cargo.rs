@@ -6306,16 +6306,18 @@ fn made_for_one_run(target: &Path, name: &str) -> std::collections::BTreeMap<Str
 }
 
 /// The files of debugging information that the objects in an archive
-/// name, each for the run of the compiler that made the object.
+/// name, each for the run of the compiler that made the object. Such a name
+/// is a string of the object's. The archive also holds a copy of every such
+/// file, and what its table calls a copy is the name of no file.
 fn debug_files_named(archive: &[u8]) -> std::collections::BTreeSet<String> {
-    let word = b".rcgu.dwo";
+    let word = b".rcgu.dwo\0";
     let mut named = std::collections::BTreeSet::new();
     let mut from = 0;
     while let Some(at) = archive[from..]
         .windows(word.len())
         .position(|window| window == word)
     {
-        let end = from + at + word.len();
+        let end = from + at + word.len() - 1;
         let start = archive[..from + at]
             .iter()
             .rposition(|b| !(b.is_ascii_alphanumeric() || b"._-".contains(b)))
@@ -16047,6 +16049,127 @@ fn nested_project(p: &Project, root: &Path, script: &str, inner: &[(&str, &str)]
     write(root.join("build.rs"), script);
 }
 
+/// The directory of a script's Cargo can be directly below the target
+/// directory, and what that Cargo builds there can be for this machine.
+/// Its profile then reads like one of the outer Cargo's. A build that
+/// starts from its record in an empty target must not make the directory
+/// for the sake of that profile's lock: the script looks for it, and a
+/// Cargo marks only a target directory it made itself.
+#[test]
+fn a_directory_directly_below_the_target_is_left_for_its_script_to_make() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    nested_project(
+        &p,
+        &p.root,
+        r#"use std::{path::Path, process::Command};
+fn main() {
+    println!("cargo:rerun-if-changed=inner");
+    let found = Path::new("target/inside").exists();
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "-q", "--locked", "-p", "inner", "--target-dir", "target/inside"])
+        .status().unwrap();
+    assert!(status.success());
+    let result = Command::new("target/inside/debug/inner").output().unwrap();
+    let said = String::from_utf8(result.stdout).unwrap();
+    println!("cargo:rustc-env=CARRIED={said} found={found}");
+}"#,
+        &[
+            (
+                "src/main.rs",
+                r#"fn main(){print!("{}",include_str!("word.txt"));}"#,
+            ),
+            ("src/word.txt", "one"),
+        ],
+    );
+    let run = |want: &str| {
+        let out = success(p.command().env("JATO_LOG", "debug").arg("build"));
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        let said = success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+        assert_eq!(String::from_utf8_lossy(&said), want, "{trace}");
+        trace
+    };
+    let first = run("one found=false");
+    assert_eq!(p.count("build_stored"), 1, "{first}");
+    write(p.root.join("inner/src/word.txt"), "two");
+    p.clean();
+    let near = run("two found=false");
+    assert_eq!(p.count("build_near"), 1, "{near}");
+    assert!(
+        p.root.join("target/inside/CACHEDIR.TAG").is_file(),
+        "{near}"
+    );
+    assert_as_from_nothing(&p, &p.root.join("target"), "another");
+}
+
+/// Cargo gives a program a second name, and two kinds of one program have it
+/// in turn. The one that is made again had lost it to the other, and has it
+/// again afterwards.
+#[test]
+fn a_program_that_had_lost_its_second_name_leaves_the_build_recorded() {
+    if !observes() {
+        return;
+    }
+    for word in ["two", "one"] {
+        let p = Project::whole();
+        nested_project(
+            &p,
+            &p.root,
+            r#"use std::process::Command;
+fn main() {
+    println!("cargo:rerun-if-changed=asked");
+    println!("cargo:rerun-if-changed=inner/src/word.txt");
+    let asked = std::fs::read_to_string("asked").unwrap();
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "-q", "--locked", "-p", "inner", "--target-dir", "target/inside"])
+        .args(["--features", &asked]).status().unwrap();
+    assert!(status.success());
+    let result = Command::new("target/inside/debug/inner").output().unwrap();
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(result.stdout).unwrap());
+}"#,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n[features]\nloud=[]\nsoft=[]\n",
+                ),
+                (
+                    "src/main.rs",
+                    r#"fn main(){print!("{} {}",include_str!("word.txt"),cfg!(feature="loud"));}"#,
+                ),
+            ],
+        );
+        let run = |cache: &str, asked: &str, word: &str| {
+            write(p.root.join("asked"), asked);
+            write(p.root.join("inner/src/word.txt"), word);
+            success(
+                p.command()
+                    .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                    .arg("build"),
+            );
+            let said = success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+            assert_eq!(said, format!("{word} {}", asked == "loud").as_bytes());
+        };
+        // A target of an earlier Jato, or of none.
+        run("earlier", "soft", "one");
+        run("earlier", "loud", "one");
+        run("cache", "soft", word);
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(!why.contains("not stored"), "{word}: {why}");
+        assert_eq!(p.count("build_stored"), 1, "{word}: {why}");
+        run("cache", "soft", word);
+        assert_eq!(p.count("build_hit"), 1, "{word}: {}", p.stats());
+        // The script's Cargo found its notes of an earlier build there. In
+        // an empty directory the build starts from the record, and what it
+        // makes is what a build from nothing makes.
+        p.clean();
+        run("cache", "soft", word);
+        assert_eq!(p.count("build_near"), 1, "{word}: {}", p.stats());
+        assert_as_from_nothing(&p, &p.root.join("target"), "another");
+    }
+}
+
 #[test]
 fn a_nested_cargo_that_runs_its_own_script_again_leaves_the_build_recorded() {
     if !observes() {
@@ -18441,6 +18564,65 @@ fn what_a_build_script_reads_of_a_repository_is_an_input() {
         b"ref: refs/heads/main one:none\n"
     );
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+}
+
+/// A commit in any worktree of a repository gives a pack the time of now
+/// where it holds an object the commit would have written. A build whose
+/// script asked git something in the meantime has read what it always held.
+#[test]
+fn a_pack_git_touches_while_a_build_script_reads_it_leaves_the_build_recorded() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    commit_all(&p);
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+    let git = std::process::Command::new("git").args(["log", "-1", "--format=%s"]).output().unwrap();
+    println!("cargo:rustc-env=SAID={}", String::from_utf8(git.stdout).unwrap().trim());
+    println!("cargo:rerun-if-changed=build.rs");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+}
+"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { println!(\"{} {}\", env!(\"SAID\"), leaf::value()); }",
+    );
+    git(&p.root, &["commit", "-q", "-a", "-m", "say what"]);
+    git(&p.root, &["gc", "-q"]);
+    let packs: Vec<_> = fs::read_dir(p.root.join(".git/objects/pack"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "pack"))
+        .collect();
+    assert_eq!(packs.len(), 1);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let pack = fs::File::open(&packs[0]).unwrap();
+                pack.set_modified(std::time::SystemTime::now()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        let said = p.run(&["run", "-q"]).stdout;
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(said, b"say what one:none\n");
+    });
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert_eq!(p.count("build_stored"), 1, "{why}");
+    p.clean();
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"say what one:none\n");
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    // Another commit is another answer.
+    git(
+        &p.root,
+        &["commit", "-q", "--allow-empty", "-m", "say more"],
+    );
+    p.clean();
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"say more one:none\n");
 }
 
 /// Give a file a time long before anything was built, as a file copied
@@ -52192,6 +52374,254 @@ fn diag_clippy_forwards_no_deps_and_deny_warnings() {
     assert_eq!(vcold["compiler_check"], "failed", "{vcold}");
     assert_eq!(vcold["source"], "cargo-clippy", "{vcold}");
     assert!(vcold["errors"].as_u64().unwrap_or(0) >= 1, "{vcold}");
+}
+
+/// The files of debugging information in a target directory by their names,
+/// and the names that a library, a program or an object rustc saved for its
+/// next run has there.
+#[cfg(target_os = "linux")]
+fn debug_files_and_names(
+    target: &Path,
+) -> (
+    std::collections::BTreeMap<String, PathBuf>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut units = std::collections::BTreeMap::new();
+    let mut names = std::collections::BTreeSet::new();
+    for file in files_of(target) {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        let saved = file.iter().any(|part| part == "incremental");
+        let path = target.join(&file);
+        if name.ends_with(".rcgu.dwo") && !saved {
+            units.insert(name, path);
+        } else if !name.ends_with(".dwo") && !name.ends_with(".d") {
+            // The compiler takes what it saved away while it is read.
+            names.extend(debug_files_named(&fs::read(&path).unwrap_or_default()));
+        }
+    }
+    (units, names)
+}
+
+/// Btrfs compresses nothing that is written into reserved room, and that is
+/// how mold writes a program.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_program_is_compressed_in_its_place_while_a_later_build_runs() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['large','slow']\nresolver='2'\n[profile.dev]\ndebug=0\nincremental=false\n",
+    );
+    for name in ["large", "slow"] {
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+    }
+    write(
+        p.root.join("large/src/main.rs"),
+        "static ROOM: [u8; 68 << 20] = [7; 68 << 20];\nfn main() { println!(\"{}\", ROOM[std::env::args().count()]) }",
+    );
+    write(p.root.join("slow/src/lib.rs"), "");
+    write(
+        p.root.join("slow/build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=wait\"); let wait = std::fs::read_to_string(\"wait\").unwrap(); let wait = wait.split_whitespace().next().unwrap().parse().unwrap(); std::thread::sleep(std::time::Duration::from_secs(wait)); }",
+    );
+    let log = p.temp.path().join("events");
+    let program = p.root.join("target/debug/large");
+    let build = |wait: &str, settings: &[(&str, &str)]| {
+        write(p.root.join("slow/wait"), wait);
+        let _ = fs::remove_file(&log);
+        success(
+            p.command()
+                .env("JATO_LOG", &log)
+                .env("JATO_DEBUG_LEFTOVERS_EVERY", "0")
+                .envs(settings.iter().copied())
+                .args(["build", "-q", "--workspace"]),
+        );
+        assert_eq!(success(&mut Command::new(&program)).stdout, b"7\n");
+        fs::read_to_string(&log).unwrap_or_default()
+    };
+    let now = [("JATO_PACK_PROGRAMS", "1"), ("JATO_PACK_PROGRAMS_AGE", "0")];
+    build("0", &now);
+    let made = fs::metadata(&program).unwrap();
+    assert!(made.len() >= 64 << 20);
+    // What Btrfs has not written yet it writes as it was going to.
+    fs::File::open(&program).unwrap().sync_all().unwrap();
+    // Not one that was linked just now, nor one that is to be left alone.
+    let events = build("1 a", &now[..1]);
+    assert_eq!(p.count("programs_packed"), 0, "{events}");
+    let events = build("1 b", &[("JATO_PACK_PROGRAMS", "0"), now[1]]);
+    assert_eq!(p.count("programs_packed"), 0, "{events}");
+    for turn in 1.. {
+        let events = build(&format!("3 {turn}"), &now);
+        if filesystem(&p.root) != "btrfs" {
+            assert_eq!(p.count("programs_packed"), 0, "{events}");
+            return;
+        }
+        if p.count("programs_packed") != 0 {
+            break;
+        }
+        assert!(turn < 10, "{events}");
+    }
+    assert_eq!(p.count("programs_packed"), 1, "{}", p.stats());
+    assert_eq!(p.count("programs_packed_bytes"), made.len());
+    let packed = fs::metadata(&program).unwrap();
+    assert_eq!(
+        (packed.ino(), packed.mtime_nsec(), packed.ctime_nsec()),
+        (made.ino(), made.mtime_nsec(), made.ctime_nsec())
+    );
+    // It is what it was to whoever goes by it, and once is enough.
+    let events = build("3 last", &now);
+    assert!(!events.contains("programs of"), "{events}");
+    let events = build("3 last", &now);
+    assert!(events.contains("[cargo] hit:"), "{events}");
+    assert!(events.contains("; 0 of "), "{events}");
+    assert_eq!(p.count("programs_packed"), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn debug_files_nothing_names_go_while_a_later_build_runs() {
+    if !observes() {
+        return;
+    }
+    for mode in ["units", "whole", "wrapper"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n[profile.dev]\ndebug=2\nincremental=true\ncodegen-units=8\nsplit-debuginfo='unpacked'\n",
+        );
+        write(
+            p.root.join("src/main.rs"),
+            "fn main() { println!(\"{}\", leaf::all()) }",
+        );
+        write(
+            p.root.join("leaf/Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("leaf/src/lib.rs"),
+            "pub mod changed; pub mod same; pub fn all() -> u32 { changed::value() + same::value() }",
+        );
+        write(
+            p.root.join("leaf/src/same.rs"),
+            "#[inline(never)] pub fn value() -> u32 { std::hint::black_box(1) }",
+        );
+        // A build takes as long as it takes to look.
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=leaf/src/changed.rs");
+    std::thread::sleep(std::time::Duration::from_millis(700));
+}"#,
+        );
+        let target = p.root.join("target");
+        let log = p.temp.path().join("events");
+        let build = |value: u32, sweep: &str| {
+            write(
+                p.root.join("leaf/src/changed.rs"),
+                &format!(
+                    "#[inline(never)] pub fn value() -> u32 {{ std::hint::black_box({value}) }}"
+                ),
+            );
+            let _ = fs::remove_file(&log);
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(Path::new(env!("CARGO")), &p.root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                p.command()
+            };
+            success(
+                cmd.env("CARGO_INCREMENTAL", "1")
+                    .env("JATO_LOG", &log)
+                    .env("JATO_DEBUG_LEFTOVERS_AGE", "0")
+                    .env("JATO_DEBUG_LEFTOVERS_EVERY", sweep)
+                    .args(["build", "-q"]),
+            );
+            let events = fs::read_to_string(&log).unwrap_or_default();
+            assert_eq!(
+                success(&mut Command::new(target.join("debug/app"))).stdout,
+                format!("{}\n", value + 1).as_bytes(),
+                "{mode}: {events}"
+            );
+            // Whatever goes, everything that is named is there.
+            let (units, names) = debug_files_and_names(&target);
+            assert!(!names.is_empty());
+            for name in &names {
+                assert!(
+                    units.contains_key(name),
+                    "{mode} {value}: {name} is gone: {events}"
+                );
+            }
+            // rustc gives the file of a unit it reused another name for
+            // each run, and nobody uses that name.
+            let last = units
+                .iter()
+                .filter(|(name, _)| name.starts_with("leaf-"))
+                .max_by_key(|(_, path)| fs::metadata(path).unwrap().modified().unwrap())
+                .map(|(name, _)| name.rsplit('.').nth(2).unwrap().to_owned())
+                .unwrap();
+            for name in units.keys() {
+                let of_last = name.starts_with("leaf-") && name.rsplit('.').nth(2) == Some(&last);
+                assert!(
+                    !of_last || names.contains(name),
+                    "{mode} {value}: nobody has the name {name}: {events}"
+                );
+            }
+            (units, names, events)
+        };
+        let (units, ..) = build(1, "3600");
+        // Cargo's nightly 1.102 empties a unit's directory before it
+        // compiles the unit. A file no build makes tells which Cargo it is.
+        let first = units.iter().find(|(name, _)| name.starts_with("leaf-"));
+        let unmade = first.unwrap().1.with_file_name("made-by-no-build");
+        write(&unmade, "");
+        let (units, names, _) = build(2, "3600");
+        let unnamed: Vec<_> = units
+            .keys()
+            .filter(|name| !names.contains(*name))
+            .cloned()
+            .collect();
+        if !unmade.exists() {
+            assert_eq!(unnamed, [""; 0], "{mode}: {names:?}");
+            eprintln!("not run here: this Cargo leaves no file of an earlier run");
+            continue;
+        }
+        assert!(!unnamed.is_empty(), "{mode}: {units:?} {names:?}");
+        if mode == "wrapper" {
+            continue;
+        }
+        // What was left before the last run goes.
+        let mut value = 2;
+        loop {
+            value += 1;
+            let (units, _, events) = build(value, "0");
+            if !unnamed.iter().any(|name| units.contains_key(name)) {
+                assert!(p.count("debug_leftovers") > 0, "{}", p.stats());
+                break;
+            }
+            assert!(value < 20, "{mode}: {unnamed:?} are still there: {events}");
+        }
+        // Everything the build is recorded with is in its place.
+        let (.., events) = build(value, "0");
+        if mode == "whole" {
+            assert!(events.contains("[cargo] hit:"), "{events}");
+            assert!(events.contains("; 0 of "), "{events}");
+            fs::remove_dir_all(&target).unwrap();
+            let (.., events) = build(value, "0");
+            assert!(events.contains("[cargo] hit:"), "{events}");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

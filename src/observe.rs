@@ -87,6 +87,44 @@ impl Stamp {
     }
 }
 
+/// Git tells its own clean-up that a pack is wanted by giving it the time
+/// of now, whenever it was about to write an object the pack holds: a
+/// commit anywhere in a repository does it to files that a build started
+/// in another worktree reads. A pack is written once, under another name,
+/// and gets the checksum it ends with for its name. A file that still ends
+/// with its name holds what it held.
+fn touched_by_git(path: &Path, first: Stamp, now: Stamp) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let name = || {
+        let name = path.file_name()?.to_str()?;
+        name.strip_prefix("pack-")?.strip_suffix(".pack")
+    };
+    let Some(name) = name().filter(|name| {
+        matches!(name.len(), 40 | 64)
+            && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && path
+                .parent()
+                .is_some_and(|dir| dir.ends_with("objects/pack"))
+    }) else {
+        return false;
+    };
+    let end = || -> io::Result<Vec<u8>> {
+        let mut file = fs::File::open(path)?;
+        file.seek(SeekFrom::End(-(name.len() as i64 / 2)))?;
+        let mut end = Vec::with_capacity(name.len() / 2);
+        file.read_to_end(&mut end)?;
+        Ok(end)
+    };
+    (first.dev, first.ino, first.size) == (now.dev, now.ino, now.size)
+        && end().is_ok_and(|end| {
+            end.len() * 2 == name.len()
+                && end
+                    .iter()
+                    .zip(name.as_bytes().chunks(2))
+                    .all(|(byte, two)| format!("{byte:02x}").as_bytes() == two)
+        })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     File,
@@ -283,6 +321,9 @@ pub struct Access {
     /// Names and entry types at the first enumeration, excluding own writes.
     pub listing: Option<Vec<ListedEntry>>,
     pub executed: bool,
+    /// What was there before the command was run, and not only what the
+    /// command put there itself.
+    ran_old: bool,
     /// Created, truncated, renamed into place or opened for writing.
     pub written: bool,
     /// The command made this file, or emptied it before writing. What it
@@ -526,11 +567,39 @@ impl Access {
         }
     }
 
+    /// Whether the regular file found here holds what it held then, which
+    /// is asked once the command has ended. rustc and Cargo give a finished
+    /// file a second name, which moves its change time and nothing else.
+    /// In the target directory of a pipelined build Cargo can take that
+    /// name away again, and the number of names is what it was.
+    pub(crate) fn still_holds(&self, path: &Path, now: &fs::Metadata, in_target: bool) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Some(first) = self.stamp else {
+            return false;
+        };
+        let stamp = Stamp::of(now);
+        if stamp == first {
+            return true;
+        }
+        let library = || {
+            matches!(
+                path.extension().and_then(OsStr::to_str),
+                Some("rmeta" | "rlib" | "so")
+            )
+        };
+        let renamed = first.same_contents(&stamp)
+            && (now.nlink() != self.links
+                || (in_target && stamp.ctime >= first.ctime && library()));
+        (renamed || touched_by_git(path, first, stamp)) && file_mode(now) == self.mode
+    }
+
     /// A name that the Cargo of one build script took from the file that
     /// had it and gave to another file as its second, after it alone had
     /// asked about the old file or opened it: Cargo opens a name it is
     /// about to give away to see whether it is the same file already.
-    /// Nobody ran the old file, and nothing else of the build saw it.
+    /// Nobody ran the old file, and nothing else of the build saw it. The
+    /// script may run the new one: it would have found the same file under
+    /// a name that nothing had before.
     pub(crate) fn linked_anew_by_nested_cargo(&self, now: &fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         self.nested_cargo
@@ -544,7 +613,7 @@ impl Access {
             && !self.appeared
             && !self.updated
             && !self.exclusive_create
-            && !self.executed
+            && !self.ran_old
             && !self.stray
             && !self.own_read
             && !self.own_wrote
@@ -852,6 +921,7 @@ impl Access {
             whole.replaced_alone = false;
             whole.nested_cargo = false;
             whole.read |= later.read;
+            whole.ran_old |= later.ran_old;
             whole.tried_removal |= later.tried_removal;
             whole.exclusive_create |= later.exclusive_create;
             if !saw_own_removal {
@@ -1180,6 +1250,11 @@ impl Report {
             if a.nested_cargo {
                 flags |= 1 << 24;
             }
+            // A report without this bit, as an earlier Jato writes one, says
+            // of whatever was run that the old file may have been.
+            if a.executed && !a.ran_old {
+                flags |= 1 << 25;
+            }
             if a.absolute_child {
                 flags |= 1 << 22;
             }
@@ -1323,6 +1398,7 @@ impl Report {
                     absolute_child: flags & (1 << 22) != 0,
                     listing,
                     executed: flags & (1 << 2) != 0,
+                    ran_old: flags & (1 << 2) != 0 && flags & (1 << 25) == 0,
                     written: flags & (1 << 3) != 0,
                     created: flags & (1 << 4) != 0,
                     updated: flags & (1 << 5) != 0,
@@ -3030,6 +3106,7 @@ mod imp {
                 repeated: false,
                 listing: None,
                 executed: false,
+                ran_old: false,
                 written: false,
                 created: false,
                 updated: false,
@@ -3143,7 +3220,7 @@ mod imp {
                 }
                 Use::Execute if !access.created => {
                     access.read = true;
-                    access.executed = true;
+                    access.ran_old = true;
                 }
                 Use::Read | Use::Probe | Use::ReadLink | Use::List | Use::Execute => (),
                 Use::Write { mode, read } => {
@@ -5497,6 +5574,7 @@ mod tests {
             repeated: false,
             listing: None,
             executed: false,
+            ran_old: false,
             written: false,
             created: false,
             updated: false,
@@ -5710,6 +5788,12 @@ mod tests {
         };
         assert!(linked.linked_anew_by_nested_cargo(&two));
         assert!(linked.linked_anew_by_nested_cargo_at(&Ok(two.clone())));
+        // The script runs what it had its Cargo make.
+        let ran_after = Access {
+            executed: true,
+            ..linked.clone()
+        };
+        assert!(ran_after.linked_anew_by_nested_cargo(&two));
         assert!(!linked.linked_anew_by_nested_cargo(&one));
         assert!(
             !linked.linked_anew_by_nested_cargo_at(&Err(io::Error::from(io::ErrorKind::NotFound)))
@@ -5721,6 +5805,7 @@ mod tests {
             },
             Access {
                 executed: true,
+                ran_old: true,
                 ..linked.clone()
             },
             Access {
@@ -5754,6 +5839,62 @@ mod tests {
         ] {
             assert!(!used.linked_anew_by_nested_cargo(&two), "{used:?}");
         }
+    }
+
+    #[test]
+    fn a_pack_that_git_only_touched_holds_what_it_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("repository/objects/pack");
+        fs::create_dir_all(&dir).unwrap();
+        let sum: Vec<u8> = (0..20).map(|n| n * 11).collect();
+        let name: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+        let bytes = [b"PACK and what it holds".as_slice(), &sum].concat();
+        let was = |file: &Path| Access {
+            links: 1,
+            mode: file_mode(&fs::metadata(file).unwrap()),
+            stamp: Some(Stamp::of(&fs::metadata(file).unwrap())),
+            ..seen(1, true)
+        };
+        let later = |file: &Path| {
+            let time = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+            let file = fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let holds = |access: &Access, file: &Path| {
+            access.still_holds(file, &fs::metadata(file).unwrap(), false)
+        };
+        let pack = dir.join(format!("pack-{name}.pack"));
+        fs::write(&pack, &bytes).unwrap();
+        let before = was(&pack);
+        assert!(holds(&before, &pack));
+        later(&pack);
+        assert!(holds(&before, &pack));
+        // Another file under that name, of another length or not, a file
+        // that is no pack, one that lies elsewhere and one that does not
+        // end with its name have changed where their times have.
+        fs::write(&pack, [&bytes[..], b"more", &sum].concat()).unwrap();
+        assert!(!holds(&before, &pack));
+        fs::remove_file(&pack).unwrap();
+        fs::write(dir.join("another"), b"").unwrap();
+        fs::write(&pack, &bytes).unwrap();
+        assert!(!holds(&before, &pack));
+        for file in [
+            dir.join(format!("pack-{name}.idx")),
+            dir.join(format!("pack-{}.pack", &name[2..])),
+            dir.join(format!("pack-{}.pack", name.replace("0b", "0c"))),
+            temp.path().join(format!("pack-{name}.pack")),
+        ] {
+            fs::write(&file, &bytes).unwrap();
+            let before = was(&file);
+            later(&file);
+            assert!(!holds(&before, &file), "{}", file.display());
+        }
+        // Who may read it is no matter of its contents.
+        let before = was(&pack);
+        later(&pack);
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        fs::set_permissions(&pack, mode).unwrap();
+        assert!(!holds(&before, &pack));
     }
 
     #[test]
@@ -6209,6 +6350,7 @@ mod tests {
                     },
                 ]),
                 executed: false,
+                ran_old: false,
                 written: true,
                 created: false,
                 updated: true,

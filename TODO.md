@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- [x] Compress large programs in their place where Btrfs could not: mold reserves their room first, and 436 of them took 130 GB on one host (0.22.333).
+- [x] Record a build while somebody commits in another worktree of the repository: git gives a pack the time of now, and nine builds of 1.5 to 8.5 minutes were not recorded for it in a day (0.22.333).
+- [x] Record a build whose script’s Cargo makes a program again that had lost its second name (0.22.333).
+- [x] Make no directory for the lock of a profile that gets no file: a build script that looks for its directory found one, and its Cargo left it without a mark (0.22.333).
+- [ ] Record a build of `libgit2-sys` whose compiler listed a directory that the script had made again (`could not verify compiler listing of recreated script directory`).
+- [ ] Tell what a compiler ran that had ended before anybody could look at it (`the code it runs could not be told`): such a crate is compiled where it is.
+- [ ] Take up the clean-up of debug files where a build ended in the middle of it, without reading every library again.
 - [x] Keep results the cache gives up in a second directory on another disk: 41% of an hour’s compile time on one host went into results the cache had held and given up, most of them 8 to 22 hours earlier (0.22.332).
 - [x] Start a compiler without incremental state from the state in another checkout’s target directory: 620 of 1,827 incremental compilations in an hour started from nothing (0.22.332).
 - [ ] Ask the attic for a command under the other common umasks too, as the cache is asked.
@@ -14,8 +21,8 @@
 - [ ] Remember that a mount is possible here: every process that starts a compiler on its own finds out again, 4.6 ms on a busy host.
 - [ ] Give the cache’s objects a Btrfs subvolume of their own in a cache that exists, and the index a file that is written in place: every store, every removal and each of the index’s commits changes the tree that all of `/home` shares.
 - [ ] Notice that the index’s file was replaced, so that it can be compacted or moved while other processes have it open: one of 26 GB held 3.2 GB of rows.
-- [ ] Remember the listings of large directories within one lookup.
-- [ ] Take away the debug files (`.dwo`) an earlier compilation of a crate left in a target directory: rustc does not, and 50,000 of them lay in each of 25 worktrees.
+- [x] Remember the listings of large directories: 75 threads of one lookup waited for the directory with the compiler’s own libraries (0.22.333: by the directory’s stamp, for all lookups).
+- [x] Take away the debug files (`.dwo`) an earlier compilation of a crate left in a target directory: rustc does not, and 50,000 of them lay in each of 25 worktrees (0.22.333).
 - [x] Keep a build’s record in its target directory, where the cache can give it up minutes after it was made: on one host every command in 25 worktrees started from another checkout’s build and had 220 to 300 of 700 compilations made again (0.22.330).
 - [x] Leave builds that went on in place and name their checkout out of the index: 243 an hour were stored there, each with up to 17,000 rows, for one that was ever put back (0.22.330).
 - [ ] Take a build made in this target directory under another umask for the same command where every file is in its place, instead of resting on it.
