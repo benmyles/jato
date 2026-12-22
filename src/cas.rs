@@ -1042,6 +1042,31 @@ pub(crate) fn filesystem_deficit(dir: &Path) -> Option<u64> {
     }))
 }
 
+/// How long the attic's results of one command line are gone through: a
+/// fiftieth of what the dearest of them took to make.
+fn look_no_longer_than(cost_ms: u64) -> Duration {
+    Duration::from_millis((cost_ms / 50).clamp(30, 500))
+}
+
+/// Where results can be had that this cache doesn't hold.
+struct Source<'a> {
+    remote: crate::remote::Remote,
+    attic: Option<&'a crate::attic::Attic>,
+    /// What the results are adopted as.
+    producer: &'static str,
+}
+
+/// How much room a directory's filesystem has in all, and how much is free.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn filesystem_room(dir: &Path) -> Option<(u64, u64)> {
+    let info = filesystem(dir)?;
+    let block = info.f_bsize as u64;
+    Some((
+        (info.f_blocks as u64).saturating_mul(block),
+        (info.f_bavail as u64).saturating_mul(block),
+    ))
+}
+
 fn stray_grace_secs() -> u64 {
     env::var("JATO_STRAY_GRACE_SECS")
         .ok()
@@ -1190,6 +1215,17 @@ pub struct Stats {
     pub clones: bool,
     /// Configured remote/shared cache URL, if any.
     pub remote: Option<String>,
+    /// Where results go that the cache gives up, if anywhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attic: Option<AtticStats>,
+}
+
+#[derive(Serialize)]
+pub struct AtticStats {
+    pub directory: PathBuf,
+    pub limit_bytes: u64,
+    /// As it was last counted.
+    pub stored_bytes: Option<u64>,
 }
 
 /// Encode the digest list once before queuing for the writer. Its
@@ -1927,6 +1963,7 @@ pub struct Store {
     /// Set while files are named for a record that stays there.
     name_only: bool,
     remote: Option<crate::remote::Remote>,
+    attic: Option<crate::attic::Attic>,
     #[cfg(target_os = "linux")]
     scratch_lease: Option<Arc<crate::scratch::Lease>>,
 }
@@ -2295,7 +2332,7 @@ impl<'a> StageScratch<'a> {
         Ok(Self {
             store,
             name_only: false,
-            pack_large: env::var_os("JATO_PACK_LARGE").is_none_or(|v| v != "0"),
+            pack_large: pack_large_files(),
             batch: None,
             staging: None,
             in_buf: vec![0u8; 256 * 1024],
@@ -2735,6 +2772,10 @@ fn workers() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
 }
 
+fn pack_large_files() -> bool {
+    env::var_os("JATO_PACK_LARGE").is_none_or(|v| v != "0")
+}
+
 /// Whether a large output is worth packing: samples from all over it have
 /// to shrink to half their length. What doesn't is cloned.
 fn worth_packing(source: &File, size: u64) -> bool {
@@ -3140,6 +3181,7 @@ impl Store {
             _ => (),
         }
         store.remote = store.configured_remote();
+        store.attic = store.configured_attic();
         Ok(store)
     }
 
@@ -3196,6 +3238,7 @@ impl Store {
             kept: Default::default(),
             name_only: false,
             remote: None,
+            attic: None,
             #[cfg(target_os = "linux")]
             scratch_lease: scratch_lease.map(Arc::new),
         };
@@ -3233,6 +3276,7 @@ impl Store {
             kept: Default::default(),
             name_only: false,
             remote: self.remote.clone(),
+            attic: self.attic.clone(),
             #[cfg(target_os = "linux")]
             scratch_lease: self.scratch_lease.clone(),
         }
@@ -3417,6 +3461,11 @@ impl Store {
         let written = Stamp::of(&placed.metadata().ok()?);
         self.stamps.put(&written, digest);
         Some(())
+    }
+
+    /// What stamps a file this cache directory has to know again.
+    pub fn secret(&self) -> Option<Digest> {
+        self.kept.secret(&self.dir)
     }
 
     pub fn supports_clones(&self) -> bool {
@@ -4014,8 +4063,134 @@ impl Store {
         self.shared.as_ref()
     }
 
+    /// Whether results this cache does not have can be looked for in
+    /// another place.
     pub fn has_remote(&self) -> bool {
-        self.remote.is_some()
+        self.remote.is_some() || self.attic.is_some()
+    }
+
+    pub fn attic(&self) -> Option<&crate::attic::Attic> {
+        self.attic.as_ref()
+    }
+
+    fn configured_attic(&self) -> Option<crate::attic::Attic> {
+        let most = env::var("JATO_ATTIC_MAX")
+            .ok()
+            .and_then(|raw| parse_size(&raw).ok());
+        let (dir, most) = match env::var("JATO_ATTIC") {
+            Ok(dir) if matches!(dir.trim(), "" | "0") => return None,
+            Ok(dir) => (dir, most),
+            Err(_) => {
+                let ro = self.env.begin_ro().ok()?;
+                let dir = ro.get(self.tables.settings, b"attic").ok()??;
+                let stored = index::get_u64_setting(&ro, &self.tables, b"attic_max").ok()?;
+                (std::str::from_utf8(dir).ok()?.to_owned(), most.or(stored))
+            }
+        };
+        match crate::attic::Attic::new(&dir, most) {
+            Ok(attic) => Some(attic),
+            Err(e) => {
+                crate::command::log("attic", format_args!("not used: {e:#}"));
+                None
+            }
+        }
+    }
+
+    /// Remember a directory for what this cache gives up, or none.
+    pub fn set_attic(&mut self, attic: Option<(&str, Option<u64>)>) -> Result<()> {
+        let mut wg = WriteGuard::begin(&self.env, &self.dir, "set_remote")?;
+        for name in [&b"attic"[..], b"attic_max"] {
+            let _ = wg.tx.del(self.tables.settings, name)?;
+        }
+        self.attic = None;
+        if let Some((dir, most)) = attic {
+            let attic = crate::attic::Attic::new(dir, most)?;
+            attic.create()?;
+            let name = attic
+                .directory()
+                .to_str()
+                .context("the directory's name must be UTF-8")?;
+            wg.tx.put(self.tables.settings, b"attic", name.as_bytes())?;
+            index::set_u64_setting(&mut wg.tx, &self.tables, b"attic_max", attic.most())?;
+            self.attic = Some(attic);
+        }
+        wg.commit_synced(&self.env, &self.stamps)
+    }
+
+    /// The results last used after this place in their order, or at it.
+    pub fn attic_rows(&self, after: [u8; 16], most: usize) -> Result<Vec<crate::attic::Row>> {
+        let ro = self.env.begin_ro()?;
+        let mut cur = ro.cursor(self.tables.entries_by_lru)?;
+        let mut rows = Vec::with_capacity(most);
+        let mut item = cur.set_range(&after)?;
+        while let Some((at, value)) = item
+            && rows.len() < most
+        {
+            if let Ok(at) = <[u8; 16]>::try_from(at)
+                && at != after
+                && value.len() == 80
+                && let Some(outputs) = ro.get(self.tables.entry_outputs, &at[8..])?
+            {
+                let (objects, tag) = outputs.as_chunks::<32>();
+                rows.push(crate::attic::Row {
+                    at,
+                    key: value[..32].try_into().unwrap(),
+                    recipe: value[32..64].try_into().unwrap(),
+                    cost_ms: i64::from_le_bytes(value[64..72].try_into().unwrap()).max(0) as u64,
+                    stored: u64::from_le_bytes(value[72..80].try_into().unwrap()),
+                    producer: match tag {
+                        [code] => {
+                            crate::stamps::producer_names()[crate::stamps::producer_index(*code)]
+                        }
+                        _ => "unknown",
+                    },
+                    objects: objects.to_vec(),
+                });
+            }
+            item = cur.next()?;
+        }
+        Ok(rows)
+    }
+
+    /// What a result says of itself, what its command printed, and which of
+    /// its files are kept packed. None where it is gone, or where it is a
+    /// first look that answers nobody.
+    #[allow(clippy::type_complexity)]
+    pub fn attic_entry(
+        &self,
+        row: &crate::attic::Row,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>, Vec<bool>)>> {
+        let ro = self.env.begin_ro()?;
+        let (Some(manifest), Some(detail)) = (
+            ro.get(self.tables.entry_manifest, &row.key)?,
+            ro.get(self.tables.entry_detail, &row.key)?,
+        ) else {
+            return Ok(None);
+        };
+        let (manifest, detail) = (manifest.to_vec(), detail.to_vec());
+        drop(ro);
+        if Manifest::decode_verified(&manifest, &row.recipe, &row.key)
+            .is_ok_and(|manifest| manifest.is_first_look())
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .packed_objects(row.objects.iter())?
+            .map(|packed| (manifest, detail, packed)))
+    }
+
+    pub fn has_entry(&self, key: &Digest) -> Result<bool> {
+        self.env.begin_ro()?.exists(self.tables.entries, key)
+    }
+
+    pub fn open_object(&self, digest: &Digest, packed: bool) -> io::Result<fs::File> {
+        self.objects
+            .read_object(&object_path(&self.dir, digest, packed))
+    }
+
+    /// The time as results are given it.
+    pub fn attic_time(&self) -> u64 {
+        now().max(0) as u64
     }
 
     fn configured_remote(&self) -> Option<crate::remote::Remote> {
@@ -4083,16 +4258,69 @@ impl Store {
         here: &mut crate::manifest::Here<'_>,
         roots: &Roots,
         check_placed: bool,
+        producer: &'static str,
     ) -> bool {
+        // Nobody keeps whole builds in the attic.
+        if producer != "whole build"
+            && let Some(attic) = self.attic.clone()
+            && attic.check().is_ok()
+        {
+            let start = std::time::Instant::now();
+            let source = Source {
+                remote: attic.source(),
+                attic: Some(&attic),
+                producer,
+            };
+            let pulled = self.pull_from(&source, recipe, here, roots, check_placed);
+            self.count("attic_ms", start.elapsed().as_millis() as u64);
+            if let Some(cost_ms) = pulled {
+                crate::command::log(
+                    "attic",
+                    format_args!(
+                        "took back what took {cost_ms} ms to make in {} ms",
+                        start.elapsed().as_millis()
+                    ),
+                );
+                self.count("attic_hit", 1);
+                self.count("attic_saved_ms", cost_ms);
+                return true;
+            }
+        }
         let Some(remote) = self.remote.clone() else {
             return false;
         };
+        let source = Source {
+            remote,
+            attic: None,
+            producer: "remote fetch",
+        };
+        let pulled = self.pull_from(&source, recipe, here, roots, check_placed);
+        if pulled.is_some() {
+            self.count("remote_hit", 1);
+        }
+        pulled.is_some()
+    }
+
+    /// What the result took to make that was adopted, if one was.
+    fn pull_from(
+        &mut self,
+        source: &Source<'_>,
+        recipe: &Digest,
+        here: &mut crate::manifest::Here<'_>,
+        roots: &Roots,
+        check_placed: bool,
+    ) -> Option<u64> {
+        let Source {
+            remote,
+            attic,
+            producer,
+        } = source;
         let keys = match remote.recipe_keys(recipe) {
             Ok(keys) if !keys.is_empty() => keys,
-            Ok(_) => return false,
+            Ok(_) => return None,
             Err(e) => {
                 crate::command::log("remote", format_args!("recipe lookup failed: {e:#}"));
-                return false;
+                return None;
             }
         };
         let local_keys: HashSet<Digest> = self
@@ -4103,23 +4331,40 @@ impl Store {
             .collect();
         let dir = self.dir.clone();
         let prefer_packed = !self.clone && !self.use_hot_tier();
+        let start = std::time::Instant::now();
+        let mut looked = 0;
+        let mut dearest_ms = 0;
         for key in keys {
             if local_keys.contains(&key) {
                 continue;
             }
+            // A crate somebody is editing leaves a version for every edit,
+            // and nobody waits for all of them to be read.
+            if attic.is_some() && looked >= 8 && start.elapsed() > look_no_longer_than(dearest_ms) {
+                break;
+            }
+            looked += 1;
             let entry = match remote.fetch_entry(&key) {
                 Ok(Some(e)) => e,
                 Ok(None) => continue,
                 Err(e) => {
                     crate::command::log("remote", format_args!("entry fetch failed: {e:#}"));
-                    return false;
+                    let Some(attic) = attic else {
+                        return None;
+                    };
+                    attic.drop_entry(&key);
+                    continue;
                 }
             };
+            dearest_ms = dearest_ms.max(entry.cost_ms);
             let Ok(manifest) = Manifest::decode_verified(&entry.manifest, recipe, &key) else {
                 crate::command::log(
                     "remote",
                     "rejected remote entry: manifest verification failed",
                 );
+                if let Some(attic) = attic {
+                    attic.drop_entry(&key);
+                }
                 continue;
             };
             // Paths recorded on another host cannot authorize writes to an
@@ -4157,7 +4402,7 @@ impl Store {
                     continue;
                 }
                 let Ok(indexed) = self.object_row(&out.digest) else {
-                    return false;
+                    return None;
                 };
                 let have_local = indexed.is_some_and(|row| {
                     row.size == out.size
@@ -4168,8 +4413,15 @@ impl Store {
                             .is_ok_and(|m| m.is_file() && m.len() == row.stored)
                 });
                 if !have_local {
-                    let keep_packed =
-                        prefer_packed && out.encoding == Encoding::Raw && out.size >= CLONE_FLOOR;
+                    // A large file that packs well is kept packed here too,
+                    // as if it had been stored by its own compiler.
+                    let keep_packed = out.encoding == Encoding::Raw
+                        && (prefer_packed && out.size >= CLONE_FLOOR
+                            || attic.is_some_and(|attic| {
+                                out.size >= PACK_FLOOR
+                                    && pack_large_files()
+                                    && attic.halves(&out.digest, out.size)
+                            }));
                     unique.push((out.digest, out.size, keep_packed));
                 }
             }
@@ -4188,7 +4440,6 @@ impl Store {
                     let handles: Vec<_> = unique
                         .chunks(each)
                         .map(|chunk| {
-                            let remote = &remote;
                             let failed = &failed;
                             let object_dir = self.objects.anchored();
                             scope.spawn(move || {
@@ -4205,11 +4456,18 @@ impl Store {
                                     ) {
                                         Ok(Some(object)) => got.push(object),
                                         Ok(None) => {
+                                            // Trimmed: the rest of it is of no use.
+                                            if let Some(attic) = attic {
+                                                attic.drop_entry(&key);
+                                            }
                                             failed
                                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                                             return got;
                                         }
                                         Err(e) => {
+                                            if let Some(attic) = attic {
+                                                attic.drop_object(&digest);
+                                            }
                                             crate::command::log(
                                                 "remote",
                                                 format_args!("object fetch failed: {e:#}"),
@@ -4244,13 +4502,13 @@ impl Store {
                 &entry.detail,
                 entry.cost_ms,
                 fetched,
+                producer,
             );
             if adopted.is_ok_and(|ok| ok) {
-                self.count("remote_hit", 1);
-                return true;
+                return Some(entry.cost_ms);
             }
         }
-        false
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4263,6 +4521,7 @@ impl Store {
         detail: &[u8],
         cost_ms: u64,
         fetched: Vec<crate::remote::FetchedObject>,
+        producer: &str,
     ) -> Result<bool> {
         let limit = self.budget()?;
         let total = fetched.iter().fold(
@@ -4274,7 +4533,7 @@ impl Store {
         }
         let dir = self.dir.clone();
         let checkout = crate::why::admission_checkout(&dir);
-        let (_, linked) = entry_outputs(record, "remote fetch");
+        let (_, linked) = entry_outputs(record, producer);
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "remote_publish")?;
         let time = now();
         if wg.tx.exists(self.tables.entries, key)? {
@@ -4350,6 +4609,7 @@ impl Store {
                 &storage::label(named),
                 cost_ms,
                 time,
+                crate::retain::Origin::TakenBack,
             )?;
             crate::retain::variant_scale(
                 &wg.tx,
@@ -8583,6 +8843,7 @@ impl Store {
                 &storage::label(record),
                 cost_ms,
                 time,
+                crate::retain::Origin::Made,
             )?;
             let scale = crate::retain::variant_scale(
                 &wg.tx,
@@ -8860,6 +9121,9 @@ impl Store {
         if limit == 0 {
             // Whoever clears the cache means all it knew, wherever it is.
             crate::kept::forget_all(&dir)?;
+            if let Some(attic) = &self.attic {
+                attic.clear()?;
+            }
         }
         if limit == 0
             && let Ok(pool) = Directory::in_cache(&dir, "direct-test")
@@ -9267,6 +9531,11 @@ impl Store {
             only_there,
             clones: self.clone && clones(&self.dir.join("objects")),
             remote: self.remote.as_ref().map(|r| r.url.clone()),
+            attic: self.attic.as_ref().map(|attic| AtticStats {
+                directory: attic.directory().to_owned(),
+                limit_bytes: attic.most(),
+                stored_bytes: attic.size(),
+            }),
         })
     }
 
@@ -12023,7 +12292,7 @@ mod tests {
         store.force_packed = true;
         let env = crate::manifest::Env::new();
         let mut here = crate::manifest::Here::new(&roots, &env, &[], None, false);
-        assert!(store.pull_remote(&recipe, &mut here, &roots, false));
+        assert!(store.pull_remote(&recipe, &mut here, &roots, false, "Rust compiler"));
         let row = store.object_row(&digest)?.unwrap();
         assert!(row.packed && row.refcount == 2);
         let repaired = store.stats(false)?;

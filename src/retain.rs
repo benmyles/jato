@@ -804,6 +804,15 @@ pub fn recipe_ghost(
     }))
 }
 
+/// Where a new record comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Its command ran.
+    Made,
+    /// It was kept somewhere else, and nobody had to make it again.
+    TakenBack,
+}
+
 /// A new record. Returns the mistake it corrects: a record given up for
 /// room that had the same key, or the same command line with the same
 /// bytes or the same files read.
@@ -819,6 +828,7 @@ pub fn published(
     label: &[u8],
     cost_ms: u64,
     now: i64,
+    origin: Origin,
 ) -> Result<Option<Regret>> {
     let kind = kind_of(outputs);
     let mark = outputs_mark(outputs);
@@ -851,19 +861,23 @@ pub fn published(
     }
     let regret = match found {
         Some((exact, ghost)) => {
-            index::add_counter(rw, tables, REGRETS, 1)?;
-            index::add_counter(rw, tables, REGRET_MS, cost_ms.min(i64::MAX as u64) as i64)?;
-            let bytes = ghost.bytes.min(i64::MAX as u64) as i64;
-            index::add_counter(rw, tables, REGRET_BYTES, bytes)?;
-            index::add_counter(rw, tables, REGRET_EXACT, i64::from(exact))?;
-            if ghost.newer {
-                index::add_counter(rw, tables, REGRETS_NEWER, 1)?;
-                index::add_counter(
-                    rw,
-                    tables,
-                    REGRET_NEWER_MS,
-                    cost_ms.min(i64::MAX as u64) as i64,
-                )?;
+            // It was wanted again either way, which the learned rows below
+            // are told. The totals count work that was done twice.
+            if origin == Origin::Made {
+                index::add_counter(rw, tables, REGRETS, 1)?;
+                index::add_counter(rw, tables, REGRET_MS, cost_ms.min(i64::MAX as u64) as i64)?;
+                let bytes = ghost.bytes.min(i64::MAX as u64) as i64;
+                index::add_counter(rw, tables, REGRET_BYTES, bytes)?;
+                index::add_counter(rw, tables, REGRET_EXACT, i64::from(exact))?;
+                if ghost.newer {
+                    index::add_counter(rw, tables, REGRETS_NEWER, 1)?;
+                    index::add_counter(
+                        rw,
+                        tables,
+                        REGRET_NEWER_MS,
+                        cost_ms.min(i64::MAX as u64) as i64,
+                    )?;
+                }
             }
             Some(Regret {
                 exact,
@@ -1837,7 +1851,17 @@ mod tests {
         let read = [(n >> 32) as u8; 16];
         let label = kind.as_bytes();
         published(
-            rw, tables, id, &key, &recipe, &outputs, &read, label, cost_ms, used,
+            rw,
+            tables,
+            id,
+            &key,
+            &recipe,
+            &outputs,
+            &read,
+            label,
+            cost_ms,
+            used,
+            Origin::Made,
         )?;
         Ok((key, trimmed.entries))
     }

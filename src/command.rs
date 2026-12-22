@@ -1588,7 +1588,7 @@ impl Job {
         })
     }
 
-    fn explain(&self, decision: &str) {
+    pub(crate) fn explain(&self, decision: &str) {
         // Cargo gives every package's build script the same crate name.
         if self.scope == Scope::Unit
             && let Some(package) = self.request.env.get(OsStr::new("CARGO_PKG_NAME"))
@@ -3696,6 +3696,27 @@ impl Job {
         Some(argv)
     }
 
+    /// The options this command's compiler is given now, pointed at a crate
+    /// that isn't there, and the directory it finds itself in.
+    pub(crate) fn options_given(&self) -> Option<(Vec<OsString>, PathBuf)> {
+        let shown = self.shows_work_now();
+        let argv = self.probe_as(
+            Path::new("/jato/probe.rs"),
+            Path::new("/jato/probe"),
+            false,
+            shown,
+        )?;
+        let cwd = self.request.cwd.as_path();
+        let seen = match (
+            shown.then_some(self.shown.as_deref()).flatten(),
+            self.roots.path(roots::WORK),
+        ) {
+            (Some(at), Some(work)) => at.join(cwd.strip_prefix(work).ok()?),
+            _ => cwd.to_owned(),
+        };
+        Some((argv, seen))
+    }
+
     /// Files a tool keeps for its own later runs: locks, and what rustc
     /// saves to compile incrementally. They are neither inputs nor outputs.
     fn recorded_path<'a>(&self, path: &'a Path) -> Option<(u8, &'a Path)> {
@@ -4340,7 +4361,7 @@ fn lookup(
         );
         here.compiler = job.scope == Scope::Unit;
         job.apply_target_dir_said(&mut here);
-        if store.pull_remote(recipe, &mut here, &job.roots, true) {
+        if store.pull_remote(recipe, &mut here, &job.roots, true, job.producer()) {
             if let Lookup::Build(c) = &mut lookup {
                 c.candidates = None;
                 c.manifests.clear();
@@ -23212,6 +23233,38 @@ fn defer_renewal(store: &mut Store, name: &str) -> bool {
     true
 }
 
+/// The one session of this crate that a compilation which just ended left.
+fn session_left(job: &Job, directory: &Path, left: &Left<'_>) -> Result<PathBuf, String> {
+    // The one crate directory of this name that fits.
+    let prefix = format!("{}-", job.name());
+    let named = |name: &OsStr| name.to_string_lossy().starts_with(&prefix);
+    let mut sessions: Vec<PathBuf> = match left {
+        Left::Seen(names, _) => names
+            .iter()
+            .filter(|name| named(name))
+            .filter_map(|name| finished_session(&directory.join(name)))
+            .collect(),
+        Left::Since(since) => fs::read_dir(directory)
+            .map_err(|e| format!("read_dir incremental: {e}"))?
+            .flatten()
+            .filter(|entry| named(&entry.file_name()))
+            .filter_map(|entry| finished_session(&entry.path()))
+            .filter(|session| {
+                fs::metadata(session.join("dep-graph.bin"))
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at >= *since)
+            })
+            .collect(),
+    };
+    let Some(session) = sessions.pop() else {
+        return Err("no finished session found".into());
+    };
+    if sessions.pop().is_some() {
+        return Err("multiple finished sessions found".into());
+    }
+    Ok(session)
+}
+
 /// What a compiler just left in its incremental directory, kept for builds
 /// elsewhere that have nothing to start from: the files of the session it
 /// just finished. Nothing is kept if some is kept already, if that session
@@ -23258,6 +23311,25 @@ pub fn keep_state(
     let begun = Instant::now();
     let mut timing = RecordMetrics::new("lookup", begun, env::var_os("JATO_LOG").is_some());
     let base = state_recipe(job, recipe);
+    let session = match session_left(job, directory, &left) {
+        Ok(session) => session,
+        Err(why) => {
+            log(job.name(), format_args!("did not keep saved state: {why}"));
+            return;
+        }
+    };
+    let unit = match &left {
+        Left::Seen(_, unit) => Some(*unit),
+        Left::Since(_) => None,
+    };
+    crate::elsewhere::note(job, store, &base, &session, unit, cost_ms.unwrap_or(0));
+    // Another checkout gets it from this target directory or from the one
+    // that holds the same. A copy in the cache would take the room of
+    // results, to be given up within minutes.
+    if crate::elsewhere::is_held(job, store, &base) {
+        store.count("state_held_elsewhere", 1);
+        return;
+    }
     let evidence = match &left {
         Left::Seen(_, unit) if crate::accelerated() => crate::incremental::inputs(unit),
         _ => Vec::new(),
@@ -23335,33 +23407,6 @@ pub fn keep_state(
     }
     timing.next("scan");
     let kept: Result<bool, String> = (|| {
-        // The one crate directory of this name that fits.
-        let prefix = format!("{}-", job.name());
-        let named = |name: &OsStr| name.to_string_lossy().starts_with(&prefix);
-        let mut sessions: Vec<PathBuf> = match left {
-            Left::Seen(names, _) => names
-                .iter()
-                .filter(|name| named(name))
-                .filter_map(|name| finished_session(&directory.join(name)))
-                .collect(),
-            Left::Since(since) => fs::read_dir(directory)
-                .map_err(|e| format!("read_dir incremental: {e}"))?
-                .flatten()
-                .filter(|entry| named(&entry.file_name()))
-                .filter_map(|entry| finished_session(&entry.path()))
-                .filter(|session| {
-                    fs::metadata(session.join("dep-graph.bin"))
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|at| at >= since)
-                })
-                .collect(),
-        };
-        let Some(session) = sessions.pop() else {
-            return Err("no finished session found".into());
-        };
-        if sessions.pop().is_some() {
-            return Err("multiple finished sessions found".into());
-        }
         let mut files = Vec::new();
         let mut bytes = 0;
         for entry in fs::read_dir(&session).map_err(|e| format!("read_dir session: {e}"))? {
@@ -23775,6 +23820,11 @@ fn mark_as(job: &Job, store: &Store, shown: bool) -> Option<(Vec<u8>, [u8; 8])> 
     Some((header, mark))
 }
 
+/// The bytes rustc writes for this command line as it is now.
+pub(crate) fn mark_now(job: &Job, store: &Store) -> Option<(Vec<u8>, [u8; 8])> {
+    mark_as(job, store, job.shows_work_now())
+}
+
 /// Says that the last compilation of a crate in a directory of saved
 /// state may have been shown its workspace elsewhere: an empty file
 /// beside the crate's state, which goes when the state does. The compiler
@@ -23954,7 +24004,7 @@ enum SavedState {
     None,
 }
 
-fn compiler_writing(crate_dir: &Path) -> bool {
+pub(crate) fn compiler_writing(crate_dir: &Path) -> bool {
     fs::read_dir(crate_dir).map_or(true, |mut entries| {
         entries.any(|e| {
             e.map_or(true, |entry| {
@@ -23966,7 +24016,7 @@ fn compiler_writing(crate_dir: &Path) -> bool {
 
 /// Hold the donor's own lock while publishing it. Cover flock and the
 /// compiler's POSIX record lock without waiting for a current holder.
-fn session_publication_lock(path: &Path) -> Option<crate::ofd_lock::OfdLock> {
+pub(crate) fn session_publication_lock(path: &Path) -> Option<crate::ofd_lock::OfdLock> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = fs::OpenOptions::new()
         .read(true)
@@ -24000,6 +24050,10 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
         return SavedState::None;
     }
     let kept = state_recipe(job, recipe);
+    if crate::elsewhere::give(job, store, &kept) {
+        store.note_state_given(&kept);
+        return SavedState::Given;
+    }
     let here_where = whereabouts(&job.roots);
     let selection =
         crate::incremental::candidates(store, &kept, &job.roots, Some((directory, &here_where)));

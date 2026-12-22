@@ -789,7 +789,7 @@ fn lookup_test(
             return Ok(matched);
         }
         let mut here = Here::new(roots, &req.env, &path, None, false);
-        if !store.pull_remote(recipe, &mut here, roots, false) {
+        if !store.pull_remote(recipe, &mut here, roots, false, "test run") {
             return Ok(None);
         }
     }

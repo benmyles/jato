@@ -117,7 +117,7 @@ fn name(key: &Digest) -> String {
 
 /// At most a regular file of a bounded size, never a link, a device or a
 /// pipe that another command left at this name.
-fn read_bounded(path: &Path, most: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path, most: u64) -> Option<Vec<u8>> {
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -203,7 +203,7 @@ impl Shelf {
         }
     }
 
-    fn secret(&self, cache: &Path) -> Option<Digest> {
+    pub fn secret(&self, cache: &Path) -> Option<Digest> {
         *self.secret.get_or_init(|| secret(cache))
     }
 

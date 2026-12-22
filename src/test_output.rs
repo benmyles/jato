@@ -163,7 +163,7 @@ pub fn capture(
                         }
                     }
                     if inherited {
-                        report_holders(label, &writers);
+                        report_holders(label, child.id(), &writers);
                     }
                     break;
                 }
@@ -209,9 +209,26 @@ pub fn capture(
     result
 }
 
+/// The processes there are but this one: those started after `test` in the
+/// order they were, then the others. Numbers that began again from the lowest
+/// put a few of the first among the last.
+fn likeliest_first(test: u32) -> Vec<u32> {
+    let mut pids: Vec<u32> = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|pid| *pid != std::process::id())
+        .collect();
+    pids.sort_unstable_by_key(|pid| (*pid < test, *pid));
+    pids
+}
+
 /// Only a pipe still open after the grace needs a procfs lookup. Check
-/// stdout/stderr first so large descriptor tables cannot hide common holders.
-fn report_holders(label: &str, pipes: &HashSet<PathBuf>) {
+/// stdout/stderr first so large descriptor tables cannot hide common holders,
+/// and first of all in what was started after the `test` itself: on a host
+/// with thousands of processes the time is up before all were looked at.
+fn report_holders(label: &str, test: u32, pipes: &HashSet<PathBuf>) {
     let until = Instant::now() + Duration::from_millis(200);
     let mut holders = BTreeMap::new();
     let mut pids = Vec::new();
@@ -232,27 +249,15 @@ fn report_holders(label: &str, pipes: &HashSet<PathBuf>) {
             .trim()
             .replace(char::is_control, "?")
     };
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            if Instant::now() >= until {
-                break;
-            }
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            if pid == std::process::id() {
-                continue;
-            }
-            let p = entry.path();
-            if holds(&p, "1".as_ref()) || holds(&p, "2".as_ref()) {
-                holders.insert(pid, name(&p));
-            } else {
-                pids.push((pid, p));
-            }
+    for pid in likeliest_first(test) {
+        if Instant::now() >= until {
+            break;
+        }
+        let p = Path::new("/proc").join(pid.to_string());
+        if holds(&p, "1".as_ref()) || holds(&p, "2".as_ref()) {
+            holders.insert(pid, name(&p));
+        } else {
+            pids.push((pid, p));
         }
     }
     'pids: for (pid, p) in pids {
@@ -289,4 +294,25 @@ fn report_holders(label: &str, pipes: &HashSet<PathBuf>) {
     let _ = writeln!(io::stderr(), "jato: {msg}");
     crate::command::log(label, &msg);
     crate::why::event(label, &msg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_started_after_a_test_is_looked_at_before_anything_else() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let looked_at = likeliest_first(child.id());
+        let later = looked_at.iter().take_while(|pid| **pid >= child.id());
+        assert!(later.clone().any(|pid| *pid == child.id()));
+        let rest = &looked_at[later.count()..];
+        assert!(rest.iter().all(|pid| *pid < child.id()), "{looked_at:?}");
+        assert!(!looked_at.contains(&std::process::id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }

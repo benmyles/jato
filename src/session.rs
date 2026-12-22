@@ -1125,6 +1125,13 @@ impl Server {
                         store.tend_plans_until(&tender.stop);
                         tender.return_store(store);
                     });
+                let attic = std::thread::Builder::new()
+                    .name("jato-attic".into())
+                    .spawn_scoped(scope, move || {
+                        let mut store = tender.store();
+                        crate::attic::tend_until(&mut store, &tender.stop);
+                        tender.return_store(store);
+                    });
                 let mut active: Vec<std::sync::Weak<UnixStream>> = Vec::new();
                 for stream in listener.incoming().flatten() {
                     if server.stop.load(Ordering::Acquire) {
@@ -1142,6 +1149,9 @@ impl Server {
                             server.unusable(&format!("a compiler's request failed: {e:#}"));
                         }
                     });
+                }
+                if let Ok(attic) = &attic {
+                    attic.thread().unpark();
                 }
                 // Cargo has exited. Release abandoned clients, then join even a
                 // recorder queued behind a long index write before using its parts.

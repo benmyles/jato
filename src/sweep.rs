@@ -445,7 +445,7 @@ fn lock_finalized_crate_dir(
     Some(locks)
 }
 
-fn dir_latest_mtime(dir: &Path) -> Option<SystemTime> {
+pub(crate) fn dir_latest_mtime(dir: &Path) -> Option<SystemTime> {
     let meta = fs::symlink_metadata(dir).ok()?;
     if !meta.is_dir() {
         return None;
@@ -720,9 +720,20 @@ pub(crate) fn sweep_target_incremental_bounded_at(
     max_bytes: Option<u64>,
     now: SystemTime,
 ) -> SweepSummary {
-    measured_target_sweep(target, keep, grace, max_age, max_bytes, now, None).0
+    measured_target_sweep(
+        target,
+        keep,
+        grace,
+        max_age,
+        max_bytes,
+        now,
+        None,
+        &|_, _| false,
+    )
+    .0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measured_target_sweep(
     target: &Path,
     keep: usize,
@@ -731,6 +742,7 @@ fn measured_target_sweep(
     max_bytes: Option<u64>,
     now: SystemTime,
     mut budget: Option<ReclaimBudget>,
+    newest: &dyn Fn(&Path, SystemTime) -> bool,
 ) -> (SweepSummary, Duration, bool) {
     let mut reclaim_time = Duration::ZERO;
     let mut deferred = false;
@@ -764,6 +776,7 @@ fn measured_target_sweep(
             continue;
         };
         let (_cargo_lock, busy) = try_cargo_profile_lock(profile);
+        crate::elsewhere::drop_old_notes(&inc, now);
         let Ok(entries) = fs::read_dir(&inc) else {
             continue;
         };
@@ -798,7 +811,9 @@ fn measured_target_sweep(
                 let in_grace = age < grace;
                 let aged_out = max_age.is_some_and(|ma| age >= ma);
                 let excess = keep > 0 && idx >= keep;
-                let should_reclaim = !in_grace && (excess || aged_out);
+                // Other checkouts compile the crate from it, too.
+                let newest = !in_grace && !aged_out && newest(&path, mtime);
+                let should_reclaim = !in_grace && !newest && (excess || aged_out);
                 if should_reclaim
                     && reclaim(&path, busy, stale_working_cutoff, &mut summary, mtime, None)
                         .is_some()
@@ -812,7 +827,7 @@ fn measured_target_sweep(
                 let bytes = disk_bytes(&path);
                 summary.remaining_dirs += 1;
                 summary.remaining_bytes += bytes;
-                if !in_grace && max_bytes.is_some() {
+                if !in_grace && !newest && max_bytes.is_some() {
                     evictable.push((mtime, bytes, path, profile.to_path_buf()));
                 }
             }
@@ -1127,6 +1142,12 @@ pub fn maybe_sweep_target<'a>(
         }
     }
     let started = Instant::now();
+    // The newest state of a command is what other checkouts start from. It
+    // stays for as long as state is kept at all, unless room is short.
+    let copies = (crate::command::saved_state_wanted()
+        && crate::cas::filesystem_deficit(target) == Some(0))
+    .then(|| crate::elsewhere::Copies::of(store, target))
+    .flatten();
     let (summary, reclaim, deferred) = measured_target_sweep(
         target,
         keep,
@@ -1135,6 +1156,11 @@ pub fn maybe_sweep_target<'a>(
         max_bytes,
         SystemTime::now(),
         (!interval.is_zero()).then_some(AUTOMATIC_RECLAIM_BUDGET),
+        &|crate_dir, at| {
+            copies
+                .as_ref()
+                .is_some_and(|copies| copies.is_newest(crate_dir, at))
+        },
     );
     let line = format!(
         "incremental sweep scan_ms={} reclaim_ms={} removed_dirs={} reclaimed_bytes={} remaining_dirs={} remaining_bytes={} deferred={deferred}",
@@ -2794,6 +2820,7 @@ mod tests {
                     duration: Duration::ZERO,
                     deficit: |_| Some(0),
                 }),
+                &|_, _| false,
             );
             assert!(deferred);
             assert_eq!(partial.removed_dirs, 1);
@@ -2838,6 +2865,7 @@ mod tests {
                         |_| Some(42)
                     },
                 }),
+                &|_, _| false,
             );
             assert!(!deferred);
             assert_eq!(all.removed_dirs, 3);

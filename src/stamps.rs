@@ -275,7 +275,18 @@ counters! {
 /// The table above is full: the counts of misses follow it. These are kept
 /// where the last writer classes would have been, and their slots go on
 /// from `MAX_COUNTERS`. APPEND ONLY as well.
-const MORE_COUNTERS: &[&str] = &["build_kept_here", "kept_record_used"];
+const MORE_COUNTERS: &[&str] = &[
+    "build_kept_here",
+    "kept_record_used",
+    "state_from_checkout",
+    "state_held_elsewhere",
+    "attic_hit",
+    "attic_ms",
+    "attic_saved_ms",
+    "attic_stored",
+    "attic_stored_bytes",
+    "attic_removed",
+];
 const MORE_SLOTS: usize = 24;
 const _: () = assert!(MORE_COUNTERS.len() <= MORE_SLOTS);
 

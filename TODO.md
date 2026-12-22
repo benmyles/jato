@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Keep results the cache gives up in a second directory on another disk: 41% of an hour’s compile time on one host went into results the cache had held and given up, most of them 8 to 22 hours earlier (0.22.332).
+- [x] Start a compiler without incremental state from the state in another checkout’s target directory: 620 of 1,827 incremental compilations in an hour started from nothing (0.22.332).
+- [ ] Ask the attic for a command under the other common umasks too, as the cache is asked.
+- [ ] Measure a compiler by a result in the attic that is tied to another checkout, as by one in the cache.
+- [ ] Say in `jato why` when a crate’s metadata changed in nothing but its sources’ checksums and positions: every crate above is compiled again for it, 191 of 235 s of processor time after one line was added to one function of a large workspace.
 - [x] Keep large files packed in the cache where files can be cloned: files of 4 MB and more were 93% of a cache of 220 GiB on one host, which replaced all it held every half hour (0.22.331).
 - [x] Have large archives and programs of a build written in a dozen pieces where Btrfs would compress them into thousands (0.22.331).
 - [x] Leave the number of names a file outside the workspace has out of what a result depends on (0.22.331).

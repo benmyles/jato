@@ -531,7 +531,7 @@ pub fn lookup(
             return Ok(matched);
         }
         let mut here = Here::new(roots, &req.env, &path, None, false);
-        if !store.pull_remote(recipe, &mut here, roots, true) {
+        if !store.pull_remote(recipe, &mut here, roots, true, "build script") {
             return Ok(None);
         }
     }

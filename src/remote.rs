@@ -470,7 +470,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn merge_recipe_lines(new_key: &str, existing: &str) -> String {
+pub(crate) fn merge_recipe_lines(new_key: &str, existing: &str) -> String {
     let mut out = String::with_capacity(existing.len() + 65);
     out.push_str(new_key);
     out.push('\n');
@@ -489,7 +489,7 @@ fn merge_recipe_lines(new_key: &str, existing: &str) -> String {
     out
 }
 
-fn encode_entry_frame(cost_ms: u64, manifest: &[u8], detail: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn encode_entry_frame(cost_ms: u64, manifest: &[u8], detail: &[u8]) -> Result<Vec<u8>> {
     let mlen = u32::try_from(manifest.len()).context("manifest too large for remote")?;
     let dlen = u32::try_from(detail.len()).context("detail too large for remote")?;
     let mut buf = Vec::with_capacity(24 + manifest.len() + detail.len());

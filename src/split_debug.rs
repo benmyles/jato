@@ -159,6 +159,48 @@ pub fn companion(path: &Path, relative: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(expected))
 }
 
+/// The name the object of a saved codegen unit has for the file its
+/// debugging information went to, where that is a unit's of this crate.
+pub fn first_name(saved: &Path, crate_name: &str) -> Result<Option<std::ffi::OsString>> {
+    let data = read_regular(saved)?;
+    let object = object::File::parse(data.as_slice())?;
+    let Some(reference) = referenced(&object)? else {
+        return Ok(None);
+    };
+    let (krate, cgu) = unit_name(&reference).context("not a codegen unit's file")?;
+    ensure!(
+        crate_stem(krate) == crate_name && Some(OsStr::new(cgu)) == saved.file_stem(),
+        "the file belongs to another codegen unit"
+    );
+    Ok(reference.file_name().map(OsStr::to_owned))
+}
+
+/// Give files of a session that is being put together their other names,
+/// then the session its own. Everything or nothing: a file that is in the
+/// way with other bytes leaves all as it was.
+pub fn link_beside(pairs: &[(PathBuf, PathBuf)], staging: &Path, session: &Path) -> bool {
+    let mut created = Vec::new();
+    let placed = pairs
+        .iter()
+        .all(|(from, to)| match fs::hard_link(from, to) {
+            Ok(()) => {
+                created.push(to);
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_regular(to)
+                .and_then(|there| Ok(there == read_regular(from)?))
+                .unwrap_or(false),
+            Err(_) => false,
+        });
+    if placed && fs::rename(staging, session).is_ok() {
+        return true;
+    }
+    for name in created {
+        let _ = fs::remove_file(name);
+    }
+    false
+}
+
 /// Match opaque saved work products by byte digest to the external outputs
 /// of one verified rustc invocation. A cache entry with just incremental
 /// state cannot establish which names the finished objects reference.

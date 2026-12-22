@@ -98,7 +98,7 @@ pub fn staging_directory(incremental: &Path) -> Option<Stage> {
 /// Read at most the admitted number of bytes from the file actually opened.
 /// This speculative lookup may lose a race with an editor. It must never
 /// wait for a writer on a FIFO or follow a replacement symbolic link.
-fn workspace_digest(path: &Path, stamp: Stamp, budget: &mut u64) -> Option<Digest> {
+pub fn workspace_digest(path: &Path, stamp: Stamp, budget: &mut u64) -> Option<Digest> {
     let limit = stamp.size.checked_add(1)?;
     if limit > *budget {
         return None;

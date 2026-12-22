@@ -145,6 +145,7 @@ impl Project {
             .env_remove("JATO_STAMPS_MB")
             .env_remove("JATO_STRAY_GRACE_SECS")
             .env_remove("JATO_KEEP_INCREMENTAL")
+            .env_remove("JATO_STATE_FROM_CHECKOUTS")
             .env_remove("JATO_INCREMENTAL_GRACE")
             .env_remove("JATO_INCREMENTAL_MAX_AGE")
             .env_remove("JATO_TARGET_INCREMENTAL_MAX_BYTES")
@@ -169,6 +170,8 @@ impl Project {
             .env_remove("JATO_STAND_INS")
             .env_remove("JATO_SESSION")
             .env_remove("JATO_TEST_SESSION")
+            .env_remove("JATO_ATTIC")
+            .env_remove("JATO_ATTIC_MAX")
             .env_remove("JATO_REMOTE")
             .env_remove("JATO_REMOTE_READONLY")
             .env_remove("JATO_REMOTE_TOKEN")
@@ -4282,7 +4285,7 @@ fn saved_state_is_taken_up_whichever_way_the_last_compilation_here_was_shown_its
         // keeps the state its compiler saved, shown its workspace
         // elsewhere; its state on disk goes, and the next edit there is
         // compiled told, from the state that is put back.
-        let at_once = [("JATO_KEEP_FOR", "0")];
+        let at_once = [("JATO_KEEP_FOR", "0"), ("JATO_STATE_FROM_CHECKOUTS", "0")];
         edit(&second, "six");
         let (_, turned_down) = build_any(&second, "six", &at_once);
         assert_eq!(turned_down, once, "{mode}");
@@ -20866,12 +20869,42 @@ fn files_in(target: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         .collect()
 }
 
+/// `theirs` are `ours`, byte for byte but for the files `by_name` allows to
+/// differ. The oldest Cargo writes the files a unit was made from in an order
+/// no two of its runs share, so that list is compared without its order.
+fn assert_same_files(
+    ours: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    theirs: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    by_name: impl Fn(&Path) -> bool,
+    what: &str,
+) {
+    assert_eq!(
+        ours.keys().collect::<Vec<_>>(),
+        theirs.keys().collect::<Vec<_>>(),
+        "{what}"
+    );
+    let unordered = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        bytes.sort_unstable();
+        bytes
+    };
+    for (file, bytes) in ours {
+        let name = file.file_name().unwrap().to_string_lossy();
+        let made_from = name.starts_with("dep-") && !name.starts_with("dep-run-build-script");
+        assert!(
+            bytes == &theirs[file]
+                || by_name(file)
+                || made_from && unordered(bytes) == unordered(&theirs[file]),
+            "{what}: {} differs",
+            file.display()
+        );
+    }
+}
+
 /// The build in `target` file for file against one of the same sources
 /// from nothing, made in the same place with a cache of its own. A
 /// library's archive names its objects anew in every compiler session
-/// that keeps state, so it is compared by name alone. The oldest Cargo
-/// writes the files a unit was made from in an order no two of its runs
-/// share, so that list is compared without its order. The build is put
+/// that keeps state, so it is compared by name alone. The build is put
 /// back from `p`'s cache afterwards.
 fn assert_as_from_nothing(p: &Project, target: &Path, cache: &str) {
     let ours = files_in(target);
@@ -20881,27 +20914,8 @@ fn assert_as_from_nothing(p: &Project, target: &Path, cache: &str) {
             .env("JATO_CACHE_DIR", p.temp.path().join(cache))
             .arg("build"),
     );
-    let nothing = files_in(target);
-    assert_eq!(
-        ours.keys().collect::<Vec<_>>(),
-        nothing.keys().collect::<Vec<_>>()
-    );
-    let unordered = |bytes: &[u8]| {
-        let mut bytes = bytes.to_vec();
-        bytes.sort_unstable();
-        bytes
-    };
-    for (file, bytes) in &ours {
-        let name = file.file_name().unwrap().to_string_lossy();
-        let made_from = name.starts_with("dep-") && !name.starts_with("dep-run-build-script");
-        assert!(
-            bytes == &nothing[file]
-                || file.extension().is_some_and(|kind| kind == "rlib")
-                || made_from && unordered(bytes) == unordered(&nothing[file]),
-            "{} differs",
-            file.display()
-        );
-    }
+    let archive = |file: &Path| file.extension().is_some_and(|kind| kind == "rlib");
+    assert_same_files(&ours, &files_in(target), archive, cache);
     p.clean();
     let hits = p.count("build_hit");
     p.run(&["build"]);
@@ -24542,10 +24556,12 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
         return;
     }
     let p = Project::whole();
-    // With the pauses a person leaves between edits.
+    // With the pauses a person leaves between edits, and from the cache
+    // alone, as where the other checkouts' target directories are gone.
     let command = |root: &Path| {
         let mut cmd = p.command_in(root);
-        cmd.env("JATO_EDIT_WINDOW", "600");
+        cmd.env("JATO_EDIT_WINDOW", "600")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0");
         cmd
     };
     let run = |root: &Path| String::from_utf8(success(command(root).args(["run", "-q"])).stdout);
@@ -25792,6 +25808,13 @@ fn object_files(incremental: &Path, krate: &str) -> (usize, usize) {
 
 #[test]
 fn rustc_accepts_and_verifies_saved_state_from_another_checkout() {
+    // From the cache alone, and from the other checkouts' own directories.
+    for checkouts in ["0", "1"] {
+        verify_state_from_another_checkout(checkouts);
+    }
+}
+
+fn verify_state_from_another_checkout(checkouts: &str) {
     let Some(rustc) = std::env::var_os("JATO_TEST_NIGHTLY") else {
         return;
     };
@@ -25817,6 +25840,7 @@ fn rustc_accepts_and_verifies_saved_state_from_another_checkout() {
         cmd.env("CARGO", &cargo)
             .env("RUSTC", &rustc)
             .env("RUSTFLAGS", "-Zincremental-info -Zincremental-verify-ich")
+            .env("JATO_STATE_FROM_CHECKOUTS", checkouts)
             .env_remove("RUSTUP_TOOLCHAIN")
             .env("JATO_EDIT_WINDOW", "600");
         cmd
@@ -25877,7 +25901,7 @@ fn rustc_accepts_and_verifies_saved_state_from_another_checkout() {
     let third = checkout("third");
     success(command(&third).args(["build"]));
     let from = fs::read_dir(p.root.join("target/debug/incremental")).unwrap();
-    for krate in from.flatten() {
+    for krate in from.flatten().filter(|entry| entry.path().is_dir()) {
         let to = third
             .join("target/debug/incremental")
             .join(krate.file_name());
@@ -25956,6 +25980,447 @@ fn rustc_accepts_and_verifies_saved_state_from_another_checkout() {
     assert!(!said.contains("ignoring cache"), "{said}");
     let (kept, compiled) = object_files(&seventh.join("target/debug/incremental"), "leaf-");
     assert!(kept > 0 && compiled > 0, "{kept} kept, {compiled} compiled");
+}
+
+/// Two modules of a library to a program, so that a compiler with state has
+/// something to leave as it was.
+fn checkout_with_state(root: &Path, more: &str) {
+    populate(root);
+    write(
+        root.join("Cargo.toml"),
+        &format!(
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={{path='leaf'}}\n[profile.dev]\n{more}"
+        ),
+    );
+    write(
+        root.join("leaf/src/lib.rs"),
+        "mod value; mod other; mod third; pub fn value() -> String { format!(\"{}{}{}\", value::value(), other::value(), third::value()) }",
+    );
+    for module in ["value", "other", "third"] {
+        leaf_module(root, module, module);
+    }
+}
+
+fn leaf_module(root: &Path, module: &str, text: &str) {
+    write(
+        root.join(format!("leaf/src/{module}.rs")),
+        &format!("pub fn value() -> String {{ String::from(\"{text} \") }}"),
+    );
+}
+
+#[test]
+fn a_compiler_without_state_starts_from_what_the_nearest_checkout_s_target_holds() {
+    if !observes() {
+        return;
+    }
+    // Under the pinned nightly the compiler says when it turns state down
+    // and checks every result it takes from it, and behind a pause an
+    // object file that was there before it started is much older than one
+    // it writes.
+    let nightly = std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from);
+    for mode in ["units", "whole", "wrapper"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let slow = p.temp.path().join("slow/rustc");
+        if let Some(rustc) = &nightly {
+            write(
+                &slow,
+                &format!("#!/bin/sh\nsleep 0.2\nexec '{}' \"$@\"\n", rustc.display()),
+            );
+            fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        let log = p.temp.path().join("decisions.log");
+        let run_as = |mode: &str, root: &Path, command: &str, more: &[(&str, &str)]| {
+            let _ = fs::remove_file(&log);
+            let cargo = nightly
+                .as_deref()
+                .map(|rustc| rustc.with_file_name("cargo"))
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO")));
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(&cargo, root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                let mut cmd = p.command_in(root);
+                cmd.env("CARGO", &cargo);
+                cmd
+            };
+            if nightly.is_some() {
+                cmd.env("RUSTC", &slow)
+                    .env("RUSTFLAGS", "-Zincremental-info -Zincremental-verify-ich")
+                    .env_remove("RUSTUP_TOOLCHAIN");
+            }
+            for (name, value) in more {
+                cmd.env(name, value);
+            }
+            let built = success(cmd.arg(command).env("JATO_LOG", &log));
+            let said = String::from_utf8_lossy(&built.stderr);
+            assert!(!said.contains("ignoring cache"), "{mode}: {said}");
+            fs::read_to_string(&log).unwrap_or_default()
+        };
+        let run =
+            |root: &Path, command: &str, more: &[(&str, &str)]| run_as(mode, root, command, more);
+        let printed = |root: &Path| {
+            let out = success(&mut Command::new(root.join("target/debug/app")));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let started = |log: &str, name: &str| {
+            logged(log, name)
+                .into_iter()
+                .find(|line| line.contains("its compiler starts from what one of"))
+        };
+        // Cargo alone tells nobody that it is done: a wrapper's target
+        // directory is known once a build of Jato's own has ended there.
+        let known = |root: &Path, command: &str| {
+            if mode == "wrapper" {
+                run_as("units", root, command, &[]);
+            }
+        };
+        let checkout = |name: &str| {
+            let root = p.temp.path().join(name).join("checkout");
+            checkout_with_state(&root, "");
+            root
+        };
+        // Two checkouts whose sources differ in one module.
+        let first = checkout("first");
+        run(&first, "build", &[]);
+        known(&first, "build");
+        let second = checkout("the/second");
+        leaf_module(&second, "other", "changed");
+        run(&second, "build", &[]);
+        known(&second, "build");
+
+        // A third is nearer to the first, though the second is newer.
+        let third = checkout("a/third");
+        leaf_module(&third, "third", "edited");
+        let before = p.count("state_from_checkout");
+        let decided = run(&third, "build", &[]);
+        assert_eq!(printed(&third), "value other edited \n", "{mode}");
+        let from = started(&decided, "leaf").unwrap_or_else(|| panic!("{mode}: {decided}"));
+        assert!(
+            from.contains(&*first.to_string_lossy()) && from.contains("the nearest of 2"),
+            "{mode}: {from}"
+        );
+        assert!(started(&decided, "app").is_some(), "{mode}: {decided}");
+        assert_eq!(p.count("state_from_checkout"), before + 2, "{mode}");
+        if nightly.is_some() {
+            let (kept, compiled) = object_files(&third.join("target/debug/incremental"), "leaf-");
+            assert!(
+                kept > 0 && compiled > 0,
+                "{mode}: {kept} kept, {compiled} compiled"
+            );
+        }
+        // From then on it has state of its own.
+        leaf_module(&third, "value", "again");
+        let decided = run(&third, "build", &[]);
+        assert_eq!(printed(&third), "again other edited \n", "{mode}");
+        assert_eq!(started(&decided, "leaf"), None, "{mode}");
+
+        // A fourth is nearer to the second. Its compiler starts from that.
+        let fourth = checkout("b/fourth");
+        leaf_module(&fourth, "other", "changed");
+        leaf_module(&fourth, "third", "too");
+        let decided = run(&fourth, "build", &[]);
+        assert_eq!(printed(&fourth), "value changed too \n", "{mode}");
+        let from = started(&decided, "leaf").unwrap_or_else(|| panic!("{mode}: {decided}"));
+        assert!(from.contains(&*second.to_string_lossy()), "{mode}: {from}");
+
+        // What a build made says nothing of a check, and nobody is given
+        // anything where it is not wanted.
+        for (off, name) in [
+            ("JATO_STATE_FROM_CHECKOUTS", "fifth"),
+            ("JATO_SAVED_STATE", "sixth"),
+        ] {
+            let other = checkout(name);
+            leaf_module(&other, "third", name);
+            let decided = run(&other, "build", &[(off, "0")]);
+            assert_eq!(started(&decided, "leaf"), None, "{mode}: {off}");
+            assert_eq!(printed(&other), format!("value other {name} \n"), "{mode}");
+        }
+        let checked = checkout("seventh");
+        leaf_module(&checked, "third", "checked");
+        let decided = run(&checked, "check", &[]);
+        assert_eq!(started(&decided, "leaf"), None, "{mode}: {decided}");
+        known(&checked, "check");
+        let checked = checkout("eighth");
+        leaf_module(&checked, "third", "checked again");
+        let decided = run(&checked, "check", &[]);
+        assert!(started(&decided, "leaf").is_some(), "{mode}: {decided}");
+    }
+}
+
+#[test]
+fn state_another_command_saved_since_or_a_compiler_is_using_is_left_where_it_is() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let log = p.temp.path().join("decisions.log");
+    let run = |root: &Path, more: &[(&str, &str)]| {
+        let _ = fs::remove_file(&log);
+        let mut cmd = p.command_in(root);
+        for (name, value) in more {
+            cmd.env(name, value);
+        }
+        success(cmd.arg("build").env("JATO_LOG", &log));
+        let decided = fs::read_to_string(&log).unwrap_or_default();
+        let lines = logged(&decided, "leaf");
+        let given = lines
+            .iter()
+            .any(|line| line.contains("its compiler starts from what one of"));
+        let left = lines
+            .into_iter()
+            .find(|line| line.starts_with("left the state in "))
+            .unwrap_or_default();
+        (given, left)
+    };
+    let checkout = |name: &str, text: &str| {
+        let root = p.temp.path().join(name);
+        checkout_with_state(&root, "");
+        leaf_module(&root, "third", text);
+        root
+    };
+    let donor = checkout("donor", "donor");
+    run(&donor, &[]);
+    let session = || {
+        let crates = donor.join("target/debug/incremental");
+        let leaf = fs::read_dir(crates)
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("leaf-"))
+            .unwrap()
+            .path();
+        fs::read_dir(leaf)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.is_dir())
+            .unwrap()
+    };
+    // The cache's own copy would do as well: it is not wanted here.
+    let from_checkouts_alone = |root: &Path| {
+        success(p.command_in(root).args(["gc", "1"]));
+        run(root, &[])
+    };
+
+    // A compiler holds what it starts from and what it writes.
+    let lock = |session: &Path| {
+        let name = session.file_name().unwrap().to_str().unwrap();
+        session.with_file_name(format!("{}.lock", name.rsplit_once('-').unwrap().0))
+    };
+    let held = fs::File::open(lock(&session())).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&held), libc::LOCK_EX) },
+        0
+    );
+    let busy = checkout("busy", "busy");
+    let (given, left) = from_checkouts_alone(&busy);
+    assert!(!given && left.contains("its session is in use"), "{left}");
+    drop(held);
+    let free = checkout("free", "free");
+    let (given, left) = from_checkouts_alone(&free);
+    assert!(given, "{left}");
+
+    // Cargo alone gives the compiler other options for the same crate and
+    // leaves its state in the same place.
+    for root in [&busy, &free] {
+        fs::remove_dir_all(root.join("target")).unwrap();
+    }
+    leaf_module(&donor, "third", "by Cargo alone");
+    let mut plain = p.command_in(&donor);
+    plain.env("JATO_DISABLE", "1");
+    success(plain.arg("build"));
+    let late = checkout("late", "late");
+    let (given, left) = from_checkouts_alone(&late);
+    assert!(
+        !given && left.contains("it was saved by another command since"),
+        "{left}"
+    );
+    let printed = success(&mut Command::new(late.join("target/debug/app"))).stdout;
+    assert_eq!(printed, b"value other late \n");
+}
+
+#[test]
+fn state_from_another_checkout_brings_its_files_of_debugging_information() {
+    if !observes() {
+        return;
+    }
+    for mode in ["units", "whole"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let log = p.temp.path().join("decisions.log");
+        let run = |root: &Path| {
+            let _ = fs::remove_file(&log);
+            success(p.command_in(root).arg("build").env("JATO_LOG", &log));
+            fs::read_to_string(&log).unwrap_or_default()
+        };
+        let checkout = |name: &str| {
+            let root = p.temp.path().join(name).join("checkout");
+            checkout_with_state(&root, "debug=1\nsplit-debuginfo='unpacked'\n");
+            leaf_module(&root, "third", name);
+            root
+        };
+        let donor = checkout("donor");
+        run(&donor);
+        let from = made_for_one_run(&donor.join("target"), "leaf");
+        archive_and_what_it_names(&from, mode);
+
+        let here = checkout("here");
+        let decided = run(&here);
+        for name in ["leaf", "app"] {
+            assert!(
+                logged(&decided, name)
+                    .iter()
+                    .any(|line| line.contains("its compiler starts from what one of")),
+                "{mode}: {name}: {decided}"
+            );
+        }
+        // Every object of the archive names a file that is there, those of
+        // the modules nobody edited one of the donor's.
+        let made = made_for_one_run(&here.join("target"), "leaf");
+        let mut named = archive_and_what_it_names(&made, mode);
+        named.retain(|file, _| file.ends_with(".dwo"));
+        let (theirs, own): (Vec<_>, Vec<_>) =
+            named.iter().partition(|(file, _)| from.contains_key(*file));
+        assert!(
+            !theirs.is_empty() && !own.is_empty(),
+            "{mode}: {:?}",
+            named.keys()
+        );
+        for (file, bytes) in theirs {
+            assert!(
+                from[file] == *bytes,
+                "{mode}: {file} differs from the donor's"
+            );
+        }
+        // The program names files of both crates.
+        let program = fs::read(here.join("target/debug/app")).unwrap();
+        let mut beside = std::collections::BTreeSet::new();
+        let mut dirs = vec![here.join("target")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                if !entry.path().is_dir() {
+                    beside.insert(file);
+                } else if file != "incremental" {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        let wanted = debug_files_named(&program);
+        assert!(!wanted.is_empty(), "{mode}");
+        for file in &wanted {
+            assert!(beside.contains(file), "{mode}: {file} is not in {beside:?}");
+        }
+
+        // The next edit starts from what this one left.
+        leaf_module(&here, "value", "again");
+        run(&here);
+        let made = made_for_one_run(&here.join("target"), "leaf");
+        archive_and_what_it_names(&made, mode);
+        let out = success(&mut Command::new(here.join("target/debug/app"))).stdout;
+        assert_eq!(out, b"again other here \n", "{mode}");
+
+        // The build is recorded whole and put back in an empty target with
+        // the files its archive names.
+        if mode == "whole" {
+            fs::remove_dir_all(here.join("target")).unwrap();
+            let hits = p.count("build_hit");
+            run(&here);
+            assert_eq!(p.count("build_hit"), hits + 1);
+            let made = made_for_one_run(&here.join("target"), "leaf");
+            archive_and_what_it_names(&made, mode);
+        }
+    }
+}
+
+#[test]
+fn a_sweep_leaves_the_newest_state_of_a_command_for_the_other_checkouts() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let log = p.temp.path().join("decisions.log");
+    let run = |root: &Path, more: &[(&str, &str)]| {
+        let _ = fs::remove_file(&log);
+        let mut cmd = p.command_in(root);
+        for (name, value) in more {
+            cmd.env(name, value);
+        }
+        success(cmd.arg("build").env("JATO_LOG", &log));
+        fs::read_to_string(&log).unwrap_or_default()
+    };
+    // No room for any state, and no time to wait before it goes.
+    let full = [
+        ("JATO_SWEEP_INTERVAL", "0"),
+        ("JATO_INCREMENTAL_GRACE", "0"),
+        ("JATO_TARGET_INCREMENTAL_MAX_BYTES", "1"),
+    ];
+    let and = |more: &[(&'static str, &'static str)]| [&full[..], more].concat();
+    let checkout = |name: &str| {
+        let root = p.temp.path().join(name);
+        checkout_with_state(&root, "");
+        leaf_module(&root, "third", name);
+        root
+    };
+    let crates = |root: &Path| {
+        fs::read_dir(root.join("target/debug/incremental"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry.path().is_dir() && !entry.file_name().to_string_lossy().starts_with('.')
+            })
+            .count()
+    };
+    let older = checkout("older");
+    run(&older, &[]);
+    let newer = checkout("newer");
+    run(&newer, &[]);
+    assert_eq!((crates(&older), crates(&newer)), (2, 2));
+
+    // The newest of both crates stays, in whichever target it is. The one
+    // that was made before goes where it is in the way.
+    run(&newer, &full);
+    assert_eq!(crates(&newer), 2);
+    run(&older, &full);
+    assert_eq!((crates(&older), crates(&newer)), (0, 2));
+    let third = checkout("third");
+    let decided = run(&third, &[]);
+    assert!(
+        logged(&decided, "leaf").iter().any(|line| {
+            line.contains("its compiler starts from what one of")
+                && line.contains(&*newer.to_string_lossy())
+        }),
+        "{decided}"
+    );
+    // Now that is the newest, and the other one's may go.
+    run(&newer, &full);
+    assert_eq!((crates(&newer), crates(&third)), (0, 2));
+
+    // None stays for longer than state is kept, where the disk is short, or
+    // where no compiler starts from another checkout's.
+    for more in [
+        ("JATO_INCREMENTAL_MAX_AGE", "1"),
+        ("JATO_MIN_FREE", "1000000GiB"),
+        ("JATO_STATE_FROM_CHECKOUTS", "0"),
+        ("JATO_SAVED_STATE", "0"),
+    ] {
+        leaf_module(&third, "third", more.0);
+        run(&third, &[]);
+        assert_eq!(crates(&third), 2, "{more:?}");
+        run(&third, &full);
+        assert_eq!(crates(&third), 2, "{more:?}");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        run(&third, &and(&[more]));
+        assert_eq!(crates(&third), 0, "{more:?}");
+    }
 }
 
 #[test]
@@ -33139,6 +33604,188 @@ fn watcher_routes_through_jato_and_gets_whole_build_hit_on_undo() {
     let _ = child.0.wait();
 }
 
+/// A library, a program above it, and a build script that has C compiled
+/// and archived.
+fn checkout_with_c(root: &Path) {
+    populate(root);
+    write(
+        root.join("value.c"),
+        "#include \"value.h\"\nint c_value(void) { return VALUE; }\n",
+    );
+    write(root.join("value.h"), "#define VALUE 7\n");
+    write(
+        root.join("build.rs"),
+        r#"use std::process::Command;
+fn main() {
+    println!("cargo:rerun-if-changed=value.c");
+    println!("cargo:rerun-if-changed=value.h");
+    let out = std::env::var("OUT_DIR").unwrap();
+    let object = format!("{out}/value.o");
+    let archive = format!("{out}/libvalue.a");
+    assert!(Command::new("cc").args(["-c", "value.c", "-o", &object]).status().unwrap().success());
+    assert!(Command::new("ar").args(["crsD", &archive, &object]).status().unwrap().success());
+    println!("cargo:rustc-link-search=native={out}");
+    println!("cargo:rustc-link-lib=static=value");
+}
+"#,
+    );
+    write(
+        root.join("src/main.rs"),
+        "extern \"C\" { fn c_value() -> i32; } fn main() { println!(\"{} {}\", leaf::value(), unsafe { c_value() }); }",
+    );
+}
+
+#[test]
+fn what_the_cache_gave_up_is_taken_back_from_the_attic() {
+    if !observes() {
+        return;
+    }
+    for mode in ["units", "whole", "wrapper"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        // Under a Cargo that only starts the wrapper a build script is
+        // Cargo's own to run.
+        let least = if mode == "wrapper" { 2 } else { 3 };
+        checkout_with_c(&p.root);
+        let attic = p.temp.path().join("attic");
+        let log = p.temp.path().join("decisions.log");
+        // Each build is one from nothing, in the same place: a build script
+        // that prints its directory is answered nowhere else.
+        let target = p.root.join("target");
+        let build = |more: &[(&str, &str)]| {
+            let _ = fs::remove_file(&log);
+            let _ = fs::remove_dir_all(&target);
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(Path::new(env!("CARGO")), &p.root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                p.command()
+            };
+            for (name, value) in more {
+                cmd.env(name, value);
+            }
+            success(cmd.arg("build").env("JATO_LOG", &log));
+            let said = success(&mut Command::new(target.join("debug/app"))).stdout;
+            let log = fs::read_to_string(&log).unwrap();
+            let ran: Vec<_> = log
+                .lines()
+                .filter(|line| line.contains("] stored: ran ") && !line.contains(" [cargo] "))
+                .map(str::to_owned)
+                .collect();
+            (String::from_utf8(said).unwrap(), ran)
+        };
+        let set = success(p.command().arg("attic").arg(&attic).arg("1GiB"));
+        assert_eq!(
+            String::from_utf8_lossy(&set.stdout),
+            format!("{} (0 of {} bytes)\n", attic.display(), 1u64 << 30)
+        );
+        let (said, ran) = build(&[]);
+        assert_eq!(said, "one:none 7\n", "{mode}");
+        assert!(ran.len() >= least, "{mode}: {ran:?}");
+        let ours = files_in(&target);
+        success(p.command().args(["attic", "--fill"]));
+        let copies = p.count("attic_stored");
+        assert!(copies >= 3, "{mode}: {}", p.stats());
+
+        // The cache has given everything up. Nothing is made again, and
+        // what is there is what the first build made.
+        let give_up = || {
+            success(p.command().args(["gc", "1"]));
+            let left: Value = serde_json::from_slice(&p.run(&["stats", "--json"]).stdout).unwrap();
+            assert_eq!(left["entries"], 0, "{mode}");
+        };
+        give_up();
+        let (said, ran) = build(&[]);
+        assert_eq!(said, "one:none 7\n", "{mode}");
+        assert_eq!(ran, [""; 0], "{mode}");
+        assert!(p.count("attic_hit") >= 3, "{mode}: {}", p.stats());
+        assert!(p.count("attic_saved_ms") > 0, "{mode}: {}", p.stats());
+        assert_same_files(&ours, &files_in(&target), |_| false, mode);
+
+        // The cache holds them again, with no more copies to make.
+        let (_, ran) = build(&[]);
+        assert_eq!(ran, [""; 0], "{mode}");
+        success(p.command().args(["attic", "--fill"]));
+        assert_eq!(p.count("attic_stored"), copies, "{mode}: {}", p.stats());
+
+        // What it was made from has changed: nobody is given what it was.
+        give_up();
+        write(p.root.join("value.h"), "#define VALUE 8\n");
+        write(p.root.join("leaf/src/text file"), "two");
+        let (said, ran) = build(&[]);
+        assert_eq!(said, "two:none 8\n", "{mode}");
+        assert!(ran.len() >= least, "{mode}: {ran:?}");
+        write(p.root.join("value.h"), "#define VALUE 7\n");
+        write(p.root.join("leaf/src/text file"), "one");
+
+        // Without the attic all of it is made again, and a cleared cache
+        // leaves nothing there.
+        give_up();
+        let (_, ran) = build(&[("JATO_ATTIC", "0")]);
+        assert!(ran.len() >= least, "{mode}: {ran:?}");
+        success(p.command().args(["gc", "0"]));
+        assert!(!attic.join("v1").exists(), "{mode}");
+        let (_, ran) = build(&[]);
+        assert!(ran.len() >= least, "{mode}: {ran:?}");
+        let unset = success(p.command().args(["attic", "--unset"]));
+        assert_eq!(unset.stdout, b"none\n");
+    }
+}
+
+#[test]
+fn a_build_copies_results_to_the_attic_while_it_runs() {
+    if !observes() {
+        return;
+    }
+    for whole in [false, true] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let attic = p.temp.path().join("attic");
+        let go = p.temp.path().join("go");
+        success(p.command().arg("attic").arg(&attic));
+        // The library is done long before this build script.
+        write(
+            p.root.join("build.rs"),
+            &format!(
+                "fn main() {{ println!(\"cargo:rerun-if-changed=build.rs\"); while !std::path::Path::new({go:?}).exists() {{ std::thread::sleep(std::time::Duration::from_millis(20)); }} }}"
+            ),
+        );
+        let mut running = p.command().arg("build").spawn().unwrap();
+        let copied = || {
+            let shards = fs::read_dir(attic.join("v1/recipes")).ok()?;
+            shards
+                .flatten()
+                .find_map(|shard| fs::read_dir(shard.path()).ok()?.flatten().next())
+        };
+        let start = std::time::Instant::now();
+        while copied().is_none() && start.elapsed().as_secs() < 90 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let there = copied().is_some();
+        write(&go, "");
+        assert!(running.wait().unwrap().success());
+        assert!(
+            there,
+            "nothing was copied while the build ran: {}",
+            p.stats()
+        );
+        assert!(p.count("attic_stored") >= 1, "{}", p.stats());
+        // Its end is not held up by what there is left to copy.
+        success(p.command().args(["attic", "--fill"]));
+        success(p.command().args(["gc", "1"]));
+        p.clean();
+        p.run(&["build"]);
+        assert!(p.count("attic_hit") >= 3, "{}", p.stats());
+    }
+}
+
 #[test]
 fn remote_cache_shares_whole_builds_over_file_and_http_and_rejects_corruption() {
     use std::collections::HashMap;
@@ -36879,17 +37526,20 @@ fn edited_split_debug_units_keep_the_companions_referenced_by_the_linked_program
     if !observes() {
         return;
     }
-    let temp = scratch();
-    let out = success(
-        Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/split_debug.py"))
-            .arg(temp.path())
-            .arg(env!("CARGO_BIN_EXE_jato"))
-            .arg(env!("CARGO")),
-    );
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if line.starts_with("not run here") {
-            eprintln!("{line}");
+    for route in ["cache", "checkout"] {
+        let temp = scratch();
+        let out = success(
+            Command::new("python3")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/split_debug.py"))
+                .arg(temp.path())
+                .arg(env!("CARGO_BIN_EXE_jato"))
+                .arg(env!("CARGO"))
+                .arg(route),
+        );
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if line.starts_with("not run here") {
+                eprintln!("{line}");
+            }
         }
     }
 }
@@ -56076,6 +56726,7 @@ fn an_older_incremental_session_matches_a_divergent_checkout() {
         cmd.env("JATO_ACCELERATE", if enabled { "1" } else { "0" })
             .env("JATO_STATE_MIN_MS", "0")
             .env("JATO_KEEP_FOR", "600")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0")
             .env("JATO_LOG", "debug");
         if let Some(rustc) = nightly.as_deref() {
             cmd.env("CARGO", Path::new(rustc).with_file_name("cargo"))
@@ -56378,6 +57029,7 @@ fn a_newer_closer_saved_state_can_supply_a_warm_compiler() {
         let mut cmd = p.command_in(root);
         cmd.env("JATO_ACCELERATE", "1")
             .env("JATO_KEEP_FOR", "600")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0")
             .env("JATO_LOG", &trace);
         if let Some(rustc) = nightly.as_deref() {
             cmd.env("CARGO", Path::new(rustc).with_file_name("cargo"))
@@ -56533,6 +57185,7 @@ fn warm_session_uses_current_macro_listings_and_build_script_values() {
             p.command_in(root)
                 .env("JATO_ACCELERATE", "1")
                 .env("JATO_WHOLE_BUILDS", "0")
+                .env("JATO_STATE_FROM_CHECKOUTS", "0")
                 .env("JATO_LOG", &trace)
                 .arg("build"),
         );
@@ -63296,6 +63949,7 @@ fn saved_state_for_never_given_recipes_declines_and_probes_one_in_eight() {
         let mut cmd = proj.command_in(root);
         cmd.env("JATO_KEEP_FOR", "0")
             .env("JATO_STATE_MIN_MS", "0")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0")
             .env("JATO_WHOLE_BUILDS", "0")
             .env("JATO_EDIT_WINDOW", "0");
         if retain_off {

@@ -1,5 +1,48 @@
 # Work journal
 
+## 2026-12-22 · Jato 0.22.332
+
+Two things were made again on the shared host that somebody there still had, or had had until that morning.
+
+Findings (25 worktrees and one cache of 110 GiB, one hour):
+
+- 41.3% of 30,018 s of compilation were for results the cache had held and given up for room, most of them 8 to 22 hours before. 32.3% had no matching result anywhere, 11.4% followed a changed source.
+- 620 of 1,827 incremental compilations started without state, 18,920 of 60,908 s of processor time. The cache had their command’s state in few cases. Another worktree’s target directory had it in most.
+- The system disks of the host were nearly idle and had 590 GB free. 102,229 results in the cache were worth a copy, 122.5 GB with everything packed.
+
+Changes:
+
+- `src/attic.rs`, `jato attic`: a second directory with copies of what is worth keeping, written while Cargo runs and read when the cache has no result. It is laid out like a `file://` remote, and `pull_from` serves both. A result that is taken back is recorded under its own kind and isn’t counted as made twice.
+- `src/elsewhere.rs`: each target directory says which command’s state it holds, and a compiler without state gets the nearest copy, with its files of debugging information. `keep_state` packs nothing for the cache that another target directory holds.
+- A sweep of incremental state leaves the newest copy that any checkout has.
+- Who holds a test’s output open after the test has ended is looked for among the processes started after it first. Going through all of `/proc` in order took longer than its 200 ms on the shared host with 3,400 processes, and the message named nobody.
+
+Checked on a private clone of ShiftUp (728 compilations, commits 222 files apart, a busy host with 64 threads):
+
+| build from nothing | time |
+|---|---|
+| every result given up, from the attic (806 results, 34.6 s of reading over all threads for 3,322 s of compile time) | 24.8 s |
+| 268 compilations to make again, state from the other checkout’s target directory | 1,095.6 s |
+| the same, state from the cache | 1,091.0 s |
+| the same, no state | 1,250.8 s |
+
+- Half of the 806 results came back within 4 ms, nine in ten within 85 ms, the longest in 2.9 s. 18 took longer to read than to make, 2.4 s in all.
+- 3,036 results (7.0 GB) were copied to the attic in 96 s, before small files were packed in one go.
+- Going through 24 versions of a command with 2,000 inputs each takes 30 ms when none fits.
+- After one line was added to one function of the largest crate, 127 s: 38 s for that crate and the rest for the 13 above it, though nothing they use had changed. Its metadata holds the checksum and the positions of its sources. That is the compiler’s and stays for later.
+
+Tests added:
+
+| test | what it shows |
+|---|---|
+| `attic::tests::what_the_cache_gives_up_comes_back` | bytes, kind and cost come back; whole builds and state aren’t copied; a cleared cache stays cleared |
+| `attic::tests::a_damaged_copy_is_a_miss_and_is_made_again` | entry or object cut short, changed or gone |
+| `attic::tests::what_was_used_longest_ago_goes_first`, `one_process_makes_copies_and_only_in_a_directory_that_is_the_callers` | the trim and the lock |
+| `cargo::what_the_cache_gave_up_is_taken_back_from_the_attic` | nothing is compiled, as units, whole and under a plain wrapper, and the files are the same |
+| `cargo::a_build_copies_results_to_the_attic_while_it_runs` | the supervisor fills it |
+| `test_output::tests::what_was_started_after_a_test_is_looked_at_before_anything_else` | the order of the search |
+| `cargo::a_compiler_without_state_starts_from_what_the_nearest_checkout_s_target_holds`, `state_another_command_saved_since_or_a_compiler_is_using_is_left_where_it_is`, `state_from_another_checkout_brings_its_files_of_debugging_information`, `a_sweep_leaves_the_newest_state_of_a_command_for_the_other_checkouts`, `rustc_accepts_and_verifies_saved_state_from_another_checkout` | the state goes from checkout to checkout and the compiler takes it |
+
 ## 2026-12-22 · Jato 0.22.331
 
 On the shared host the cache replaced everything it held every 25 to 30 minutes, and what it gave up was asked for again.

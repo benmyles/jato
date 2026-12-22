@@ -1,3 +1,4 @@
+mod attic;
 mod cas;
 mod command;
 mod dev;
@@ -50,6 +51,7 @@ mod diag {
         bail!("jato diag requires Linux")
     }
 }
+mod elsewhere;
 mod facts;
 mod install_lock;
 mod jobs;
@@ -210,6 +212,8 @@ Usage
   jato limit [SIZE|--unset]         Read or set this cache directory's budget
   jato memory [SIZE|--unset]       Set RAM budget for hot uncompressed tier & index cache
   jato remote [URL|--unset]        Read or set shared/remote cache (file:// or http://)
+  jato attic [DIR [SIZE]|--unset]  Read or set where results go that the cache gives up
+  jato attic --fill                Copy what the cache has now to that directory
   jato gc [SIZE]                   Evict least-recently-used results to SIZE
   jato sweep [--dry-run] [--json] [--only-target DIR | --exclude-target DIR]...
                           Sweep idle incremental dirs and registered scratch cache objects
@@ -301,6 +305,9 @@ Environment
   JATO_TOOLS=0        Leave the C compilers and assemblers that build scripts
                       start to themselves
   JATO_SAVED_STATE=0  Leave rustc's incremental state out of the cache
+  JATO_STATE_FROM_CHECKOUTS=0
+                      Start no compiler from the incremental state in another
+                      checkout's target directory
   JATO_NOTES=0        Have the kernel report every file call of a watched
                       program; none are told of by the program itself
   JATO_COALESCE=0     Let identical concurrent compilations run independently
@@ -329,6 +336,8 @@ Environment
                       target directory as well
   JATO_SUBVOLUME=0    Never make a Btrfs subvolume for a target directory
   JATO_VERIFY=1       Check restored bytes on filesystems that checksum them
+  JATO_ATTIC          Directory for results the cache gives up (0 for none)
+  JATO_ATTIC_MAX      How much it may hold (default 200 GiB)
   JATO_REMOTE         Shared/remote cache URL (file:///path or http://host[:port][/prefix])
   JATO_REMOTE_READONLY=1
                       Pull from remote cache without pushing local results
@@ -1976,6 +1985,17 @@ fn report(stats: &cas::Stats) -> String {
             mib(stats.hot_bytes)
         );
     }
+    if let Some(attic) = &stats.attic {
+        let _ = writeln!(
+            out,
+            "Attic      {} ({} taken back, {} put there, {} of {})",
+            attic.directory.display(),
+            count("attic_hit"),
+            count("attic_stored"),
+            attic.stored_bytes.map_or_else(|| "not counted".into(), mib),
+            mib(attic.limit_bytes)
+        );
+    }
     if let Some(remote) = &stats.remote {
         let _ = writeln!(
             out,
@@ -2390,6 +2410,38 @@ fn run() -> Result<i32> {
             };
             match url {
                 Some(url) => println!("{url}"),
+                None => println!("none"),
+            }
+        }
+        Some("attic") if args.len() <= 3 => {
+            let mut store = Store::open()?;
+            match args.get(1) {
+                None => (),
+                Some(arg) if arg == "--unset" && args.len() == 2 => store.set_attic(None)?,
+                Some(arg) if arg == "--fill" && args.len() == 2 => {
+                    let tally = attic::fill(&mut store)?;
+                    println!(
+                        "looked at {} results, copied {} of them in {} bytes, removed {} files",
+                        tally.seen, tally.results, tally.bytes, tally.removed
+                    );
+                }
+                Some(arg) => {
+                    let dir = std::path::absolute(arg)?;
+                    let dir = dir.to_str().context("directory must be UTF-8")?;
+                    let size = args
+                        .get(2)
+                        .map(|arg| parse_size(arg.to_str().context("size must be UTF-8")?))
+                        .transpose()?;
+                    store.set_attic(Some((dir, size)))?;
+                }
+            }
+            match store.attic() {
+                Some(attic) => println!(
+                    "{} ({} of {} bytes)",
+                    attic.directory().display(),
+                    attic.size().unwrap_or(0),
+                    attic.most()
+                ),
                 None => println!("none"),
             }
         }

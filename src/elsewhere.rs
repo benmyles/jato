@@ -1,0 +1,814 @@
+//! What rustc saved for compiling a crate again, in the target directories
+//! of other checkouts.
+//!
+//! A worktree that never compiled a crate, or did so hours ago, has no state
+//! for it, and its compiler makes everything from nothing. The target
+//! directory of another checkout often holds state that the same command
+//! saved minutes ago. It is taken from there: where the filesystem clones
+//! files that costs neither time nor room, and it is newer than what the
+//! cache has, which gives up large state first.
+//!
+//! A note beside the crates' directories says which command saved a crate's
+//! state, how the state begins, and of which files it was made. A target
+//! directory can come from anywhere, so a note counts only with a stamp made
+//! with the secret of the cache directory it was written for. rustc still
+//! checks every result in the state against the sources before it uses one.
+use crate::cas::Store;
+use crate::command::{Job, finished_session, log};
+use crate::manifest::{Manifest, State};
+use crate::observe::Stamp;
+use crate::roots::{self, Roots};
+use crate::scan::Digest;
+use crate::wire::{Reader, Writer};
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const PREFIX: &str = ".jato-state.";
+const MAGIC: &[u8; 4] = b"JSN1";
+/// A note of 4096 files takes about 100 KB.
+const MOST: u64 = 4 << 20;
+const MOST_SEEN: usize = 4096;
+/// Sources nobody hashed yet are read to choose between notes, up to this.
+const MOST_READ: u64 = 16 << 20;
+/// As for state from the cache.
+const MOST_FILES: usize = 20_000;
+/// A note whose state is gone still says how this command's state begins.
+const NOTES_LAST: Duration = Duration::from_secs(7 * 86_400);
+/// Where files cannot be cloned they are copied, which has to be worth it.
+const COPIED_PER_MS: u64 = 300 << 10;
+
+/// What is known of the state rustc saved for one crate of one command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    /// Which command, as [`crate::command::state_recipe`] says it.
+    kept: Digest,
+    /// `<crate>-<hash>`, the directory of the crate's sessions.
+    crate_dir: OsString,
+    /// How the state begins: the compiler's version and the bytes that
+    /// stand for the options it was given.
+    header: Vec<u8>,
+    mark: [u8; 8],
+    /// The options as the compiler was given them. Two command lines with
+    /// the same have the same mark.
+    given: Digest,
+    /// How long the compilation took.
+    millis: u64,
+    at: u64,
+    /// The files the compiler read, each with the start of its digest.
+    seen: Vec<(u8, PathBuf, [u8; 8])>,
+}
+
+/// Whether compilers here start from state in other target directories, and
+/// the state here is said to be of use there.
+pub fn enabled() -> bool {
+    std::env::var_os("JATO_STATE_FROM_CHECKOUTS").is_none_or(|v| v != "0")
+}
+
+fn name(crate_name: &str, kept: &Digest) -> String {
+    format!(
+        "{PREFIX}{crate_name}.{}",
+        &blake3::Hash::from(*kept).to_hex()[..32]
+    )
+}
+
+impl Note {
+    fn stamp(secret: &Digest, name: &str, body: &[u8]) -> Digest {
+        let mut hash = blake3::Hasher::new_keyed(secret);
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(body);
+        *hash.finalize().as_bytes()
+    }
+
+    fn encode(&self, secret: &Digest, name: &str) -> Option<Vec<u8>> {
+        let mut w = Writer(Vec::with_capacity(self.seen.len() * 64 + 256));
+        w.0.extend_from_slice(&self.kept);
+        w.bytes(self.crate_dir.as_bytes());
+        w.bytes(&self.header);
+        w.0.extend_from_slice(&self.mark);
+        w.0.extend_from_slice(&self.given);
+        w.number(self.millis);
+        w.number(self.at);
+        w.number(self.seen.len() as u64);
+        for (root, path, _) in &self.seen {
+            w.path(*root, path);
+        }
+        for (_, _, digest) in &self.seen {
+            w.0.extend_from_slice(digest);
+        }
+        let body = zstd::bulk::compress(&w.0, 1).ok()?;
+        let mut file = Vec::with_capacity(MAGIC.len() + 32 + body.len());
+        file.extend_from_slice(MAGIC);
+        file.extend_from_slice(&Self::stamp(secret, name, &body));
+        file.extend_from_slice(&body);
+        Some(file)
+    }
+
+    fn decode(secret: &Digest, name: &str, file: &[u8]) -> Option<Self> {
+        let (stamp, body) = file
+            .strip_prefix(MAGIC.as_slice())?
+            .split_first_chunk::<32>()?;
+        if Self::stamp(secret, name, body) != *stamp {
+            return None;
+        }
+        let body = zstd::bulk::decompress(body, MOST as usize * 4).ok()?;
+        let mut r = Reader(&body);
+        let kept = r.digest().ok()?;
+        let crate_dir = OsString::from_vec(r.bytes().ok()?.to_vec());
+        let header = r.bytes().ok()?.to_vec();
+        let (mark, rest) = r.0.split_first_chunk::<8>()?;
+        let mark = *mark;
+        r.0 = rest;
+        let given = r.digest().ok()?;
+        let millis = r.number().ok()?;
+        let at = r.number().ok()?;
+        let count = r.count().ok()?;
+        let mut paths = Vec::with_capacity(count.min(MOST_SEEN));
+        for _ in 0..count {
+            paths.push(r.path().ok()?);
+        }
+        let (digests, []) = r.0.as_chunks::<8>() else {
+            return None;
+        };
+        if digests.len() != paths.len() {
+            return None;
+        }
+        let seen = paths
+            .into_iter()
+            .zip(digests)
+            .map(|((root, path), digest)| (root, path, *digest))
+            .collect();
+        // One name below the directory the note is in, and nothing else.
+        let one = Path::new(&crate_dir).file_name() == Some(crate_dir.as_os_str());
+        one.then_some(Self {
+            kept,
+            crate_dir,
+            header,
+            mark,
+            given,
+            millis,
+            at,
+            seen,
+        })
+    }
+
+    fn read(secret: &Digest, directory: &Path, name: &str) -> Option<Self> {
+        let bytes = crate::kept::read_bounded(&directory.join(name), MOST)?;
+        Self::decode(secret, name, &bytes)
+    }
+
+    fn write(&self, secret: &Digest, directory: &Path, name: &str) -> Option<()> {
+        let bytes = self.encode(secret, name)?;
+        let mut staging = tempfile::Builder::new()
+            .prefix(PREFIX)
+            .permissions(fs::Permissions::from_mode(0o666))
+            .tempfile_in(directory)
+            .ok()?;
+        staging.write_all(&bytes).ok()?;
+        staging.persist(directory.join(name)).ok()?;
+        Some(())
+    }
+}
+
+/// The options this command's compiler is given, but for the crate it is
+/// pointed at.
+fn given(job: &Job) -> Option<Digest> {
+    let mut hash = blake3::Hasher::new_derive_key("jato options given v1");
+    let (argv, cwd) = job.options_given()?;
+    hash.update(&(argv.len() as u64).to_le_bytes());
+    for arg in argv
+        .iter()
+        .map(OsString::as_os_str)
+        .chain([cwd.as_os_str()])
+    {
+        hash.update(&(arg.len() as u64).to_le_bytes());
+        hash.update(arg.as_bytes());
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
+/// How a session's state begins.
+fn beginning(session: &Path) -> Option<(Vec<u8>, [u8; 8])> {
+    let mut start = Vec::with_capacity(7 + 255 + 8);
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(session.join("dep-graph.bin"))
+        .ok()?
+        .take(7 + 255 + 8)
+        .read_to_end(&mut start)
+        .ok()?;
+    let (header, mark) = crate::command::state_header(&start)?;
+    Some((header.to_vec(), mark.try_into().ok()?))
+}
+
+/// What a compiler read that says how near its sources are to others.
+fn seen(unit: &Manifest) -> Vec<(u8, PathBuf, [u8; 8])> {
+    let short = |digest: &Digest| *digest.first_chunk::<8>().unwrap();
+    crate::incremental::inputs(unit)
+        .into_iter()
+        .filter(|input| input.path.extension() != Some(OsStr::new("rlib")))
+        .take(MOST_SEEN)
+        .filter_map(|input| match &input.state {
+            State::File(digest, _, _) => Some((input.root, input.path, short(digest))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Say beside the state a compilation left which command saved it.
+pub fn note(
+    job: &Job,
+    store: &Store,
+    kept: &Digest,
+    session: &Path,
+    unit: Option<&Manifest>,
+    millis: u64,
+) {
+    if !enabled() {
+        return;
+    }
+    let written = || {
+        let crate_dir = session.parent()?;
+        let directory = crate_dir.parent()?;
+        let secret = store.secret()?;
+        let name = name(job.name(), kept);
+        let (header, mark) = beginning(session)?;
+        let seen = match unit {
+            Some(unit) => seen(unit),
+            // Nobody saw what it read. It was much what the one before
+            // read here.
+            None => Note::read(&secret, directory, &name).map_or_else(Vec::new, |n| n.seen),
+        };
+        Note {
+            kept: *kept,
+            crate_dir: crate_dir.file_name()?.to_owned(),
+            header,
+            mark,
+            given: given(job)?,
+            millis,
+            at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            seen,
+        }
+        .write(&secret, directory, &name)
+    };
+    if written().is_none() {
+        log(job.name(), "could not note which command saved its state");
+    }
+}
+
+/// The directories that hold the same profile's state in the other target
+/// directories Jato knows of.
+fn others(store: &Store, target: &Path, directory: &Path) -> Vec<PathBuf> {
+    let Ok(profile) = directory.strip_prefix(target) else {
+        return Vec::new();
+    };
+    let own = fs::canonicalize(target).unwrap_or_else(|_| target.to_owned());
+    store
+        .tracked_target_paths()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|other| *other != own && !other.starts_with(&own) && !own.starts_with(other))
+        .map(|other| other.join(profile))
+        .collect()
+}
+
+/// Whether another target directory holds state of this command.
+pub fn is_held(job: &Job, store: &Store, kept: &Digest) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let (Some(directory), Some(target), Some(secret)) = (
+        job.facts.incremental.as_deref(),
+        job.roots.path(roots::TARGET),
+        store.secret(),
+    ) else {
+        return false;
+    };
+    let name = name(job.name(), kept);
+    others(store, target, directory).iter().any(|other| {
+        Note::read(&secret, other, &name).is_some_and(|note| {
+            note.kept == *kept && finished_session(&other.join(note.crate_dir)).is_some()
+        })
+    })
+}
+
+/// State of this command in another target directory.
+struct Found {
+    note: Note,
+    directory: PathBuf,
+    session: PathBuf,
+}
+
+/// Which of these were made of files nearest to the ones here: one more for
+/// each file that is the same, one less for each that is not. Files all of
+/// them agree on say nothing.
+fn nearest(found: &[Found], roots: &Roots, store: &Store) -> Vec<i64> {
+    let mut scores = vec![0; found.len()];
+    if found.len() < 2 {
+        return scores;
+    }
+    let mut files: BTreeMap<(u8, &Path), Vec<Option<[u8; 8]>>> = BTreeMap::new();
+    for (at, one) in found.iter().enumerate() {
+        for (root, path, digest) in &one.note.seen {
+            files
+                .entry((*root, path))
+                .or_insert_with(|| vec![None; found.len()])[at] = Some(*digest);
+        }
+    }
+    let mut unread = MOST_READ;
+    for ((root, path), theirs) in files
+        .into_iter()
+        .filter(|(_, theirs)| theirs[1..].iter().any(|one| *one != theirs[0]))
+        .take(MOST_SEEN)
+    {
+        let here = roots.join(root, path).and_then(|path| {
+            let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
+            let stamp = Stamp::of(&meta);
+            store.stamps().get(&stamp).or_else(|| {
+                (root == roots::WORK)
+                    .then(|| crate::incremental::workspace_digest(&path, stamp, &mut unread))?
+            })
+        });
+        let here = here.map(|digest| *digest.first_chunk::<8>().unwrap());
+        for (score, theirs) in scores.iter_mut().zip(theirs) {
+            *score += if theirs == here { 1 } else { -1 };
+        }
+    }
+    // Nobody saw what these were made of.
+    for (score, one) in scores.iter_mut().zip(found) {
+        if one.note.seen.is_empty() {
+            *score = i64::MIN;
+        }
+    }
+    scores
+}
+
+/// Hold a session so that neither rustc nor Jato removes it meanwhile.
+/// rustc holds the session it starts from the same way.
+fn hold_session(session: &Path) -> Option<File> {
+    let name = session.file_name()?.to_str()?;
+    let (stem, _) = name.rsplit_once('-')?;
+    let path = session.with_file_name(format!("{stem}.lock"));
+    let lock = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let opened = lock.metadata().ok()?;
+    if !opened.is_file()
+        || unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
+    {
+        return None;
+    }
+    let named = fs::symlink_metadata(&path).ok()?;
+    ((opened.dev(), opened.ino()) == (named.dev(), named.ino())).then_some(lock)
+}
+
+/// Put a file of a session in place. rustc writes no file of a finished
+/// session again, so where files cannot be cloned another name will do for
+/// all but the one whose beginning is written over.
+fn take(source: &Path, dest: &Path, copied: &mut u64) -> io::Result<()> {
+    let from = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)?;
+    let size = from.metadata()?.len();
+    let to = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o666)
+        .open(dest)?;
+    if size == 0 || crate::cas::clone_file(&from, &to).is_ok() {
+        return Ok(());
+    }
+    if dest.file_name() != Some(OsStr::new("dep-graph.bin")) {
+        fs::remove_file(dest)?;
+        if fs::hard_link(source, dest).is_ok() {
+            return Ok(());
+        }
+    }
+    *copied = copied
+        .checked_sub(size)
+        .ok_or_else(|| io::Error::other("copying it would take too long"))?;
+    drop(to);
+    fs::copy(source, dest).map(|_| ())
+}
+
+/// Give the compiler what another checkout's saved, where it has nothing of
+/// its own. Whether it was given any.
+pub fn give(job: &Job, store: &mut Store, kept: &Digest) -> bool {
+    if !enabled() || !given_any(job, store, kept) {
+        return false;
+    }
+    store.count("state_given", 1);
+    store.count("state_from_checkout", 1);
+    true
+}
+
+fn given_any(job: &Job, store: &Store, kept: &Digest) -> bool {
+    let given = || {
+        let directory = job.facts.incremental.as_deref()?;
+        let target = job.roots.path(roots::TARGET)?;
+        let secret = store.secret()?;
+        let name = name(job.name(), kept);
+        let mine = Note::read(&secret, directory, &name);
+        let has_own = |crate_dir: &OsStr| finished_session(&directory.join(crate_dir)).is_some();
+        if mine.as_ref().is_some_and(|note| has_own(&note.crate_dir)) {
+            return None;
+        }
+        let mut found: Vec<Found> = others(store, target, directory)
+            .into_iter()
+            .filter_map(|directory| {
+                let note = Note::read(&secret, &directory, &name)?;
+                let session = finished_session(&directory.join(&note.crate_dir))?;
+                (note.kept == *kept).then_some(Found {
+                    note,
+                    directory,
+                    session,
+                })
+            })
+            .collect();
+        found.sort_by_key(|one| Reverse(one.note.at));
+        if has_own(&found.first()?.note.crate_dir) {
+            return None;
+        }
+        let scores = nearest(&found, &job.roots, store);
+        let mut order: Vec<usize> = (0..found.len()).collect();
+        order.sort_by_key(|&at| (Reverse(scores[at]), at));
+        let given = given(job)?;
+        // The beginning of this command's own state: as the compiler wrote
+        // it here before, or in another checkout for the very same options,
+        // or as it says when asked.
+        let known = mine
+            .iter()
+            .chain(found.iter().map(|one| &one.note))
+            .find(|note| note.given == given)
+            .map(|note| (note.header.clone(), note.mark));
+        let mut asked = None;
+        for at in order {
+            let one = &found[at];
+            let begins = match &known {
+                Some(known) => Some(known),
+                None => asked
+                    .get_or_insert_with(|| crate::command::mark_now(job, store))
+                    .as_ref(),
+            };
+            let (header, mark) = begins?;
+            if one.note.header != *header {
+                log(
+                    job.name(),
+                    format_args!(
+                        "left the state in {}: another compiler saved it",
+                        one.session.display()
+                    ),
+                );
+                continue;
+            }
+            match place(job, directory, one, mark) {
+                Ok(()) => {
+                    let said = format!(
+                        "its compiler starts from what one of {} saved ({} of {} checkouts with such state)",
+                        one.directory.display(),
+                        if found.len() > 1 {
+                            "the nearest"
+                        } else {
+                            "the only"
+                        },
+                        found.len(),
+                    );
+                    log(job.name(), &said);
+                    job.explain(&said);
+                    return Some(());
+                }
+                Err(why) => log(
+                    job.name(),
+                    format_args!("left the state in {}: {why:#}", one.session.display()),
+                ),
+            }
+        }
+        None
+    };
+    given().is_some()
+}
+
+fn place(job: &Job, directory: &Path, one: &Found, mark: &[u8; 8]) -> anyhow::Result<()> {
+    use anyhow::{Context, bail, ensure};
+    let _held = hold_session(&one.session).context("its session is in use")?;
+    let (header, theirs) = beginning(&one.session).context("it has no beginning")?;
+    ensure!(
+        header == one.note.header && theirs == one.note.mark,
+        "it was saved by another command since"
+    );
+    let staging =
+        crate::incremental::staging_directory(directory).context("no place to put it together")?;
+    let uid = unsafe { libc::geteuid() };
+    let mut debug = Vec::new();
+    let mut copied = one.note.millis.saturating_mul(COPIED_PER_MS);
+    let mut count = 0;
+    for entry in fs::read_dir(&one.session)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        count += 1;
+        ensure!(
+            meta.is_file() && meta.uid() == uid && count <= MOST_FILES,
+            "{} is not what a compiler leaves",
+            entry.path().display()
+        );
+        let dest = staging.path().join(entry.file_name());
+        take(&entry.path(), &dest, &mut copied)?;
+        if dest.extension() == Some(OsStr::new("dwo")) {
+            debug.push(dest);
+        }
+    }
+    let graph = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(staging.path().join("dep-graph.bin"))?;
+    if theirs != *mark {
+        graph.write_all_at(mark, header.len() as u64)?;
+    }
+    drop(graph);
+    // An object the compiler takes from the state names the file its
+    // debugging information was written to first.
+    let mut companions = Vec::new();
+    if !debug.is_empty() {
+        let out = job.facts.hint.as_deref().context("no output directory")?;
+        ensure!(
+            job.roots.split(out).0 == roots::TARGET,
+            "its output directory is elsewhere"
+        );
+        for file in debug {
+            if let Some(name) = crate::split_debug::first_name(&file, job.name())? {
+                companions.push((file, out.join(name)));
+            }
+        }
+    }
+    let crate_dir = directory.join(&one.note.crate_dir);
+    fs::create_dir_all(&crate_dir)?;
+    let session = crate_dir.join(one.session.file_name().context("no name")?);
+    let stem = session
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.rsplit_once('-'))
+        .context("no name")?
+        .0
+        .to_owned();
+    let _publication =
+        crate::command::session_publication_lock(&session.with_file_name(format!("{stem}.lock")))
+            .context("a compiler holds the name")?;
+    if finished_session(&crate_dir).is_some() || crate::command::compiler_writing(&crate_dir) {
+        bail!("a compiler saved its own meanwhile");
+    }
+    ensure!(
+        crate::split_debug::link_beside(&companions, staging.path(), &session),
+        "a file of debugging information is in the way"
+    );
+    Ok(())
+}
+
+/// What a sweep of a target directory has to know of the others.
+pub struct Copies {
+    secret: Digest,
+    target: PathBuf,
+    others: Vec<PathBuf>,
+    /// The notes beside the crates' directories: which of them speak of
+    /// each, by the directory they are in.
+    notes: RefCell<HashMap<PathBuf, HashMap<OsString, Vec<String>>>>,
+}
+
+impl Copies {
+    pub fn of(store: &Store, target: &Path) -> Option<Self> {
+        if !enabled() {
+            return None;
+        }
+        let target = fs::canonicalize(target).ok()?;
+        let others = store
+            .tracked_target_paths()
+            .ok()?
+            .into_iter()
+            .filter(|other| *other != target)
+            .collect();
+        Some(Self {
+            secret: store.secret()?,
+            target,
+            others,
+            notes: RefCell::default(),
+        })
+    }
+
+    /// Whether this is the newest state any target directory has of a
+    /// command. The others may go: their crate is compiled from this.
+    pub fn is_newest(&self, crate_dir: &Path, at: SystemTime) -> bool {
+        let newest = || {
+            let crate_dir = fs::canonicalize(crate_dir).ok()?;
+            let directory = crate_dir.parent()?;
+            let profile = directory.strip_prefix(&self.target).ok()?;
+            let mut known = self.notes.borrow_mut();
+            let notes = known
+                .entry(directory.to_owned())
+                .or_insert_with(|| self.notes_in(directory))
+                .get(crate_dir.file_name()?)?;
+            let newer = |name: &String| {
+                self.others.iter().any(|other| {
+                    let there = other.join(profile);
+                    Note::read(&self.secret, &there, name).is_some_and(|note| {
+                        let theirs = there.join(note.crate_dir);
+                        finished_session(&theirs).is_some()
+                            && crate::sweep::dir_latest_mtime(&theirs)
+                                .is_some_and(|then| (then, other) > (at, &self.target))
+                    })
+                })
+            };
+            Some(!notes.iter().any(newer))
+        };
+        newest().unwrap_or(false)
+    }
+
+    fn notes_in(&self, directory: &Path) -> HashMap<OsString, Vec<String>> {
+        let mut notes: HashMap<OsString, Vec<String>> = HashMap::new();
+        for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+            if let Ok(name) = entry.file_name().into_string()
+                && name.starts_with(PREFIX)
+                && let Some(note) = Note::read(&self.secret, directory, &name)
+            {
+                notes.entry(note.crate_dir).or_default().push(name);
+            }
+        }
+        notes
+    }
+}
+
+/// Take away notes nobody wrote again for a week.
+pub fn drop_old_notes(directory: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().as_bytes().starts_with(PREFIX.as_bytes())
+            && entry.metadata().is_ok_and(|meta| {
+                meta.is_file()
+                    && meta
+                        .modified()
+                        .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > NOTES_LAST))
+            })
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(crate_dir: &str) -> Note {
+        Note {
+            kept: [7; 32],
+            crate_dir: crate_dir.into(),
+            header: b"RSIC\x01\x00\x031.9".to_vec(),
+            mark: [3; 8],
+            given: [9; 32],
+            millis: 1234,
+            at: 1_797_951_000,
+            seen: (0..300u16)
+                .map(|n| {
+                    let mut digest = [0; 8];
+                    digest[..2].copy_from_slice(&n.to_le_bytes());
+                    (roots::WORK, PathBuf::from(format!("src/m{n}.rs")), digest)
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_note_counts_only_under_its_name_and_with_the_secret_it_was_made_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = [1; 32];
+        let written = note("one-1kofbmie1o30d");
+        let name = name("one", &written.kept);
+        written.write(&secret, dir.path(), &name).unwrap();
+        assert_eq!(
+            Note::read(&secret, dir.path(), &name),
+            Some(written.clone())
+        );
+        // Another cache directory's, or one somebody made up.
+        assert_eq!(Note::read(&[2; 32], dir.path(), &name), None);
+        // The note of another command, moved to this name.
+        let other = super::name("one", &[8; 32]);
+        fs::copy(dir.path().join(&name), dir.path().join(&other)).unwrap();
+        assert_eq!(Note::read(&secret, dir.path(), &other), None);
+        // Every byte of it counts.
+        let bytes = fs::read(dir.path().join(&name)).unwrap();
+        for at in [0, 4, 35, 36, bytes.len() / 2, bytes.len() - 1] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            assert_eq!(Note::decode(&secret, &name, &changed), None, "byte {at}");
+        }
+        assert_eq!(
+            Note::decode(&secret, &name, &bytes[..bytes.len() - 1]),
+            None
+        );
+        assert_eq!(Note::decode(&secret, &name, &[]), None);
+        // No link is followed and nothing but a file is opened.
+        let link = super::name("one", &[6; 32]);
+        std::os::unix::fs::symlink(dir.path().join(&name), dir.path().join(&link)).unwrap();
+        assert_eq!(Note::read(&secret, dir.path(), &link), None);
+    }
+
+    #[test]
+    fn a_note_names_a_directory_beside_it_and_none_elsewhere() {
+        let secret = [1; 32];
+        for crate_dir in ["../one-1kofbmie1o30d", "/tmp/one-1", "a/one-1", "..", "."] {
+            let written = note(crate_dir);
+            let name = name("one", &written.kept);
+            let bytes = written.encode(&secret, &name).unwrap();
+            assert_eq!(Note::decode(&secret, &name, &bytes), None, "{crate_dir}");
+        }
+    }
+
+    #[test]
+    fn notes_go_a_week_after_they_were_written_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = note("one-1kofbmie1o30d");
+        let name = name("one", &written.kept);
+        written.write(&[1; 32], dir.path(), &name).unwrap();
+        fs::write(dir.path().join("somebody's file"), "").unwrap();
+        fs::create_dir(dir.path().join(format!("{PREFIX}directory"))).unwrap();
+        let now = SystemTime::now();
+        drop_old_notes(dir.path(), now + NOTES_LAST - Duration::from_secs(60));
+        assert!(dir.path().join(&name).exists());
+        drop_old_notes(dir.path(), now + NOTES_LAST + Duration::from_secs(60));
+        assert!(!dir.path().join(&name).exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_session_in_use_is_left_alone_and_one_that_is_read_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s-hc1x2y3z-0abcdef-1svh");
+        fs::create_dir(&session).unwrap();
+        // Without rustc's lock file nobody can say that it is not in use.
+        assert!(hold_session(&session).is_none());
+        let lock = dir.path().join("s-hc1x2y3z-0abcdef.lock");
+        fs::write(&lock, "").unwrap();
+        let held = File::open(&lock).unwrap();
+        let flock = |how| assert_eq!(unsafe { libc::flock(held.as_raw_fd(), how) }, 0);
+        flock(libc::LOCK_SH);
+        assert!(hold_session(&session).is_some());
+        flock(libc::LOCK_EX);
+        assert!(hold_session(&session).is_none());
+        flock(libc::LOCK_UN);
+        assert!(hold_session(&session).is_some());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_cloned_is_linked_and_the_graph_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        for each in [&from, &to] {
+            fs::create_dir(each).unwrap();
+        }
+        for name in ["dep-graph.bin", "query-cache.bin", "a.o"] {
+            fs::write(from.join(name), vec![5; 9000]).unwrap();
+        }
+        let clones = {
+            let (a, b) = (
+                File::open(from.join("a.o")).unwrap(),
+                File::create(dir.path().join("probe")).unwrap(),
+            );
+            crate::cas::clone_file(&a, &b).is_ok()
+        };
+        // Room for one copy of the graph and no more.
+        let mut copied = 9000;
+        for name in ["dep-graph.bin", "query-cache.bin", "a.o"] {
+            take(&from.join(name), &to.join(name), &mut copied).unwrap();
+            assert_eq!(fs::read(to.join(name)).unwrap(), vec![5; 9000]);
+        }
+        let ino = |path: PathBuf| fs::metadata(path).unwrap().ino();
+        assert_eq!(copied, if clones { 9000 } else { 0 });
+        // The one whose beginning is written over is a file of its own.
+        assert_ne!(
+            ino(from.join("dep-graph.bin")),
+            ino(to.join("dep-graph.bin"))
+        );
+        assert_eq!(ino(from.join("a.o")) == ino(to.join("a.o")), !clones);
+        // One byte short, and there is no copy.
+        if !clones {
+            let graph = from.join("dep-graph.bin");
+            assert!(take(&graph, &dir.path().join("dep-graph.bin"), &mut 8999).is_err());
+        }
+    }
+}

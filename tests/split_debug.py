@@ -1,4 +1,8 @@
-"""Check real rustc output and the DWARF IDs in its installed companions."""
+"""Check real rustc output and the DWARF IDs in its installed companions.
+
+split_debug.py BASE JATO CARGO ROUTE: a compiler starts from what the cache
+kept (`cache`) or from the other checkout's target directory (`checkout`).
+"""
 import json
 import os
 from pathlib import Path
@@ -8,12 +12,14 @@ import subprocess
 import sys
 
 base, jato = map(Path, sys.argv[1:3])
+route = sys.argv[4]
+given = {"cache": "[leaf] given the compiler", "checkout": "[leaf] its compiler starts from what one of"}
 # This fixture exercises handoff of incremental state, which Cargo can
 # disable by default when CI is set.
 env = dict(os.environ, CARGO_HOME=str(base / "cargo-home"), CARGO=sys.argv[3], CARGO_INCREMENTAL="1",
            JATO_CACHE_DIR=str(base / "cache"), CARGO_NET_OFFLINE="true",
            JATO_BUSY="0", JATO_EDIT_WINDOW="0", JATO_WHOLE_BUILDS="1", JATO_SAVED_STATE="1",
-           JATO_STATE_MIN_MS="0")
+           JATO_STATE_MIN_MS="0", JATO_STATE_FROM_CHECKOUTS=str(int(route == "checkout")))
 for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
              "JATO_SESSION", "JATO_LOG", "JATO_WHY_RUN", "RUST_TEST_THREADS",
              "CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG",
@@ -85,7 +91,7 @@ assert "[cargo] stored:" in build(a, "cold")
 shutil.copytree(a, b, ignore=shutil.ignore_patterns("target"))
 (b / "leaf/src/lib.rs").write_text("pub mod one; pub fn n()->u32 {one::f()+1+0}")
 first = build(b, "checkout-edit")
-assert "[leaf] given the compiler" in first, first
+assert given[route] in first, first
 assert "starting from an earlier build" in first and "[cargo] stored:" in first, first
 (b / "leaf/src/one.rs").write_text("#[inline(never)] pub fn f()->u32 {79-2}")
 # A different session's companion can be left next to a compiler's
@@ -121,12 +127,15 @@ unmade.write_bytes(b"kept")
 (d / "leaf/src/lib.rs").write_text("pub mod one; pub fn n()->u32 { (one::f() + 2) - 1 }")
 collision = build(d, "declined-handoff", whole=False)
 if unmade.exists():
-    assert "[leaf] stored:" in collision and "[leaf] given the compiler" not in collision, collision
+    assert "[leaf] stored:" in collision and not any(way in collision for way in given.values()), collision
     assert sentinel.read_bytes() == b"preexisting different debug file"
 else:
     version = subprocess.check_output([sys.argv[3], "-V"], text=True).strip()
     print(f"not run here: a declined handoff, since {version} empties a unit's directory before it "
           "compiles the unit, so no file stands under a saved name when the state is handed over")
+
+if route == "checkout":
+    sys.exit()
 
 # A newer donor and an older native session coexist in the same warm target.
 # Verify the linked executable and every referenced split DWARF companion.

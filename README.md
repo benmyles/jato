@@ -146,6 +146,10 @@ Btrfs with compression keeps a file in pieces of 128 KB. An archive of 1.5 GB is
 
 Also from 0.22.331, a second name (hard link) for a file outside the workspace and the target directory is no change. A profiler that gave `/usr/bin/ld.mold` one had made every program of a host link again.
 
+From 0.22.332, the cache can have an attic: a second directory, best on a disk with room and little to do, that keeps copies of results for longer than the cache can. `jato attic DIR [SIZE]` sets one up. When the cache has given a result up, the command is answered from the attic. On a host where 25 worktrees shared a cache of 110 GiB, two fifths of an hour’s compile time went into results that the cache had held and given up, most of them 8 to 22 hours earlier. A build of 728 compilations from nothing, with every one of its results given up, took 24.8 s with an attic and compiled nothing. Compiling took 18 minutes. See [An attic for what the cache gives up](#an-attic-for-what-the-cache-gives-up).
+
+Also from 0.22.332, a compiler that has no incremental state in its target directory starts from the state in another checkout’s. Jato notes in each target directory which command a crate’s state belongs to, compares the sources with what each checkout’s state was made from, and copies the nearest. Before, such a compiler could only start from state the cache had saved, and the cache holds little of it: the state of one large crate takes a gigabyte and more. In an hour on that host a third of 1,827 incremental compilations had started from nothing. The compiler checks what it is given as it checks its own state. A sweep keeps the newest state of a command that any checkout has. `JATO_STATE_FROM_CHECKOUTS=0` turns this off.
+
 From 0.22.278, a whole build rechecks the names a compiler or procedural macro listed in a dependency’s output directory or in `OUT_DIR`. Jato can restore a missing directory when the recorded outputs supply the entire listing. If you relied on a macro that lists compiler outputs and files there changed, repeat the command in a fresh target. Earlier whole builds are retired automatically. You can keep the cache.
 
 When a build script runs Cargo inside its target, the nested Cargo can clear an output directory and fill it again. Jato checks which compiler supplied the files and whether it finished before the next one listed them. If the nested Cargo replaces a warning file without reading it, Jato can keep the rest of the build and run that script again.
@@ -388,6 +392,21 @@ Every record given up for room leaves a ghost for up to three days. When the sam
 All of this lives in tables an earlier Jato does not open, so old and new versions can share one cache. From 0.22.315, entries holding at least 1 MiB are also indexed largest-first (`entries_by_bytes`, backfilled incrementally on existing caches) so retention sampling always considers multi-megabyte records, whole builds, and the oldest LRU head instead of missing them under uniform sampling across tens of thousands of tiny entries, and stops a batch before draining tiny `< 64 KiB` entries far below a real multi-megabyte victim. `JATO_RETAIN=0` returns to the oldest-first window with its fixed bonus.
 
 For a busy cache, compare the cumulative `churn` counters in two readings of `jato stats --json`. `recipe_misses_1h` counts empty local lookups within an hour of a recorded eviction for that command. `reasked_1h` counts exact results recorded again within an hour. Both use bounded histories.
+
+### An attic for what the cache gives up
+
+A cache on a busy host has room for a few hours of work. Much of what goes is asked for again the next day, for instance the dependencies of another branch or last night’s release build. With an attic (from 0.22.332) a second directory keeps those results for longer:
+
+```sh
+jato attic /mnt/big/jato-attic 400GiB   # an empty directory of your own, or a new one
+jato attic --fill                       # copy what the cache has now (optional)
+jato attic                              # show it
+jato attic --unset                      # stop using it; its files stay
+```
+
+While Cargo runs, the supervisor of a build copies results that are worth it, at the lowest priority and one process at a time. A result is worth a copy when reading it back is much quicker than making it again. Whole builds aren’t copied, nor is rustc’s saved state: a build is put together again from its compilers’ results. Everything is compressed there. A command whose result isn’t in the cache looks in the attic before it compiles, and what comes back is checked like a result from a shared cache: the record, the inputs here and the digest of every file. A damaged or incomplete copy is removed and made again later.
+
+When the attic is full, what nobody used for longest goes first, except that files below 4 MB stay four times as long. It always leaves a twentieth of its disk free, at least 20 GB. The default size is 200 GiB. `jato gc 0` clears it with the cache. `JATO_ATTIC` and `JATO_ATTIC_MAX` name a directory and a size for one command, and `JATO_ATTIC=0` leaves it out. `jato stats` has a line for it (`attic_hit`, `attic_saved_ms`, `attic_ms` and `attic_stored_bytes` in `--json`), and `jato why` says `took back what took 91000 ms to make in 210 ms`. Only the cache it was set for uses it. For results from other machines see `JATO_REMOTE`.
 
 ### Room for plans
 
