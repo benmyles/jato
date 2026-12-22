@@ -1578,6 +1578,59 @@ pub(crate) fn artifact_crate_name(rel_path: &Path) -> Option<(&str, &str)> {
     (!crate_name.is_empty()).then_some((stem, crate_name))
 }
 
+/// Under pre-per-unit-dir Cargo (e.g. Rust 1.89), `cargo check --workspace`
+/// emits both `debug/deps/lib<mac>-<h_so>.so` (`--emit=link`, recorded as a
+/// `proc-macro` `CheckPlan`) and `debug/deps/lib<mac>-<h_rmeta>.rmeta`
+/// (`--emit=metadata`, skipped by `prepare_unit_plan` so it never overwrites
+/// the `.so` plan) into the same `deps/` directory. A downstream crate whose
+/// transitive dependency uses `<mac>` can probe the sibling `.rmeta` in that
+/// shared directory before loading the real `.so`.
+///
+/// Treat `dep_rel` as a benign probed sibling `.rmeta` only when:
+/// 1. `dep_rel` is an `.rmeta` whose stem is not in `by_stem`,
+/// 2. `cname` is not declared as any non-`proc-macro` library target in the
+///    workspace (`!non_proc_macro_libs.contains(cname)`), and
+/// 3. the same `plan` also observed a sibling `.so` in the exact same target
+///    subdirectory for `cname` whose stem is in `by_stem` as a `proc-macro`
+///    `CheckPlan` (so any edit to the proc-macro still enters `closure`, marks
+///    it dirty, and falls back to Cargo).
+fn is_probed_proc_macro_rmeta(
+    plan: &CheckPlan,
+    dep_rel: &Path,
+    plans: &[&CheckPlan],
+    by_stem: &HashMap<String, usize>,
+    non_proc_macro_libs: &BTreeSet<String>,
+) -> bool {
+    if dep_rel.extension() != Some(OsStr::new("rmeta")) {
+        return false;
+    }
+    let Some((stem, cname)) = artifact_crate_name(dep_rel) else {
+        return false;
+    };
+    if by_stem.contains_key(stem) || non_proc_macro_libs.contains(cname) {
+        return false;
+    }
+    let dir = dep_rel.parent();
+    let matches_macro_so = |rel: &Path| -> bool {
+        rel.extension() == Some(OsStr::new("so"))
+            && rel.parent() == dir
+            && artifact_crate_name(rel).is_some_and(|(so_stem, so_cname)| {
+                so_cname == cname
+                    && by_stem.get(so_stem).is_some_and(|&so_idx| {
+                        plans[so_idx].target_kind == "proc-macro"
+                            && plans[so_idx].crate_name == cname
+                    })
+            })
+    };
+    plan.target_deps
+        .iter()
+        .any(|other| matches_macro_so(&other.rel_path))
+        || plan
+            .externs
+            .iter()
+            .any(|ext| matches_macro_so(&ext.target_rel))
+}
+
 // Preserve path order and keep the first available copy of each dependency.
 fn order_deps(deps: &mut Vec<TargetDep>) {
     deps.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -4295,6 +4348,31 @@ fn build_diag_probe_args(
     probe_src: &Path,
     extra_args: &[OsString],
 ) -> Option<Vec<OsString>> {
+    let mut remaps = vec![
+        (workspace_root, "/proc/self/cwd"),
+        (effective_target, "/proc/self/cwd/target"),
+    ];
+    if has_out_dir_materialized {
+        remaps.push((overlay_target, "/proc/self/cwd/target"));
+    }
+    build_diag_probe_args_with_remaps(
+        plan,
+        reloc_roots,
+        workspace_root,
+        &remaps,
+        probe_src,
+        extra_args,
+    )
+}
+
+fn build_diag_probe_args_with_remaps(
+    plan: &CheckPlan,
+    reloc_roots: &Roots,
+    workspace_root: &Path,
+    remaps: &[(&Path, &str)],
+    probe_src: &Path,
+    extra_args: &[OsString],
+) -> Option<Vec<OsString>> {
     let mut argv: Vec<OsString> = Vec::with_capacity(plan.args.len() + 12);
     let mut a_idx = 0;
     if plan.is_clippy
@@ -4313,20 +4391,11 @@ fn build_diag_probe_args(
         a_idx = 1;
     }
 
-    for (path, alias) in [
-        (workspace_root, "/proc/self/cwd"),
-        (effective_target, "/proc/self/cwd/target"),
-    ] {
+    for &(path, alias) in remaps {
         let mut map = OsString::from("--remap-path-prefix=");
         map.push(path);
         map.push("=");
         map.push(alias);
-        argv.push(map);
-    }
-    if has_out_dir_materialized {
-        let mut map = OsString::from("--remap-path-prefix=");
-        map.push(overlay_target);
-        map.push("=/proc/self/cwd/target");
         argv.push(map);
     }
 
@@ -4414,7 +4483,12 @@ fn build_diag_probe_args(
     Some(argv)
 }
 
-fn diag_inc_mark_key(plan: &CheckPlan, probe_argv: &[OsString], workspace_root: &Path) -> String {
+fn diag_inc_mark_key_prefixed(
+    prefix: &str,
+    plan: &CheckPlan,
+    probe_argv: &[OsString],
+    workspace_root: &Path,
+) -> String {
     let mut h = blake3::Hasher::new_derive_key("jato diag inc mark v1");
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
@@ -4436,7 +4510,190 @@ fn diag_inc_mark_key(plan: &CheckPlan, probe_argv: &[OsString], workspace_root: 
         feed(&mut h, k);
         feed(&mut h, v);
     }
-    format!("diag-{}", &h.finalize().to_hex().as_str()[..24])
+    format!("{prefix}{}", &h.finalize().to_hex().as_str()[..24])
+}
+
+fn diag_inc_mark_key(plan: &CheckPlan, probe_argv: &[OsString], workspace_root: &Path) -> String {
+    diag_inc_mark_key_prefixed("diag-", plan, probe_argv, workspace_root)
+}
+
+#[derive(Clone, Copy)]
+enum DiagAltMark<'a> {
+    /// Cargo+Jato compilation shown its workspace at `work_mp` and target at
+    /// `target_mp` (`HidePlan::ProveWork`, marked by `.jato-shown.<crate>`).
+    Shown {
+        target_mp: &'a Path,
+        work_mp: &'a Path,
+    },
+    /// Cargo+Jato compilation told its real workspace with target bind-mounted
+    /// at `target_mp`.
+    MountedTold { target_mp: &'a Path },
+}
+
+/// Peek the 8-byte `tracked_options_hash` in `dg_path` if its `RSIC` compiler
+/// header matches `expected_header` byte-for-byte.
+fn read_dep_graph_mark(dg_path: &Path, expected_header: &[u8]) -> Option<[u8; 8]> {
+    use std::os::unix::fs::FileExt;
+    let meta = fs::symlink_metadata(dg_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let hlen = expected_header.len();
+    let mut start = vec![0u8; hlen + 8];
+    let f = File::open(dg_path).ok()?;
+    f.read_exact_at(&mut start, 0).ok()?;
+    if start[..hlen] != expected_header[..] {
+        return None;
+    }
+    start[hlen..hlen + 8].try_into().ok()
+}
+
+/// Learn (and cache in `AUX_KIND_MARK`) the exact 8-byte `tracked_options_hash`
+/// rustc writes for this metadata-only `plan` under a hidden-workspace (`Shown`)
+/// or mounted-target (`MountedTold`) Cargo+Jato invocation, using two 1-line
+/// probes (`same` vs `other`) and requiring an exact `RSIC` header match with
+/// `id_header`.
+#[allow(clippy::too_many_arguments)]
+fn learn_diag_alt_mark(
+    store: &Store,
+    marks: &mut ProbeMarks,
+    budget: &DiagBudget,
+    plan: &CheckPlan,
+    workspace_root: &Path,
+    effective_target: &Path,
+    id_header: &[u8],
+    alt: DiagAltMark<'_>,
+) -> Option<[u8; 8]> {
+    let (alt_roots, remaps, key_work, key_prefix, attach_shown) = match alt {
+        DiagAltMark::Shown { target_mp, work_mp } => {
+            let roots = Roots {
+                work: Root::new(work_mp),
+                target: Root::target(target_mp),
+            };
+            if roots.work.is_none() || roots.target.is_none() {
+                return None;
+            }
+            (
+                roots,
+                vec![
+                    (work_mp, "/proc/self/cwd"),
+                    (target_mp, "/proc/self/cwd/target"),
+                ],
+                work_mp,
+                "diag-shown-",
+                Some((target_mp, work_mp)),
+            )
+        }
+        DiagAltMark::MountedTold { target_mp } => {
+            let roots = Roots {
+                work: Root::new(workspace_root),
+                target: Root::target(target_mp),
+            };
+            if roots.work.is_none() || roots.target.is_none() {
+                return None;
+            }
+            (
+                roots,
+                vec![
+                    (workspace_root, "/proc/self/cwd"),
+                    (effective_target, "/proc/self/cwd/target"),
+                    (target_mp, "/proc/self/cwd/target"),
+                ],
+                workspace_root,
+                "diag-mounted-",
+                None,
+            )
+        }
+    };
+    let dummy_src = Path::new("/jato/diag-probe.rs");
+    // Cargo invokes `rustc` with `--json=...,artifacts,future-incompat`, and
+    // `rustc` hashes the `artifacts` and `future-incompat` JSON modes into
+    // `tracked_options_hash` (while ignoring `diagnostic-rendered-ansi`,
+    // `diagnostic-short`, `--diagnostic-width`, and `--color`). Match Cargo's
+    // JSON modes so the probed mark equals what Cargo+Jato wrote to disk.
+    let cargo_json = [OsString::from("--json=artifacts,future-incompat")];
+    let key_argv = build_diag_probe_args_with_remaps(
+        plan,
+        &alt_roots,
+        key_work,
+        &remaps,
+        dummy_src,
+        &cargo_json,
+    )?;
+    let cache_key = diag_inc_mark_key_prefixed(key_prefix, plan, &key_argv, key_work);
+    if let Some((_, bytes)) = store.get_aux(crate::index::AUX_KIND_MARK, cache_key.as_bytes())
+        && let Some(cached) = IncIdentity::decode(&bytes)
+    {
+        return (cached.header.as_slice() == id_header).then_some(cached.mark);
+    }
+
+    let scratch_dir = tempfile::Builder::new()
+        .prefix("jato-diag-alt-")
+        .tempdir()
+        .ok()
+        .filter(|d| {
+            !d.path().starts_with(workspace_root) && !d.path().starts_with(effective_target)
+        })
+        .or_else(|| {
+            tempfile::Builder::new()
+                .prefix("jato-diag-alt-")
+                .tempdir_in(&store.dir)
+                .ok()
+        })?;
+    let scratch = scratch_dir.path();
+    let probe_src = scratch.join("probe.rs");
+    fs::write(&probe_src, diag_probe_source(plan)).ok()?;
+    let base_argv = build_diag_probe_args_with_remaps(
+        plan,
+        &alt_roots,
+        key_work,
+        &remaps,
+        &probe_src,
+        &cargo_json,
+    )?;
+    let run_cwd = if plan.cwd.as_os_str().is_empty() {
+        workspace_root.to_path_buf()
+    } else {
+        workspace_root.join(&plan.cwd)
+    };
+
+    let (dirs, mut commands) = crate::command::prepare_mark_probes(scratch, |dir, other| {
+        let mut cmd = Command::new(&plan.program);
+        cmd.env_clear();
+        crate::overlay::compiler_env(&mut cmd, &plan.env, &plan.env_defaults, &alt_roots);
+        cmd.args(&base_argv).current_dir(&run_cwd);
+        if let Some((target_mp, work_mp)) = attach_shown {
+            crate::mount::attach_shown(
+                &mut cmd,
+                effective_target,
+                target_mp,
+                Some(crate::mount::Shown {
+                    real: workspace_root,
+                    mp: work_mp,
+                    cwd: &run_cwd,
+                }),
+            )
+            .ok()?;
+        }
+        IncIdentity::prepare_command(dir, other, cmd)
+    })?;
+    for cmd in &mut commands {
+        let Ok(_permit) = budget.take_metadata(&store.dir) else {
+            return None;
+        };
+        let Ok(mut child) = cmd.process_group(0).spawn() else {
+            return None;
+        };
+        let completion = crate::command::child_exit_fd(&child);
+        if !wait_for_diagnostic(&mut child, budget, completion).is_ok_and(|s| s.success()) {
+            return None;
+        }
+    }
+    let probed = IncIdentity::from_probes(dirs)?;
+    if let Some(encoded) = probed.encode() {
+        marks.push(store, cache_key, encoded);
+    }
+    (probed.header.as_slice() == id_header).then_some(probed.mark)
 }
 
 /// One compiler pair owns its scratch directory through verification.
@@ -4978,39 +5235,59 @@ fn stage_inc_session_from_cas_manifests(
     None
 }
 
+struct SeededInc {
+    dir_name: String,
+    seeded: bool,
+    cas_key: Option<Digest>,
+    restated_counter: Option<&'static str>,
+}
+
 /// Seed `overlay/inc/<inc_dir_name>` with `.bin` incremental query tables
 /// (never `work-products.bin`, `.rmeta`, or `.o`) matching `plan`'s exact
 /// probed `<crate>-<base36>` directory, `RSIC` compiler header, and metadata-only
 /// compiler options:
 /// 1. Same worktree's `effective_target/<profile>/incremental/<inc_dir_name>`
 ///    whenever newer than `overlay/inc/`, ONLY if `dep-graph.bin`'s 8-byte mark
-///    already matches `id.mark` (or `plan.captured_inc_mark` for a local
-///    metadata-only plan), rejecting `--emit=link` and option-mismatched dirs.
+///    already matches `id.mark`, `plan.captured_inc_mark` for a local
+///    metadata-only plan, or the compiler-probed mark of this exact plan shown
+///    its workspace elsewhere (when `.jato-shown.<crate>` is present) or
+///    mounted-told (when `plan` was captured in another target), rejecting
+///    `--emit=link` and option-mismatched dirs.
 /// 2. When `overlay/inc/<inc_dir_name>` has no valid session yet:
 ///    - (2a) `plan.captured_target_dir` when `plan.is_metadata_only` and
-///      `dep-graph.bin`'s mark matches `plan.captured_inc_mark`,
+///      `dep-graph.bin`'s mark matches `plan.captured_inc_mark` (or the probed
+///      `shown` mark when `.jato-shown.<crate>` is present there),
 ///    - (2b) Jato's BLAKE3-verified CAS `saved state` (`plan.state_recipe`) when
 ///      `plan.is_metadata_only`,
 ///    - (2c) a `.jato-inc-v2` sibling diag overlay whose `.jato-opts` matches
 ///      `diag_inc_opts_hash(plan)`.
 ///
-/// Returns the verified directory name and whether a session was seeded.
+/// Returns the verified directory name, whether a session was seeded, and any
+/// CAS key or restatement counter to attribute.
 #[allow(clippy::too_many_arguments)]
 fn seed_overlay_inc_for_crate(
     store: &Store,
+    marks: &mut ProbeMarks,
+    budget: &DiagBudget,
     overlay_inc: &Path,
+    workspace_root: &Path,
     effective_target: &Path,
     reloc_roots: &Roots,
     plan: &CheckPlan,
     id: IncIdentity,
     clones: bool,
     extra_args: &[OsString],
-) -> Option<(String, bool, Option<Digest>)> {
+) -> Option<SeededInc> {
     let opts_hash = diag_inc_opts_hash(plan, extra_args);
     let dst_crate_dir = overlay_inc.join(&id.dir_name);
     let previous = fs::read(dst_crate_dir.join(DIAG_INC_OPTS_FILE)).ok();
     if previous.as_deref() == Some(REJECTED_SESSION) {
-        return Some((id.dir_name, false, None));
+        return Some(SeededInc {
+            dir_name: id.dir_name,
+            seeded: false,
+            cas_key: None,
+            restated_counter: None,
+        });
     }
     let existing_mtime = newest_completed_session(&dst_crate_dir).and_then(|(mt, _, _)| {
         if previous.as_deref() == Some(opts_hash.as_slice()) {
@@ -5024,14 +5301,98 @@ fn seed_overlay_inc_for_crate(
     let write_opts = |dir: &Path| {
         let _ = write_atomic_bytes(&dir.join(DIAG_INC_OPTS_FILE), &opts_hash);
     };
+    let can_restate_alt = extra_args.is_empty()
+        && plan.is_metadata_only
+        && crate::command::saved_state_wanted()
+        && (plan.state_recipe.is_some() || plan.captured_inc_mark.is_some());
+    let mut try_alt_dir = |src_sess: &Path,
+                           sname: &OsStr,
+                           inc_root: &Path,
+                           target_for_mount: &Path,
+                           check_mounted_told: bool|
+     -> Option<&'static str> {
+        if !can_restate_alt {
+            return None;
+        }
+        let cur_mark = read_dep_graph_mark(&src_sess.join("dep-graph.bin"), &id.header)?;
+        let target_mp = crate::mount::available(&store.dir)?;
+        let shown_marker = crate::command::shown_here(inc_root, &plan.crate_name);
+        if fs::symlink_metadata(&shown_marker).is_ok() {
+            let work_mp = crate::mount::work_mountpoint(&target_mp);
+            if let Some(shown_mark) = learn_diag_alt_mark(
+                store,
+                marks,
+                budget,
+                plan,
+                workspace_root,
+                target_for_mount,
+                &id.header,
+                DiagAltMark::Shown {
+                    target_mp: &target_mp,
+                    work_mp: &work_mp,
+                },
+            ) && cur_mark == shown_mark
+                && stage_inc_session_from_dir(
+                    src_sess,
+                    sname,
+                    &dst_crate_dir,
+                    &id,
+                    MarkAdoption::ExactOrCaptured(Some(shown_mark)),
+                    clones,
+                )
+            {
+                crate::command::log(
+                    "diag",
+                    format_args!(
+                        "took up shown incremental state for {} from {}",
+                        plan.crate_name,
+                        inc_root.display()
+                    ),
+                );
+                return Some("diag_inc_shown_restated");
+            }
+        }
+        if check_mounted_told
+            && let Some(mounted_mark) = learn_diag_alt_mark(
+                store,
+                marks,
+                budget,
+                plan,
+                workspace_root,
+                target_for_mount,
+                &id.header,
+                DiagAltMark::MountedTold {
+                    target_mp: &target_mp,
+                },
+            )
+            && cur_mark == mounted_mark
+            && stage_inc_session_from_dir(
+                src_sess,
+                sname,
+                &dst_crate_dir,
+                &id,
+                MarkAdoption::ExactOrCaptured(Some(mounted_mark)),
+                clones,
+            )
+        {
+            crate::command::log(
+                "diag",
+                format_args!(
+                    "took up mounted incremental state for {} from {}",
+                    plan.crate_name,
+                    inc_root.display()
+                ),
+            );
+            return Some("diag_inc_mounted_restated");
+        }
+        None
+    };
 
     // Priority 1: local checkout's Cargo incremental session for this exact
     // `<crate>-<base36>` dir whenever newer than `overlay/inc/` AND its 8-byte
     // mark proves it came from metadata-only compilation with the same options.
-    let local_src_dir = effective_target
-        .join(&profile)
-        .join("incremental")
-        .join(&id.dir_name);
+    let local_inc_root = effective_target.join(&profile).join("incremental");
+    let local_src_dir = local_inc_root.join(&id.dir_name);
     let local_mode = MarkAdoption::ExactOrCaptured(
         (extra_args.is_empty()
             && plan.is_metadata_only
@@ -5041,10 +5402,31 @@ fn seed_overlay_inc_for_crate(
     );
     if let Some((src_mt, sname, src_sess)) = newest_completed_session(&local_src_dir)
         && existing_mtime.is_none_or(|em| src_mt > em)
-        && stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, local_mode, clones)
     {
-        write_opts(&dst_crate_dir);
-        return Some((id.dir_name, true, None));
+        if stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, local_mode, clones) {
+            write_opts(&dst_crate_dir);
+            return Some(SeededInc {
+                dir_name: id.dir_name,
+                seeded: true,
+                cas_key: None,
+                restated_counter: None,
+            });
+        }
+        if let Some(counter) = try_alt_dir(
+            &src_sess,
+            &sname,
+            &local_inc_root,
+            effective_target,
+            plan.captured_target_dir != effective_target || plan.captured_inc_mark.is_none(),
+        ) {
+            write_opts(&dst_crate_dir);
+            return Some(SeededInc {
+                dir_name: id.dir_name,
+                seeded: true,
+                cas_key: None,
+                restated_counter: Some(counter),
+            });
+        }
     }
 
     // If `overlay/inc/` already has a session at least as new as this
@@ -5057,35 +5439,59 @@ fn seed_overlay_inc_for_crate(
         .and_then(|mt| mt.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
     if existing_mtime.is_some() && existing_secs >= plan.recorded_at_secs {
-        return Some((id.dir_name, false, None));
+        return Some(SeededInc {
+            dir_name: id.dir_name,
+            seeded: false,
+            cas_key: None,
+            restated_counter: None,
+        });
     }
 
     // Priority 2a: sibling worktree's `captured_target_dir` if still on disk,
-    // strictly gated on metadata-only plan + matching `captured_inc_mark`, and
+    // strictly gated on metadata-only plan + matching `captured_inc_mark` (or
+    // probed `shown` mark when `.jato-shown.<crate>` is present there), and
     // newer than any existing stale session in `overlay/inc/`.
     if extra_args.is_empty()
         && plan.is_metadata_only
-        && plan.captured_inc_mark.is_some()
+        && (plan.captured_inc_mark.is_some() || plan.state_recipe.is_some())
         && plan.captured_target_dir != effective_target
     {
-        let cap_src_dir = plan
-            .captured_target_dir
-            .join(&profile)
-            .join("incremental")
-            .join(&id.dir_name);
+        let cap_inc_root = plan.captured_target_dir.join(&profile).join("incremental");
+        let cap_src_dir = cap_inc_root.join(&id.dir_name);
         if let Some((cap_mt, sname, src_sess)) = newest_completed_session(&cap_src_dir)
             && existing_mtime.is_none_or(|em| cap_mt > em)
-            && stage_inc_session_from_dir(
+        {
+            if stage_inc_session_from_dir(
                 &src_sess,
                 &sname,
                 &dst_crate_dir,
                 &id,
                 MarkAdoption::ExactOrCaptured(plan.captured_inc_mark),
                 clones,
-            )
-        {
-            write_opts(&dst_crate_dir);
-            return Some((id.dir_name, true, None));
+            ) {
+                write_opts(&dst_crate_dir);
+                return Some(SeededInc {
+                    dir_name: id.dir_name,
+                    seeded: true,
+                    cas_key: None,
+                    restated_counter: None,
+                });
+            }
+            if let Some(counter) = try_alt_dir(
+                &src_sess,
+                &sname,
+                &cap_inc_root,
+                &plan.captured_target_dir,
+                false,
+            ) {
+                write_opts(&dst_crate_dir);
+                return Some(SeededInc {
+                    dir_name: id.dir_name,
+                    seeded: true,
+                    cas_key: None,
+                    restated_counter: Some(counter),
+                });
+            }
         }
     }
 
@@ -5184,10 +5590,20 @@ fn seed_overlay_inc_for_crate(
     }
     if seeded {
         write_opts(&dst_crate_dir);
-        return Some((id.dir_name, true, cas_key));
+        return Some(SeededInc {
+            dir_name: id.dir_name,
+            seeded: true,
+            cas_key,
+            restated_counter: None,
+        });
     }
 
-    Some((id.dir_name, false, None))
+    Some(SeededInc {
+        dir_name: id.dir_name,
+        seeded: false,
+        cas_key: None,
+        restated_counter: None,
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -9475,6 +9891,14 @@ fn try_direct_diag(
                     if closure.insert(up_idx) {
                         walk.push(up_idx);
                     }
+                } else if is_probed_proc_macro_rmeta(
+                    plans[idx],
+                    &dep.rel_path,
+                    &plans,
+                    &by_stem,
+                    &meta.non_proc_macro_libs,
+                ) {
+                    continue;
                 } else if is_workspace_crate(cname, &plans) {
                     // A different feature set or a namesake cannot
                     // verify this library's inputs.
@@ -9785,6 +10209,15 @@ fn try_direct_diag(
     for &idx in &to_run {
         let plan = plans[idx];
         for dep in &plan.target_deps {
+            if is_probed_proc_macro_rmeta(
+                plan,
+                &dep.rel_path,
+                &plans,
+                &by_stem,
+                &meta.non_proc_macro_libs,
+            ) {
+                continue;
+            }
             // Skip deps that will be freshly produced by an upstream crate in `to_run`.
             if let Some((stem, _)) = artifact_crate_name(&dep.rel_path)
                 && rebuilt_stems.contains(stem)
@@ -10085,6 +10518,8 @@ fn try_direct_diag(
     let mut total_rmeta_hits: u64 = 0;
     let mut total_verdict_hits: u64 = 0;
     let mut total_inc_seeded: u64 = 0;
+    let mut total_inc_shown_restated: u64 = 0;
+    let mut total_inc_mounted_restated: u64 = 0;
     let verdict_cache_enabled = env::var_os("JATO_DIAG_VERDICT_CACHE").is_none_or(|v| v != "0");
 
     let cache_dir_ref = &store.dir;
@@ -10327,9 +10762,12 @@ fn try_direct_diag(
         let mut cas_state_used = Vec::new();
         for &idx in &to_compile {
             if let Some(id) = identities.remove(&idx)
-                && let Some((dir_name, seeded, cas_key)) = seed_overlay_inc_for_crate(
+                && let Some(seeded_inc) = seed_overlay_inc_for_crate(
                     store,
+                    &mut probe_marks,
+                    budget,
                     &overlay_inc,
+                    workspace_root,
                     &effective_target,
                     &reloc_roots,
                     plans[idx],
@@ -10338,11 +10776,16 @@ fn try_direct_diag(
                     inc_args(idx),
                 )
             {
-                inc_dir_by_stem.insert(plans[idx].produced_stem.clone(), dir_name);
-                if seeded {
+                inc_dir_by_stem.insert(plans[idx].produced_stem.clone(), seeded_inc.dir_name);
+                if seeded_inc.seeded {
                     total_inc_seeded += 1;
                 }
-                if let Some(key) = cas_key {
+                match seeded_inc.restated_counter {
+                    Some("diag_inc_shown_restated") => total_inc_shown_restated += 1,
+                    Some("diag_inc_mounted_restated") => total_inc_mounted_restated += 1,
+                    _ => {}
+                }
+                if let Some(key) = seeded_inc.cas_key {
                     cas_state_used.push(key);
                 }
             }
@@ -10600,6 +11043,15 @@ fn try_direct_diag(
                 &effective_target,
                 |rel, stem, name| {
                     if verified_live_ws_deps.contains_key(rel) && !rebuilt_stems.contains(stem) {
+                        return true;
+                    }
+                    if is_probed_proc_macro_rmeta(
+                        plan,
+                        rel,
+                        &plans,
+                        &by_stem,
+                        &meta.non_proc_macro_libs,
+                    ) {
                         return true;
                     }
                     if by_stem.contains_key(stem) {
@@ -10964,6 +11416,12 @@ fn try_direct_diag(
     if total_inc_seeded > 0 {
         store.count("diag_inc_seeded", total_inc_seeded);
     }
+    if total_inc_shown_restated > 0 {
+        store.count("diag_inc_shown_restated", total_inc_shown_restated);
+    }
+    if total_inc_mounted_restated > 0 {
+        store.count("diag_inc_mounted_restated", total_inc_mounted_restated);
+    }
     store.count("diag_direct", 1);
     Ok(DirectOutcome::Complete(Box::new(DiagRunResult {
         diags: all_diags,
@@ -11234,6 +11692,7 @@ struct CargoCheckScope {
 struct WorkspaceMetadata {
     // Package and crate names for recovering missing observations.
     scripted_libraries: BTreeSet<String>,
+    non_proc_macro_libs: BTreeSet<String>,
     declarations: BTreeMap<PathBuf, Declarations>,
     manifest_to_pkg: HashMap<PathBuf, String>,
     all_pkgs: BTreeSet<String>,
@@ -12083,6 +12542,15 @@ fn inventory_metadata(inventory: CargoInventory) -> Result<WorkspaceMetadata> {
             .iter()
             .any(|t| t.kind.iter().any(|k| k == "custom-build"));
         for t in pkg.targets {
+            if t.kind.iter().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
+                )
+            }) {
+                ws.non_proc_macro_libs.insert(t.name.replace('-', "_"));
+                ws.non_proc_macro_libs.insert(pkg.name.replace('-', "_"));
+            }
             if has_script
                 && t.kind
                     .iter()
@@ -17143,6 +17611,74 @@ exclude = ["crates/skipped"]
             stats.counters.get("unverified_ws_dep_fallback").copied(),
             Some(1)
         );
+
+        // A probed sibling `.rmeta` for an exclusively proc-macro crate is
+        // benign only when the same plan also observed that proc-macro's `.so`
+        // in the same directory and that `.so` stem is tracked in `by_stem`.
+        let mut mac_plan = example_plan(&ws);
+        mac_plan.package_name = "mac".into();
+        mac_plan.crate_name = "mac".into();
+        mac_plan.target_kind = "proc-macro".into();
+        mac_plan.produced_stem = "libmac-7be8d8e2f9450369".into();
+        mac_plan.produced_rmeta_name = "libmac-7be8d8e2f9450369.so".into();
+        let mut app_plan = example_plan(&ws);
+        app_plan.target_deps = vec![
+            TargetDep {
+                rel_path: PathBuf::from("debug/deps/libmac-6dd685d4ecb2d472.rmeta"),
+                digest: [1; 32],
+                size: 100,
+                mode: 0o644,
+            },
+            TargetDep {
+                rel_path: PathBuf::from("debug/deps/libmac-7be8d8e2f9450369.so"),
+                digest: [2; 32],
+                size: 200,
+                mode: 0o755,
+            },
+        ];
+        let plans_arr = [&mac_plan, &app_plan];
+        let mut by_stem = HashMap::new();
+        by_stem.insert(mac_plan.produced_stem.clone(), 0usize);
+        let empty_non_pm = BTreeSet::new();
+        assert!(is_probed_proc_macro_rmeta(
+            &app_plan,
+            Path::new("debug/deps/libmac-6dd685d4ecb2d472.rmeta"),
+            &plans_arr,
+            &by_stem,
+            &empty_non_pm,
+        ));
+        // Fails closed when a non-proc-macro library shares the crate name.
+        let non_pm: BTreeSet<String> = ["mac".to_owned()].into_iter().collect();
+        assert!(!is_probed_proc_macro_rmeta(
+            &app_plan,
+            Path::new("debug/deps/libmac-6dd685d4ecb2d472.rmeta"),
+            &plans_arr,
+            &by_stem,
+            &non_pm,
+        ));
+        // Fails closed when the `.so` is in a different directory, not tracked,
+        // or the probed file is not an `.rmeta`.
+        assert!(!is_probed_proc_macro_rmeta(
+            &app_plan,
+            Path::new("debug/other/libmac-6dd685d4ecb2d472.rmeta"),
+            &plans_arr,
+            &by_stem,
+            &empty_non_pm,
+        ));
+        assert!(!is_probed_proc_macro_rmeta(
+            &app_plan,
+            Path::new("debug/deps/libmac-6dd685d4ecb2d472.rlib"),
+            &plans_arr,
+            &by_stem,
+            &empty_non_pm,
+        ));
+        assert!(!is_probed_proc_macro_rmeta(
+            &app_plan,
+            Path::new("debug/deps/libmac-6dd685d4ecb2d472.rmeta"),
+            &plans_arr,
+            &HashMap::new(),
+            &empty_non_pm,
+        ));
     }
 
     #[test]
@@ -17466,5 +18002,249 @@ exclude = ["crates/skipped"]
             ),
             Some("core_lib")
         );
+    }
+
+    #[test]
+    fn seed_overlay_inc_restates_shown_mark_and_guards_marker_and_forget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let store = Store::at(cache_dir.clone()).unwrap();
+        let Some(target_mp) = crate::mount::available(&store.dir) else {
+            return;
+        };
+        let work_mp = crate::mount::work_mountpoint(&target_mp);
+
+        let ws = tmp.path().join("ws");
+        let target = ws.join("target");
+        let other_target = tmp.path().join("other/target");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(target.join("debug/incremental")).unwrap();
+        fs::create_dir_all(&other_target).unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+
+        let sysroot_out = Command::new(
+            env::var_os("RUSTC")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("rustc")),
+        )
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("rustc --print sysroot");
+        assert!(sysroot_out.status.success());
+        let sysroot = PathBuf::from(String::from_utf8(sysroot_out.stdout).unwrap().trim());
+        let rustc = sysroot.join("bin/rustc");
+        let mut plan = example_plan(&ws);
+        plan.program = rustc;
+        plan.args = vec![
+            b"--crate-name".to_vec(),
+            b"demo".to_vec(),
+            b"--edition=2021".to_vec(),
+            b"src/lib.rs".to_vec(),
+            b"--crate-type".to_vec(),
+            b"lib".to_vec(),
+            b"-C".to_vec(),
+            b"metadata=1122334455667788".to_vec(),
+            b"-C".to_vec(),
+            b"extra-filename=-abc123".to_vec(),
+        ];
+        plan.captured_target_dir = other_target;
+        plan.captured_inc_mark = Some(*b"OLDTOLD!");
+
+        let reloc_roots = Roots::detect(&ws, Some(&target), Some(&target));
+        let overlay = tmp.path().join("overlay");
+        let overlay_target = overlay.join("target");
+        let overlay_inc = overlay.join("inc");
+        fs::create_dir_all(&overlay_inc).unwrap();
+
+        // Learn the diag probe identity (`id.dir_name`, `id.header`, `id.mark`).
+        let mut pending = Vec::new();
+        let mut identities = HashMap::new();
+        let mut marks = ProbeMarks::default();
+        let budget = DiagBudget::from_cli(Instant::now(), None, false);
+        if let Some(id) = prepare_inc_probe(
+            &store,
+            0,
+            &mut pending,
+            &plan,
+            &reloc_roots,
+            &ws,
+            &target,
+            &overlay_target,
+            false,
+            &[],
+        ) {
+            identities.insert(0, id);
+        }
+        run_inc_probes(
+            &store,
+            &mut marks,
+            &mut pending,
+            &mut identities,
+            &budget,
+            1,
+        )
+        .unwrap();
+        let id = identities.remove(&0).expect("diag probe identity");
+        let copy_id = || IncIdentity {
+            dir_name: id.dir_name.clone(),
+            header: id.header.clone(),
+            mark: id.mark,
+        };
+
+        // Learn the exact `Shown` mark from rustc, and verify caching + header guard.
+        let shown_mark = learn_diag_alt_mark(
+            &store,
+            &mut marks,
+            &budget,
+            &plan,
+            &ws,
+            &target,
+            &id.header,
+            DiagAltMark::Shown {
+                target_mp: &target_mp,
+                work_mp: &work_mp,
+            },
+        )
+        .expect("shown mark");
+        assert_ne!(shown_mark, id.mark);
+        marks.flush(&store);
+        assert_eq!(
+            learn_diag_alt_mark(
+                &store,
+                &mut marks,
+                &budget,
+                &plan,
+                &ws,
+                &target,
+                &id.header,
+                DiagAltMark::Shown {
+                    target_mp: &target_mp,
+                    work_mp: &work_mp,
+                },
+            ),
+            Some(shown_mark)
+        );
+        assert_eq!(
+            learn_diag_alt_mark(
+                &store,
+                &mut marks,
+                &budget,
+                &plan,
+                &ws,
+                &target,
+                b"RSIC\x00\x00\x05wrong",
+                DiagAltMark::Shown {
+                    target_mp: &target_mp,
+                    work_mp: &work_mp,
+                },
+            ),
+            None
+        );
+
+        // Place a completed local session carrying `shown_mark` WITHOUT `.jato-shown.demo`.
+        let inc_root = target.join("debug/incremental");
+        let sess_dir = inc_root.join(&id.dir_name).join("s-123456-abc-xyz");
+        fs::create_dir_all(&sess_dir).unwrap();
+        let mut dg_bytes = id.header.clone();
+        dg_bytes.extend_from_slice(&shown_mark);
+        dg_bytes.extend_from_slice(b"dep-graph-body");
+        let dg_path = sess_dir.join("dep-graph.bin");
+        fs::write(&dg_path, &dg_bytes).unwrap();
+        fs::write(sess_dir.join("query-cache.bin"), b"qcache").unwrap();
+        assert_eq!(read_dep_graph_mark(&dg_path, &id.header), Some(shown_mark));
+        assert_eq!(
+            read_dep_graph_mark(&dg_path, b"RSIC\x00\x00\x05wrong"),
+            None
+        );
+
+        // 1. Without `.jato-shown.demo`, `Shown` state MUST NOT be restated.
+        let res_no_marker = seed_overlay_inc_for_crate(
+            &store,
+            &mut marks,
+            &budget,
+            &overlay_inc,
+            &ws,
+            &target,
+            &reloc_roots,
+            &plan,
+            copy_id(),
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(!res_no_marker.seeded);
+        assert_eq!(res_no_marker.restated_counter, None);
+
+        // 2. With `.jato-shown.demo` AND `forget_saved_state()` (Clippy `--no-deps`
+        //    primary-to-dependency guard), state MUST still be refused.
+        let marker = crate::command::shown_here(&inc_root, &plan.crate_name);
+        fs::write(&marker, b"").unwrap();
+        let mut forgotten = plan.clone();
+        forgotten.forget_saved_state();
+        let res_forgotten = seed_overlay_inc_for_crate(
+            &store,
+            &mut marks,
+            &budget,
+            &overlay_inc,
+            &ws,
+            &target,
+            &reloc_roots,
+            &forgotten,
+            copy_id(),
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(!res_forgotten.seeded);
+        assert_eq!(res_forgotten.restated_counter, None);
+
+        // 3. With `.jato-shown.demo` and a foreign mark (e.g. `--emit=link` or
+        //    different lints), state MUST be refused.
+        let mut wrong_dg = id.header.clone();
+        wrong_dg.extend_from_slice(b"FOREIGN!");
+        wrong_dg.extend_from_slice(b"dep-graph-body");
+        fs::write(&dg_path, &wrong_dg).unwrap();
+        let res_foreign = seed_overlay_inc_for_crate(
+            &store,
+            &mut marks,
+            &budget,
+            &overlay_inc,
+            &ws,
+            &target,
+            &reloc_roots,
+            &plan,
+            copy_id(),
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(!res_foreign.seeded);
+        assert_eq!(res_foreign.restated_counter, None);
+
+        // 4. With `.jato-shown.demo` and exact `shown_mark`, state IS restated
+        //    to `id.mark` and attributed to `diag_inc_shown_restated`.
+        fs::write(&dg_path, &dg_bytes).unwrap();
+        let res_ok = seed_overlay_inc_for_crate(
+            &store,
+            &mut marks,
+            &budget,
+            &overlay_inc,
+            &ws,
+            &target,
+            &reloc_roots,
+            &plan,
+            copy_id(),
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(res_ok.seeded);
+        assert_eq!(res_ok.restated_counter, Some("diag_inc_shown_restated"));
+        let staged_dg = overlay_inc
+            .join(&id.dir_name)
+            .join("s-123456-abc-xyz/dep-graph.bin");
+        assert_eq!(read_dep_graph_mark(&staged_dg, &id.header), Some(id.mark));
+        // Source `dep-graph.bin` in Cargo's target directory stays untouched.
+        assert_eq!(read_dep_graph_mark(&dg_path, &id.header), Some(shown_mark));
     }
 }

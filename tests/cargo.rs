@@ -65937,3 +65937,539 @@ fn direct_env_includes_and_comments_share_across_checkouts() {
         }
     }
 }
+
+#[test]
+fn diag_restates_shown_incremental_state_without_violating_clippy_no_deps() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let wt1 = dir.path().join("wt1");
+    let wt2 = dir.path().join("wt2");
+
+    write(
+        wt1.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"mac\", \"lib_a\", \"lib_b\", \"app\"]\n",
+    );
+    write(
+        wt1.join("mac/Cargo.toml"),
+        "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        wt1.join("mac/src/lib.rs"),
+        "use proc_macro::TokenStream;\n\
+         #[proc_macro]\n\
+         pub fn keep(ts: TokenStream) -> TokenStream { ts }\n",
+    );
+    write(
+        wt1.join("lib_a/Cargo.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nmac = { path = \"../mac\" }\n",
+    );
+    write(
+        wt1.join("lib_a/src/lib.rs"),
+        "#[allow(clippy::needless_return)]\n\
+         pub fn val_a() -> u32 { mac::keep!({ return 1; }) }\n",
+    );
+    write(
+        wt1.join("lib_b/Cargo.toml"),
+        "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nmac = { path = \"../mac\" }\n",
+    );
+    write(
+        wt1.join("lib_b/src/lib.rs"),
+        "pub fn val_b() -> u32 { mac::keep!(10) }\n",
+    );
+    write(
+        wt1.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nlib_a = { path = \"../lib_a\" }\nlib_b = { path = \"../lib_b\" }\n",
+    );
+    write(
+        wt1.join("app/src/lib.rs"),
+        "pub fn total() -> u32 { lib_a::val_a() + lib_b::val_b() }\n",
+    );
+
+    let mut lock_cmd = Command::new(env!("CARGO"));
+    lock_cmd.current_dir(&wt1).args(["generate-lockfile"]);
+    success(&mut lock_cmd);
+    git(&wt1, &["init", "-q"]);
+    git(
+        &wt1,
+        &[
+            "add",
+            "Cargo.toml",
+            "Cargo.lock",
+            "mac",
+            "lib_a",
+            "lib_b",
+            "app",
+        ],
+    );
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt2", wt2.to_str().unwrap()],
+    );
+
+    let jato_cmd = |cache_dir: &Path, work: &Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(work)
+            .env("JATO_CACHE_DIR", cache_dir)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_TEST_HIDE", "1")
+            // Disable CAS saved state so `jato diag` can ONLY seed from the
+            // target directory's incremental session written by `shown`/`mounted`.
+            .env("JATO_STATE_MIN_MS", "999999999")
+            .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_PRIMARY_PACKAGE")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .env_remove("JATO_SAVED_STATE")
+            .args(args);
+        cmd
+    };
+
+    let cargo_wrapped = |cache_dir: &Path, work: &Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.current_dir(work)
+            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"))
+            .env("JATO_CACHE_DIR", cache_dir)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_TEST_HIDE", "1")
+            .env("JATO_STATE_MIN_MS", "999999999")
+            .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_PRIMARY_PACKAGE")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .env_remove("JATO_SAVED_STATE")
+            .args(args);
+        cmd
+    };
+
+    // 1. `wt1` checks the workspace (`told`), recording `SCOPE_REPO` CheckPlans
+    //    whose `captured_target_dir` is `wt1/target` and `captured_inc_mark` is
+    //    `wt1`'s `told` mark.
+    success(&mut jato_cmd(&cache, &wt1, &["check", "--workspace"]));
+
+    // 2. `wt2` runs Cargo with `RUSTC_WRAPPER=jato`. Both `lib_a` and `lib_b`
+    //    run proc-macro `mac`, so Jato shows them their workspace elsewhere
+    //    (`HidePlan::ProveWork`), writing `M_shown` and `.jato-shown.{lib_a,lib_b}`
+    //    into `wt2/target/debug/incremental/` without overwriting `SCOPE_REPO`'s
+    //    `captured_target_dir` (`wt1/target`).
+    success(&mut cargo_wrapped(&cache, &wt2, &["check", "--workspace"]));
+    let wt2_inc = wt2.join("target/debug/incremental");
+    if !wt2_inc.join(".jato-shown.lib_b").exists() {
+        // User/mount namespaces unavailable on this host; `shown` cannot run.
+        return;
+    }
+    assert!(
+        wt2_inc.join(".jato-shown.lib_a").exists(),
+        "expected .jato-shown.lib_a alongside wt2 incremental state"
+    );
+
+    // Remove `wt1/target` so Priority 2a (`captured_target_dir`) cannot supply
+    // incremental state; only `wt2/target/debug/incremental/` (`M_shown`) remains.
+    fs::remove_dir_all(wt1.join("target")).unwrap();
+
+    // 3. With `JATO_SAVED_STATE=0`, `jato diag` on `lib_a` MUST NOT restate the
+    //    `shown` incremental state.
+    write(
+        wt2.join("lib_a/src/lib.rs"),
+        "#[allow(clippy::needless_return)]\n\
+         pub fn val_a() -> u32 { mac::keep!({ return 2; }) }\n",
+    );
+    let out_off = jato_cmd(&cache, &wt2, &["diag", "-p", "lib_a", "--json"])
+        .env("JATO_SAVED_STATE", "0")
+        .output()
+        .unwrap();
+    let v_off: Value = serde_json::from_slice(&out_off.stdout).unwrap();
+    assert!(
+        out_off.status.success() && v_off["mode"] == "rustc-direct",
+        "wt2 diag with JATO_SAVED_STATE=0 should succeed direct: {v_off}"
+    );
+    let stats_off: Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&cache, &wt2, &["stats", "--json"])).stdout)
+            .unwrap();
+    assert_eq!(
+        stats_off["counters"]["diag_inc_shown_restated"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "JATO_SAVED_STATE=0 must not restate shown state: {stats_off}"
+    );
+    assert_eq!(
+        stats_off["counters"]["diag_inc_seeded"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "JATO_SAVED_STATE=0 must not seed shown state: {stats_off}"
+    );
+
+    // 4. With default `JATO_SAVED_STATE`, `jato diag` on `lib_b` MUST verify
+    //    `.jato-shown.lib_b` + `rustc`-probed `shown` mark, restate `dep-graph.bin`
+    //    into `overlay/inc/`, run `rustc-direct` cleanly with zero `diag_fb_rustc_inc`,
+    //    and increment `diag_inc_shown_restated` and `diag_inc_seeded`.
+    write(
+        wt2.join("lib_b/src/lib.rs"),
+        "pub fn val_b() -> u32 { mac::keep!(20) }\n",
+    );
+    let out_on = jato_cmd(&cache, &wt2, &["diag", "-p", "lib_b", "--json"])
+        .output()
+        .unwrap();
+    let v_on: Value = serde_json::from_slice(&out_on.stdout).unwrap();
+    assert!(
+        out_on.status.success() && v_on["mode"] == "rustc-direct",
+        "wt2 diag on lib_b must succeed rustc-direct: {v_on}"
+    );
+    let stats_on: Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&cache, &wt2, &["stats", "--json"])).stdout)
+            .unwrap();
+    assert_eq!(
+        stats_on["counters"]["diag_inc_shown_restated"]
+            .as_u64()
+            .unwrap_or(0),
+        1,
+        "wt2 diag must restate shown incremental state for lib_b: {stats_on}"
+    );
+    assert_eq!(
+        stats_on["counters"]["diag_inc_seeded"]
+            .as_u64()
+            .unwrap_or(0),
+        1,
+        "wt2 diag must seed lib_b from restated shown state: {stats_on}"
+    );
+    assert_eq!(
+        stats_on["counters"]["diag_fb_rustc_inc"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "restated shown state must be accepted cleanly by rustc: {stats_on}"
+    );
+
+    // 4b. Mounted-told restatement: edit `app` (no proc-macro, no `.jato-shown.app`),
+    //     compile it via `RUSTC_WRAPPER=jato` so `wt2/target/debug/incremental/`
+    //     holds a fresh `MountedTold` session while `SCOPE_REPO` still points at
+    //     `wt1/target`, then edit `app` again and run `jato diag -p app`.
+    write(
+        wt2.join("app/src/lib.rs"),
+        "pub fn total() -> u32 { lib_a::val_a() + lib_b::val_b() + 1 }\n",
+    );
+    success(&mut cargo_wrapped(&cache, &wt2, &["check", "-p", "app"]));
+    assert!(
+        !wt2_inc.join(".jato-shown.app").exists(),
+        "plain crate app must not carry .jato-shown marker"
+    );
+    write(
+        wt2.join("app/src/lib.rs"),
+        "pub fn total() -> u32 { lib_a::val_a() + lib_b::val_b() + 2 }\n",
+    );
+    let out_mounted = jato_cmd(&cache, &wt2, &["diag", "-p", "app", "--json"])
+        .output()
+        .unwrap();
+    let v_mounted: Value = serde_json::from_slice(&out_mounted.stdout).unwrap();
+    assert!(
+        out_mounted.status.success() && v_mounted["mode"] == "rustc-direct",
+        "wt2 diag on app must succeed rustc-direct: {v_mounted}"
+    );
+    let stats_mounted: Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&cache, &wt2, &["stats", "--json"])).stdout)
+            .unwrap();
+    assert_eq!(
+        stats_mounted["counters"]["diag_inc_mounted_restated"]
+            .as_u64()
+            .unwrap_or(0),
+        3,
+        "wt2 diag must restate mounted-told incremental state for lib_a, lib_b, and app: {stats_mounted}"
+    );
+    assert_eq!(
+        stats_mounted["counters"]["diag_inc_seeded"]
+            .as_u64()
+            .unwrap_or(0),
+        4,
+        "wt2 diag must count all 4 seeded sessions (1 shown + 3 mounted): {stats_mounted}"
+    );
+    assert_eq!(
+        stats_mounted["counters"]["diag_fb_rustc_inc"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "restated mounted-told state must be accepted cleanly by rustc: {stats_mounted}"
+    );
+
+    // 5. Clippy `--no-deps` (selecting `lib_a`, `lib_b`, and `app` so proc-macro
+    //    `mac` stays a plain non-primary dependency in every command):
+    //    (a) Primary-to-dependency safety: when `lib_a` was compiled `shown` as
+    //        a primary Clippy crate (with `#[allow(clippy::...)]`) and
+    //        `jato diag --clippy --no-deps -p app` compiles edited `lib_a` as a
+    //        dependency, `forget_saved_state()` MUST block restating `lib_a`'s
+    //        primary-linted `shown` state (zero unstable fingerprints, zero restates).
+    //    (b) Primary-to-primary Clippy restatement: when `lib_b` was compiled
+    //        `shown` as a primary Clippy crate and `jato diag --clippy --no-deps -p lib_b`
+    //        checks edited `lib_b` as primary, its `shown` state IS restated cleanly.
+    if !has_matching_clippy() {
+        return;
+    }
+    let cache_clippy = dir.path().join("cache-clippy");
+    let _ = fs::remove_dir_all(wt2.join("target"));
+    write(
+        wt2.join("lib_a/src/lib.rs"),
+        "#[allow(clippy::needless_return)]\n\
+         pub fn val_a() -> u32 { mac::keep!({ return 1; }) }\n",
+    );
+    write(
+        wt2.join("lib_b/src/lib.rs"),
+        "pub fn val_b() -> u32 { mac::keep!(10) }\n",
+    );
+    write(
+        wt2.join("app/src/lib.rs"),
+        "pub fn total() -> u32 { lib_a::val_a() + lib_b::val_b() }\n",
+    );
+    let clippy_pkgs = [
+        "clippy",
+        "-p",
+        "lib_a",
+        "-p",
+        "lib_b",
+        "-p",
+        "app",
+        "--no-deps",
+    ];
+    success(&mut jato_cmd(&cache_clippy, &wt1, &clippy_pkgs));
+    success(&mut cargo_wrapped(&cache_clippy, &wt2, &clippy_pkgs));
+    assert!(
+        wt2_inc.join(".jato-shown.lib_a").exists() && wt2_inc.join(".jato-shown.lib_b").exists(),
+        "expected .jato-shown.lib_a and .jato-shown.lib_b after clippy shown compile"
+    );
+    fs::remove_dir_all(wt1.join("target")).unwrap();
+
+    // (5a) Primary-to-dependency: MUST NOT restate `lib_a`'s or `lib_b`'s
+    //      primary-linted state, while `app` (which remains primary) MAY
+    //      restate its own `shown` state cleanly.
+    write(
+        wt2.join("lib_a/src/lib.rs"),
+        "#[allow(clippy::needless_return)]\n\
+         pub fn val_a() -> u32 { mac::keep!({ return 3; }) }\n",
+    );
+    let log_clippy_dep = dir.path().join("clippy-dep.log");
+    let out_clippy_dep = jato_cmd(
+        &cache_clippy,
+        &wt2,
+        &["diag", "--clippy", "--no-deps", "-p", "app", "--json"],
+    )
+    .env("JATO_LOG", &log_clippy_dep)
+    .output()
+    .unwrap();
+    let v_clippy_dep: Value = serde_json::from_slice(&out_clippy_dep.stdout).unwrap();
+    let stderr_clippy_dep = String::from_utf8_lossy(&out_clippy_dep.stderr);
+    let log_clippy_dep_text = fs::read_to_string(&log_clippy_dep).unwrap_or_default();
+    assert!(
+        out_clippy_dep.status.success() && v_clippy_dep["mode"] == "clippy-direct",
+        "clippy --no-deps -p app must succeed clippy-direct without ICE: {v_clippy_dep}\nstderr: {stderr_clippy_dep}"
+    );
+    assert!(
+        !stderr_clippy_dep.contains("unstable fingerprints"),
+        "clippy --no-deps must never hit unstable fingerprints: {stderr_clippy_dep}"
+    );
+    assert!(
+        !log_clippy_dep_text.contains("took up shown incremental state for lib_a")
+            && !log_clippy_dep_text.contains("took up shown incremental state for lib_b"),
+        "primary-to-dep Clippy --no-deps must never restate lib_a or lib_b: {log_clippy_dep_text}"
+    );
+    assert!(
+        log_clippy_dep_text.contains("took up shown incremental state for app"),
+        "primary package app should restate its own shown Clippy state: {log_clippy_dep_text}"
+    );
+    let stats_clippy_dep: Value = serde_json::from_slice(
+        &success(&mut jato_cmd(&cache_clippy, &wt2, &["stats", "--json"])).stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        stats_clippy_dep["counters"]["diag_inc_shown_restated"]
+            .as_u64()
+            .unwrap_or(0),
+        1,
+        "only primary app (not demoted lib_a/lib_b) should restate shown state: {stats_clippy_dep}"
+    );
+    assert_eq!(
+        stats_clippy_dep["counters"]["diag_inc_seeded"]
+            .as_u64()
+            .unwrap_or(0),
+        1,
+        "only primary app should be seeded in primary-to-dep run: {stats_clippy_dep}"
+    );
+    assert_eq!(
+        stats_clippy_dep["counters"]["diag_fb_rustc_inc"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "clippy --no-deps must have zero diag_fb_rustc_inc: {stats_clippy_dep}"
+    );
+
+    // (5b) Primary-to-primary Clippy: MUST restate `lib_b`'s `shown` state cleanly.
+    write(
+        wt2.join("lib_b/src/lib.rs"),
+        "pub fn val_b() -> u32 { mac::keep!(30) }\n",
+    );
+    let log_clippy_prim = dir.path().join("clippy-prim.log");
+    let out_clippy_prim = jato_cmd(
+        &cache_clippy,
+        &wt2,
+        &["diag", "--clippy", "--no-deps", "-p", "lib_b", "--json"],
+    )
+    .env("JATO_LOG", &log_clippy_prim)
+    .output()
+    .unwrap();
+    let v_clippy_prim: Value = serde_json::from_slice(&out_clippy_prim.stdout).unwrap();
+    let stderr_clippy_prim = String::from_utf8_lossy(&out_clippy_prim.stderr);
+    let log_clippy_prim_text = fs::read_to_string(&log_clippy_prim).unwrap_or_default();
+    assert!(
+        out_clippy_prim.status.success() && v_clippy_prim["mode"] == "clippy-direct",
+        "clippy --no-deps -p lib_b must succeed clippy-direct: {v_clippy_prim}\nstderr: {stderr_clippy_prim}"
+    );
+    assert!(
+        log_clippy_prim_text.contains("took up shown incremental state for lib_b"),
+        "primary-to-primary Clippy --no-deps must restate lib_b: {log_clippy_prim_text}"
+    );
+    let stats_clippy_prim: Value = serde_json::from_slice(
+        &success(&mut jato_cmd(&cache_clippy, &wt2, &["stats", "--json"])).stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        stats_clippy_prim["counters"]["diag_inc_shown_restated"]
+            .as_u64()
+            .unwrap_or(0),
+        2,
+        "primary-to-primary Clippy --no-deps must restate lib_b's shown state: {stats_clippy_prim}"
+    );
+    assert_eq!(
+        stats_clippy_prim["counters"]["diag_fb_rustc_inc"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "restated Clippy shown state must be accepted cleanly: {stats_clippy_prim}"
+    );
+
+    // 6. Nightly verification (`JATO_TEST_NIGHTLY`): verify with rustc's own
+    //    `-Zincremental-info -Zincremental-verify-ich` that restated `shown`
+    //    state is accepted without turning state down or failing ICH checks.
+    let Some(nightly_rustc) = std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from) else {
+        return;
+    };
+    let nightly_cargo = nightly_rustc.with_file_name("cargo");
+    let cache_nightly = dir.path().join("cache-nightly");
+    let _ = fs::remove_dir_all(wt2.join("target"));
+    write(
+        wt2.join("lib_a/src/lib.rs"),
+        "#[allow(clippy::needless_return)]\n\
+         pub fn val_a() -> u32 { mac::keep!({ return 1; }) }\n",
+    );
+    write(
+        wt2.join("lib_b/src/lib.rs"),
+        "pub fn val_b() -> u32 { mac::keep!(10) }\n",
+    );
+    write(
+        wt2.join("app/src/lib.rs"),
+        "pub fn total() -> u32 { lib_a::val_a() + lib_b::val_b() }\n",
+    );
+    let nightly_flags = "-Zincremental-info -Zincremental-verify-ich";
+    success(
+        jato_cmd(&cache_nightly, &wt1, &["check", "--workspace"])
+            .env("CARGO", &nightly_cargo)
+            .env("RUSTC", &nightly_rustc)
+            .env("RUSTFLAGS", nightly_flags)
+            .env_remove("RUSTUP_TOOLCHAIN"),
+    );
+    success(
+        Command::new(&nightly_cargo)
+            .current_dir(&wt2)
+            .env("RUSTC", &nightly_rustc)
+            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"))
+            .env("RUSTFLAGS", nightly_flags)
+            .env("JATO_CACHE_DIR", &cache_nightly)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_TEST_HIDE", "1")
+            .env("JATO_STATE_MIN_MS", "999999999")
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_PRIMARY_PACKAGE")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .env_remove("JATO_SAVED_STATE")
+            .args(["check", "--workspace"]),
+    );
+    assert!(
+        wt2_inc.join(".jato-shown.lib_b").exists(),
+        "expected .jato-shown.lib_b under nightly"
+    );
+    fs::remove_dir_all(wt1.join("target")).unwrap();
+    write(
+        wt2.join("lib_b/src/lib.rs"),
+        "pub fn val_b() -> u32 { mac::keep!(40) }\n",
+    );
+    let out_nightly = jato_cmd(&cache_nightly, &wt2, &["diag", "-p", "lib_b", "--json"])
+        .env("CARGO", &nightly_cargo)
+        .env("RUSTC", &nightly_rustc)
+        .env("RUSTFLAGS", nightly_flags)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .output()
+        .unwrap();
+    let v_nightly: Value = serde_json::from_slice(&out_nightly.stdout).unwrap();
+    let stderr_nightly = String::from_utf8_lossy(&out_nightly.stderr);
+    assert!(
+        out_nightly.status.success() && v_nightly["mode"] == "rustc-direct",
+        "nightly diag must succeed rustc-direct with -Zincremental-verify-ich: {v_nightly}\nstderr: {stderr_nightly}"
+    );
+    assert!(
+        !stderr_nightly.contains("incompatible")
+            && !stderr_nightly.contains("different compiler")
+            && !stderr_nightly.contains("unstable fingerprints"),
+        "nightly rustc must not reject restated shown state: {stderr_nightly}"
+    );
+    let stats_nightly: Value = serde_json::from_slice(
+        &success(&mut jato_cmd(&cache_nightly, &wt2, &["stats", "--json"])).stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        stats_nightly["counters"]["diag_inc_shown_restated"]
+            .as_u64()
+            .unwrap_or(0),
+        1,
+        "nightly diag must restate shown state for lib_b: {stats_nightly}"
+    );
+    assert_eq!(
+        stats_nightly["counters"]["diag_fb_rustc_inc"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "nightly restated shown state must have zero diag_fb_rustc_inc: {stats_nightly}"
+    );
+}

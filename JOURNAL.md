@@ -1,5 +1,28 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.327
+
+Completed `TODO.md` item: let `jato diag` take up incremental state left in the target directory by compilations that were shown their workspace elsewhere (`shown`, marked by `.jato-shown.<crate>`) or compiled with a bind-mounted target (`MountedTold`), instead of discarding that state when its 8-byte option mark differs from Cargo's recorded run.
+
+Findings:
+
+- `rustc` hashes `--json=artifacts` and `--json=future-incompat` into `dep-graph.bin`'s 8-byte `tracked_options_hash` (while ignoring `diagnostic-rendered-ansi`, `diagnostic-short`, `--diagnostic-width`, and `--color`). Because `jato diag` probes with `--error-format=json` alone, Cargo's `dep-graph.bin` mark always differs from `diag`'s `id.mark`, so `seed_overlay_inc_for_crate` could only adopt local incremental state matching `plan.captured_inc_mark` (for `plan.captured_target_dir == effective_target`) and fell back to a cold incremental check whenever a second checkout's newest local state came from a `shown` compilation (`M_shown` + `.jato-shown.<crate>`) or a wrapper/other-checkout `MountedTold` compilation.
+
+Changes:
+
+- Made `saved_state_wanted` and `shown_here` `pub(crate)` in `src/command.rs`.
+- Added `build_diag_probe_args_with_remaps`, `diag_inc_mark_key_prefixed`, `DiagAltMark` (`Shown` and `MountedTold`), `read_dep_graph_mark`, `learn_diag_alt_mark`, and `SeededInc` in `src/diag.rs`. `learn_diag_alt_mark` probes `rustc`/`clippy-driver` with two 1-line probes (`same` vs `other`) using Cargo's `--json=artifacts,future-incompat` mode and exact `Shown` (`work_mp`, `target_mp`, `mount::attach_shown`) or `MountedTold` (`workspace_root`, `effective_target`, `target_mp`) remaps, caches verified identities in `AUX_KIND_MARK` (`diag-shown-` / `diag-mounted-`), and requires byte-for-byte `RSIC` header equality with `id.header`.
+- Updated `seed_overlay_inc_for_crate` (Priority 1 and Priority 2a) to try `Shown` (only when `.jato-shown.<crate>` exists beside the crate's state) and `MountedTold` (in Priority 1 when `captured_target_dir != effective_target || captured_inc_mark.is_none()`) strictly when `extra_args.is_empty() && plan.is_metadata_only && saved_state_wanted() && (plan.state_recipe.is_some() || plan.captured_inc_mark.is_some())`, keeping `forget_saved_state()` Clippy `--no-deps` primary-to-dependency plans blocked, leaving Cargo's target session untouched, and counting restatements under `diag_inc_shown_restated` and `diag_inc_mounted_restated`. Zero `EPOCH` bump; existing caches remain directly reusable.
+- Added `WorkspaceMetadata::non_proc_macro_libs` and `is_probed_proc_macro_rmeta` (`src/diag.rs`), wired into closure discovery, dependency materialization, and `unverified_local_read`: under pre-per-unit-dir Cargo (Rust 1.89), `cargo check --workspace` emits both `debug/deps/lib<mac>-<h_so>.so` (`--emit=link`, recorded as a `proc-macro` `CheckPlan`) and `debug/deps/lib<mac>-<h_rmeta>.rmeta` (`--emit=metadata`, skipped so it does not overwrite the `.so` plan) into the shared `deps/` directory, and downstream crates checking through `-L dependency=target/debug/deps` probe the sibling `.rmeta` before loading the `.so`. Ignoring that probed `.rmeta` strictly when the crate has no non-`proc-macro` library target in the workspace and the same plan also observed its tracked sibling `.so` in the exact same directory prevents false `missing upstream workspace CheckPlan (transitive_artifact)` fallbacks while keeping edits to the proc-macro fail-closed.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `diag::tests::seed_overlay_inc_restates_shown_mark_and_guards_marker_and_forget` | `seed_overlay_inc_for_crate` rejected `Shown` state even with `.jato-shown.<crate>` | restates exact `Shown` mark into `overlay/inc/` while leaving source untouched, caches in `AUX_KIND_MARK`, and refuses missing `.jato-shown.<crate>`, `forget_saved_state()`, wrong `RSIC` header, and foreign `--emit=link`/lint marks |
+| `diag::tests::diag_refuses_unverified_workspace_dep_and_increments_guard_counter` | no unit guard for probed proc-macro sibling `.rmeta` | verifies `is_probed_proc_macro_rmeta` accepts a sibling `.rmeta` only alongside a tracked same-directory `proc-macro` `.so` and fails closed for non-proc-macro library names, other directories, `.rlib`, or untracked `.so` |
+| `cargo::diag_restates_shown_incremental_state_without_violating_clippy_no_deps` | first `jato diag` after `shown` or wrapper `mounted-told` compile in `wt2` seeded `0` sessions | restates `shown` (`diag_inc_shown_restated=1`) and `mounted-told` (`diag_inc_mounted_restated=3`) cleanly with `diag_fb_rustc_inc=0`, respects `JATO_SAVED_STATE=0`, blocks Clippy `--no-deps` primary-to-dep demotions (`lib_a`/`lib_b`) while restating primary crates (`app`/`lib_b`), and passes `JATO_TEST_NIGHTLY` `-Zincremental-info -Zincremental-verify-ich` |
+
 ## 2026-12-20 · Jato 0.22.326
 
 Observed on the shared host from harvested `jato why` telemetry (`2026-12-20`):

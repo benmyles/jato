@@ -22826,7 +22826,7 @@ fn restage_evicted(
 
 /// Whether the compiler's saved state is kept with results and handed to
 /// compilations that have none.
-fn saved_state_wanted() -> bool {
+pub(crate) fn saved_state_wanted() -> bool {
     env::var_os("JATO_SAVED_STATE").is_none_or(|v| v != "0")
 }
 
@@ -23554,7 +23554,7 @@ fn mark_as(job: &Job, store: &Store, shown: bool) -> Option<(Vec<u8>, [u8; 8])> 
 /// beside the crate's state, which goes when the state does. The compiler
 /// and Cargo look at no file there, and what is swept there is a
 /// directory.
-fn shown_here(directory: &Path, name: &str) -> PathBuf {
+pub(crate) fn shown_here(directory: &Path, name: &str) -> PathBuf {
     directory.join(format!(".jato-shown.{name}"))
 }
 
