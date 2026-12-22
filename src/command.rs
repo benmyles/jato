@@ -2873,7 +2873,8 @@ impl Job {
             Some((age, times, why))
                 if (0..real_for(times)).contains(&age)
                     && !(self.shown.is_some() && looks_twice() && before_second_runs(&why))
-                    && !(self.prove_target && why.contains(PACKED_UNSCANNABLE)) =>
+                    && !(self.prove_target && why.contains(PACKED_UNSCANNABLE))
+                    && !why.contains(LEGACY_INCLUDE_WHY) =>
             {
                 Some((real_for(times) - age, why))
             }
@@ -2971,7 +2972,9 @@ impl Job {
             .and_then(|(at, said)| Some((unix_secs().saturating_sub(at), remembered_real(&said)?)))
         {
             Some((age, (times, was)))
-                if (0..real_for(times)).contains(&age) && !(twice && before_second_runs(&was)) =>
+                if (0..real_for(times)).contains(&age)
+                    && !(twice && before_second_runs(&was))
+                    && !was.contains(LEGACY_INCLUDE_WHY) =>
             {
                 return;
             }
@@ -6505,6 +6508,208 @@ fn before<'a>(text: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
     text.trim_ascii_end().strip_suffix(word)
 }
 
+/// Pre-0.22.326 `asks_for_more` rejection wording, bypassed once so crates
+/// using direct `include!(env!(...))` / `include_bytes!(env!(...))` or
+/// comments mentioning the variable re-measure immediately on upgrade.
+const LEGACY_INCLUDE_WHY: &str = "for more than including a file";
+
+fn is_rust_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Copy Rust source `text`, replacing real `//` line comments and nested
+/// `/* ... */` block comments (strictly outside string, raw string, byte/C
+/// string, and char literals) with spaces so comments mentioning an env-var
+/// name cannot trigger false rejections while string literals and code remain
+/// intact. Fails closed (`None`) on unterminated literals or block comments.
+fn strip_rust_comments(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    let len = text.len();
+    while i < len {
+        let b = text[i];
+        // 1. Line comment `//...`
+        if b == b'/' && i + 1 < len && text[i + 1] == b'/' {
+            i += 2;
+            while i < len && text[i] != b'\n' {
+                i += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        // 2. Nested block comment `/* ... */`
+        if b == b'/' && i + 1 < len && text[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while depth > 0 {
+                if i + 1 >= len {
+                    return None;
+                }
+                if text[i] == b'/' && text[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if text[i] == b'*' && text[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(b' ');
+            continue;
+        }
+        // 3. Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        let raw_prefix = if (b == b'b' || b == b'c') && i + 1 < len && text[i + 1] == b'r' {
+            2
+        } else if b == b'r' {
+            1
+        } else {
+            0
+        };
+        if raw_prefix > 0 && (i == 0 || !is_rust_ident_byte(text[i - 1])) {
+            let mut j = i + raw_prefix;
+            let mut hashes = 0usize;
+            while j < len && text[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && text[j] == b'"' {
+                j += 1;
+                let mut closed = false;
+                while j < len {
+                    if text[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < len && text[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            out.extend_from_slice(&text[i..k]);
+                            i = k;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    return None;
+                }
+                continue;
+            }
+        }
+        // 4. Normal / byte / C string literal `"..."`
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if text[i] == b'\\' {
+                    if i + 1 >= len {
+                        return None;
+                    }
+                    i += 2;
+                } else if text[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            out.extend_from_slice(&text[start..i]);
+            continue;
+        }
+        // 5. Char / byte-char literal (`'a'`, `'"'`, `'\''`, `'\u{1234}'`) vs lifetime (`'a`, `'static`)
+        if b == b'\'' {
+            if i + 1 < len && text[i + 1] == b'\\' {
+                let mut j = i + 2;
+                if j >= len {
+                    return None;
+                }
+                j += 1;
+                while j < len && text[j] != b'\'' && text[j] != b'\n' && j - i <= 24 {
+                    j += 1;
+                }
+                if j < len && text[j] == b'\'' {
+                    out.extend_from_slice(&text[i..=j]);
+                    i = j + 1;
+                    continue;
+                }
+                return None;
+            }
+            if i + 1 < len && text[i + 1] != b'\'' && text[i + 1] != b'\n' && text[i + 1] != b'\r' {
+                let first = text[i + 1];
+                let char_len = if first < 0x80 {
+                    1
+                } else if first & 0xE0 == 0xC0 {
+                    2
+                } else if first & 0xF0 == 0xE0 {
+                    3
+                } else if first & 0xF8 == 0xF0 {
+                    4
+                } else {
+                    0
+                };
+                let close = i + 1 + char_len;
+                if char_len > 0
+                    && close < len
+                    && text[close] == b'\''
+                    && std::str::from_utf8(&text[i + 1..close]).is_ok()
+                {
+                    out.extend_from_slice(&text[i..=close]);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    Some(out)
+}
+
+fn matching_close(open: u8) -> Option<u8> {
+    match open {
+        b'(' => Some(b')'),
+        b'[' => Some(b']'),
+        b'{' => Some(b'}'),
+        _ => None,
+    }
+}
+
+fn strip_open_delim(head: &[u8]) -> Option<(&[u8], u8)> {
+    let head = head.trim_ascii_end();
+    let (&open, rest) = head.split_last()?;
+    Some((rest, matching_close(open)?))
+}
+
+fn strip_builtin_macro<'a>(head: &'a [u8], names: &[&[u8]]) -> Option<&'a [u8]> {
+    let rest = names.iter().find_map(|word| before(head, word))?;
+    let trimmed = rest.trim_ascii_end();
+    let before_path = if let Some(prefix) = trimmed.strip_suffix(b"::") {
+        let prefix = prefix.trim_ascii_end();
+        let prefix = prefix
+            .strip_suffix(b"core")
+            .or_else(|| prefix.strip_suffix(b"std"))?;
+        let prefix = prefix.trim_ascii_end();
+        prefix.strip_suffix(b"::").unwrap_or(prefix)
+    } else {
+        trimmed
+    };
+    if before_path
+        .last()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b':')
+    {
+        return None;
+    }
+    Some(before_path)
+}
+
 /// Whether `text` mentions the variable `name` only to include a file by
 /// the path it holds, and how often it does. A path that is included is
 /// read, and what is read is known by its bytes: the name it was read by
@@ -6513,6 +6718,11 @@ fn before<'a>(text: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
 /// as the same one. Any other use can fold the name into what is
 /// compiled without leaving a letter of it.
 fn only_includes(text: &[u8], name: &[u8]) -> Option<usize> {
+    if memchr::memmem::find(text, name).is_none() {
+        return Some(0);
+    }
+    let clean = strip_rust_comments(text)?;
+    let text = clean.as_slice();
     let mut found = 0;
     let mut from = 0;
     while let Some(at) = memchr::memmem::find(&text[from..], name) {
@@ -6520,22 +6730,46 @@ fn only_includes(text: &[u8], name: &[u8]) -> Option<usize> {
         let end = start + name.len();
         from = end;
         let head = text[..start].strip_suffix(b"\"")?;
-        let head = before(before(head, b"(")?, b"env!")?;
-        let head = before(before(head, b"(")?, b"concat!")?;
-        let head = before(head, b"(")?;
-        let head = [b"include!".as_slice(), b"include_str!", b"include_bytes!"]
-            .iter()
-            .find_map(|word| before(head, word))?;
-        if head
-            .last()
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            return None;
-        }
+        let (head, env_close) = strip_open_delim(head)?;
+        let head = strip_builtin_macro(head, &[b"env!"])?;
         let tail = text[end..].strip_prefix(b"\"")?;
-        let tail = tail.trim_ascii_start().strip_prefix(b")")?;
-        tail.trim_ascii_start().strip_prefix(b",")?;
-        found += 1;
+        let mut tail = tail.trim_ascii_start();
+        if let Some(after_comma) = tail.strip_prefix(b",") {
+            tail = after_comma.trim_ascii_start();
+        }
+        let tail = tail.strip_prefix(&[env_close])?;
+        let (outer_head, outer_close) = strip_open_delim(head)?;
+        let includes = [b"include!".as_slice(), b"include_str!", b"include_bytes!"];
+        if strip_builtin_macro(outer_head, &includes).is_some() {
+            // Direct `include!(env!("VAR"))`, `include_str!(env!("VAR"))`, or
+            // `include_bytes!(env!("VAR"))` (with optional trailing comma).
+            let mut after = tail.trim_ascii_start();
+            if let Some(after_comma) = after.strip_prefix(b",") {
+                after = after_comma.trim_ascii_start();
+            }
+            after.strip_prefix(&[outer_close])?;
+            found += 1;
+            continue;
+        }
+        // `include!(concat!(env!("VAR"), ...))` or `include!(concat!(env!("VAR")))`.
+        let concat_head = strip_builtin_macro(outer_head, &[b"concat!"])?;
+        let (inc_head, inc_close) = strip_open_delim(concat_head)?;
+        strip_builtin_macro(inc_head, &includes)?;
+        let after = tail.trim_ascii_start();
+        if after.strip_prefix(b",").is_some() {
+            found += 1;
+            continue;
+        }
+        if let Some(after_concat) = after.strip_prefix(&[outer_close]) {
+            let mut after_concat = after_concat.trim_ascii_start();
+            if let Some(after_comma) = after_concat.strip_prefix(b",") {
+                after_concat = after_comma.trim_ascii_start();
+            }
+            after_concat.strip_prefix(&[inc_close])?;
+            found += 1;
+            continue;
+        }
+        return None;
     }
     Some(found)
 }
@@ -6661,7 +6895,7 @@ fn asks_for_more(text: &[u8], asked: &[&[u8]], real: impl Fn(&Path) -> PathBuf) 
                 Some(n) => *includes += n,
                 None => {
                     return Knows::Name(format!(
-                        "{source} uses {}, which names the directory, for more than including a file",
+                        "{source} uses {}, which names the directory, beyond including a file",
                         String::from_utf8_lossy(name)
                     ));
                 }
@@ -28959,6 +29193,31 @@ mod tests {
                 r#"mod a { include!(concat!(env!("OUT_DIR"), "/a.rs")); } static B: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/b"));"#,
                 Some(2),
             ),
+            // Direct `include!(env!(...))` / `include_str!(env!(...))` / `include_bytes!(env!(...))`
+            // (as used by `mime_guess` and carried-binary crates), qualified `core::`/`std::`,
+            // trailing commas, bracket/brace delimiters, single-arg `concat!`, and comments.
+            (r#"include!(env!("OUT_DIR"));"#, Some(1)),
+            (r#"include_str!(env!("OUT_DIR",));"#, Some(1)),
+            (
+                r#"static B: &[u8] = include_bytes!(env!("OUT_DIR"),);"#,
+                Some(1),
+            ),
+            (r#"core::include_bytes!(::core::env!("OUT_DIR"));"#, Some(1)),
+            (
+                r#"std::include!(std::concat!(std::env!("OUT_DIR"), "/a.rs"));"#,
+                Some(1),
+            ),
+            (r#"include![env!["OUT_DIR"]];"#, Some(1)),
+            (r#"include!(concat!(env!("OUT_DIR")));"#, Some(1)),
+            (
+                "/// Generated path in OUT_DIR\n/* nested /* OUT_DIR */ comment */\ninclude!(/* c */ env!(\"OUT_DIR\"));",
+                Some(1),
+            ),
+            (
+                "let a: &'static str = \"hi\"; // OUT_DIR\ninclude_bytes!(env!(\"OUT_DIR\"));",
+                Some(1),
+            ),
+            ("// OUT_DIR holds what the build script wrote", Some(0)),
             ("fn main() {}", Some(0)),
             // Anything else may fold the name into what is compiled.
             (r#"const N: usize = env!("OUT_DIR").len();"#, None),
@@ -28968,17 +29227,97 @@ mod tests {
                 None,
             ),
             (r#"const D: Option<&str> = option_env!("OUT_DIR");"#, None),
+            (r#"include!(option_env!("OUT_DIR"));"#, None),
             (r#"my_include!(concat!(env!("OUT_DIR"), "/a.rs"));"#, None),
+            (r#"my_mod::include!(env!("OUT_DIR"));"#, None),
+            (r#"foo::core::include!(env!("OUT_DIR"));"#, None),
+            (r#"include!(my_mod::env!("OUT_DIR"));"#, None),
+            (r#"include!(env!("OUT_DIR"), "extra");"#, None),
+            (r#"include!(env!("OUT_DIR") + "/a.rs");"#, None),
             (r#"include!(concat!("x", env!("OUT_DIR")));"#, None),
-            (r#"include!(concat!(env!("OUT_DIR")));"#, None),
-            (r#"include!(env!("OUT_DIR"));"#, None),
             (r#"include!(concat!(env!(r"OUT_DIR"), "/a.rs"));"#, None),
             (r#"include!(concat!(env!("MY_OUT_DIR"), "/a.rs"));"#, None),
-            ("// OUT_DIR holds what the build script wrote", None),
             (r#"fn f() { std::env::var("OUT_DIR").unwrap(); }"#, None),
+            // String and char literals containing `//` or `/*` or `"` must never
+            // mask a real `env!("OUT_DIR")` leak that follows.
+            (
+                r#"const U: &str = "http://example.com"; const LEAK: &str = env!("OUT_DIR");"#,
+                None,
+            ),
+            (
+                "const Q: char = '\"'; // ok\nconst LEAK: &str = env!(\"OUT_DIR\");",
+                None,
+            ),
+            (
+                "const R: &str = r#\"/* not a comment\"#;\nconst LEAK: &str = env!(\"OUT_DIR\");",
+                None,
+            ),
+            ("/* unterminated comment OUT_DIR", None),
         ] {
             assert_eq!(only_includes(text.as_bytes(), name), expected, "{text}");
         }
+        // A comment-only mention with no real include is still rejected by `asks_for_more`.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("lib.rs");
+        fs::write(&src, "// OUT_DIR holds what the build script wrote\n").unwrap();
+        let dep = format!("liba.rlib: {}\n\n{}:\n", src.display(), src.display());
+        assert!(matches!(
+            asks_for_more(dep.as_bytes(), &[b"OUT_DIR"], |p| p.to_path_buf()),
+            Knows::Name(_)
+        ));
+    }
+
+    #[test]
+    fn settle_hidden_rechecks_legacy_include_memory_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let target = work.join("target");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&target).unwrap();
+        let store = Store::at(cache).unwrap();
+        let recipe = [0x42; 32];
+
+        let make_hidden_job = || {
+            let mut job = Job::unit(
+                Request {
+                    program: OsString::from("/usr/bin/rustc"),
+                    args: vec![
+                        OsString::from("--crate-name"),
+                        OsString::from("mime_guess"),
+                        OsString::from("src/lib.rs"),
+                        OsString::from("--crate-type"),
+                        OsString::from("lib"),
+                    ],
+                    cwd: work.clone(),
+                    env: BTreeMap::new(),
+                    spare: false,
+                },
+                Some(target.as_path()),
+            );
+            job.mount = Some(dir.path().join("mnt/target"));
+            job.hidden.store(true, HIDDEN_ORDER);
+            job
+        };
+
+        // Pre-0.22.326 remembered reason is bypassed once so upgraded builds re-measure.
+        store.put_aux(
+            crate::index::AUX_KIND_PROBE,
+            &real_key(&recipe),
+            b"yes\n2\nsrc/lib.rs uses MIME_TYPES_GENERATED_PATH, which names the directory, for more than including a file",
+        );
+        let j1 = make_hidden_job();
+        j1.settle_hidden(&store, &recipe);
+        assert!(j1.hidden());
+
+        // New post-0.22.326 rejection wording stays remembered.
+        j1.remember_real(
+            &store,
+            &recipe,
+            "src/lib.rs uses LEAK_PATH, which names the directory, beyond including a file",
+        );
+        let j2 = make_hidden_job();
+        j2.settle_hidden(&store, &recipe);
+        assert!(!j2.hidden());
     }
 
     #[test]

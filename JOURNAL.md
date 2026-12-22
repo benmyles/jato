@@ -1,5 +1,26 @@
 # Work journal
 
+## 2026-12-20 · Jato 0.22.326
+
+Observed on the shared host from harvested `jato why` telemetry (`2026-12-20`):
+
+- `mime_guess-2.0.5` (`68` cross-checkout misses / `45.7 s` in 2.5 h + `44` double compiles), `olo_armadad_carried` (`50` misses + `28` double compiles), `olo_diskbackup_host_builds` (`17` double compiles), `olo_rex_link_carried` (`2` double compiles), and `olo_screen_fill_wire` (`12` double compiles + `6` misses) were repeatedly compiled twice and pinned for 24 h+ with `uses <VAR>, which names the directory, for more than including a file`.
+- Confirmed root cause in `mime_guess-2.0.5/src/impl_bin_search.rs:4` (`include!(env!("MIME_TYPES_GENERATED_PATH"));`) and `only_includes()` (`src/command.rs`): `only_includes` only accepted `include!(concat!(env!("VAR"), ...))` with parentheses, rejected direct `include!(env!("VAR"))`, `include_str!(env!("VAR"))`, `include_bytes!(env!("VAR"))`, `core::`/`std::` qualified built-ins, trailing commas, and single-arg `concat!(env!("VAR"))`, and treated any `//` or `/* ... */` comment mentioning the env-var name as a non-include use.
+
+Changes:
+
+- Added lexer-accurate `strip_rust_comments` (`src/command.rs`) replacing real `//` line comments and nested `/* ... */` block comments strictly outside string, raw string (`r#"..."#`/`br#"..."#`/`cr#"..."#`), byte/C string, and char literals (`'"'`, `'\''`, UTF-8 scalars, distinguishing lifetimes), failing closed (`None`) on unterminated literals or comments and skipping the pass entirely when the env-var name is absent.
+- Extended `only_includes` (`src/command.rs`) to accept direct `include!(env!("VAR"))`, `include_str!(env!("VAR"))`, and `include_bytes!(env!("VAR"))`, single-arg `concat!(env!("VAR"))`, optional `core::`/`::core::`/`std::`/`::std::` prefixes (`strip_builtin_macro`, rejecting non-builtin module prefixes like `my_mod::include!`, `foo::core::include!`, and `option_env!`), optional trailing commas, and matched `()`/`[]`/`{}` delimiters. Comment-only files with zero real includes return `Some(0)` and remain rejected by `asks_for_more`.
+- Updated `asks_for_more` rejection wording to `"beyond including a file"` and bypassed stale pre-0.22.326 `"for more than including a file"` memories once in `Job::settle_hidden` and `Job::remember_real` so already-pinned crates re-measure on their first build after upgrading. Zero `EPOCH` bump; existing caches remain directly reusable.
+
+Tests added / extended:
+
+| test | without the change | with it |
+|---|---|---|
+| `command::tests::a_variable_is_known_to_be_used_only_to_include_a_file` | rejected direct `include!(env!("OUT_DIR"))`, `core::include_bytes!`, single-arg `concat!`, and comments mentioning `OUT_DIR` | accepts direct/qualified `include!`/`include_str!`/`include_bytes!` and nested/line comments alongside real includes; rejects comment-only files in `asks_for_more`, non-builtin prefixes, extra arguments, unterminated comments, and `env!("OUT_DIR")` leaks after `"http://"` or `'"'` literals |
+| `command::tests::settle_hidden_rechecks_legacy_include_memory_once` | stale 24 h+ `"for more than including a file"` entries stayed pinned after upgrade | bypasses pre-0.22.326 `"for more than including a file"` once while keeping post-0.22.326 `"beyond including a file"` remembered |
+| `cargo::direct_env_includes_and_comments_share_across_checkouts` | `gen_rs` (`include!(env!(...))`) and `carried_bin` (`core::include_bytes!(::core::env!(...))`) ran twice and missed across checkouts | both share across checkouts with zero double compiles and zero mountpoint bytes in `.rmeta`/`.rlib`, while adversarial `leaker` (with `"http://"` and `'"'` before `env!`) is rejected and emits each checkout's real target path (`JATO_WHOLE_BUILDS=0` and `1`, `default`, `JATO_NOTES=0`, `JATO_STORAGE=packed`) |
+
 ## 2026-12-20 · Jato 0.22.325
 
 Completed `TODO.md` item: leave out the redundant pinned second-run record when `first_look` (Run 1) is proved portable (`place_proved_here`).

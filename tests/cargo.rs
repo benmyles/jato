@@ -65757,3 +65757,183 @@ fn proved_first_run_omits_duplicate_second_run_record_and_archive() {
         "{second_clean}"
     );
 }
+
+#[test]
+fn direct_env_includes_and_comments_share_across_checkouts() {
+    if !observes() {
+        return;
+    }
+    let check_no_mount = |target: &Path, label: &str| {
+        for path in files_of(target) {
+            if matches!(
+                path.extension().and_then(OsStr::to_str),
+                Some("rmeta" | "rlib")
+            ) {
+                let bytes = fs::read(target.join(&path)).unwrap();
+                assert!(
+                    !bytes.windows(10).any(|w| w == b"mnt/target")
+                        && !bytes.windows(8).any(|w| w == b"mnt/work"),
+                    "{label}: mountpoint leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    };
+
+    for whole in ["0", "1"] {
+        let p = Project::new();
+        let ws1 = p.temp.path().join(format!("co_one_w{whole}"));
+        let ws2 = p.temp.path().join(format!("deeper/co_two_longer_w{whole}"));
+        for ws in [&ws1, &ws2] {
+            write(
+                ws.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"gen_rs\", \"carried_bin\", \"leaker\", \"app\"]\nresolver = \"2\"\n",
+            );
+            // 1. Direct `include!(env!("GENERATED_RS"))` with doc comment (like mime_guess).
+            write(
+                ws.join("gen_rs/Cargo.toml"),
+                "[package]\nname = \"gen_rs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write(
+                ws.join("gen_rs/build.rs"),
+                r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let path = format!("{}/generated.rs", std::env::var("OUT_DIR").unwrap());
+    std::fs::write(&path, "pub fn answer() -> u32 { 42 }\n").unwrap();
+    println!("cargo:rustc-env=GENERATED_RS={path}");
+}
+"#,
+            );
+            write(
+                ws.join("gen_rs/src/lib.rs"),
+                "/// Generated code path comes from GENERATED_RS.\n\
+                 /* nested /* GENERATED_RS */ note */\n\
+                 include!(env!(\"GENERATED_RS\"));\n",
+            );
+
+            // 2. Direct `core::include_bytes!(core::env!("CARRIED_BIN"))` with comment.
+            write(
+                ws.join("carried_bin/Cargo.toml"),
+                "[package]\nname = \"carried_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write(
+                ws.join("carried_bin/build.rs"),
+                r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let path = format!("{}/payload.bin", std::env::var("OUT_DIR").unwrap());
+    std::fs::write(&path, b"carried-payload-bytes").unwrap();
+    println!("cargo:rustc-env=CARRIED_BIN={path}");
+}
+"#,
+            );
+            write(
+                ws.join("carried_bin/src/lib.rs"),
+                "// Embedded artifact path set by CARRIED_BIN\n\
+                 pub const PAYLOAD: &[u8] = core::include_bytes!(::core::env!(\"CARRIED_BIN\"));\n",
+            );
+
+            // 3. Adversarial leaker: string `"http://"` + char `'"'` before `env!("LEAK_PATH")`
+            //    must still be rejected and emit each checkout's real target path.
+            write(
+                ws.join("leaker/Cargo.toml"),
+                "[package]\nname = \"leaker\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write(
+                ws.join("leaker/build.rs"),
+                r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let path = format!("{}/leak.txt", std::env::var("OUT_DIR").unwrap());
+    std::fs::write(&path, "ok").unwrap();
+    println!("cargo:rustc-env=LEAK_PATH={path}");
+}
+"#,
+            );
+            write(
+                ws.join("leaker/src/lib.rs"),
+                "pub const URL: &str = \"http://example.com\";\n\
+                 pub const QUOTE: char = '\"'; // safe comment\n\
+                 pub const LEAKED: &str = env!(\"LEAK_PATH\");\n",
+            );
+
+            write(
+                ws.join("app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dependencies]\ngen_rs = { path = \"../gen_rs\" }\n\
+                 carried_bin = { path = \"../carried_bin\" }\n\
+                 leaker = { path = \"../leaker\" }\n",
+            );
+            write(
+                ws.join("app/src/main.rs"),
+                "fn main() {\n\
+                     println!(\"{}:{}:{}\", gen_rs::answer(), carried_bin::PAYLOAD.len(), leaker::LEAKED);\n\
+                 }\n",
+            );
+        }
+
+        let log1 = p.temp.path().join(format!("ws1_w{whole}.log"));
+        success(
+            p.command_in(&ws1)
+                .env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_LOG", &log1)
+                .args(["build", "-p", "app"]),
+        );
+        check_no_mount(&ws1.join("target"), &format!("ws1 whole={whole}"));
+        let out1 =
+            String::from_utf8(success(&mut Command::new(ws1.join("target/debug/app"))).stdout)
+                .unwrap();
+        assert!(
+            out1.starts_with("42:21:")
+                && out1.contains(ws1.join("target").to_str().unwrap())
+                && !out1.contains("mnt/target"),
+            "ws1 whole={whole} unexpected output: {out1}"
+        );
+        let d1 = fs::read_to_string(&log1).unwrap_or_default();
+        if d1.contains("its compiler was not told where the target directory is") {
+            // Neither `gen_rs` nor `carried_bin` should have run a second time.
+            for krate in ["gen_rs", "carried_bin"] {
+                let said = logged(&d1, krate);
+                assert!(
+                    !said.iter().any(|l| l.contains("runs again")),
+                    "ws1 whole={whole} {krate} should not run twice: {said:?}"
+                );
+            }
+            // `leaker` must have been caught by `beyond including a file`.
+            let leaker_said = logged(&d1, "leaker");
+            assert!(
+                leaker_said
+                    .iter()
+                    .any(|l| l.contains("beyond including a file")),
+                "ws1 whole={whole} leaker should be rejected: {leaker_said:?}"
+            );
+        }
+
+        let log2 = p.temp.path().join(format!("ws2_w{whole}.log"));
+        success(
+            p.command_in(&ws2)
+                .env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_LOG", &log2)
+                .args(["build", "-p", "app"]),
+        );
+        check_no_mount(&ws2.join("target"), &format!("ws2 whole={whole}"));
+        let out2 =
+            String::from_utf8(success(&mut Command::new(ws2.join("target/debug/app"))).stdout)
+                .unwrap();
+        assert!(
+            out2.starts_with("42:21:")
+                && out2.contains(ws2.join("target").to_str().unwrap())
+                && !out2.contains("mnt/target"),
+            "ws2 whole={whole} unexpected output: {out2}"
+        );
+        let d2 = fs::read_to_string(&log2).unwrap_or_default();
+        if d1.contains("its compiler was not told where the target directory is") {
+            // Both `gen_rs` and `carried_bin` must HIT across checkouts on ws2!
+            for krate in ["gen_rs", "carried_bin"] {
+                let said = logged(&d2, krate);
+                assert!(
+                    said.iter().any(|l| l == "hit" || l.starts_with("hit:")),
+                    "ws2 whole={whole} {krate} should hit across checkouts: {said:?}"
+                );
+            }
+        }
+    }
+}
