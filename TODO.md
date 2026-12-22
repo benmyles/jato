@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Give target directories a Btrfs subvolume of their own: 44 threads on one host waited at any moment for the one tree that holds every name below `/home` (0.22.329).
+- [ ] Divide the objects of a cache among several subvolumes. All builds of a host store there, and staged files are linked into place, which cannot cross a subvolume.
+- [ ] Give an existing target directory a subvolume when a command is about to replace all of it anyway.
 - [x] Hand out compiler places without a lock that every wrapper shares: 817 waiting compilers of 29 builds left 4 to 9 of 64 places in use, because each turn went through all of them (0.22.328).
 - [x] Spare watched programs the wait for the disk when they sync a file of the target directory: `cc` does it in every build script that looks for a C compiler, and on Btrfs it was behind 20 of 31 commits in a sample of one host (0.22.328).
 - [ ] A `jato test` straight after the same `jato test --no-run` in one target directory took a pinned record of another checkout to start from, put back 4 of 11,840 files and had 218 of 602 compilations made again, 309 s, where the target already held everything (`shiftup-v2`, December 22). Weigh what the target holds before starting from another checkout’s record, and let the two commands share one.

@@ -165,6 +165,7 @@ mod mdbx;
 mod ofd_lock;
 #[cfg(target_os = "linux")]
 mod overlay;
+mod own_tree;
 mod split_debug;
 mod stamps;
 mod storage;
@@ -272,6 +273,8 @@ Environment
                       cache; default is the number of processors, 0 any number
   JATO_SKIP_SYNC=0    Have a watched program wait for the disk where it asks for
                       a file of the target directory to be safe there
+  JATO_SUBVOLUME=0    Make a missing target directory a plain directory on Btrfs
+                      too, not a subvolume with a tree of its own
   JATO_LOAD_AWARE=1   Opt-in PSI-driven compiler & linker slot scaling under
                       Linux CPU/I/O/memory stall pressure (default off; floor
                       (limit/4).clamp(2, 16), keeping diag fast-lane open)

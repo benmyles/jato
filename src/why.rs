@@ -169,6 +169,8 @@ fn publish(path: &Path, id: &str, header: &str) -> Option<File> {
         return Some(file);
     }
     let dir = path.parent()?;
+    // Usually the first thing a command writes to a new cache.
+    crate::cas::make_cache_dir(dir.parent()?).ok()?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

@@ -455,10 +455,14 @@ thread_local! {
 }
 
 // Linux 6.13 introduced multigrain timestamps. Only filesystems
-// opting in supply them. Recognize the cache device via the open
-// file, so the fast path needs neither a path search nor a system
-// call per input. Other devices follow the coarse-clock rule.
-static MULTIGRAIN_DEVICE: AtomicU64 = AtomicU64::new(0);
+// opting in supply them. The devices of the cache, the workspace and
+// the target directory are looked up once, so the fast path needs
+// neither a path search nor a system call per input. Every Btrfs
+// subvolume is a device of its own. Other devices follow the
+// coarse-clock rule. A process that sees more of them than fit, a
+// server for many worktrees, forgets the first.
+static MULTIGRAIN_DEVICES: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static FORGET_NEXT: AtomicU64 = AtomicU64::new(0);
 
 fn supports_multigrain() -> bool {
     static FINE: OnceLock<bool> = OnceLock::new();
@@ -476,15 +480,53 @@ fn supports_multigrain() -> bool {
 }
 
 fn note_clock(file: &fs::File, dev: u64) {
-    if !supports_multigrain() || dev == 0 || MULTIGRAIN_DEVICE.load(Ordering::Relaxed) == dev {
+    note_device(dev, |stat| unsafe { libc::fstatfs(file.as_raw_fd(), stat) });
+}
+
+/// As [`note_clock`], for a directory whose files are about to be looked
+/// at. It is not opened: an observer above would take that for a reading.
+pub(crate) fn note_clock_at(dir: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    if !supports_multigrain() {
+        return;
+    }
+    if let Ok(meta) = fs::metadata(dir)
+        && let Ok(name) = std::ffi::CString::new(dir.as_os_str().as_bytes())
+    {
+        note_device(meta.dev(), |stat| unsafe {
+            libc::statfs(name.as_ptr(), stat)
+        });
+    }
+}
+
+fn note_device(dev: u64, look: impl FnOnce(*mut libc::statfs) -> libc::c_int) {
+    if !supports_multigrain() || dev == 0 || known_multigrain(dev) {
         return;
     }
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut stat) } == 0
-        && matches!(stat.f_type, libc::BTRFS_SUPER_MAGIC | libc::XFS_SUPER_MAGIC)
+    if look(&raw mut stat) != 0
+        || !matches!(stat.f_type, libc::BTRFS_SUPER_MAGIC | libc::XFS_SUPER_MAGIC)
     {
-        MULTIGRAIN_DEVICE.store(dev, Ordering::Relaxed);
+        return;
     }
+    for known in &MULTIGRAIN_DEVICES {
+        match known.compare_exchange(0, dev, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(there) if there == dev => return,
+            Err(_) => (),
+        }
+    }
+    let at = FORGET_NEXT.fetch_add(1, Ordering::Relaxed) as usize % MULTIGRAIN_DEVICES.len();
+    MULTIGRAIN_DEVICES[at].store(dev, Ordering::Relaxed);
+}
+
+#[inline]
+fn known_multigrain(dev: u64) -> bool {
+    MULTIGRAIN_DEVICES
+        .iter()
+        .map(|known| known.load(Ordering::Relaxed))
+        .take_while(|known| *known != 0)
+        .any(|known| known == dev)
 }
 
 #[inline]
@@ -493,8 +535,7 @@ fn multigrain(dev: u64) -> bool {
     if COARSE_TEST.get() {
         return false;
     }
-    let known = MULTIGRAIN_DEVICE.load(Ordering::Relaxed);
-    known != 0 && dev & !crate::cas::RLIB_STAMP_BIT == known
+    known_multigrain(dev & !crate::cas::RLIB_STAMP_BIT)
 }
 
 #[inline]

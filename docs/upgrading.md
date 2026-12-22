@@ -1,5 +1,21 @@
 # Upgrading Jato
 
+## Target directories in a Btrfs subvolume in 0.22.329
+
+Keep your cache. Existing records still work.
+
+This is for builds on Btrfs. A target directory that is missing when you build is made as a subvolume, so that the build no longer waits for everything else that makes and removes files in the same subvolume, usually all of `/home`. To get one for a checkout you already work in, remove its target directory once (`cargo clean`) and build again. Jato puts back what the cache holds. Rust’s incremental state starts over.
+
+Your cache directory stays as it is. If you make a new one, it gets a subvolume as well.
+
+Look out for these if you have scripts of your own:
+
+- A hard link or a rename between the workspace and the target directory fails with “Invalid cross-device link”, as it does when they are on different disks. `cp -al` of a whole checkout is one such case.
+- `du -x`, `find -xdev` and `rsync -x` pass over the target directory.
+- Snapshots of the subvolume around it do not contain it.
+
+Set `JATO_SUBVOLUME=0` to have an ordinary directory. With Btrfs quotas turned on you get one anyway, because every subvolume would leave a quota group behind.
+
 ## Places for compilers and syncs of built files in 0.22.328
 
 Keep your cache and target directories. Existing records still work.

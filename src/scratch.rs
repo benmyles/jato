@@ -39,6 +39,12 @@ fn private_root() -> Option<PathBuf> {
     private_dir(&path).then_some(path)
 }
 
+/// Whether [`register`] may want to give a file of this cache a second name
+/// in the registry. Both have to be in one Btrfs subvolume for that.
+pub fn is_scratch(cache: &Path) -> bool {
+    private_root().is_some_and(|tmp| fs::canonicalize(cache).is_ok_and(|dir| dir.starts_with(tmp)))
+}
+
 fn private_dir(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0)

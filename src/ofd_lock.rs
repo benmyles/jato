@@ -63,7 +63,9 @@ fn open_pool_file(cache_dir: &Path, pool: &str) -> Result<File> {
     // Avoid mkdir on the shared directory for every writer and every hit.
     let opened = match options.open(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(&locks).with_context(|| format!("creating {}", locks.display()))?;
+            crate::cas::make_cache_dir(cache_dir)
+                .and_then(|()| fs::create_dir_all(&locks))
+                .with_context(|| format!("creating {}", locks.display()))?;
             options.create(true).truncate(false).open(&path)
         }
         result => result,

@@ -134,7 +134,27 @@ impl Tree {
     }
 
     fn ignored(&self, path: &Path, dir: bool) -> bool {
-        if self.excluded.iter().any(|p| path.starts_with(p))
+        // Jato fills an output directory that is missing beside its place
+        // and moves it there, <basename>.jato-<process>-<number>. It takes
+        // no part in the sources, however long it is there.
+        let output = |out: &PathBuf| {
+            path.starts_with(out)
+                || out
+                    .parent()
+                    .zip(out.file_name())
+                    .is_some_and(|(parent, base)| {
+                        path.strip_prefix(parent)
+                            .ok()
+                            .and_then(|below| below.components().next())
+                            .and_then(|name| {
+                                name.as_os_str()
+                                    .as_encoded_bytes()
+                                    .strip_prefix(base.as_encoded_bytes())
+                            })
+                            .is_some_and(|rest| rest.starts_with(b".jato-"))
+                    })
+        };
+        if self.excluded.iter().any(output)
             || path
                 .components()
                 .any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".hg" | ".jj")))
@@ -190,7 +210,8 @@ impl Tree {
     pub fn drop_transient_output_dirs(&self, changes: &mut Changes) {
         // Cargo initializes an output directory by making a temporary sibling
         // named <basename><six random characters>, then renaming it. Ignore
-        // only a newly created directory that has already disappeared.
+        // only a newly created directory that has already disappeared. Jato's
+        // own siblings are known by their names (`ignored`).
         changes.paths.retain(|p| {
             if !changes.new_dirs.contains(p) || self.directories.contains(p.as_path()) || p.exists()
             {

@@ -1895,14 +1895,19 @@ fn prepare_analyzer_target(root: &Path, target: &Path) -> io::Result<Option<Dire
     };
     fs::create_dir_all(root)?;
     let mut dir = Directory::open(root)?;
-    for component in relative.components() {
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
         let std::path::Component::Normal(name) = component else {
             return Err(io::Error::other("invalid analyzer target directory"));
         };
         let name = name
             .to_str()
             .ok_or_else(|| io::Error::other("invalid analyzer target name"))?;
-        dir = dir.child_or_create(name)?;
+        dir = if components.peek().is_none() {
+            dir.child_or_create_tree(name)?
+        } else {
+            dir.child_or_create(name)?
+        };
     }
     Ok(Some(dir))
 }

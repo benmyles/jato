@@ -15,6 +15,7 @@ struct Project {
     /// Whether builds are looked up and recorded as wholes. Most tests
     /// are about single compilations and say how many they expect.
     whole: bool,
+    one_tree: bool,
 }
 
 fn write(path: impl AsRef<Path>, data: &str) {
@@ -73,6 +74,17 @@ impl Project {
             root,
             temp,
             whole: false,
+            one_tree: false,
+        }
+    }
+
+    /// With a target directory in the same Btrfs subvolume as the project,
+    /// for a test that links or moves files from one to the other. One that
+    /// Jato makes has a tree of its own, which neither can leave.
+    fn in_one_tree(self) -> Self {
+        Self {
+            one_tree: true,
+            ..self
         }
     }
 
@@ -163,6 +175,7 @@ impl Project {
             .env_remove("JATO_CACHE_SCRIPTS")
             .env_remove("JATO_RECORD_EDITS")
             .env_remove("JATO_MOUNT")
+            .env_remove("JATO_SUBVOLUME")
             .env_remove("JATO_DIRECT_TEST")
             .env("JATO_LOAD_AWARE", "0")
             .env_remove("CI")
@@ -195,6 +208,9 @@ impl Project {
         }
         if !self.whole {
             cmd.env("JATO_WHOLE_BUILDS", "0");
+        }
+        if self.one_tree {
+            cmd.env("JATO_SUBVOLUME", "0");
         }
         // To see why a test went as it did, name a file here.
         if let Some(log) = std::env::var_os("JATO_TEST_LOG") {
@@ -1031,6 +1047,161 @@ fn a_build_script_does_not_wait_for_the_disk_to_have_what_it_writes() {
     assert_eq!(p.count("build_hit"), before + 1, "{}", p.stats());
 }
 
+/// The kind of filesystem that files made in `dir` are on.
+fn filesystem(dir: &Path) -> String {
+    let stat = success(Command::new("stat").args(["-f", "-c", "%T"]).arg(dir));
+    String::from_utf8(stat.stdout).unwrap().trim().to_owned()
+}
+
+/// Whether `dir` is the top of a Btrfs subvolume.
+fn has_its_own_tree(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(dir).unwrap();
+    assert!(meta.is_dir());
+    meta.ino() == 256
+}
+
+/// Btrfs keeps all names of a subvolume in one tree, and everything that
+/// goes on there takes turns at its top. So a target directory that was
+/// missing is made as a subvolume, whoever fills it, and otherwise as Cargo
+/// makes it. Elsewhere nothing is different.
+#[test]
+fn a_new_target_directory_has_a_tree_of_its_own_and_is_else_as_cargo_makes_it() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let can = filesystem(&p.root) == "btrfs";
+    let target = p.root.join("target");
+    let alone = p.temp.path().join("alone");
+    success(
+        p.command()
+            .env("JATO_DISABLE", "1")
+            .env("CARGO_TARGET_DIR", &alone)
+            .args(["cargo", "build"]),
+    );
+    assert!(!has_its_own_tree(&alone));
+    let kept = |dir: &Path| {
+        let mark = fs::read_to_string(dir.join("CACHEDIR.TAG")).unwrap();
+        (mark, fs::symlink_metadata(dir).unwrap().mode())
+    };
+    let is = |dir: &Path, tree: bool| {
+        assert_eq!(has_its_own_tree(dir), tree, "{}", dir.display());
+        assert_eq!(kept(dir), kept(&alone));
+        for entry in fs::read_dir(dir.parent().unwrap()).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(!name.to_string_lossy().contains(".jato-"), "{name:?}");
+        }
+    };
+
+    // A Cargo that stops before it has any use for the directory.
+    let manifest = fs::read_to_string(p.root.join("Cargo.toml")).unwrap();
+    write(p.root.join("Cargo.toml"), "[package");
+    for whole in ["0", "1"] {
+        let mut cmd = p.command();
+        let refused = cmd.env("JATO_WHOLE_BUILDS", whole).arg("build");
+        assert!(!refused.output().unwrap().status.success());
+        assert!(!target.exists());
+    }
+    write(p.root.join("Cargo.toml"), &manifest);
+
+    // Filled by Cargo, put back as a whole, filled by a Cargo that is not
+    // watched, and with the setting that turns this off.
+    p.run(&["build"]);
+    is(&target, can);
+    p.clean();
+    assert!(!target.exists());
+    let before = p.count("build_hit");
+    p.run(&["build"]);
+    assert_eq!(p.count("build_hit"), before + 1, "{}", p.stats());
+    is(&target, can);
+    assert_eq!(p.stale_for_cargo(&p.root, &target), 0);
+    p.clean();
+    success(p.command().env("JATO_WHOLE_BUILDS", "0").arg("build"));
+    is(&target, can);
+    p.clean();
+    success(p.command().env("JATO_SUBVOLUME", "0").arg("build"));
+    is(&target, false);
+
+    // One that is there stays the directory it is.
+    let id = || {
+        let meta = fs::symlink_metadata(&target).unwrap();
+        (meta.dev(), meta.ino())
+    };
+    let before = id();
+    let main = p.root.join("src/main.rs");
+    let source = fs::read_to_string(&main).unwrap();
+    write(&main, &format!("{source}\n// edited\n"));
+    p.run(&["build"]);
+    p.run(&["check"]);
+    assert_eq!(id(), before);
+    p.clean();
+    p.run(&["check"]);
+    is(&target, can);
+    p.run(&["build"]);
+    is(&target, can);
+
+    // Directories above it that are missing too are only directories.
+    let deep = p.temp.path().join("some/where/else");
+    success(p.command().env("CARGO_TARGET_DIR", &deep).arg("build"));
+    is(&deep, can);
+    assert!(!has_its_own_tree(deep.parent().unwrap()));
+
+    // The files `jato diag` works with are a build's as well.
+    p.run(&["diag", "--workspace"]);
+    let overlays: Vec<_> = fs::read_dir(p.temp.path().join("cache/diag"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().len() == 16)
+        .collect();
+    assert_eq!(overlays.len(), 1);
+    assert_eq!(has_its_own_tree(&overlays[0].path()), can);
+}
+
+/// Every checkout stores results in the cache, so a new one has a tree of
+/// its own as well. One kept in a private `TMPDIR` shares a file with the
+/// register of such caches there, and has to be in one tree with it.
+#[test]
+fn a_new_cache_has_a_tree_of_its_own_unless_it_is_a_scratch_cache() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let can = filesystem(&p.root) == "btrfs";
+    let tmp = p.temp.path().join("private");
+    fs::create_dir(&tmp).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    for (cache, scratch) in [
+        (p.temp.path().join("caches/one"), false),
+        (tmp.join("caches/two"), true),
+    ] {
+        success(
+            p.command()
+                .env("JATO_CACHE_DIR", &cache)
+                .env("TMPDIR", &tmp)
+                .arg("build"),
+        );
+        assert_eq!(has_its_own_tree(&cache), can && !scratch);
+        assert_eq!(fs::metadata(&cache).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            cache.join(".jato-scratch-cache-v1").is_file(),
+            scratch,
+            "{}",
+            cache.display()
+        );
+        p.clean();
+        let mut cmd = p.command();
+        cmd.env("JATO_CACHE_DIR", &cache).env("TMPDIR", &tmp);
+        let log = p.temp.path().join("log");
+        success(cmd.env("JATO_LOG", &log).arg("build"));
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.contains("[cargo] hit"), "{log}");
+        p.clean();
+    }
+}
+
 #[test]
 fn why_reads_build_history_without_waiting_for_a_place() {
     if !observes() {
@@ -1381,7 +1552,7 @@ fn why_rejects_another_checkouts_report_and_preserves_linked_reports() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().in_one_tree();
     let other = p.temp.path().join("other checkout");
     populate(&other);
     p.run(&["build", "-q"]);
@@ -11124,7 +11295,7 @@ fn a_shared_target_keeps_the_script_result_cargo_confirmed_in_this_checkout() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().in_one_tree();
     let other = p.temp.path().join("other");
     populate(&other);
     let target = p.temp.path().join("shared");
@@ -13288,7 +13459,7 @@ fn a_restore_never_follows_an_output_directory_replaced_by_a_symlink() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().in_one_tree();
     write(
         p.root.join("build.rs"),
         r#"fn main() {
@@ -14256,7 +14427,7 @@ fn a_librarys_metadata_link_count_does_not_cost_a_compiler_hit() {
     if !observes() {
         return;
     }
-    let p = Project::new();
+    let p = Project::new().in_one_tree();
     let target = p.root.join("target");
     let check = || {
         success(
@@ -14299,7 +14470,7 @@ fn a_librarys_metadata_link_count_does_not_cost_a_compiler_hit() {
     // Whole builds still compare exact link counts, and restating a compiler
     // hit's observed .rmeta link count lets a whole build whose hit reads an
     // existing target .rmeta beside an in-place compiler record cleanly.
-    let w = Project::whole();
+    let w = Project::whole().in_one_tree();
     write(
         w.root.join("src/bin/other.rs"),
         "fn main() { println!(\"{}:10\", leaf::value()); }\n",
@@ -14354,7 +14525,7 @@ fn a_librarys_metadata_link_count_does_not_cost_a_compiler_hit() {
 
     // Whole builds still enforce exact link counts on .rmeta files read by a
     // build script (non-compiler input).
-    let b = Project::whole();
+    let b = Project::whole().in_one_tree();
     let probe_rmeta = b.root.join("target/probe.rmeta");
     write(
         b.root.join("build.rs"),
@@ -22589,7 +22760,7 @@ fn a_linker_reading_an_object_before_unlink_must_leave_identical_bytes() {
         return;
     }
     for scripts in ["0", "1"] {
-        let p = Project::whole();
+        let p = Project::whole().in_one_tree();
         write(
             p.root.join("build.rs"),
             r#"use std::{env,fs,path::PathBuf};
@@ -22791,7 +22962,7 @@ fn a_script_reads_an_archive_before_renaming_its_replacement() {
         return;
     }
     for scripts in ["0", "1"] {
-        let p = Project::whole();
+        let p = Project::whole().in_one_tree();
         write(
             p.root.join("build.rs"),
             r#"use std::{env,fs,path::PathBuf};
@@ -23076,7 +23247,7 @@ fn a_warm_assembler_output_is_verified_before_its_first_replacement() {
         return;
     }
     for (scripts, saturate) in [("0", false), ("1", false), ("0", true)] {
-        let p = Project::whole();
+        let p = Project::whole().in_one_tree();
         write(p.root.join("large.s"), ".data\n.space 2000000,7\n");
         write(
             p.root.join("build.rs"),
@@ -23421,7 +23592,7 @@ fn a_script_can_guard_a_header_and_object_probed_before_writing() {
         return;
     }
     for scripts in ["0", "1"] {
-        let p = Project::whole();
+        let p = Project::whole().in_one_tree();
         write(p.root.join("tiny.s"), ".byte 7\n");
         write(
             p.root.join("build.rs"),
@@ -27537,7 +27708,7 @@ fn a_link_in_place_of_an_object_is_a_miss_even_when_its_bytes_match() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().in_one_tree();
     p.run(&["build", "-q"]);
     let binary = p.root.join("target/debug/app");
     let digest = blake3::hash(&fs::read(&binary).unwrap()).to_hex();
@@ -32564,6 +32735,54 @@ pub fn value() -> (&'static str, &'static str) {
         "{}",
         side_fx.stats()
     );
+}
+
+#[test]
+fn watcher_takes_no_notice_of_an_output_directory_filled_beside_its_place() {
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+    let p = Project::new();
+    p.run(&["check"]);
+    struct Guard(std::process::Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = Guard(
+        p.command()
+            .args(["watch", "--debounce", "25", "--", "check"])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let lines = BufReader::new(child.0.stderr.take().unwrap()).lines();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || lines.map_while(Result::ok).try_for_each(|l| send.send(l)));
+    let finished = |within| {
+        let end = std::time::Instant::now() + within;
+        while let Ok(line) =
+            recv.recv_timeout(end.saturating_duration_since(std::time::Instant::now()))
+        {
+            if line.contains("finished in") {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(finished(Duration::from_secs(60)));
+    // What a restore does where the target directory is missing, slowly.
+    let staged = p.root.join("target.jato-12345-0");
+    for i in 0..4 {
+        write(staged.join(format!("debug/deps/{i}.d")), "");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    fs::remove_dir_all(&staged).unwrap();
+    assert!(!finished(Duration::from_millis(500)));
+    // A directory that only looks like it belongs to the sources.
+    write(p.root.join("target.jato/file"), "");
+    assert!(finished(Duration::from_secs(60)));
 }
 
 #[test]
@@ -41000,7 +41219,7 @@ fn diag_recovers_a_missing_cached_dependency_only_from_verified_live_bytes() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().in_one_tree();
     write(
         p.root.join("Cargo.toml"),
         "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
@@ -44125,6 +44344,7 @@ fn direct_diagnostics_repair_unusable_shared_metadata_and_verdicts() {
         root: temp.path().join("tree"),
         temp,
         whole: false,
+        one_tree: false,
     };
     write(
         p.root.join("Cargo.toml"),
@@ -49519,7 +49739,7 @@ fn direct_diagnostics_verify_the_compiled_macro_before_loading_it() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().in_one_tree();
     add_macros(&p.root);
     write(
         p.root.join("Cargo.toml"),
@@ -59133,7 +59353,7 @@ fn newer_build_dependency(change: DependencyEdit) {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().in_one_tree();
     add_side(&p.root);
     write(
         p.root.join("side/Cargo.toml"),
@@ -62166,7 +62386,7 @@ fn a_library_whose_dependency_archive_was_only_probed_hits_when_rebuilt() {
     // the same `.rmeta`, or even a differently sized or hard-linked `.rlib`),
     // compiling `c --lib` hits without hashing `liba-*.rlib`, while linking
     // `c --bin c` (which opens `liba-*.rlib`) still misses and relinks.
-    let p = Project::new();
+    let p = Project::new().in_one_tree();
     write(
         p.root.join("Cargo.toml"),
         "[workspace]\nresolver='2'\nmembers=['a','b','c']\n",

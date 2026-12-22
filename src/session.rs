@@ -12,6 +12,7 @@ use crate::cas::{OutputScope, SharedStamps, Store};
 use crate::command::{self, Job, LookupCache, Outcome, Parts, Ran, Recorder, Request, Run, log};
 use crate::manifest::{Env, Manifest};
 use crate::observe::{self, Report, Scopes};
+use crate::own_tree::NewTarget;
 use crate::roots::{Root, Roots, canonical_target};
 use crate::target_lock::WorkspaceUse;
 use crate::wire::{self, Reader, Writer};
@@ -3805,6 +3806,10 @@ fn supervise_unwatched(
         crate::scripts_cache::offer(&mut cmd, &store.dir, target);
     }
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
+    let new_target = job
+        .roots
+        .path(crate::roots::TARGET)
+        .and_then(NewTarget::make);
     let cargo_started = Instant::now();
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -3843,6 +3848,7 @@ fn supervise_unwatched(
     let stops = pass_stops_to(pid);
     let status = wait_for(&mut child, stops).context("waiting for Cargo")?;
     let mut after = note_cargo_exit(job.name(), cargo_started, status);
+    drop(new_target);
     drop(tokens);
     server.stop.store(true, Ordering::Release);
     server.recorders.boost();
@@ -4431,6 +4437,7 @@ fn supervise_once(
     let spool = || tempfile::spooled_tempfile_in(MEMORY as usize, &store.dir);
     let mut pending = (!whole || verify_units).then(spool);
     let mut diagnostics = spool();
+    let new_target = cargo_target.and_then(NewTarget::make);
     let cargo_started = Instant::now();
     let (mut child, session) = match observe::spawn_supervised(&mut cmd, config, Some(&socket)) {
         Ok(started) => started,
@@ -4522,6 +4529,7 @@ fn supervise_once(
     }
     let status = wait_for(&mut child, stops).context("waiting for Cargo")?;
     let mut after = note_cargo_exit(name, cargo_started, status);
+    drop(new_target);
     drop(tokens);
     server.stop.store(true, Ordering::Release);
     server.recorders.boost();

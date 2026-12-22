@@ -12393,6 +12393,11 @@ impl ObservedInventory {
         if serde_json::to_writer(&mut data, self).is_ok() && data.len() <= Self::LIMIT {
             let (digest, body) = data.split_at_mut(32);
             digest.copy_from_slice(blake3::hash(body).as_bytes());
+            // Often the first file of this checkout's overlay.
+            if let Some(dir) = path.parent() {
+                let _ = dir.parent().map(fs::create_dir_all);
+                let _ = crate::overlay::ensure_tree(dir);
+            }
             let _ = write_atomic_bytes(path, &data);
         }
     }

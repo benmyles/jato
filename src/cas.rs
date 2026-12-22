@@ -329,6 +329,32 @@ pub fn cache_dir() -> Result<PathBuf> {
     Ok(env::current_dir()?.join(dir))
 }
 
+/// The first command that needs the cache directory makes it. It gets a
+/// Btrfs subvolume where that is possible: every compiler that stores a
+/// result makes files there, whichever checkout it runs for.
+pub(crate) fn make_cache_dir(dir: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(dir).is_ok() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {
+            #[cfg(target_os = "linux")]
+            if !crate::scratch::is_scratch(dir) {
+                crate::own_tree::settle(dir);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn parse_size(s: &str) -> Result<u64> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -2905,10 +2931,7 @@ impl Store {
     }
 
     pub fn at(dir: PathBuf) -> Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
+        make_cache_dir(&dir)?;
         for sub in ["objects", "locks"] {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -6029,8 +6052,9 @@ impl Store {
             let mut name = base.to_owned();
             name.push(format!(".jato-{}-{serial}", std::process::id()));
             let staging_dir = parent.join(name);
-            let created = fs::create_dir_all(parent).and_then(|()| fs::create_dir(&staging_dir));
-            created.ok().map(|()| staging_dir)
+            let created =
+                fs::create_dir_all(parent).and_then(|()| crate::own_tree::create_dir(&staging_dir));
+            created.ok().map(|_| staging_dir)
         } else {
             None
         };
@@ -9650,6 +9674,15 @@ mod tests {
     use super::*;
     use crate::stamps::COARSE_TEST;
 
+    /// A cache in the same Btrfs subvolume as what a test keeps beside it,
+    /// for files that go from one to the other by a rename. One that a
+    /// store makes itself has a tree of its own.
+    fn cache_beside(dir: &tempfile::TempDir) -> PathBuf {
+        let cache = dir.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        cache
+    }
+
     #[test]
     fn the_restore_time_precedes_the_tick_even_at_a_second_boundary() {
         for (sec, nsec, expected) in [(4, 0, (3, 999_999_999)), (7, 1, (7, 0)), (8, 77, (8, 76))] {
@@ -10791,7 +10824,7 @@ mod tests {
     fn materialized_objects_keep_mode_and_ignore_links_and_special_files() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("cache");
+        let cache = cache_beside(&dir);
         let store = Store::at(cache.clone()).unwrap();
         let bytes = b"contents";
         let digest = *blake3::hash(bytes).as_bytes();
@@ -11061,7 +11094,7 @@ mod tests {
     #[test]
     fn a_rejected_object_cannot_remove_a_replacement_or_trust_a_wrong_size() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let store = Store::at(dir.path().join("cache"))?;
+        let store = Store::at(cache_beside(&dir))?;
         let good = b"original";
         let digest = *blake3::hash(good).as_bytes();
         let path = object_path(&store.dir, &digest, false);
@@ -11537,7 +11570,7 @@ mod tests {
     #[test]
     fn publishing_another_command_replaces_a_truncated_shared_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut store = Store::at(dir.path().join("cache"))?;
+        let mut store = Store::at(cache_beside(&dir))?;
         let source = dir.path().join("src");
         let bytes = vec![201; 2 * CLONE_FLOOR as usize];
         fs::write(&source, &bytes)?;
@@ -11725,7 +11758,7 @@ mod tests {
     #[test]
     fn a_packed_object_can_supply_both_literal_and_relocated_outputs() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let mut store = Store::at(cache_beside(&dir)).unwrap();
         store.clone = false;
         store.force_packed = true;
         let roots = Roots {
@@ -14267,7 +14300,7 @@ mod tests {
     #[test]
     fn publication_rollback_preserves_a_replacement() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::at(dir.path().join("cache")).unwrap();
+        let store = Store::at(cache_beside(&dir)).unwrap();
         let object = object_path(&store.dir, &[6; 32], false);
         fs::create_dir_all(object.parent().unwrap()).unwrap();
         let mut guard = CommitGuard::new(&store.objects);
@@ -14283,7 +14316,7 @@ mod tests {
     #[test]
     fn publication_discards_temps_in_the_original_bucket() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let mut store = Store::at(cache_beside(&dir)).unwrap();
         let source = dir.path().join("unit");
         fs::write(&source, b"complete").unwrap();
         let staged = store.stage(&source, &Roots::default()).unwrap();

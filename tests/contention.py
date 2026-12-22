@@ -17,8 +17,12 @@ env = dict(os.environ, CARGO_HOME=str(base / "cargo-home"), JATO_CACHE_DIR=str(b
            CARGO_NET_OFFLINE="true", JATO_BUSY="0", JATO_EDIT_WINDOW="0", JATO_WHOLE_BUILDS="1",
            JATO_SAVED_STATE="0", CARGO=cargo)
 for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
-            "JATO_SESSION", "JATO_LOG", "JATO_WHY_RUN", "JATO_STAND_INS"):
+            "JATO_SESSION", "JATO_LOG", "JATO_WHY_RUN", "JATO_STAND_INS", "JATO_SUBVOLUME"):
     env.pop(key, None)
+if mode == "targets":
+    # Its files are moved out of the target directory. No rename leaves a
+    # Btrfs subvolume.
+    env["JATO_SUBVOLUME"] = "0"
 
 
 def crate(root, name, code, extra=""):

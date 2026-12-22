@@ -290,15 +290,29 @@ impl Directory {
     }
 
     pub(crate) fn child_or_create(&self, name: &str) -> io::Result<Self> {
+        self.child_or(name, |_| ())
+    }
+
+    /// As [`Self::child_or_create`], with a tree of its own for a directory
+    /// that a build is going to fill.
+    pub(crate) fn child_or_create_tree(&self, name: &str) -> io::Result<Self> {
+        self.child_or(name, |dir| {
+            crate::own_tree::settle(dir);
+        })
+    }
+
+    fn child_or(&self, name: &str, made: impl FnOnce(&Path)) -> io::Result<Self> {
         match self.child(name) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             other => return other,
         }
         // child validated a single path component. A concurrent create
         // still has to pass the second no-follow open.
-        match std::fs::create_dir(self.anchored().join(name)) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-            _ => (),
+        let dir = self.anchored().join(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => made(&dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
         }
         self.child(name)
     }

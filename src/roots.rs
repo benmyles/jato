@@ -257,6 +257,7 @@ impl Root {
         let real = std::fs::canonicalize(path)
             .ok()
             .filter(|real| real != path && plain(real));
+        crate::stamps::note_clock_at(path);
         Some(Self {
             path: path.to_owned(),
             real,
@@ -273,6 +274,7 @@ impl Root {
         if !plain(&real) {
             return None;
         }
+        crate::stamps::note_clock_at(&real);
         Some(Self {
             path: path.to_owned(),
             real: (real != path).then_some(real),

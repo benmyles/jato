@@ -333,6 +333,15 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The directory that stays between a checkout's commands. Compilers fill it
+/// like a target directory, so a new one gets a tree of its own.
+pub(crate) fn ensure_tree(path: &Path) -> io::Result<()> {
+    if fs::create_dir(path).is_ok() {
+        crate::own_tree::settle(path);
+    }
+    ensure_dir(path)
+}
+
 /// Prepare a clean compiler search directory under the live overlay lock.
 /// A warm leaf verdict often leaves the directory completely empty. Keep
 /// that directory and propagate cleanup errors before rustc can use it.
@@ -1080,7 +1089,7 @@ impl Pool {
         ensure_dir(&root)?;
         let mut overlay = if let Some(lock) = self.try_lock(cache, name)? {
             let dir = root.join(name);
-            ensure_dir(&dir)?;
+            ensure_tree(&dir)?;
             Overlay {
                 dir,
                 _lock: lock,

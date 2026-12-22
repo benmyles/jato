@@ -1,5 +1,44 @@
 # Work journal
 
+## 2026-12-22 · Jato 0.22.329
+
+With compiler places handed out again (0.22.328), the builds on the shared host waited for the next thing: the one tree in which Btrfs keeps every name below `/home`.
+
+Findings (64 threads, Btrfs, 30 builds, load 200 to 230):
+
+- 44 threads on average waited for a lock on a tree of the filesystem, all of them for the same one. Btrfs has such a tree for each subvolume, and `/home` was a single one. Whoever makes, renames or removes a file locks its upper nodes.
+- Copying 2,236 files inside `/home` took 77.3 s and 68.0 s. Into a subvolume made there it took 0.4 s and 1.8 s, from a copy that was in a subvolume too. Removing them took 6.5 s and 9.8 s against 1.1 s and 0.2 s.
+
+Changes:
+
+- `src/own_tree.rs`: `create_dir` makes a directory as a subvolume at once where `mkdir` would give it no more than the umask leaves. Where the directory around it has a group, an access list, a label or flags to pass on, which the kernel leaves out for a subvolume, `settle` copies them from a plain directory and puts the subvolume in its place. If anything is in the way the plain directory stays. Not used with quotas, where each subvolume leaves a group behind.
+- Used for a target directory that a restore makes, one that Cargo is about to make (`NewTarget`, with Cargo’s own `CACHEDIR.TAG`, taken away again if Cargo writes nothing there), an analyzer’s target, the working files of `jato diag` and of direct tests, and a new cache.
+- The stamp cache knew one device whose file times are fine enough to believe at once, the cache’s. A subvolume is a device of its own, so a restored target would have been read in full on the next command. The devices of the workspace and the target directory are now looked up as well (`note_clock_at`).
+- `jato watch` takes no notice of a directory that Jato fills beside a missing target directory (`target.jato-…`). It took a slow restore for an edit, stopped the command and started it again.
+- `JATO_SUBVOLUME=0` turns it off.
+
+The first full run failed in 21 tests. 20 of them linked or moved files between the target directory or the cache and a directory beside it, which no subvolume allows: they now say that they want everything in one tree. In the last, `jato watch` started its command over and over, because the first version made a neighbour of the target directory for a moment each time.
+
+Measured with one recorded build (795 files, 695 MB) put back on `/home` by the two versions in turn, six times each, at a load of about 210:
+
+| | 0.22.328 | 0.22.329 |
+|---|---:|---:|
+| put back into a missing target directory | 10.9 to 21.7 s, median 16.6 s | 4.2 to 7.6 s, median 5.8 s |
+| the same command again | 0.3 to 6.6 s, median 1.9 s | 0.1 to 1.8 s, median 0.5 s |
+
+What is left of a restore is nearly all cloning file contents out of the cache, which was still in the shared tree.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `own_tree::tests::a_directory_with_a_tree_has_all_that_mkdir_gave_it` | a subvolume lacks the group, the set-group bit and the access list of the directory above | the same as a plain directory; one that has files or a tree already is left alone |
+| `own_tree::tests::a_target_nobody_used_is_taken_away_again` | – | the directory and the ones made above it go again, unless somebody has put a file there |
+| `own_tree::tests::a_new_file_in_a_tree_of_its_own_is_known_by_its_times_at_once` | only on the cache’s device | on a subvolume’s too |
+| `cargo::a_new_target_directory_has_a_tree_of_its_own_and_is_else_as_cargo_makes_it` | a plain directory | a subvolume after a first build, a restore, an unwatched build and `jato diag`, with the files Cargo makes; plain with `JATO_SUBVOLUME=0` |
+| `cargo::a_new_cache_has_a_tree_of_its_own_unless_it_is_a_scratch_cache` | a plain directory | a subvolume, except in a private `TMPDIR` |
+| `cargo::watcher_takes_no_notice_of_an_output_directory_filled_beside_its_place` | the watched command starts again | it goes on |
+
 ## 2026-12-22 · Jato 0.22.328
 
 Builds on the shared host crawled while its processors were 60 to 80% idle. Two causes, both fixed here.
