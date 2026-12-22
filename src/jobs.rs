@@ -9,24 +9,40 @@
 //! machine instead of dividing it.
 //!
 //! A place is a lock on a file, which the kernel gives up when its holder
-//! ends in any way. Waiting compilers register kernel-leased tickets. Each newly freed
-//! place goes to the waiting build with the fewest occupied places, with
-//! the oldest waiter breaking ties. One wrapper per waiting build polls.
+//! ends in any way. One wrapper of each waiting build looks for a free place
+//! and the others of that build wait behind it in the kernel. There is no
+//! lock all of them share and nothing is written to any file: who is looking,
+//! and which build has how many places, is read from the locks themselves.
+//!
+//! A build that finds a free place leaves it to a waiting build that has
+//! fewer, but not for long. A place that stays free is worse than one that
+//! went to the wrong build, and a compiler too many for a moment costs
+//! nothing: with a lock that kept all of this exact, eight hundred waiting
+//! compilers once left nine places in ten empty.
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Set for a compiler that holds a place, so that a compiler it starts in
 /// turn does not wait for a second one.
 pub const HELD: &str = "JATO_JOB";
+
+/// Where the files are that stand for places. An earlier Jato keeps its own
+/// in `locks/jobs`, where the pipes of tokens still are, and counts those
+/// alone: a build it started goes on beside the new ones until it is done.
+const PLACES: &str = "locks/permits";
+/// The files on which builds take turns at looking for a place.
+const QUEUE: &str = "queue";
+const LINK_QUEUE: &str = "link-queue";
 
 /// Scheduling class for global compiler slots.
 ///
@@ -224,8 +240,10 @@ fn record_load_throttle(cache: &Path, waited: Duration) {
 /// A compiler wrapper reserves a slot with flock. Just before exec the
 /// actual compiler converts that reservation to a process-owned POSIX lock.
 pub struct Place {
-    slot: Option<(Slot, std::sync::Arc<File>)>,
-    link_slot: Option<std::sync::Arc<File>>,
+    slot: Option<(Slot, Reserved)>,
+    link_slot: Option<Reserved>,
+    /// The build it is for.
+    group: u32,
     pub heavy_link: bool,
     pub held: usize,
     pub limit: usize,
@@ -250,10 +268,19 @@ fn lock(file: &File) -> io::Result<()> {
     }
 }
 
-fn slot_lock(fd: RawFd, op: libc::c_int) -> io::Result<libc::flock> {
+/// One `fcntl` about the bytes from `at` on, all there are if `len` is 0.
+fn record_lock(
+    fd: RawFd,
+    op: libc::c_int,
+    kind: libc::c_int,
+    at: i64,
+    len: i64,
+) -> io::Result<libc::flock> {
     let mut l: libc::flock = unsafe { std::mem::zeroed() };
-    l.l_type = libc::F_WRLCK as _;
+    l.l_type = kind as _;
     l.l_whence = libc::SEEK_SET as _;
+    l.l_start = at as _;
+    l.l_len = len as _;
     loop {
         if unsafe { libc::fcntl(fd, op, &raw mut l) } != -1 {
             return Ok(l);
@@ -261,29 +288,6 @@ fn slot_lock(fd: RawFd, op: libc::c_int) -> io::Result<libc::flock> {
         let e = io::Error::last_os_error();
         if e.kind() != io::ErrorKind::Interrupted {
             return Err(e);
-        }
-    }
-}
-
-// Only explicit diagnostic deadlines need interruptible locks. Ordinary
-// builds and diagnostics keep the blocking kernel queue, including the
-// single polling representative per build.
-fn lock_until(file: &File, deadline: Option<Instant>) -> io::Result<()> {
-    let Some(end) = deadline else {
-        return lock(file);
-    };
-    loop {
-        if Instant::now() >= end {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(TryLockError::Error(e)) => return Err(e),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(
-                end.saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(8)),
-            ),
         }
     }
 }
@@ -302,9 +306,8 @@ fn take_one_of_priority(
     priority: Priority,
     deadline: Option<Instant>,
 ) -> io::Result<Place> {
-    let dir = cache.join("locks/jobs");
     if let Some(marker) = std::env::var_os(HELD)
-        && inherited_slot(&dir, &marker)
+        && inherited_slot(&cache.join(PLACES), &marker)
     {
         return Ok(Place::free());
     }
@@ -314,10 +317,11 @@ fn take_one_of_priority(
         .unwrap_or_else(|| unsafe { libc::getppid() as u32 });
     let load_aware = load_aware_enabled();
     if priority == Priority::HeavyLink {
-        take_heavy_link_for_group_inner(cache, limit, link_slots(limit), group, load_aware, None)
+        let links = link_slots(limit);
+        take_heavy_link_for_group_inner(cache, limit, links, group, load_aware, None, PATIENCE)
     } else {
         take_for_group_with_priority_inner(
-            cache, limit, group, priority, load_aware, None, deadline,
+            cache, limit, group, priority, load_aware, None, deadline, PATIENCE,
         )
     }
 }
@@ -329,7 +333,8 @@ fn take_heavy_link_for_group(
     max_links: usize,
     group: u32,
 ) -> io::Result<Place> {
-    take_heavy_link_for_group_inner(cache, limit, max_links, group, false, None)
+    let patience = tests::PATIENCE;
+    take_heavy_link_for_group_inner(cache, limit, max_links, group, false, None, patience)
 }
 
 /// Acquire a bounded heavy-link slot first (fair-shared by build group), then
@@ -342,6 +347,7 @@ fn take_heavy_link_for_group_inner(
     group: u32,
     load_aware: bool,
     pressure_override: Option<HostPressure>,
+    patience: Duration,
 ) -> io::Result<Place> {
     if limit == 0 {
         return Ok(Place::free());
@@ -356,6 +362,7 @@ fn take_heavy_link_for_group_inner(
             group,
             load_aware,
             pressure_override,
+            patience,
         )?;
         link_throttled = throttled;
         Some(slot)
@@ -370,12 +377,12 @@ fn take_heavy_link_for_group_inner(
         load_aware,
         pressure_override,
         None,
+        patience,
     )?;
-    let dir = cache.join("locks/jobs");
     place.link_slot = link_slot;
     place.heavy_link = true;
     place.limit = limit;
-    place.held = held_slots(&dir, limit).unwrap_or(1).max(1);
+    place.held = held_slots(&cache.join(PLACES), limit).unwrap_or(1).max(1);
     let was_already_throttled = place.load_throttled;
     place.load_throttled |= link_throttled;
     place.waited = begun.elapsed();
@@ -392,102 +399,43 @@ fn take_link_slot(
     group: u32,
     load_aware: bool,
     pressure_override: Option<HostPressure>,
-) -> io::Result<(std::sync::Arc<File>, bool)> {
-    let dir = cache.join("locks/jobs");
-    let queue = dir.join("link-waiting");
-    fs::create_dir_all(&queue)?;
-    let admission = open_lock(&dir.join("link-admission.lock"))?;
-    let gate_path = queue.join(format!("group-{group}"));
-    let mut gate: Option<File> = None;
-    let mut ticket: Option<tempfile::NamedTempFile> = None;
+    patience: Duration,
+) -> io::Result<(Reserved, bool)> {
+    let dir = cache.join(PLACES);
+    let mut queue = Queue::open(&dir, LINK_QUEUE, NORMAL, group)?;
+    let mut links = Pool::new(&dir, "link-", max_links);
+    let mut patience = Patience::new(patience);
     let mut ever_throttled = false;
-
-    lock(&admission)?;
     loop {
-        let eff_links = if let Some(p) = pressure_override {
-            link_slots(effective_slot_limit(normal_limit, p)).clamp(1, max_links)
-        } else if load_aware {
-            link_slots(effective_slot_limit(normal_limit, cached_host_pressure()))
-                .clamp(1, max_links)
-        } else {
-            max_links
+        let cap = match pressure_override {
+            Some(p) => link_slots(effective_slot_limit(normal_limit, p)).clamp(1, max_links),
+            None if load_aware => {
+                link_slots(effective_slot_limit(normal_limit, cached_host_pressure()))
+                    .clamp(1, max_links)
+            }
+            None => max_links,
         };
-        let throttled = eff_links < max_links;
-        let mut demand = waiters(&queue)?;
-        let any_waiting = !demand.normal.is_empty();
-        let mut held: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut link_held_count = 0usize;
-        let mut free_link: Option<File> = None;
-        let first = std::process::id() as usize % max_links;
-        for i in (first..max_links).chain(0..first) {
-            let mut file = open_lock(&dir.join(format!("link-{i}")))?;
-            if file.as_raw_fd() == crate::command::HELD_FD {
-                file = file.try_clone()?;
-            }
-            let occupied = match file.try_lock() {
-                Ok(()) => {
-                    slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16
-                }
-                Err(TryLockError::WouldBlock) => true,
-                Err(TryLockError::Error(e)) => return Err(e),
-            };
-            if occupied {
-                link_held_count += 1;
-                let mut owner = [0; 4];
-                if any_waiting && file.read_at(&mut owner, 0)? == owner.len() {
-                    *held.entry(u32::from_le_bytes(owner)).or_default() += 1;
-                }
-            } else if free_link.is_none() {
-                free_link = Some(file);
-                if !any_waiting && !throttled {
-                    break;
-                }
-            }
+        let throttled = cap < max_links;
+        links.start_over();
+        links.look(throttled)?;
+        let full = throttled && links.taken.len() >= cap;
+        let mut left = false;
+        if links.free.is_empty() || full {
+            ever_throttled |= !links.free.is_empty();
+            patience.used();
+        } else if patience.left() && queue.goes_after(&mut links, None, false)? {
+            left = true;
+        } else if let Some((_, seat)) = links.reserve(group)? {
+            return Ok((seat, ever_throttled));
         }
-        demand.normal.entry(group).or_insert((u128::MAX, 0));
-        let winner = demand
-            .normal
-            .iter()
-            .min_by_key(|(g, (time, _))| (held.get(g).copied().unwrap_or(0), *time))
-            .map(|(&g, _)| g);
-        let under_cap = link_held_count < eff_links;
-        if free_link.is_some() && !under_cap {
-            ever_throttled = true;
-        }
-        let won = if winner == Some(group) && under_cap {
-            free_link.take()
+        if !queue.turn {
+            links.close();
+            queue.wait_for_turn(None)?;
+        } else if left {
+            patience.wait();
         } else {
-            None
-        };
-        drop(free_link);
-        if let Some(file) = won {
-            file.write_all_at(&group.to_le_bytes(), 0)?;
-            drop(ticket);
-            if demand.normal[&group].1 == 1 && gate.is_some() {
-                let _ = fs::remove_file(&gate_path);
-            }
-            return Ok((file.into(), ever_throttled));
+            pause(if throttled { 25 } else { POLL_MS }, None)?;
         }
-        if ticket.is_none() {
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let prefix = format!("{group}-{now_ns}-");
-            let f = tempfile::Builder::new()
-                .prefix(&prefix)
-                .tempfile_in(&queue)?;
-            lock(f.as_file())?;
-            ticket = Some(f);
-            let file = open_lock(&gate_path)?;
-            admission.unlock()?;
-            lock(&file)?;
-            gate = Some(file);
-        } else {
-            admission.unlock()?;
-            std::thread::sleep(Duration::from_millis(if throttled { 25 } else { 8 }));
-        }
-        lock(&admission)?;
     }
 }
 
@@ -529,76 +477,370 @@ fn open_lock(path: &Path) -> io::Result<File> {
     options.read(true).write(true);
     match options.open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
             options.create(true).truncate(false).open(path)
         }
         opened => opened,
     }
 }
 
-struct Waiters {
-    normal: BTreeMap<u32, (u128, usize)>,
-    fast: BTreeMap<u32, (u128, usize)>,
+/// How long a build that found no free place waits before it looks again.
+/// Only one wrapper of a build looks, and on a full machine that is one
+/// question to the kernel for each place.
+const POLL_MS: u64 = 4;
+/// How long a build goes on leaving a free place to one that has fewer. That
+/// one looks every few milliseconds. If it has not come by then it waits for a
+/// processor itself, and somebody who is running does more with the place.
+const PATIENCE: Duration = Duration::from_millis(30);
+/// How long a compiler can be passed over for a check of a build that has no
+/// more places than its own.
+const CHECKS_FIRST: Duration = Duration::from_millis(200);
+
+/// The classes, in the order in which equally served builds go.
+const FAST: u8 = 0;
+const NORMAL: u8 = 1;
+
+/// Where the wrappers of a build wait that found no place for one class of
+/// its compilers. One of them has the turn to go on looking, and the others
+/// wait for it in the kernel, in the order they came. The turn is a lock on
+/// one byte of a file, and where the byte is says which class and build it is
+/// for: whoever finds a place asks the kernel who else is looking.
+struct Queue {
+    file: File,
+    class: u8,
+    group: u32,
+    since: Instant,
+    turn: bool,
 }
 
-impl Waiters {
-    fn is_empty(&self) -> bool {
-        self.normal.is_empty() && self.fast.is_empty()
+impl Queue {
+    fn open(dir: &Path, name: &str, class: u8, group: u32) -> io::Result<Self> {
+        Ok(Self {
+            file: open_lock(&dir.join(name))?,
+            class,
+            group,
+            since: Instant::now(),
+            turn: false,
+        })
     }
 
-    fn total_waiting(&self) -> usize {
-        self.normal.values().map(|(_, n)| *n).sum::<usize>()
-            + self.fast.values().map(|(_, n)| *n).sum::<usize>()
+    fn wait_for_turn(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+        let at = i64::from(self.class) << 32 | i64::from(self.group);
+        let lock = |op| record_lock(self.file.as_raw_fd(), op, libc::F_WRLCK as _, at, 1);
+        if deadline.is_none() {
+            lock(libc::F_OFD_SETLKW)?;
+        } else {
+            // Only explicit diagnostic deadlines need a wait that ends.
+            while let Err(e) = lock(libc::F_OFD_SETLK) {
+                if !matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
+                    return Err(e);
+                }
+                pause(POLL_MS, deadline)?;
+            }
+        }
+        self.turn = true;
+        Ok(())
     }
-}
 
-// Under the admission lock, an unlocked ticket belongs to a dead waiter.
-// The oldest live ticket breaks ties between equally served builds.
-fn waiters(dir: &Path) -> io::Result<Waiters> {
-    let mut normal = BTreeMap::new();
-    let mut fast = BTreeMap::new();
-    let mut expired = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some((is_fast, group, time)) = name.to_str().and_then(|s| {
-            let (is_fast, rest) = match s.strip_prefix("f-") {
-                Some(rest) => (true, rest),
-                None => (false, s),
-            };
-            let mut f = rest.split('-');
-            Some((
-                is_fast,
-                f.next()?.parse::<u32>().ok()?,
-                f.next()?.parse::<u128>().ok()?,
-            ))
-        }) else {
-            continue;
+    /// Whether another build that looks for such a place should have it: one
+    /// that has fewer, or as many and wants it for a check.
+    fn goes_after(
+        &self,
+        pool: &mut Pool,
+        mut other: Option<&mut Pool>,
+        checks_only: bool,
+    ) -> io::Result<bool> {
+        let mut looking = lookers(&self.file)?;
+        looking.retain(|&(class, group)| group != self.group && (class == FAST || !checks_only));
+        if looking.is_empty() {
+            return Ok(false);
+        }
+        pool.look(true)?;
+        if let Some(other) = other.as_deref_mut() {
+            other.look(true)?;
+        }
+        let served = |build: u32| {
+            let of = |pool: &Pool| pool.taken.iter().filter(|&&by| by == Some(build)).count();
+            of(pool) + other.as_deref().map_or(0, of)
         };
-        let file = File::open(entry.path())?;
-        match file.try_lock() {
-            Ok(()) => {
-                fs::remove_file(entry.path())?;
-                expired.push((is_fast, group));
-            }
-            Err(TryLockError::WouldBlock) => {
-                let map = if is_fast { &mut fast } else { &mut normal };
-                let (oldest, count) = map.entry(group).or_insert((time, 0));
-                *oldest = (*oldest).min(time);
-                *count += 1;
-            }
+        let class = if self.since.elapsed() < CHECKS_FIRST {
+            self.class
+        } else {
+            FAST
+        };
+        let own = (served(self.group), class);
+        Ok(looking
+            .iter()
+            .any(|&(class, group)| (served(group), class) < own))
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // Closing gives the turn up too, but a child that another thread is
+        // starting has a copy of every open file until it runs its program.
+        if self.turn {
+            give_up_records(&self.file);
+        }
+    }
+}
+
+/// Give up every lock on bytes of a file that was taken through this open
+/// file or a copy of it.
+fn give_up_records(file: &File) {
+    let _ = record_lock(
+        file.as_raw_fd(),
+        libc::F_OFD_SETLK,
+        libc::F_UNLCK as _,
+        0,
+        0,
+    );
+}
+
+/// The class and build of each turn that anybody has, but for the one taken
+/// through this open file. The kernel names one lock among some bytes at a
+/// time, so what is before and what is after it is asked about again.
+fn lookers(file: &File) -> io::Result<Vec<(u8, u32)>> {
+    let mut found = Vec::new();
+    let mut parts = vec![(0, i64::from(NORMAL + 1) << 32)];
+    while let Some((from, to)) = parts.pop() {
+        if from >= to {
+            continue;
+        }
+        let l = record_lock(
+            file.as_raw_fd(),
+            libc::F_OFD_GETLK,
+            libc::F_WRLCK as _,
+            from,
+            to - from,
+        )?;
+        if l.l_type == libc::F_UNLCK as i16 {
+            continue;
+        }
+        if l.l_len != 1 {
+            // Nobody's turn: somebody has locked the file.
+            break;
+        }
+        found.push(((l.l_start >> 32) as u8, l.l_start as u32));
+        parts.extend([(from, l.l_start), (l.l_start + 1, to)]);
+    }
+    Ok(found)
+}
+
+/// A file that stands for a place. A process opens each only once at a time,
+/// for all of its threads. Closing any descriptor of a file gives up the
+/// locks a process has on it, and a compiler closes what it was left of
+/// another thread's when it starts: it would lose its place there.
+struct Seat {
+    file: File,
+    /// Whether a thread of this process has it. To the kernel they are one.
+    ours: AtomicBool,
+}
+
+/// Where in the file of a place its holder says which build it is for: a
+/// wrapper that has reserved it, and the compiler it is then handed to. Both
+/// are there for a moment, so they are not the same byte.
+const RESERVED_FOR: i64 = 1 << 32;
+const RUNS_FOR: i64 = 2 << 32;
+
+impl Seat {
+    fn open(path: PathBuf) -> io::Result<Arc<Self>> {
+        static OPEN: Mutex<BTreeMap<PathBuf, Weak<Seat>>> = Mutex::new(BTreeMap::new());
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(seat) = open.get(&path).and_then(Weak::upgrade) {
+            return Ok(seat);
+        }
+        let mut file = open_lock(&path)?;
+        if file.as_raw_fd() == crate::command::HELD_FD {
+            file = file.try_clone()?;
+        }
+        let seat = Arc::new(Self {
+            file,
+            ours: AtomicBool::new(false),
+        });
+        open.retain(|_, seat| seat.strong_count() > 0);
+        open.insert(path, Arc::downgrade(&seat));
+        Ok(seat)
+    }
+
+    /// The build this place is taken by.
+    fn holder(&self) -> io::Result<Option<u32>> {
+        let l = record_lock(
+            self.file.as_raw_fd(),
+            libc::F_GETLK,
+            libc::F_WRLCK as _,
+            0,
+            0,
+        )?;
+        Ok((l.l_type != libc::F_UNLCK as i16).then_some(l.l_start as u32))
+    }
+
+    /// Take it for a build, unless somebody else was quicker.
+    fn reserve(self: Arc<Self>, group: u32) -> io::Result<Option<Reserved>> {
+        if self.ours.swap(true, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        // From here on it is given up again unless it is returned.
+        let reserved = Reserved(self);
+        match reserved.0.file.try_lock() {
+            Ok(()) => (),
+            Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(e)) => return Err(e),
         }
+        // A compiler takes its lock before its wrapper's goes. Only now can
+        // no wrapper hand the place to one any more.
+        if reserved.0.holder()?.is_some() {
+            return Ok(None);
+        }
+        record_lock(
+            reserved.0.file.as_raw_fd(),
+            libc::F_OFD_SETLK,
+            libc::F_WRLCK as _,
+            RESERVED_FOR | i64::from(group),
+            1,
+        )?;
+        Ok(Some(reserved))
     }
-    for (is_fast, group) in expired {
-        if is_fast {
-            if !fast.contains_key(&group) {
-                let _ = fs::remove_file(dir.join(format!("fast-group-{group}")));
-            }
-        } else if !normal.contains_key(&group) {
-            let _ = fs::remove_file(dir.join(format!("group-{group}")));
+
+    /// Give up what a wrapper has of it. Whoever has a copy of the open file
+    /// can do that, and the compiler does once it has its own lock.
+    fn release(&self) {
+        let _ = self.file.unlock();
+        give_up_records(&self.file);
+    }
+}
+
+/// A place that a wrapper has taken and not handed to a compiler yet.
+struct Reserved(Arc<Seat>);
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.0.release();
+        self.0.ours.store(false, Ordering::Release);
+    }
+}
+
+/// One kind of place, and what the present look at them has come to.
+struct Pool {
+    dir: PathBuf,
+    prefix: &'static str,
+    seats: Vec<Option<Arc<Seat>>>,
+    /// Wrappers that look at one moment begin at different places.
+    first: usize,
+    looked: usize,
+    free: Vec<usize>,
+    /// The taken ones, each by the build that has it where that is known.
+    taken: Vec<Option<u32>>,
+}
+
+impl Pool {
+    fn new(dir: &Path, prefix: &'static str, size: usize) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            prefix,
+            seats: vec![None; size],
+            first: std::process::id() as usize,
+            looked: 0,
+            free: Vec::new(),
+            taken: Vec::new(),
         }
     }
-    Ok(Waiters { normal, fast })
+
+    fn start_over(&mut self) {
+        self.looked = 0;
+        self.free.clear();
+        self.taken.clear();
+    }
+
+    /// Keep no file open while waiting for a turn.
+    fn close(&mut self) {
+        self.seats.fill(None);
+    }
+
+    /// Go on looking to the first free place, or at all that are left.
+    fn look(&mut self, all: bool) -> io::Result<()> {
+        while self.looked < self.seats.len() && (all || self.free.is_empty()) {
+            let i = (self.first + self.looked) % self.seats.len();
+            self.looked += 1;
+            let seat = match &self.seats[i] {
+                Some(seat) => seat,
+                None => {
+                    let path = self.dir.join(format!("{}{i}", self.prefix));
+                    match Seat::open(path) {
+                        Ok(seat) => self.seats[i].insert(seat),
+                        // No more files for this process. It makes do with
+                        // the places it could open.
+                        Err(e)
+                            if e.raw_os_error() == Some(libc::EMFILE)
+                                && self.seats.iter().any(Option::is_some) =>
+                        {
+                            self.taken.push(None);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            match seat.holder()? {
+                Some(build) => self.taken.push(Some(build)),
+                None => self.free.push(i),
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the first of the free ones that is so still.
+    fn reserve(&mut self, group: u32) -> io::Result<Option<(usize, Reserved)>> {
+        for &i in &self.free {
+            let seat = self.seats[i].clone().expect("looked at");
+            if let Some(reserved) = seat.reserve(group)? {
+                return Ok(Some((i, reserved)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// For how much longer a free place is left to others.
+struct Patience {
+    most: Duration,
+    since: Option<Instant>,
+}
+
+impl Patience {
+    fn new(most: Duration) -> Self {
+        Self { most, since: None }
+    }
+
+    fn left(&self) -> bool {
+        self.since.is_none_or(|since| since.elapsed() < self.most)
+    }
+
+    fn wait(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    /// No place is free: somebody took the one that was left.
+    fn used(&mut self) {
+        self.since = None;
+    }
+}
+
+/// Wait a moment, unless the time a diagnostic was given is over.
+fn pause(ms: u64, deadline: Option<Instant>) -> io::Result<()> {
+    let mut wait = Duration::from_millis(ms);
+    if let Some(end) = deadline {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        wait = wait.min(left);
+    }
+    std::thread::sleep(wait);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -608,7 +850,7 @@ fn take_one_of(cache: &Path, limit: usize) -> io::Result<Place> {
 
 #[cfg(test)]
 fn take_for_group(cache: &Path, limit: usize, group: u32) -> io::Result<Place> {
-    take_for_group_with_priority_inner(cache, limit, group, Priority::Normal, false, None, None)
+    take_for_group_with_priority(cache, limit, group, Priority::Normal)
 }
 
 #[cfg(test)]
@@ -618,9 +860,11 @@ fn take_for_group_with_priority(
     group: u32,
     priority: Priority,
 ) -> io::Result<Place> {
-    take_for_group_with_priority_inner(cache, limit, group, priority, false, None, None)
+    let patience = tests::PATIENCE;
+    take_for_group_with_priority_inner(cache, limit, group, priority, false, None, None, patience)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn take_for_group_with_priority_inner(
     cache: &Path,
     limit: usize,
@@ -629,234 +873,76 @@ fn take_for_group_with_priority_inner(
     load_aware: bool,
     pressure_override: Option<HostPressure>,
     deadline: Option<Instant>,
+    patience: Duration,
 ) -> io::Result<Place> {
-    // Anti-starvation window: a normal build holding 0 slots that has waited
-    // at least 200 ms competes on equal footing with fast-lane metadata jobs
-    // on normal slots so continuous metadata traffic can never starve builds.
-    const STARVE_NS: u128 = 200_000_000;
     if limit == 0 {
         return Ok(Place::free());
     }
     let begun = Instant::now();
-    let dir = cache.join("locks/jobs");
-    let queue = dir.join("waiting");
-    fs::create_dir_all(&queue)?;
-    let admission = open_lock(&dir.join("admission.lock"))?;
-    lock_until(&admission, deadline)?;
-    let fast_limit = fast_lane_slots(limit);
+    let dir = cache.join(PLACES);
     let is_fast = priority == Priority::FastMetadata;
-    let mut ticket = None;
-    let mut gate = None;
+    let class = if is_fast { FAST } else { NORMAL };
+    let mut queue = Queue::open(&dir, QUEUE, class, group)?;
+    let mut normal = Pool::new(&dir, "", limit);
+    let mut fast = Pool::new(&dir, "fast-", fast_lane_slots(limit));
+    let mut patience = Patience::new(patience);
     let mut ever_throttled = false;
-    let gate_path = queue.join(if is_fast {
-        format!("fast-group-{group}")
-    } else {
-        format!("group-{group}")
-    });
     loop {
-        let eff_limit = if let Some(p) = pressure_override {
-            effective_slot_limit(limit, p)
-        } else if load_aware {
-            effective_slot_limit(limit, cached_host_pressure())
-        } else {
-            limit
+        let eff_limit = match pressure_override {
+            Some(p) => effective_slot_limit(limit, p),
+            None if load_aware => effective_slot_limit(limit, cached_host_pressure()),
+            None => limit,
         };
         let throttled = eff_limit < limit;
-        // A poller already owns a live ticket. Scan slots first so a full
-        // pool does not require opening every waiting compiler's file on
-        // every poll. Fresh arrivals still check the queue before picking
-        // the first free slot.
-        let demand = ticket.is_none().then(|| waiters(&queue)).transpose()?;
-        let any_waiting = demand.as_ref().is_none_or(|q| !q.is_empty());
-        // On the uncontended, unthrottled path we can stop at the first free slot.
-        // Under contention or load-aware throttling count actual kernel holders,
-        // including reservations, across all slots.
-        let mut free_normal = None;
-        let mut free_fast = None;
-        let mut normal_held_count = 0usize;
-        let mut held = BTreeMap::<u32, usize>::new();
-        let first = std::process::id() as usize % limit;
-        for i in (first..limit).chain(0..first) {
-            let mut file = open_lock(&dir.join(i.to_string()))?;
-            if file.as_raw_fd() == crate::command::HELD_FD {
-                file = file.try_clone()?;
-            }
-            let occupied = match file.try_lock() {
-                Ok(()) => {
-                    slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16
-                }
-                Err(TryLockError::WouldBlock) => true,
-                Err(TryLockError::Error(e)) => return Err(e),
-            };
-            if occupied {
-                normal_held_count += 1;
-                let mut owner = [0; 4];
-                if any_waiting && file.read_at(&mut owner, 0)? == owner.len() {
-                    *held.entry(u32::from_le_bytes(owner)).or_default() += 1;
-                }
-            } else if free_normal.is_none() {
-                free_normal = Some((i, file));
-                if !any_waiting && !throttled {
-                    break;
-                }
-            }
-        }
-        let normal_under_cap = normal_held_count < eff_limit;
-        if fast_limit > 0
-            && (any_waiting || (is_fast && (!normal_under_cap || free_normal.is_none())))
-        {
-            let fast_first = std::process::id() as usize % fast_limit;
-            for i in (fast_first..fast_limit).chain(0..fast_first) {
-                let mut file = open_lock(&dir.join(format!("fast-{i}")))?;
-                if file.as_raw_fd() == crate::command::HELD_FD {
-                    file = file.try_clone()?;
-                }
-                let occupied = match file.try_lock() {
-                    Ok(()) => {
-                        slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16
-                    }
-                    Err(TryLockError::WouldBlock) => true,
-                    Err(TryLockError::Error(e)) => return Err(e),
-                };
-                if occupied {
-                    let mut owner = [0; 4];
-                    if any_waiting && file.read_at(&mut owner, 0)? == owner.len() {
-                        *held.entry(u32::from_le_bytes(owner)).or_default() += 1;
-                    }
-                } else if is_fast && free_fast.is_none() {
-                    free_fast = Some((i, file));
-                    if !any_waiting {
-                        break;
-                    }
-                }
-            }
-        }
-        if ticket.is_some() && (!normal_under_cap || free_normal.is_none()) && free_fast.is_none() {
-            if !is_fast && free_normal.is_some() && !normal_under_cap {
-                ever_throttled = true;
-            }
-            drop(free_normal);
-            admission.unlock()?;
-            std::thread::sleep(Duration::from_millis(if throttled && !is_fast {
-                25
-            } else {
-                8
-            }));
-            lock_until(&admission, deadline)?;
-            continue;
-        }
-        let mut demand = match demand {
-            Some(q) => q,
-            None => waiters(&queue)?,
-        };
-        // New arrivals count too, but cannot leapfrog a queued build on a tie.
-        if is_fast {
-            demand.fast.entry(group).or_insert((u128::MAX, 0));
+        normal.start_over();
+        fast.start_over();
+        normal.look(throttled)?;
+        let full = throttled && normal.taken.len() >= eff_limit;
+        ever_throttled |= full && !is_fast && !normal.free.is_empty();
+        // A check has places of its own beside the others.
+        let beside = is_fast && (full || normal.free.is_empty());
+        let (pool, other) = if beside {
+            fast.look(false)?;
+            (&mut fast, &mut normal)
         } else {
-            demand.normal.entry(group).or_insert((u128::MAX, 0));
-        }
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        #[cfg(test)]
-        let now_ns = tests::queue_time(now_ns);
-        // Normal pool winner: global fair share by total held slots (normal +
-        // fast), breaking ties in favor of FastMetadata unless a Normal group
-        // with 0 held slots has waited past STARVE_NS.
-        let normal_winner = demand
-            .fast
-            .iter()
-            .map(|(&g, &(time, _))| ((held.get(&g).copied().unwrap_or(0), 0u8, time), (g, true)))
-            .chain(demand.normal.iter().map(|(&g, &(time, _))| {
-                let h = held.get(&g).copied().unwrap_or(0);
-                let starved =
-                    h == 0 && time != u128::MAX && now_ns.saturating_sub(time) >= STARVE_NS;
-                let prio = if starved { 0u8 } else { 1u8 };
-                ((h, prio, time), (g, false))
-            }))
-            .min_by_key(|(key, _)| *key)
-            .map(|(_, winner)| winner);
-        let fast_winner = if is_fast {
-            demand
-                .fast
-                .iter()
-                .min_by_key(|(g, (time, _))| (held.get(g).copied().unwrap_or(0), *time))
-                .map(|(&g, _)| g)
-        } else {
-            None
+            (&mut normal, &mut fast)
         };
-        if !is_fast && free_normal.is_some() && !normal_under_cap {
-            ever_throttled = true;
-        }
-        let won =
-            if normal_winner == Some((group, is_fast)) && normal_under_cap && free_normal.is_some()
-            {
-                free_normal.take().map(|(i, f)| (Slot::Normal(i), f))
-            } else if is_fast && fast_winner == Some(group) && free_fast.is_some() {
-                free_fast.take().map(|(i, f)| (Slot::Fast(i), f))
+        let mut left = false;
+        if pool.free.is_empty() || (full && !beside) {
+            patience.used();
+        } else if patience.left() && queue.goes_after(pool, Some(other), beside)? {
+            left = true;
+        } else if let Some((i, seat)) = pool.reserve(group)? {
+            let slot = if beside {
+                Slot::Fast(i)
             } else {
-                None
+                Slot::Normal(i)
             };
-        // Release any speculatively locked free slots BEFORE dropping admission
-        // or sleeping so the winning waiter can actually acquire them!
-        drop(free_normal);
-        drop(free_fast);
-        if let Some((slot, file)) = won {
-            file.write_all_at(&group.to_le_bytes(), 0)?;
-            if let Some(ticket) = ticket {
-                drop(ticket);
-            }
-            let my_count = if is_fast {
-                demand.fast[&group].1
-            } else {
-                demand.normal[&group].1
-            };
-            if my_count == 1 && gate.is_some() {
-                let _ = fs::remove_file(&gate_path);
-            }
             let waited = begun.elapsed();
             if ever_throttled {
                 record_load_throttle(cache, waited);
             }
             return Ok(Place {
-                slot: Some((slot, file.into())),
+                slot: Some((slot, seat)),
                 link_slot: None,
+                group,
                 heavy_link: false,
-                held: normal_held_count.saturating_add(1),
+                held: normal.taken.len() + 1,
                 limit,
                 effective_limit: eff_limit,
                 load_throttled: ever_throttled,
                 waited,
             });
         }
-        if ticket.is_none() {
-            let prefix = if is_fast {
-                format!("f-{group}-{now_ns}-")
-            } else {
-                format!("{group}-{now_ns}-")
-            };
-            let f = tempfile::Builder::new()
-                .prefix(&prefix)
-                .tempfile_in(&queue)?;
-            lock_until(f.as_file(), deadline)?;
-            ticket = Some(f);
-            let file = open_lock(&gate_path)?;
-            #[cfg(test)]
-            tests::ticket_ready();
-            admission.unlock()?;
-            // One poller per waiting build per priority class. Followers wait on this lock.
-            lock_until(&file, deadline)?;
-            gate = Some(file);
+        if !queue.turn {
+            normal.close();
+            fast.close();
+            queue.wait_for_turn(deadline)?;
+        } else if left {
+            patience.wait();
         } else {
-            admission.unlock()?;
-            std::thread::sleep(Duration::from_millis(if throttled && !is_fast {
-                25
-            } else {
-                8
-            }));
+            pause(if throttled && !is_fast { 25 } else { POLL_MS }, deadline)?;
         }
-        lock_until(&admission, deadline)?;
     }
 }
 
@@ -865,6 +951,7 @@ impl Place {
         Self {
             slot: None,
             link_slot: None,
+            group: 0,
             heavy_link: false,
             held: 0,
             limit: 0,
@@ -883,44 +970,38 @@ impl Place {
         {
             cmd.arg(a).arg(b);
         }
-        let Some((slot, file)) = place.and_then(|p| p.slot.as_ref()) else {
+        let Some(place) = place else { return };
+        let Some((slot, seat)) = place.slot.as_ref() else {
             return;
         };
-        let file = file.clone();
-        let link_file = place.and_then(|p| p.link_slot.clone());
-        cmd.env(HELD, slot.marker(file.as_raw_fd()));
+        cmd.env(HELD, slot.marker(seat.0.file.as_raw_fd()));
+        let runs_for = RUNS_FOR | i64::from(place.group);
+        let seats = [Some(seat), place.link_slot.as_ref()].map(|seat| seat.map(|s| s.0.clone()));
         unsafe {
             cmd.pre_exec(move || {
-                let fd = file.as_raw_fd();
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                slot_lock(fd, libc::F_SETLKW)?;
-                // Same open description as the wrapper. From now on only
-                // the process lock counts, even if the wrapper is still
-                // draining a pipe a grandchild kept open.
-                file.unlock()?;
-                if let Some(ref lf) = link_file {
-                    let lfd = lf.as_raw_fd();
-                    if libc::fcntl(lfd, libc::F_SETFD, 0) == -1 {
+                for seat in seats.iter().flatten() {
+                    let fd = seat.file.as_raw_fd();
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                         return Err(io::Error::last_os_error());
                     }
-                    slot_lock(lfd, libc::F_SETLKW)?;
-                    lf.unlock()?;
+                    // Another compiler of the build can have it only where
+                    // this place was handed on before, to a program that
+                    // then did not start. One too many is no reason to wait.
+                    match record_lock(fd, libc::F_SETLK, libc::F_WRLCK as _, runs_for, 1) {
+                        Err(e)
+                            if !matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) =>
+                        {
+                            return Err(e);
+                        }
+                        _ => (),
+                    }
+                    // Same open description as the wrapper. From now on only
+                    // the process lock counts, even if the wrapper is still
+                    // draining a pipe a grandchild kept open.
+                    seat.release();
                 }
                 Ok(())
             });
-        }
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        if let Some((_, file)) = &self.slot {
-            let _ = file.unlock();
-        }
-        if let Some(file) = &self.link_slot {
-            let _ = file.unlock();
         }
     }
 }
@@ -1001,99 +1082,38 @@ fn inherited_slot(dir: &Path, marker: &OsStr) -> bool {
     false
 }
 
-// Query the actual inode. Btrfs can expose a different device number in
-// /proc/locks from the one returned by stat on a subvolume.
+/// How many places of a kind are taken, and none where there are no files
+/// for them yet. A place without a holder is reserved for an instant to see:
+/// a wrapper may have it and not have said so yet.
+fn held(dir: &Path, prefix: &str, limit: usize) -> io::Result<usize> {
+    let mut held = 0;
+    for i in 0..limit {
+        let path = dir.join(format!("{prefix}{i}"));
+        if path.try_exists()? {
+            let seat = Seat::open(path)?;
+            held += usize::from(seat.holder()?.is_some() || seat.reserve(0)?.is_none());
+        }
+    }
+    Ok(held)
+}
+
 fn held_slots(dir: &Path, limit: usize) -> io::Result<usize> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    let mut held = 0;
-    for entry in entries {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<usize>().ok())
-            .is_none_or(|n| n >= limit)
-        {
-            continue;
-        }
-        let file = File::open(entry.path())?;
-        held += match file.try_lock_shared() {
-            Ok(()) => usize::from(
-                slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16,
-            ),
-            Err(TryLockError::WouldBlock) => 1,
-            Err(TryLockError::Error(e)) => return Err(e),
-        };
-    }
-    Ok(held)
+    held(dir, "", limit)
 }
 
-fn held_fast_slots(dir: &Path, fast_limit: usize) -> io::Result<usize> {
-    if fast_limit == 0 {
-        return Ok(0);
-    }
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
+/// How many builds are looking for a place.
+fn waiting(dir: &Path, queue: &str) -> io::Result<usize> {
+    let file = match File::open(dir.join(queue)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
+        opened => opened?,
     };
-    let mut held = 0;
-    for entry in entries {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.strip_prefix("fast-")?.parse::<usize>().ok())
-            .is_none_or(|n| n >= fast_limit)
-        {
-            continue;
-        }
-        let file = File::open(entry.path())?;
-        held += match file.try_lock_shared() {
-            Ok(()) => usize::from(
-                slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16,
-            ),
-            Err(TryLockError::WouldBlock) => 1,
-            Err(TryLockError::Error(e)) => return Err(e),
-        };
-    }
-    Ok(held)
-}
-
-fn held_link_slots(dir: &Path, link_limit: usize) -> io::Result<usize> {
-    if link_limit == 0 {
-        return Ok(0);
-    }
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    let mut held = 0;
-    for entry in entries {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.strip_prefix("link-")?.parse::<usize>().ok())
-            .is_none_or(|n| n >= link_limit)
-        {
-            continue;
-        }
-        let file = File::open(entry.path())?;
-        held += match file.try_lock_shared() {
-            Ok(()) => usize::from(
-                slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16,
-            ),
-            Err(TryLockError::WouldBlock) => 1,
-            Err(TryLockError::Error(e)) => return Err(e),
-        };
-    }
-    Ok(held)
+    let mut builds: Vec<u32> = lookers(&file)?
+        .into_iter()
+        .map(|(_, build)| build)
+        .collect();
+    builds.sort_unstable();
+    builds.dedup();
+    Ok(builds.len())
 }
 
 #[derive(serde::Serialize)]
@@ -1112,6 +1132,7 @@ pub struct PermitStats {
     pub in_pipe: usize,
     pub held: Option<usize>,
     pub available: Option<usize>,
+    /// Builds with a compiler that waits for a place.
     pub waiting: Option<usize>,
     pub legacy_pipe_bytes: Option<usize>,
     pub fast_minted: usize,
@@ -1121,25 +1142,8 @@ pub struct PermitStats {
     pub link_waiting: Option<usize>,
 }
 
-// Counting waiters can remove abandoned tickets. Take admission just as a
-// compiler would, without ever queueing a report behind a compiler or a
-// linker. A busy pool has no sample. The other pool can still report.
-fn sample_pool<T>(
-    dir: &Path,
-    prefix: &str,
-    held: impl FnOnce() -> io::Result<T>,
-) -> Option<(T, usize)> {
-    let queue = dir.join(format!("{prefix}waiting"));
-    if !queue.try_exists().ok()? {
-        return Some((held().ok()?, 0));
-    }
-    let guard = open_lock(&dir.join(format!("{prefix}admission.lock"))).ok()?;
-    guard.try_lock().ok()?;
-    Some((held().ok()?, waiters(&queue).ok()?.total_waiting()))
-}
-
 pub fn stats(cache: &Path) -> PermitStats {
-    let dir = cache.join("locks/jobs");
+    let dir = cache.join(PLACES);
     let minted = limit();
     let pressure = sample_host_pressure();
     let effective_limit = if minted > 0 && load_aware_enabled() {
@@ -1149,20 +1153,15 @@ pub fn stats(cache: &Path) -> PermitStats {
     };
     let fast_minted = fast_lane_slots(minted);
     let link_minted = link_slots(minted);
-    let (link_held, link_waiting) =
-        sample_pool(&dir, "link-", || held_link_slots(&dir, link_minted)).unzip();
-    let (held_and_fast, waiting) = sample_pool(&dir, "", || {
-        Ok((
-            held_slots(&dir, minted)?,
-            held_fast_slots(&dir, fast_minted)?,
-        ))
-    })
-    .unzip();
-    let (held, fast_held) = held_and_fast.unzip();
+    let link_held = held(&dir, "link-", link_minted).ok();
+    let link_waiting = waiting(&dir, LINK_QUEUE).ok();
+    let fast_held = held(&dir, "fast-", fast_minted).ok();
+    let held = held_slots(&dir, minted).ok();
+    let waiting = waiting(&dir, QUEUE).ok();
     let legacy_pipe_bytes = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(dir.join("tokens-shared"))
+        .open(cache.join("locks/jobs/tokens-shared"))
         .ok()
         .and_then(|fifo| {
             let mut n: libc::c_int = 0;
@@ -1562,11 +1561,11 @@ mod tests {
             assert!(child.try_wait().unwrap().is_none());
             std::thread::sleep(Duration::from_millis(5));
         }
-        let jobs = dir.path().join("locks/jobs");
-        assert_eq!(held_slots(&jobs, 1).unwrap(), 1);
+        let places = dir.path().join(PLACES);
+        assert_eq!(held_slots(&places, 1).unwrap(), 1);
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(held_slots(&jobs, 1).unwrap(), 0);
+        assert_eq!(held_slots(&places, 1).unwrap(), 0);
         assert!(take_one_of(dir.path(), 1).unwrap().slot.is_some());
     }
 
@@ -1586,37 +1585,109 @@ mod tests {
                         .unwrap()
                 });
             }
-            let start = Instant::now();
-            while stats(cache).waiting != Some(4) {
-                assert!(start.elapsed() < Duration::from_secs(10));
-                std::thread::sleep(Duration::from_millis(5));
-            }
             let mut small = Vec::new();
             for _ in 0..2 {
+                until_looking(cache, 2);
+                assert_eq!(stats(cache).waiting, Some(2));
+                // Whoever waits leaves no file for others to go through.
+                let files = fs::read_dir(cache.join(PLACES)).unwrap().count();
+                assert!(files <= 4 + fast_lane_slots(4) + 1, "{files}");
                 large.pop();
-                let (group, slot) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+                let (group, slot) = recv.recv_timeout(Duration::from_secs(60)).unwrap();
                 assert_eq!(group, 22);
                 small.push(slot);
             }
             drop(large);
             for _ in 0..2 {
-                assert_eq!(recv.recv_timeout(Duration::from_secs(5)).unwrap().0, 11);
+                assert_eq!(recv.recv_timeout(Duration::from_secs(60)).unwrap().0, 11);
             }
             drop(small);
         });
-        // A program another test is starting holds a copy of every open
-        // file, the admission lock among them, until it runs. A busy pool
-        // has no sample.
-        let start = Instant::now();
-        let waiting = loop {
-            match stats(cache).waiting {
-                None if start.elapsed() < Duration::from_secs(10) => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                waiting => break waiting,
-            }
-        };
-        assert_eq!(waiting, Some(0));
+        assert_eq!(stats(cache).waiting, Some(0));
+    }
+
+    /// One process that does not go on, for whatever reason, is one build's
+    /// trouble. All builds once waited for a lock that any of them had.
+    #[test]
+    fn a_wrapper_that_does_not_run_keeps_no_other_build_from_a_place() {
+        const CHILD: &str = "JATO_TEST_STOPPED_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let _place = take_for_group(Path::new(&dir), 2, 7).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let first = take_for_group(cache, 2, 8).unwrap();
+        let other = take_for_group(cache, 2, 9).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "jobs::tests::a_wrapper_that_does_not_run_keeps_no_other_build_from_a_place",
+            ])
+            .env(CHILD, cache)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        until_looking(cache, 1);
+        let pid = child.id() as i32;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        let begun = Instant::now();
+        while !fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap()
+            .contains(") T ")
+        {
+            assert!(begun.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(other);
+        // The stopped one has fewer places and is left this one, for a while.
+        let patience = Duration::from_millis(40);
+        let second = take_for_group_with_priority_inner(
+            cache,
+            2,
+            8,
+            Priority::Normal,
+            false,
+            None,
+            None,
+            patience,
+        )
+        .unwrap();
+        assert!(second.waited >= patience, "{:?}", second.waited);
+        assert_eq!(held_slots(&cache.join(PLACES), 2).unwrap(), 2);
+        // Once it runs again it gets the next.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        drop(first);
+        assert!(child.wait().unwrap().success());
+    }
+
+    /// A compiler closes whatever its process had open when it starts. That
+    /// must not be a second descriptor of the file it has its place by.
+    #[test]
+    fn a_compiler_keeps_its_place_while_another_thread_looks_at_all_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let places = cache.join(PLACES);
+        let mut looks = Pool::new(&places, "", 3);
+        looks.look(true).unwrap();
+        let mut compilers = Vec::new();
+        for n in 1..=3 {
+            let place = take_for_group(cache, 3, 5).unwrap();
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("60");
+            Place::attach(Some(&place), &mut cmd);
+            compilers.push(cmd.spawn().unwrap());
+            drop(place);
+            assert_eq!(held_slots(&places, 3).unwrap(), n);
+            looks.start_over();
+            looks.look(true).unwrap();
+            assert_eq!(looks.taken, vec![Some(5); n]);
+        }
+        for mut compiler in compilers {
+            compiler.kill().unwrap();
+            compiler.wait().unwrap();
+        }
+        assert_eq!(held_slots(&places, 3).unwrap(), 0);
     }
 
     #[test]
@@ -1645,26 +1716,19 @@ mod tests {
         assert!(take_one_of(dir.path(), 1).unwrap().slot.is_some());
     }
 
-    // Probing waiters() outside admission.lock can unlink a ticket between
-    // creation and flock. Signal after locking it instead. The small-host
-    // test controls the age of the ticket independently of worker delays.
-    thread_local! {
-        static QUEUED: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
-        static CLOCK: std::cell::OnceCell<std::sync::Arc<std::sync::atomic::AtomicU64>> = const { std::cell::OnceCell::new() };
-    }
+    /// As long as a build on a busy machine may take to come by: these say
+    /// which build a place is left for, not for how long.
+    pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 
-    pub(super) fn ticket_ready() {
-        if let Some(sender) = QUEUED.take() {
-            sender.send(()).unwrap();
+    /// Wait until so many turns at looking for a place are taken. Nobody
+    /// looks while one of a build has just gone and the next is waking up.
+    fn until_looking(cache: &Path, turns: usize) {
+        let begun = Instant::now();
+        let queue = cache.join(PLACES).join(QUEUE);
+        while !File::open(&queue).is_ok_and(|f| lookers(&f).unwrap().len() == turns) {
+            assert!(begun.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
         }
-    }
-
-    pub(super) fn queue_time(real: u128) -> u128 {
-        CLOCK.with(|clock| {
-            clock.get().map_or(real, |now| {
-                u128::from(now.load(std::sync::atomic::Ordering::SeqCst))
-            })
-        })
     }
 
     #[test]
@@ -1681,7 +1745,7 @@ mod tests {
         let fast_b = take_for_group_with_priority(cache, 4, 20, Priority::FastMetadata).unwrap();
         assert!(matches!(fast_a.slot, Some((Slot::Fast(_), _))));
         assert!(matches!(fast_b.slot, Some((Slot::Fast(_), _))));
-        assert_eq!(held_fast_slots(&cache.join("locks/jobs"), 2).unwrap(), 2);
+        assert_eq!(held(&cache.join(PLACES), "fast-", 2).unwrap(), 2);
 
         // Now both fast-lane slots are full (group 20 holds 2). Group 20 and
         // group 30 (holds 0) both queue FastMetadata waiters: group 30 must win
@@ -1690,15 +1754,13 @@ mod tests {
             let (send, recv) = mpsc::channel();
             for group in [20u32, 30u32] {
                 let send = send.clone();
-                let (ready, queued) = mpsc::channel();
                 scope.spawn(move || {
-                    QUEUED.set(Some(ready));
                     let p = take_for_group_with_priority(cache, 4, group, Priority::FastMetadata)
                         .unwrap();
                     send.send((group, p)).unwrap();
                 });
-                queued.recv().unwrap();
             }
+            until_looking(cache, 2);
             drop(send);
             drop(fast_a);
             let (winner, p1) = recv.recv().unwrap();
@@ -1709,8 +1771,8 @@ mod tests {
             drop((p1, p2));
         });
         drop(normal_held);
-        assert_eq!(held_slots(&cache.join("locks/jobs"), 4).unwrap(), 0);
-        assert_eq!(held_fast_slots(&cache.join("locks/jobs"), 2).unwrap(), 0);
+        assert_eq!(held_slots(&cache.join(PLACES), 4).unwrap(), 0);
+        assert_eq!(held(&cache.join(PLACES), "fast-", 2).unwrap(), 0);
     }
 
     #[test]
@@ -1723,48 +1785,46 @@ mod tests {
             .collect();
         std::thread::scope(|scope| {
             let (send, recv) = mpsc::channel();
-            use std::sync::{
-                Arc,
-                atomic::{AtomicU64, Ordering},
-            };
-            let clock = Arc::new(AtomicU64::new(1));
             let enqueue = |group, priority| {
-                let (ready, queued) = mpsc::channel();
-                let clock = clock.clone();
                 let send = send.clone();
                 scope.spawn(move || {
-                    CLOCK.with(|cell| cell.set(clock).unwrap());
-                    QUEUED.set(Some(ready));
                     let p = take_for_group_with_priority(cache, 2, group, priority).unwrap();
                     send.send((group, p)).unwrap();
                 });
-                queued.recv().unwrap();
             };
             enqueue(20, Priority::Normal);
-            clock.store(200_000_000, Ordering::SeqCst);
             enqueue(30, Priority::FastMetadata);
-            // One nanosecond before the anti-starvation threshold.
+            until_looking(cache, 2);
             held.pop();
             let (first, p1) = recv.recv().unwrap();
-            assert_eq!(
-                first, 30,
-                "FastMetadata should win tie when normal is fresh"
-            );
-
-            // At exactly 200 ms, the older normal request wins the tie.
-            clock.store(200_000_001, Ordering::SeqCst);
-            enqueue(40, Priority::FastMetadata);
-            drop(send);
-            held.pop();
+            if first == 20 {
+                // Only a compiler that has waited is not passed over.
+                assert!(p1.waited >= CHECKS_FIRST, "{:?}", p1.waited);
+            }
+            drop(p1);
             let (second, p2) = recv.recv().unwrap();
-            assert_eq!(
-                second, 20,
-                "starved Normal group holding 0 slots must not be starved by fresh FastMetadata"
-            );
-            drop((p1, p2));
-            let (third, p3) = recv.recv().unwrap();
-            assert_eq!(third, 40);
-            drop(p3);
+            assert_eq!(first + second, 50);
+            drop(p2);
+
+            // Checks of builds that have no place keep coming. A compiler of
+            // another such build still gets one before long.
+            let mut place = take_for_group(cache, 2, 50).unwrap();
+            enqueue(20, Priority::Normal);
+            let begun = Instant::now();
+            for check in 100.. {
+                enqueue(check, Priority::FastMetadata);
+                until_looking(cache, 2);
+                drop(place);
+                let (group, next) = recv.recv().unwrap();
+                place = next;
+                if group == 20 {
+                    break;
+                }
+                assert!(begun.elapsed() < Duration::from_secs(60));
+            }
+            drop(place);
+            drop(send);
+            while recv.recv().is_ok() {}
         });
     }
 
@@ -1796,11 +1856,11 @@ mod tests {
             assert!(child.try_wait().unwrap().is_none());
             std::thread::sleep(Duration::from_millis(5));
         }
-        let jobs = dir.path().join("locks/jobs");
-        assert_eq!(held_fast_slots(&jobs, 2).unwrap(), 1);
+        let places = dir.path().join(PLACES);
+        assert_eq!(held(&places, "fast-", 2).unwrap(), 1);
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(held_fast_slots(&jobs, 2).unwrap(), 0);
+        assert_eq!(held(&places, "fast-", 2).unwrap(), 0);
     }
 
     #[test]
@@ -1829,6 +1889,7 @@ mod tests {
         let idle = Place {
             slot: None,
             link_slot: None,
+            group: 0,
             heavy_link: true,
             held: 2,
             limit: 64,
@@ -1839,6 +1900,7 @@ mod tests {
         let busy = Place {
             slot: None,
             link_slot: None,
+            group: 0,
             heavy_link: true,
             held: 52,
             limit: 64,
@@ -1849,6 +1911,7 @@ mod tests {
         let load_capped = Place {
             slot: None,
             link_slot: None,
+            group: 0,
             heavy_link: true,
             held: 10,
             limit: 64,
@@ -1882,15 +1945,15 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        let jobs = dir.path().join("locks/jobs");
-        assert_eq!(held_link_slots(&jobs, 1).unwrap(), 1);
-        assert_eq!(held_slots(&jobs, 8).unwrap(), 1);
+        let places = dir.path().join(PLACES);
+        assert_eq!(held(&places, "link-", 1).unwrap(), 1);
+        assert_eq!(held_slots(&places, 8).unwrap(), 1);
 
         // SIGKILL the exec'd child directly -> kernel must release BOTH slots.
         unsafe { libc::kill(sleeper_pid, libc::SIGKILL) };
         child.wait().unwrap();
-        assert_eq!(held_link_slots(&jobs, 1).unwrap(), 0);
-        assert_eq!(held_slots(&jobs, 8).unwrap(), 0);
+        assert_eq!(held(&places, "link-", 1).unwrap(), 0);
+        assert_eq!(held_slots(&places, 8).unwrap(), 0);
     }
 
     #[test]
@@ -1972,6 +2035,7 @@ mod tests {
             true,
             Some(extreme),
             None,
+            PATIENCE,
         )
         .unwrap();
         let p2 = take_for_group_with_priority_inner(
@@ -1982,6 +2046,7 @@ mod tests {
             true,
             Some(extreme),
             None,
+            PATIENCE,
         )
         .unwrap();
         assert_eq!(p1.effective_limit, 2);
@@ -1997,6 +2062,7 @@ mod tests {
             true,
             Some(extreme),
             None,
+            PATIENCE,
         )
         .unwrap();
         assert!(matches!(fast.slot, Some((Slot::Fast(_), _))));
@@ -2014,6 +2080,7 @@ mod tests {
                 true,
                 Some(extreme),
                 None,
+                PATIENCE,
             )
             .unwrap();
             tx.send((p3.load_throttled, p3.waited)).unwrap();
@@ -2026,5 +2093,58 @@ mod tests {
         assert!(waited >= Duration::from_millis(80), "{waited:?}");
         let p3 = waiter.join().unwrap();
         drop((p2, p3, fast));
+    }
+
+    /// How many of 64 places are in use while more compilers want one. To be
+    /// run by hand, in a release build, where the cache will be.
+    #[test]
+    #[ignore = "a measurement"]
+    fn places_are_in_use_while_hundreds_wait() {
+        const PLACES: usize = 64;
+        for (builds, each) in [(2, 20), (8, 16), (30, 27)] {
+            let cache = tempfile::tempdir().unwrap();
+            let cache = cache.path();
+            let begun = Instant::now();
+            let ended = || begun.elapsed() > Duration::from_secs(8);
+            let ran: Vec<(usize, u32)> = std::thread::scope(|scope| {
+                let compilers: Vec<_> = (0..builds * each)
+                    .map(|n| {
+                        scope.spawn(move || {
+                            let mut runs = 0;
+                            while !ended() {
+                                let _place = take_for_group_with_priority_inner(
+                                    cache,
+                                    PLACES,
+                                    1 + (n % builds) as u32,
+                                    Priority::Normal,
+                                    false,
+                                    None,
+                                    None,
+                                    super::PATIENCE,
+                                )
+                                .unwrap();
+                                std::thread::sleep(Duration::from_millis(300));
+                                runs += 1;
+                            }
+                            (n % builds, runs)
+                        })
+                    })
+                    .collect();
+                compilers.into_iter().map(|c| c.join().unwrap()).collect()
+            });
+            let took = begun.elapsed().as_secs_f64();
+            let mut of = vec![0; builds];
+            for (build, runs) in ran {
+                of[build] += runs;
+            }
+            let runs: u32 = of.iter().sum();
+            println!(
+                "{} compilers of {builds} builds: {:.1} of {PLACES} places in use, {} to {} runs a build",
+                builds * each,
+                f64::from(runs) * 0.3 / took,
+                of.iter().min().unwrap(),
+                of.iter().max().unwrap(),
+            );
+        }
     }
 }

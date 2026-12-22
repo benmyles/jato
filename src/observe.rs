@@ -1011,6 +1011,8 @@ pub struct Report {
     pub noted: u64,
     /// How many calls of each kind the kernel reported, by call number.
     pub reported: std::collections::BTreeMap<u32, u64>,
+    /// How many waits for a file to be safe on the disk were spared.
+    pub syncs_skipped: u64,
     /// Names used directly inside the directory `Config::state` names.
     pub state: std::collections::BTreeSet<OsString>,
     /// The programs the command started from the directory
@@ -1854,6 +1856,8 @@ mod imp {
     const FCHDIR: u32 = libc::SYS_fchdir as u32;
     const SOCKET: u32 = libc::SYS_socket as u32;
     const SOCKETPAIR: u32 = libc::SYS_socketpair as u32;
+    const FSYNC: u32 = libc::SYS_fsync as u32;
+    const FDATASYNC: u32 = libc::SYS_fdatasync as u32;
     /// Calls reported whatever their arguments.
     const ALWAYS: &[u32] = &[
         CHDIR,
@@ -1880,6 +1884,8 @@ mod imp {
         nr::CONNECT,
         SOCKET,
         SOCKETPAIR,
+        FSYNC,
+        FDATASYNC,
         nr::IO_URING_SETUP,
         nr::NAME_TO_HANDLE_AT,
         nr::OPEN_BY_HANDLE_AT,
@@ -3945,6 +3951,9 @@ mod imp {
         been: Vec<(u64, u64)>,
         /// How many programs the leader has tried to become.
         became: u32,
+        /// The target directory, and where it is shown to the command:
+        /// nobody has to have its files back after a power failure.
+        made_again: Vec<PathBuf>,
         /// Whether each thread runs one of the leader's programs, and when
         /// that was last worked out.
         program: HashMap<u32, (bool, u64)>,
@@ -4142,7 +4151,12 @@ mod imp {
 
     impl State {
         fn new(config: Config, supervisor: Option<&str>, notes: Option<OwnedFd>) -> Self {
+            let target = config.roots.target.as_ref().map(|dir| dir.resolved());
+            let shown_at = config.mount.as_ref().map(|(at, _)| at.as_path());
+            let skip = std::env::var_os("JATO_SKIP_SYNC").is_none_or(|v| v != "0");
+            let made_again = target.into_iter().chain(shown_at).filter(|_| skip);
             Self {
+                made_again: made_again.map(Path::to_owned).collect(),
                 early_rechecks: Rechecks::default(),
                 nested_rechecks: Rechecks::default(),
                 supervisor: supervisor.map(|s| s.as_bytes().to_vec()),
@@ -4188,6 +4202,20 @@ mod imp {
             }
             let report = &self.whole.report;
             report.incomplete.is_some() || report.network || !report.sockets.is_empty()
+        }
+
+        /// Whether a program that waits for this file to be safe on the disk
+        /// waits for nothing. Cargo never does so for what it builds, and
+        /// where the power fails builds it again. On Btrfs one such wait can
+        /// hold up every program that writes there: a build script that
+        /// asks for it, as each that looks for a C compiler does, slows the
+        /// other builds down more than its own.
+        fn need_not_last(&mut self, tid: u32, fd: i32) -> bool {
+            let made_again = !self.made_again.is_empty()
+                && fs::read_link(format!("/proc/{tid}/fd/{fd}"))
+                    .is_ok_and(|file| self.made_again.iter().any(|dir| file.starts_with(dir)));
+            self.whole.report.syncs_skipped += u64::from(made_again);
+            made_again
         }
 
         fn record_call(&mut self, data: &Data, tid: u32) -> bool {
@@ -4732,9 +4760,15 @@ mod imp {
         if let Some(state) = state {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             state.take_notes();
+            if notif.data.arch == nr::ARCH && matches!(notif.data.nr as u32, FSYNC | FDATASYNC) {
+                // Answered in the kernel's place: it was done.
+                if state.need_not_last(notif.pid, notif.data.args[0] as i32) {
+                    resp.flags = 0;
+                }
+            }
             // Keep the read in the observation. Only the calling Cargo
             // sees a missing marker. No file is removed by the supervisor.
-            if state.record_call(&notif.data, notif.pid) {
+            else if state.record_call(&notif.data, notif.pid) {
                 resp.flags = 0;
                 resp.error = -libc::ENOENT;
             }
@@ -6536,6 +6570,70 @@ os.rmdir(sess)
         let (mut child, session) = spawn(&mut cmd, cfg).unwrap();
         assert!(child.wait().unwrap().success());
         session.finish()
+    }
+
+    /// Whether a program waited is told by a pipe with a name: the kernel
+    /// refuses to put one on the disk, and Jato does not ask it.
+    #[test]
+    fn nobody_waits_for_the_disk_to_have_a_file_of_the_target_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = temp.path().canonicalize().unwrap();
+        let script = r#"
+import ctypes, os, sys
+target, beside = sys.argv[1:]
+libc = ctypes.CDLL(None, use_errno=True)
+def ask(directory):
+    said = []
+    name = os.path.join(directory, "pipe")
+    os.mkfifo(name)
+    pipe = os.open(name, os.O_RDWR)
+    with open(os.path.join(directory, "file"), "w") as file:
+        file.write("kept")
+        file.flush()
+        for fd in (file.fileno(), pipe):
+            for sync in (libc.fsync, libc.fdatasync):
+                ctypes.set_errno(0)
+                said.append((sync(fd), ctypes.get_errno()))
+    return said
+refused = [(0, 0)] * 2 + [(-1, 22)] * 2
+assert ask(beside) == refused
+assert ask(target) == [(0, 0)] * 4
+ctypes.set_errno(0)
+assert (libc.fsync(-1), ctypes.get_errno()) == (-1, 9)
+"#;
+        let [target, beside] = ["target", "beside"].map(|name| temp.join(name));
+        for dir in [&target, &beside] {
+            fs::create_dir(dir).unwrap();
+        }
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c").arg(script).args([&target, &beside]);
+        let cfg = Config {
+            roots: crate::roots::Roots {
+                work: None,
+                target: crate::roots::Root::target(&target),
+            },
+            test_event_limit: None,
+            fast: None,
+            ignore: Vec::new(),
+            unlisted: Vec::new(),
+            state: None,
+            programs_in: None,
+            vouched: Default::default(),
+            mount: None,
+            shown: None,
+            recheck: None,
+            predecessors: None,
+        };
+        let (mut child, session) = spawn(&mut cmd, cfg).unwrap();
+        assert!(child.wait().unwrap().success());
+        let report = session.finish();
+        assert_eq!(report.syncs_skipped, 4);
+        assert!(report.incomplete.is_none(), "{:?}", report.incomplete);
+        // What a program waited for says nothing of what it examined.
+        assert_eq!(
+            reported_calls(&report, &[libc::SYS_fsync, libc::SYS_fdatasync]),
+            0
+        );
     }
 
     /// Forty links are as many as the kernel follows. Where it starts the

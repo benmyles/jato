@@ -909,65 +909,140 @@ fn finishes_with_lock_held(gate: fs::File, cmd: &mut Command) -> bool {
     returned.is_some()
 }
 
-#[test]
-fn stats_skips_busy_compiler_and_linker_queues_without_removing_tickets() {
-    let p = Project::whole();
-    let jobs = p.temp.path().join("cache/locks/jobs");
-    for kind in ["", "link-"] {
-        let waiting = jobs.join(format!("{kind}waiting"));
-        fs::create_dir_all(&waiting).unwrap();
-        let ticket = waiting.join("123-456-pending");
-        fs::write(&ticket, []).unwrap();
-        let gate = fs::File::create(jobs.join(format!("{kind}admission.lock"))).unwrap();
-        gate.lock().unwrap();
-        let path = p.temp.path().join("stats.json");
-        assert!(finishes_with_lock_held(
-            gate,
-            p.command()
-                .args(["stats", "--json"])
-                .stdout(fs::File::create(&path).unwrap())
-        ));
-        assert!(ticket.is_file());
-        let report: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        let sample = &report["permits"];
-        for prefix in ["", "link_"] {
-            for field in ["held", "waiting"] {
-                let count = &sample[format!("{prefix}{field}")];
-                if prefix.is_empty() == kind.is_empty() {
-                    assert!(count.is_null(), "{sample}");
-                } else {
-                    assert_eq!(count, 0, "{sample}");
-                }
-            }
-        }
-        let output = p.command().args(["stats", "--json"]).output().unwrap();
-        assert!(output.status.success());
-        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["permits"]["waiting"], 0);
-        assert_eq!(report["permits"]["link_waiting"], 0);
-        assert!(!ticket.exists());
-    }
+/// Lock one byte of a file, or all of it, as a wrapper that waits for a place
+/// does. The lock goes with the file.
+fn lock_bytes(path: &Path, at: i64, len: i64) -> fs::File {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock.l_start = at as _;
+    lock.l_len = len as _;
+    let done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &raw const lock) };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+    file
 }
 
 #[test]
-fn why_reads_build_history_without_taking_compiler_admission() {
+fn stats_counts_places_and_waiting_builds_without_waiting_for_any() {
+    let p = Project::whole();
+    let places = p.temp.path().join("cache/locks/permits");
+    fs::create_dir_all(&places).unwrap();
+    let permits = || {
+        let out = success(p.command().env("JATO_JOBS", "8").args(["stats", "--json"]));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["permits"].clone()
+    };
+    let held: Vec<_> = ["0", "5", "fast-0", "link-1"]
+        .iter()
+        .map(|name| {
+            let file = fs::File::create(places.join(name)).unwrap();
+            file.lock().unwrap();
+            file
+        })
+        .collect();
+    // Two builds, one of them with a check and a compiler that wait.
+    let turn = |queue: &str, class: i64, build: i64| {
+        lock_bytes(&places.join(queue), class << 32 | build, 1)
+    };
+    let waiting = [
+        turn("queue", 0, 77),
+        turn("queue", 1, 77),
+        turn("queue", 1, 4_000_000_000),
+        turn("link-queue", 1, 77),
+    ];
+    let sample = permits();
+    for (field, count) in [
+        ("held", 2),
+        ("available", 6),
+        ("waiting", 2),
+        ("fast_held", 1),
+        ("link_held", 1),
+        ("link_waiting", 1),
+    ] {
+        assert_eq!(sample[field], count, "{field}: {sample}");
+    }
+    drop((held, waiting));
+    let sample = permits();
+    for field in ["held", "waiting", "fast_held", "link_held", "link_waiting"] {
+        assert_eq!(sample[field], 0, "{field}: {sample}");
+    }
+}
+
+/// The kernel refuses to put a pipe with a name on the disk. A build script
+/// that is told it was done was not made to wait for the disk.
+#[test]
+fn a_build_script_does_not_wait_for_the_disk_to_have_what_it_writes() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=WAITS");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let kept = std::fs::File::create(out.join("kept.rs")).unwrap();
+    std::io::Write::write_all(&mut &kept, b"pub const KEPT: u8 = 7;").unwrap();
+    kept.sync_data().unwrap();
+    let pipe = out.join("pipe");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let open = std::fs::File::options().read(true).write(true).open(&pipe).unwrap();
+    let waits = std::env::var("WAITS").unwrap() == "1";
+    assert_eq!(open.sync_all().is_err(), waits);
+    std::fs::remove_file(pipe).unwrap();
+}
+"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/kept.rs\"));\nfn main() { println!(\"{KEPT}\"); }\n",
+    );
+    let log = p.temp.path().join("log");
+    let run = |waits: &str| {
+        let mut cmd = p.command();
+        cmd.args(["run", "-q"]).env("WAITS", waits);
+        cmd.env("JATO_SKIP_SYNC", if waits == "1" { "0" } else { "1" });
+        assert_eq!(success(cmd.env("JATO_LOG", &log)).stdout, b"7\n");
+        std::mem::take(&mut fs::read_to_string(&log).unwrap())
+    };
+    run("1");
+    assert!(
+        !fs::read_to_string(&log)
+            .unwrap()
+            .contains("wait for the disk")
+    );
+    fs::remove_file(&log).unwrap();
+    let told = run("0");
+    assert!(
+        told.contains("2 times a program did not have to wait for the disk"),
+        "{told}"
+    );
+    // The build is recorded as any other and put back.
+    p.clean();
+    let before = p.count("build_hit");
+    run("0");
+    assert_eq!(p.count("build_hit"), before + 1, "{}", p.stats());
+}
+
+#[test]
+fn why_reads_build_history_without_waiting_for_a_place() {
     if !observes() {
         return;
     }
     let p = Project::whole();
     p.run(&["check", "-q"]);
-    let jobs = p.temp.path().join("cache/locks/jobs");
-    fs::create_dir_all(jobs.join("waiting")).unwrap();
-    let admission = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(jobs.join("admission.lock"))
-        .unwrap();
-    admission.lock().unwrap();
+    let places = p.temp.path().join("cache/locks/permits");
+    fs::create_dir_all(&places).unwrap();
     let path = p.temp.path().join("report");
     let returned = finishes_with_lock_held(
-        admission,
+        lock_bytes(&places.join("queue"), 0, 0),
         p.command()
             .arg("why")
             .stdout(fs::File::create(&path).unwrap()),
@@ -27262,19 +27337,21 @@ fn diagnostic_timeout_includes_waiting_for_another_build() {
     };
     success(run().args(["diag", "--check", "--json", "src/lib.rs"]));
     let args = ["diag", "src/lib.rs", "--json", "--no-fallback"];
-    let jobs = p.temp.path().join("cache/locks/jobs");
-    fs::create_dir_all(&jobs).unwrap();
+    let places = p.temp.path().join("cache/locks/permits");
+    fs::create_dir_all(&places).unwrap();
     // First before Jato knows the compiler mark, then while it just
-    // needs a slot for the actual check. Never leave the child stuck
-    // if a regression makes it wait for us indefinitely.
-    for (i, name) in ["0", "admission.lock"].into_iter().enumerate() {
+    // needs a slot for the actual check, and there behind another compiler
+    // of its build. Never leave the child stuck if a regression makes it
+    // wait for us indefinitely.
+    for (i, name) in ["a place", "a turn"].into_iter().enumerate() {
         write(&src, &format!("pub fn value()->u32 {{ {} }}", i + 1));
         let held = fs::File::options()
             .create(true)
             .append(true)
-            .open(jobs.join(name))
+            .open(places.join("0"))
             .unwrap();
         held.lock().unwrap();
+        let queue = (i == 1).then(|| lock_bytes(&places.join("queue"), 0, 0));
         let mut child = run()
             .args(args)
             .args(["--timeout", "1"])
@@ -27292,9 +27369,9 @@ fn diagnostic_timeout_includes_waiting_for_another_build() {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        drop(held);
+        drop((held, queue));
         let out = child.wait_with_output().unwrap();
-        assert!(finished, "a diagnostic waited for release of {name}");
+        assert!(finished, "a diagnostic waited for {name}");
         assert!(!out.status.success(), "{out:?}");
         assert!(
             String::from_utf8_lossy(&out.stderr)
@@ -37136,7 +37213,8 @@ fn maintenance_free_mdbx_storage_creates_zero_sqlite_or_per_key_lock_files() {
         );
     }
 
-    // 3. Verify locks/ stays flat: ONLY fixed pool `*.lock` files and `jobs/`.
+    // 3. Verify locks/ stays flat: ONLY fixed pool `*.lock` files, `jobs/` and
+    //    `permits/`, where a place and a queue have a file each.
     let mut lock_entries: Vec<String> = fs::read_dir(cache.join("locks"))
         .unwrap()
         .flatten()
@@ -37145,7 +37223,7 @@ fn maintenance_free_mdbx_storage_creates_zero_sqlite_or_per_key_lock_files() {
     lock_entries.sort();
     for name in &lock_entries {
         assert!(
-            name == "jobs" || name.ends_with(".lock"),
+            name == "jobs" || name == "permits" || name.ends_with(".lock"),
             "unexpected per-key file in locks/: {name} (all={lock_entries:?})"
         );
     }

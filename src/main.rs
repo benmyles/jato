@@ -270,6 +270,8 @@ Environment
                       filesystems (e.g. 64GiB on a 128GiB server); also `jato memory`
   JATO_JOBS           Compilers running at once across all builds using this
                       cache; default is the number of processors, 0 any number
+  JATO_SKIP_SYNC=0    Have a watched program wait for the disk where it asks for
+                      a file of the target directory to be safe there
   JATO_LOAD_AWARE=1   Opt-in PSI-driven compiler & linker slot scaling under
                       Linux CPU/I/O/memory stall pressure (default off; floor
                       (limit/4).clamp(2, 16), keeping diag fast-lane open)
@@ -1739,7 +1741,7 @@ fn report(stats: &cas::Stats) -> String {
         let link_suffix = match (permits.link_minted, permits.link_held, permits.link_waiting) {
             (0, ..) => String::new(),
             (n, Some(h), Some(0)) => format!(" (+{n} link-gate, {h} held)"),
-            (n, Some(h), Some(w)) => format!(" (+{n} link-gate, {h} held, {w} waiting)"),
+            (n, Some(h), Some(w)) => format!(" (+{n} link-gate, {h} held, {w} builds waiting)"),
             (n, ..) => format!(" (+{n} link-gate, counts unavailable)"),
         };
         let eff_suffix = match permits.effective_limit {
@@ -1756,7 +1758,7 @@ fn report(stats: &cas::Stats) -> String {
         };
         let _ = writeln!(
             out,
-            "Permits    {} configured{eff_suffix}, {} in shared pipe, {held} held, {free} available, {} waiting{fast_suffix}{link_suffix}",
+            "Permits    {} configured{eff_suffix}, {} in shared pipe, {held} held, {free} available, {} builds waiting{fast_suffix}{link_suffix}",
             permits.minted,
             permits.in_pipe,
             permits

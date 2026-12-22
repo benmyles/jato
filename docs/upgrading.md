@@ -1,5 +1,17 @@
 # Upgrading Jato
 
+## Places for compilers and syncs of built files in 0.22.328
+
+Keep your cache and target directories. Existing records still work.
+
+Upgrade if several builds share a cache. Earlier versions could leave most places for compilers empty while hundreds of compilers waited, and the more that waited the worse it got. You can tell by `jato stats`: many waiting, few held, and processors with nothing to do.
+
+Builds that an earlier version started keep their own places in `locks/jobs`. Until the last of them ends, both sets are in use and more compilers than `JATO_JOBS` can run. Nothing has to be stopped for the upgrade.
+
+`jato stats --json` has the same fields. `waiting` and `link_waiting` count builds with a compiler that waits, where they used to count the compilers.
+
+Programs that Jato watches no longer wait for the disk when they sync a file in the target directory. Set `JATO_SKIP_SYNC=0` to have them wait.
+
 ## Returning to a package after Clippy and other tests in 0.22.260
 
 Keep your cache and target directories. Existing records still work.

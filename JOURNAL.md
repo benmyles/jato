@@ -1,5 +1,52 @@
 # Work journal
 
+## 2026-12-22 · Jato 0.22.328
+
+Builds on the shared host crawled while its processors were 60 to 80% idle. Two causes, both fixed here.
+
+### Free places nobody could take
+
+Findings (64 threads, 251 GiB of RAM, Btrfs, 29 builds at once):
+
+- 817 wrappers waited for a compiler place. 4 to 9 of the 64 places were in use, and about 8 compilers started per second on the whole host. 40 build jobs together used 7.8 threads.
+- `admission.lock` was held 100% of the time, 88 holds a second of about 10 ms each. Whoever had it opened and tried to lock the ticket of every other waiting wrapper (`waiters`), on arrival and on every poll that saw a free place. Most then did not get it and came back 8 ms later. Tickets were also created and removed under the lock, on a filesystem that was busy committing.
+- Removing the waiting tickets every 0.1 s from outside, as a stopgap, brought 53 to 62 places into use and the 40 jobs to 71 threads.
+
+Changes (`src/jobs.rs`):
+
+- No lock is shared by all wrappers. A wrapper that finds a free place reserves it at once. One that does not waits for the turn of its build and class: an OFD lock on one byte of `locks/permits/queue`, at `class << 32 | build`. The rest of the build wait behind it in the kernel, which wakes one at a time. Only the one with the turn looks again, every 4 ms.
+- Who has a place is read with `F_GETLK`: the wrapper and then the compiler lock one byte of the file of the place, and its position names the build. Who else is looking is read from `queue` the same way. Nothing is created, written or removed.
+- A free place is left to a waiting build with fewer places for 30 ms at most. It was exact before, and exactness is what cost the time.
+- A process opens the file of each place once for all of its threads. A compiler closes its copies of the others when it starts, and closing a second descriptor of the same file would give up its own place. The old code had that race too, for the moment another thread had the file open.
+- A compiler that cannot lock its place, because the place was handed on before to a program that did not start, runs without it instead of waiting for whoever has it.
+- The files are in `locks/permits`. An earlier Jato goes on with its own in `locks/jobs`.
+
+Measured with `places_are_in_use_while_hundreds_wait` on that host at a load of 165 to 236, places of 64 in use with compilers of 300 ms, one run each:
+
+| waiting | before | after |
+|---|---:|---:|
+| 40 of 2 builds | 24.7 | 36.8 |
+| 128 of 8 builds | 8.1 | 61.1 |
+| 810 of 30 builds | not done after 230 s | 61.1 |
+
+The builds got 64 to 72 runs each in the last case, so places are still shared out evenly.
+
+### Waiting for the disk
+
+- Btrfs was in a commit 23% of all time since the host started, one every 6.3 s, and 93% during four test suites and a large removal. About 100 threads were blocked then. In a sample of 31 commits, 20 were asked for by build scripts: `cc` syncs the file by which it finds out what compiler there is (`detect_compiler_family.c`).
+- The observer now answers `fsync` and `fdatasync` itself where the descriptor leads into the target directory. Cargo syncs nothing it builds. All 90 build scripts seen in 25 s on that host ran under the observer.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `jobs::tests::a_wrapper_that_does_not_run_keeps_no_other_build_from_a_place` | a stopped wrapper that has the admission lock stops every build | another build gets the free place after its patience, and the stopped one the next once it goes on |
+| `jobs::tests::a_compiler_keeps_its_place_while_another_thread_looks_at_all_of_them` | a second descriptor of the file, closed at exec, gave up the place | three compilers hold three places |
+| `jobs::tests::waiting_builds_receive_their_share_as_running_compilers_finish` | a ticket for each waiting compiler | waiting adds no file |
+| `cargo::stats_counts_places_and_waiting_builds_without_waiting_for_any` | no sample while the admission lock was held | counts places held and builds waiting while they are |
+| `observe::tests::nobody_waits_for_the_disk_to_have_a_file_of_the_target_directory` | the kernel refuses to sync a pipe with a name in the target directory | told it is done there, refused beside it, and a closed descriptor is still an error |
+| `cargo::a_build_script_does_not_wait_for_the_disk_to_have_what_it_writes` | the script’s sync goes to the kernel | spared, with `JATO_SKIP_SYNC=0` not, and the build is recorded and put back |
+
 ## 2026-12-20 · Jato 0.22.327
 
 Completed `TODO.md` item: let `jato diag` take up incremental state left in the target directory by compilations that were shown their workspace elsewhere (`shown`, marked by `.jato-shown.<crate>`) or compiled with a bind-mounted target (`MountedTold`), instead of discarding that state when its 8-byte option mark differs from Cargo's recorded run.

@@ -24504,6 +24504,15 @@ pub fn finish(
     // kernel had to report.
     store.count("noted", report.noted);
     store.count("reported", report.reported.values().sum());
+    if report.syncs_skipped > 0 {
+        log(
+            job.name(),
+            format_args!(
+                "{} times a program did not have to wait for the disk to have a file of the target directory",
+                report.syncs_skipped
+            ),
+        );
+    }
     match &recorded {
         Ok(manifest) => {
             job.explain(&format!("stored after {} ms", ran.millis));

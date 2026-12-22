@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Hand out compiler places without a lock that every wrapper shares: 817 waiting compilers of 29 builds left 4 to 9 of 64 places in use, because each turn went through all of them (0.22.328).
+- [x] Spare watched programs the wait for the disk when they sync a file of the target directory: `cc` does it in every build script that looks for a C compiler, and on Btrfs it was behind 20 of 31 commits in a sample of one host (0.22.328).
+- [ ] A `jato test` straight after the same `jato test --no-run` in one target directory took a pinned record of another checkout to start from, put back 4 of 11,840 files and had 218 of 602 compilations made again, 309 s, where the target already held everything (`shiftup-v2`, December 22). Weigh what the target holds before starting from another checkout’s record, and let the two commands share one.
+- [ ] A build script that runs unwatched still waits for the disk, as does a test that is run without being recorded.
+- [ ] Measure how long a place stays free between two compilers while many wait: 17 ms on average at a load of 200, where the wrapper that looks does so every 4 ms.
 - [x] Keep a command line by what giving its results up has cost as well as by its uses, remember a result that goes for a newer one of its command line, and say in `jato why` when a result that was made again is one the cache had held (0.22.301).
 - [x] Record a command in a target directory where a command under another umask made the build script’s output directory a compiler searches (0.22.301).
 - [x] Decide how many results a command line keeps from `_regrets_newer` and `_regret_newer_ms`: 15,375 compiler results went for a newer one in 19 hours on one host, 2,482 GB, and nothing said how many were made again. A lookup reads at most as many candidates as a command line keeps (0.22.307: per-recipe `retain::variant_scale` and `retain::candidate_cap` track `Gone::Newer` turnover and regrets under a 33-byte `tables.learned` key alongside learned `keep`, expanding per-recipe variant caps and byte budgets up to 4x / `MAX_VARIANTS = 96` on repeated regrets or high reuse and halving sustained zero-reuse/zero-regret turnover down to 0.5x while self-healing on 2 regrets).
