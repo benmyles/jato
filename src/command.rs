@@ -4425,11 +4425,11 @@ fn active_compiler_cache(
     if !meta.is_file() || meta.nlink() != 1 {
         return None;
     }
-    let (recipe, key) = builds_here(&job.roots).pop()?;
+    let (recipe, key) = builds_kept_here(store, &job.roots).pop()?;
     if key == manifest.verified_key? {
         return None;
     }
-    let entry = store.entry(&key).ok()??;
+    let entry = store.entry_here(&key).ok()??;
     let prior = build_manifest(store, &recipe, &entry, None)?;
     let other = prior
         .outputs
@@ -5305,6 +5305,8 @@ fn search(
             #[cfg(target_os = "linux")]
             crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, None);
             job.explain("restored the complete build");
+            explain_kept(job, candidate);
+            store.keep_here(&candidate.key);
             note_build(&job.roots, recipe, &candidate.key);
             let finished = Instant::now();
             let finalize = finished.duration_since(files_ready);
@@ -5569,11 +5571,11 @@ pub(crate) fn run_base<T>(
     cache: &mut LookupCache,
     select: impl FnOnce(&Manifest, &crate::direct_exec::ReadyExec, &[u8]) -> T,
 ) -> Option<(Manifest, crate::direct_exec::ReadyExec, T)> {
-    let (local, key) = builds_here(&job.roots).pop()?;
+    let (local, key) = builds_kept_here(store, &job.roots).pop()?;
     if &local != recipe || store.built_elsewhere(&key, &job.roots) {
         return None;
     }
-    let entry = store.entry(&key).ok()??;
+    let entry = store.entry_here(&key).ok()??;
     let manifest = build_manifest(store, recipe, &entry, Some(cache))?;
     let (detail, _) = store.detail(&entry)?;
     if blake3::hash(&detail).as_bytes() != &manifest.detail {
@@ -11089,7 +11091,7 @@ fn previous_markers(store: &mut Store, recipe: &Digest, key: &Digest) -> Option<
     if let Some((_, payload)) = store.get_aux(crate::index::AUX_KIND_TEST_FILES, key) {
         return selection_files(&payload, recipe, key);
     }
-    let entry = store.entry(key).ok()??;
+    let entry = store.entry_here(key).ok()??;
     let manifest = Manifest::decode_verified(&store.record(&entry)?, recipe, key).ok()?;
     let selected = if manifest.theirs.is_empty() {
         None
@@ -11211,7 +11213,7 @@ pub(crate) fn verified_script_markers(
         return None;
     }
     let target = job.roots.path(roots::TARGET)?;
-    let recent = builds_here(&job.roots);
+    let recent = builds_kept_here(store, &job.roots);
     let (source, key) = recent
         .iter()
         .rev()
@@ -11221,7 +11223,7 @@ pub(crate) fn verified_script_markers(
     if other && runner.is_none() {
         return None;
     }
-    let entry = store.entry(key).ok()??;
+    let entry = store.entry_here(key).ok()??;
     let mut manifest = build_manifest(store, source, &entry, None)?;
 
     if !has_live_script_inputs(&manifest)
@@ -11459,7 +11461,7 @@ pub(crate) fn recheck_previous_selection(
     let Some(target) = job.roots.path(roots::TARGET) else {
         return;
     };
-    let mut keys = builds_here(&job.roots)
+    let mut keys = builds_kept_here(store, &job.roots)
         .into_iter()
         .rev()
         .take(RECENT_BUILDS)
@@ -13141,12 +13143,12 @@ pub fn continue_from_cached(
     // kept outputs match this target so persistent lanes heal into portable
     // whole builds automatically without `cargo clean`.
     let mut miss = ContinuationMiss::new("left_to_cargo_no_prior", "history");
-    for (r, key) in builds_here(&job.roots).into_iter().rev() {
+    for (r, key) in builds_kept_here(store, &job.roots).into_iter().rev() {
         if r != *recipe {
             continue;
         }
         let Some(entry) = store
-            .entry(&key)
+            .entry_here(&key)
             .map_err(|_| ContinuationMiss::new("left_to_cargo_unreadable", "entry"))?
         else {
             miss = ContinuationMiss::new("left_to_cargo_evicted", "entry");
@@ -13154,7 +13156,7 @@ pub fn continue_from_cached(
         };
         let Some(manifest) = build_manifest(store, recipe, &entry, cache.as_deref_mut()) else {
             // A concurrent eviction can remove the record between reads.
-            if matches!(store.entry(&key), Ok(None)) {
+            if matches!(store.entry_here(&key), Ok(None)) {
                 miss = ContinuationMiss::new("left_to_cargo_evicted", "record");
                 continue;
             }
@@ -13179,9 +13181,12 @@ pub fn continue_from_cached(
             return continue_in_target(job, store, manifest, cache, Reuse::Same);
         }
         match continue_in_target(job, store, manifest, cache.as_deref_mut(), Reuse::Same) {
-            Ok(start) => return Ok(start),
+            Ok(start) => {
+                explain_kept(job, &entry);
+                return Ok(start);
+            }
             Err(why) => {
-                if !matches!(store.entry(&key), Ok(None)) {
+                if !matches!(store.entry_here(&key), Ok(None)) {
                     return Err(why);
                 }
                 miss = ContinuationMiss::new("left_to_cargo_evicted", "validation");
@@ -15015,20 +15020,26 @@ const BUILD_LINE_BYTES: usize = 64 + 1 + 64 + 1;
 /// The target's last matching build can be older than several builds
 /// pinned to other checkouts. Try its record first, keeping all the other
 /// candidates in their original order. The hint never supplies a record.
+///
+/// The cache may have given that record up since. The target directory
+/// has its files, and keeps the record for as long as it is the newest
+/// of its command there.
 fn prefer_local_build(
     store: &Store,
     roots: &Roots,
     recipe: &Digest,
-    candidates: &mut [crate::cas::Candidate],
+    candidates: &mut Vec<crate::cas::Candidate>,
 ) {
-    if candidates.len() < 2 {
-        return;
-    }
-    for (command, key) in builds_here(roots).into_iter().rev() {
-        if &command == recipe
-            && let Some(index) = candidates.iter().position(|c| c.key == key)
-        {
+    for (command, key) in builds_kept_here(store, roots).into_iter().rev() {
+        if &command != recipe {
+            continue;
+        }
+        if let Some(index) = candidates.iter().position(|c| c.key == key) {
             candidates[..=index].rotate_right(1);
+            return;
+        }
+        if let Ok(Some(entry)) = store.entry_here(&key) {
+            candidates.insert(0, entry);
             return;
         }
     }
@@ -15040,6 +15051,22 @@ fn prefer_local_build(
         .position(|c| store.pin_matches(&c.key, roots) == Some(true))
     {
         candidates[..=index].rotate_right(1);
+    }
+}
+
+/// The builds noted in this target directory, for a store that is asked
+/// for their records next: it finds there what the cache has given up.
+fn builds_kept_here(store: &Store, roots: &Roots) -> Vec<(Digest, Digest)> {
+    store.look_in(roots);
+    builds_here(roots)
+}
+
+/// Say that the cache alone would not have done.
+fn explain_kept(job: &Job, record: &crate::cas::Candidate) {
+    if record.kept_here() {
+        let line = "the cache has no record of the last build here; this target directory kept one";
+        job.explain(line);
+        log(job.name(), line);
     }
 }
 
@@ -15118,6 +15145,8 @@ fn parse_builds(text: &str) -> Vec<(Digest, Digest)> {
 }
 
 /// Note that the files of a whole build are in this target directory.
+/// Of what is kept there of other builds, the newest of each command
+/// stays.
 pub fn note_build(roots: &Roots, recipe: &Digest, key: &Digest) {
     let Some(target) = roots.path(roots::TARGET) else {
         return;
@@ -15155,6 +15184,14 @@ pub fn note_build(roots: &Roots, recipe: &Digest, key: &Digest) {
     {
         let _ = staging.persist(target.join(BUILDS));
     }
+    let mut known = HashSet::new();
+    let newest: Vec<Digest> = builds[from..]
+        .iter()
+        .rev()
+        .filter(|(command, _)| known.insert(*command))
+        .map(|(_, result)| *result)
+        .collect();
+    crate::kept::prune(target, &newest);
 }
 
 /// Normalized identity of a compiled crate artifact inside `TARGET`, matching
@@ -15312,16 +15349,53 @@ fn matching_local_inputs(
     manifest: &mut Manifest,
     here: &mut Here<'_>,
     nested: Option<&crate::target_lock::NestedProfiles>,
-) -> Option<Vec<(usize, State)>> {
+) -> std::result::Result<Vec<(usize, State)>, String> {
     let mut existing = existing_script_paths(job, store, manifest, nested, None);
     if let Some(profiles) = nested {
         existing_nested_roots(job, store, manifest, profiles, &mut existing);
     }
-    let holds = manifest.holds(here, store).is_ok();
+    let holds = manifest.holds(here, store);
     for (i, original) in &existing {
         manifest.inputs[*i].state = original.clone();
     }
-    holds.then_some(existing)
+    holds.map(|()| existing)
+}
+
+/// Say why a command does not go on from what another command built in
+/// this target directory. It costs whatever that build would have spared,
+/// and nothing else tells of it.
+struct NotRested(usize);
+
+impl NotRested {
+    fn say(&mut self, job: &Job, why: std::fmt::Arguments<'_>) {
+        // A target can remember a build of each of many commands.
+        const MOST: usize = 3;
+        self.0 += 1;
+        if self.0 <= MOST {
+            let line = format!("not starting from another command's build here: {why}");
+            job.explain(&line);
+            log(job.name(), line);
+        }
+    }
+
+    fn missing(&mut self, job: &Job, manifest: &Manifest, placed: &[bool]) {
+        let first = placed.iter().position(|placed| !placed);
+        let count = placed.iter().filter(|placed| !**placed).count();
+        let path = first
+            .and_then(|at| {
+                let output = &manifest.outputs[at];
+                job.roots.join(output.root, &output.path)
+            })
+            .unwrap_or_default();
+        self.say(
+            job,
+            format_args!(
+                "{count} of its {} files are not as it left them, {} first",
+                placed.len(),
+                path.display()
+            ),
+        );
+    }
 }
 
 /// The locks of the Cargo a script of this build started in a directory
@@ -15480,7 +15554,7 @@ fn rest_on_over_stale(
     if job.declares_env() {
         return None;
     }
-    let recent = builds_here(&job.roots);
+    let recent = builds_kept_here(store, &job.roots);
     if recent.is_empty() {
         return None;
     }
@@ -15523,7 +15597,9 @@ fn rest_on_over_stale(
     }
 
     let mut best: Option<Choice> = None;
-    for (theirs, key, entry) in other_build_candidates(recent, Some(recipe), |key| store.entry(key))
+    let mut turned_down = NotRested(0);
+    for (theirs, key, entry) in
+        other_build_candidates(recent, Some(recipe), |key| store.entry_here(key))
     {
         let stored = store.record(&entry).unwrap_or_default();
         let mut manifest = match Manifest::decode_verified(&stored, &theirs, &key) {
@@ -15545,7 +15621,8 @@ fn rest_on_over_stale(
         {
             continue;
         }
-        if matching_local_inputs(job, store, &mut manifest, here, None).is_none() {
+        if let Err(why) = matching_local_inputs(job, store, &mut manifest, here, None) {
+            turned_down.say(job, format_args!("{why}"));
             continue;
         }
         let placed: Vec<bool> = manifest
@@ -15561,6 +15638,7 @@ fn rest_on_over_stale(
         if there * 2 < placed.len()
             || ((reselect || job.verify_target_units()) && there != placed.len())
         {
+            turned_down.missing(job, &manifest, &placed);
             continue;
         }
         // Cargo may select different primary packages this time. Score
@@ -15954,9 +16032,9 @@ fn asked_here(
     store: &mut Store,
     recipe: &Digest,
 ) -> Option<Vec<Vec<CompiledOutputKey>>> {
-    let (_, key) =
-        (builds_here(&job.roots).into_iter().rev()).find(|(theirs, _)| theirs == recipe)?;
-    let entry = store.entry(&key).ok()??;
+    let (_, key) = (builds_kept_here(store, &job.roots).into_iter().rev())
+        .find(|(theirs, _)| theirs == recipe)?;
+    let entry = store.entry_here(&key).ok()??;
     let stored = store.record(&entry).unwrap_or_default();
     let manifest = Manifest::decode_verified(&stored, recipe, &key).ok()?;
     let coded = job.chosen().is_some_and(|chosen| chosen.coded);
@@ -16027,7 +16105,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
     if job.declares_env() {
         return None;
     }
-    let recent = builds_here(&job.roots);
+    let recent = builds_kept_here(store, &job.roots);
     if recent.is_empty() {
         return None;
     }
@@ -16048,6 +16126,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         applied_paths: Option<ScriptConfirmation>,
     }
     let mut best: Option<Local> = None;
+    let mut turned_down = NotRested(0);
     let mut edited = Vec::new();
     let record_edits =
         edit_window() == 0 && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0");
@@ -16063,7 +16142,9 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
     // be told of the package selection again: how many of its files a
     // start from it would leave in place.
     let mut partly: Option<(usize, usize)> = None;
-    for (theirs, key, entry) in other_build_candidates(recent, other_than, |key| store.entry(key)) {
+    for (theirs, key, entry) in
+        other_build_candidates(recent, other_than, |key| store.entry_here(key))
+    {
         let stored = store.record(&entry).unwrap_or_default();
         let mut manifest = match Manifest::decode_verified(&stored, &theirs, &key) {
             Ok(manifest) => manifest,
@@ -16086,7 +16167,9 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         } else {
             None
         };
-        let existing = matching_local_inputs(job, store, &mut manifest, &mut here, made.as_ref());
+        let existing = matching_local_inputs(job, store, &mut manifest, &mut here, made.as_ref())
+            .map_err(|why| turned_down.say(job, format_args!("{why}")))
+            .ok();
         let existing = existing.filter(|_| {
             if !reselect {
                 return true;
@@ -16137,6 +16220,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         drop(made);
         let there = placed.iter().filter(|placed| **placed).count();
         if there * 2 < placed.len() || (whole && there != placed.len()) {
+            turned_down.missing(job, &manifest, &placed);
             continue;
         }
         // Prefer the up-to-date build in this target directory that covers the
@@ -21716,8 +21800,15 @@ fn record(
         to_read.push(path);
     }
     timing.next("stage");
+    let stays = job.scope == Scope::Build
+        && start.is_some_and(|start| stays_here(job, store, recipe, start));
     let mut read: Vec<Option<Staged>> = Vec::with_capacity(to_read.len());
-    for output in store.stage_many_with(&to_read, roots, job.scope == Scope::Unit) {
+    let files = if stays {
+        store.name_many(&to_read, roots)
+    } else {
+        store.stage_many_with(&to_read, roots, job.scope == Scope::Unit)
+    };
+    for output in files {
         read.push(Some(output.map_err(|e| format!("{e:#}"))?));
     }
     timing.next("prepare");
@@ -22597,17 +22688,54 @@ fn record(
         }
     }
     let mut stored = Err("an output was evicted while it was being recorded".into());
-    for attempt in 0..MAX_COMMIT_ATTEMPTS {
-        match store.commit_queued(
-            producer,
-            recipe,
-            &manifest,
-            &detail,
-            cost,
-            &mut staged,
-            secondary,
-            queue,
-        ) {
+    let encoded = (job.scope == Scope::Build)
+        .then(|| crate::cas::Encoded::new(&manifest, recipe))
+        .transpose()
+        .map_err(|e| format!("{e:#}"))?;
+    // One that is tied to this checkout answers no other. Where it turns
+    // out to be tied to none, what was only named is staged on the way.
+    let mut kept_here = false;
+    if let Some(encoded) = &encoded {
+        store.look_in(roots);
+        if stays && !manifest.pins.is_empty() {
+            kept_here = store.keep_new(&manifest, encoded, &detail, cost, secondary);
+        }
+        if !kept_here {
+            for note in given_notes(roots, recipe) {
+                store.note_now(&note);
+            }
+        }
+    }
+    let only_kept = kept_here;
+    if only_kept && let Some(encoded) = &encoded {
+        stored = Ok(Some(encoded.key));
+    }
+    let attempts = if only_kept { 0 } else { MAX_COMMIT_ATTEMPTS };
+    for attempt in 0..attempts {
+        let offered = match &encoded {
+            Some(encoded) => store.commit_encoded(
+                producer,
+                recipe,
+                &manifest,
+                encoded,
+                &detail,
+                cost,
+                &mut staged,
+                secondary,
+                queue,
+            ),
+            None => store.commit_queued(
+                producer,
+                recipe,
+                &manifest,
+                &detail,
+                cost,
+                &mut staged,
+                secondary,
+                queue,
+            ),
+        };
+        match offered {
             Ok(crate::cas::CommitOutcome::Stored(key)) => {
                 stored = Ok(Some(key));
                 break;
@@ -22645,8 +22773,22 @@ fn record(
         }
     }
     timing.next("cleanup");
+    // The files are in this target directory, whatever the cache does with
+    // the record: the next command here can go on from them.
+    if let Some(encoded) = &encoded {
+        kept_here = kept_here || store.keep_new(&manifest, encoded, &detail, cost, secondary);
+        if kept_here || matches!(stored, Ok(Some(_))) {
+            note_build(roots, recipe, &encoded.key);
+        }
+    }
+    if only_kept {
+        store.count("build_kept_here", 1);
+        let line = "this target directory alone keeps its record: it is tied to this checkout, and the cache was given a build of this command lately";
+        job.explain(line);
+        log(job.name(), line);
+    }
     match stored {
-        Ok(Some(key)) => {
+        Ok(Some(_)) => {
             if let Some(promote) = promote_said {
                 let mut promoted = promote.manifest;
                 if !promoted
@@ -22702,7 +22844,6 @@ fn record(
                 store.count("pinned", 1);
             }
             if let Some(requirements) = requirements {
-                note_build(roots, recipe, &key);
                 requirements.explain(job, &manifest);
             }
             #[cfg(target_os = "linux")]
@@ -22737,9 +22878,66 @@ fn record(
             if job.scope == Scope::Build {
                 eprintln!("jato: build not recorded: {msg}");
             }
-            Err(msg)
+            Err(only_here(msg, kept_here))
         }
-        Err(msg) => Err(msg),
+        Err(msg) => Err(only_here(msg, kept_here)),
+    }
+}
+
+/// How long the cache does without another build of a command that went on
+/// where it was made and is tied to its checkout, in seconds. No other
+/// checkout can be answered with one: it could only start from it, and the
+/// last one given serves for that as well. Storing one takes an entry in
+/// the index for each of its thousands of files, while everybody waits.
+fn publish_edits_every() -> u64 {
+    env::var("JATO_PUBLISH_EDITS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3600)
+}
+
+/// When a build of this command was last given to the cache: by anyone,
+/// and from this target directory.
+fn given_notes(roots: &Roots, recipe: &Digest) -> [Digest; 2] {
+    let note = |place: &[u8]| {
+        let mut hash = blake3::Hasher::new_derive_key("jato build given to the cache v1");
+        hash.update(recipe);
+        hash.update(place);
+        *hash.finalize().as_bytes()
+    };
+    let here = roots
+        .path(roots::TARGET)
+        .map_or(&[][..], |target| target.as_os_str().as_bytes());
+    [note(b""), note(here)]
+}
+
+/// Whether the record of a build that found all it started from in its
+/// place can stay there too, if it is tied to this checkout.
+fn stays_here(job: &Job, store: &Store, recipe: &Digest, start: &Start) -> bool {
+    let every = publish_edits_every();
+    if every == 0 || !start.found_all || !crate::kept::enabled() || store.gives_to_others() {
+        return false;
+    }
+    let [anyone, here] = given_notes(&job.roots, recipe);
+    let lately = |note: &Digest, within: u64| {
+        store
+            .seconds_since_note(note)
+            .is_some_and(|seconds| seconds < within)
+    };
+    lately(&anyone, every / 6)
+        || lately(&here, every)
+            && store
+                .candidates(recipe)
+                .is_ok_and(|others| !others.is_empty())
+}
+
+/// Why a build is not in the cache, and that the next one in the same
+/// target directory goes on from it all the same.
+fn only_here(why: String, kept: bool) -> String {
+    if kept {
+        format!("{why}. This target directory keeps its record, for the next build here")
+    } else {
+        why
     }
 }
 
@@ -28401,18 +28599,21 @@ mod tests {
             target: crate::roots::Root::new(dir.path()),
         };
         let recipe = [10; 32];
-        let mut entries = [1, 2, 3].map(|id| crate::cas::Candidate {
+        let mut entries = Vec::from([1, 2, 3].map(|id| crate::cas::Candidate {
             key: [id; 32],
             used: 0,
             id: u64::from(id),
-        });
+        }));
         note_build(&roots, &recipe, &[2; 32]);
         note_build(&roots, &recipe, &[3; 32]);
         note_build(&roots, &recipe, &[4; 32]);
         note_build(&roots, &[11; 32], &[1; 32]);
         let store = Store::at(dir.path().join("cache")).unwrap();
         prefer_local_build(&store, &roots, &recipe, &mut entries);
-        assert_eq!(entries.each_ref().map(|c| c.key[0]), [3, 1, 2]);
+        assert_eq!(
+            entries.iter().map(|c| c.key[0]).collect::<Vec<_>>(),
+            [3, 1, 2]
+        );
         let file = dir.path().join(BUILDS);
         let bytes = fs::read(&file).unwrap();
         fs::write(&file, bytes.repeat(RECENT_BUILDS)).unwrap();

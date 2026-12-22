@@ -435,7 +435,7 @@ struct PreparedEntry {
     recipe: Digest,
     cost_ms: u64,
     limit: u64,
-    manifest: Vec<u8>,
+    manifest: Arc<Vec<u8>>,
     linked: Vec<u8>,
     unique: HashMap<Digest, usize>,
     private: Vec<usize>,
@@ -444,6 +444,43 @@ struct PreparedEntry {
     checkout: &'static str,
     markers: Option<(u8, Vec<u8>)>,
     launch: Option<Vec<u8>>,
+}
+
+/// A record in the form the index stores, and the key it has there.
+#[derive(Clone)]
+pub(crate) struct Encoded {
+    pub key: Digest,
+    record: Arc<Vec<u8>>,
+}
+
+impl Encoded {
+    pub fn new(record: &Manifest, recipe: &Digest) -> Result<Self> {
+        let (key, record) = record.encode_with_key(recipe)?;
+        Ok(Self {
+            key,
+            record: Arc::new(record),
+        })
+    }
+}
+
+/// What a build's record has beside it under a key of its own, bound to
+/// it: which tests were selected, and what to launch.
+type BesideBuild = (Option<(u8, Vec<u8>)>, Option<Vec<u8>>);
+
+fn beside_build(key: &Digest, record: &Manifest, secondary: RecordIndex<'_>) -> BesideBuild {
+    let RecordIndex::Build { selected, exec, .. } = secondary else {
+        return (None, None);
+    };
+    let selection = selected.map(|selection| {
+        let (kind, payload) = match selection {
+            TestSelection::Files(files) => (index::AUX_KIND_TEST_FILES, files.as_slice()),
+            TestSelection::Bits(bits) => (index::AUX_KIND_TEST_MARKERS, bits.as_slice()),
+        };
+        let stamp = blake3::keyed_hash(key, payload);
+        (kind, [payload, stamp.as_bytes()].concat())
+    });
+    let launch = exec.map(|bytes| crate::direct_exec::seal(key, record, bytes));
+    (selection, launch)
 }
 
 /// A queued writer can only claim prepared hardlinks or use existing
@@ -1195,7 +1232,17 @@ pub(crate) struct Rejected {
     detail: Option<Digest>,
 }
 
+/// Stands for the number the index gives an entry where the record is one
+/// that the target directory kept and the index has none.
+const KEPT_HERE: u64 = u64::MAX;
+
 impl Candidate {
+    /// The cache has given this record up. Only the target directory still
+    /// has it, and the cache may hold none of its files.
+    pub fn kept_here(&self) -> bool {
+        self.id == KEPT_HERE
+    }
+
     pub(crate) fn rejected(&self, detail: Option<Digest>) -> Rejected {
         Rejected {
             key: self.key,
@@ -1865,6 +1912,10 @@ pub struct Store {
     state_given_recipes: HashSet<Digest>,
     /// The record this store published last had been given up before.
     given_up: Option<crate::retain::Regret>,
+    /// The records that the target directory of this build keeps.
+    kept: crate::kept::Shelf,
+    /// Set while files are named for a record that stays there.
+    name_only: bool,
     remote: Option<crate::remote::Remote>,
     #[cfg(target_os = "linux")]
     scratch_lease: Option<Arc<crate::scratch::Lease>>,
@@ -2179,6 +2230,9 @@ impl RestoreScratch {
 
 /// Reusable per-worker buffers and zstd encoder for `stage_file` / `stage_many`.
 struct StageScratch<'a> {
+    /// Only learn what each file is. The record they are for stays where
+    /// they are, and nothing is asked of the cache or copied to it.
+    name_only: bool,
     batch: Option<&'a Mutex<HashSet<Digest>>>,
     staging: Option<(Arc<Directory>, PathBuf)>,
     store: &'a Store,
@@ -2210,16 +2264,25 @@ impl<'a> StageScratch<'a> {
     // digest, even for different modes or encodings. Each worker still
     // verifies its source and any failure invalidates the whole batch.
     fn claim(&self, digest: Digest) -> bool {
-        self.batch.is_none_or(|seen| {
-            seen.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(digest)
-        })
+        !self.name_only
+            && self.batch.is_none_or(|seen| {
+                seen.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(digest)
+            })
+    }
+
+    fn existing(&self, digest: &Digest, size: u64) -> Option<index::ObjectRow> {
+        if self.name_only {
+            return None;
+        }
+        self.store.reuse_object(digest, size)
     }
 
     fn new(store: &'a Store) -> io::Result<Self> {
         Ok(Self {
             store,
+            name_only: false,
             batch: None,
             staging: None,
             in_buf: vec![0u8; 256 * 1024],
@@ -2738,9 +2801,7 @@ fn stage_file(
             staged.digest = *blake3::hash(&stored).as_bytes();
             staged.size = stored.len() as u64;
             staged.stored = staged.size;
-            if !force_temp
-                && let Some(row) = scratch.store.reuse_object(&staged.digest, staged.size)
-            {
+            if !force_temp && let Some(row) = scratch.existing(&staged.digest, staged.size) {
                 staged.packed = row.packed;
                 staged.stored = row.stored;
             } else if scratch.claim(staged.digest) {
@@ -2788,7 +2849,9 @@ fn stage_file(
             .map(|row| (row.packed, row.stored))
     };
     if !force_temp && let Some((digest, names)) = checked.as_mut() {
-        let ready = existing(digest);
+        let ready = scratch
+            .existing(digest, before.size)
+            .map(|row| (row.packed, row.stored));
         if ready.is_some() || !scratch.claim(*digest) {
             let final_stamp =
                 verify_unchanged(&mut source, file, before, digest, &mut scratch.in_buf)?;
@@ -2970,6 +3033,8 @@ impl Store {
             noted: Vec::new(),
             state_given_recipes: HashSet::new(),
             given_up: None,
+            kept: Default::default(),
+            name_only: false,
             remote: None,
             #[cfg(target_os = "linux")]
             scratch_lease: scratch_lease.map(Arc::new),
@@ -3005,6 +3070,8 @@ impl Store {
             noted: Vec::new(),
             state_given_recipes: HashSet::new(),
             given_up: None,
+            kept: Default::default(),
+            name_only: false,
             remote: self.remote.clone(),
             #[cfg(target_os = "linux")]
             scratch_lease: self.scratch_lease.clone(),
@@ -3037,7 +3104,17 @@ impl Store {
 
     pub fn get_aux(&self, kind: u8, key: &[u8]) -> Option<(i64, Vec<u8>)> {
         let ro = self.env.begin_ro().ok()?;
-        index::aux_get(&ro, &self.tables, kind, key)
+        index::aux_get(&ro, &self.tables, kind, key).or_else(|| {
+            if !matches!(
+                kind,
+                index::AUX_KIND_TEST_FILES | index::AUX_KIND_TEST_MARKERS
+            ) {
+                return None;
+            }
+            let kept = self.kept_build(key.try_into().ok()?)?;
+            let (its, payload) = kept.selection.as_ref()?;
+            (*its == kind).then(|| (0, payload.clone()))
+        })
     }
 
     pub fn put_aux(&self, kind: u8, key: &[u8], payload: &[u8]) {
@@ -3550,6 +3627,7 @@ impl Store {
             .ok()
             .flatten()
             .map(<[u8]>::to_vec)
+            .or_else(|| self.kept.launch(key))
     }
 
     /// Compare the serialized plan while its index page is still pinned.
@@ -5406,16 +5484,120 @@ impl Store {
         ro.get(self.tables.entry_manifest, &candidate.key)
             .ok()?
             .map(<[u8]>::to_vec)
+            .or_else(|| Some(self.kept_build(&candidate.key)?.record.clone()))
     }
 
     /// A candidate's stored detail payload (exit status + captured stdout/stderr)
     /// and recorded cost in milliseconds, read lock-free via MVCC without
     /// restoring any files.
     pub fn detail(&self, candidate: &Candidate) -> Option<(Vec<u8>, u64)> {
-        let ro = self.env.begin_ro().ok()?;
-        let detail = ro.get(self.tables.entry_detail, &candidate.key).ok()??;
-        let row = index::EntryRow::decode(ro.get(self.tables.entries, &candidate.key).ok()??)?;
-        Some((detail.to_vec(), row.cost_ms.max(0) as u64))
+        self.indexed_detail(&candidate.key).ok()?.or_else(|| {
+            let kept = self.kept_build(&candidate.key)?;
+            Some((kept.detail.clone(), kept.cost_ms))
+        })
+    }
+
+    fn indexed_detail(&self, key: &Digest) -> Result<Option<(Vec<u8>, u64)>> {
+        let ro = self.env.begin_ro()?;
+        Ok(
+            match (
+                ro.get(self.tables.entry_detail, key)?,
+                ro.get(self.tables.entries, key)?
+                    .and_then(index::EntryRow::decode),
+            ) {
+                (Some(detail), Some(row)) => Some((detail.to_vec(), row.cost_ms.max(0) as u64)),
+                _ => None,
+            },
+        )
+    }
+
+    /// Whether what is recorded is for other machines as well.
+    pub fn gives_to_others(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| !remote.readonly)
+    }
+
+    /// Use what this target directory keeps of the builds made in it, for
+    /// those the cache has given up.
+    pub fn look_in(&self, roots: &Roots) {
+        self.kept.look_in(roots);
+    }
+
+    /// Asked for only where the index has no such record.
+    fn kept_build(&self, key: &Digest) -> Option<Arc<crate::kept::Kept>> {
+        self.kept
+            .get(&self.dir, key, || self.count_now("kept_record_used", 1))
+    }
+
+    /// The record with this key of a build made in this target directory,
+    /// from the cache or from the target directory itself.
+    pub fn entry_here(&self, key: &Digest) -> Result<Option<Candidate>> {
+        if let Some(entry) = self.entry(key)? {
+            return Ok(Some(entry));
+        }
+        Ok(self.kept_build(key).map(|_| Candidate {
+            key: *key,
+            used: now(),
+            id: KEPT_HERE,
+        }))
+    }
+
+    /// Keep a build just recorded in the target directory that has its
+    /// files. Whether it is there now.
+    pub(crate) fn keep_new(
+        &self,
+        record: &Manifest,
+        encoded: &Encoded,
+        detail: &[u8],
+        cost_ms: u64,
+        secondary: RecordIndex<'_>,
+    ) -> bool {
+        if !crate::kept::enabled() {
+            return false;
+        }
+        self.remember_build_location(&encoded.key, record);
+        let (selection, launch) = beside_build(&encoded.key, record, secondary);
+        let kept = crate::kept::Kept {
+            cost_ms,
+            record: encoded.record.to_vec(),
+            detail: detail.to_vec(),
+            launch,
+            selection,
+        };
+        self.kept.put(&self.dir, &encoded.key, kept)
+    }
+
+    /// Keep what the index holds of a build in the target directory that
+    /// has its files, where it is not kept there yet.
+    pub fn keep_here(&self, key: &Digest) {
+        if !crate::kept::enabled() || self.kept.has(key) {
+            return;
+        }
+        let read = || {
+            let ro = self.env.begin_ro().ok()?;
+            let record = ro.get(self.tables.entry_manifest, key).ok()??.to_vec();
+            let launch = ro
+                .get(self.tables.check_plans, &crate::direct_exec::exec_key(key))
+                .ok()?
+                .map(<[u8]>::to_vec);
+            let selection = [index::AUX_KIND_TEST_FILES, index::AUX_KIND_TEST_MARKERS]
+                .into_iter()
+                .find_map(|kind| {
+                    let (_, payload) = index::aux_get(&ro, &self.tables, kind, key)?;
+                    Some((kind, payload))
+                });
+            drop(ro);
+            let (detail, cost_ms) = self.indexed_detail(key).ok()??;
+            Some(crate::kept::Kept {
+                cost_ms,
+                record,
+                detail,
+                launch,
+                selection,
+            })
+        };
+        if let Some(kept) = read() {
+            self.kept.put(&self.dir, key, kept);
+        }
     }
 
     /// How long ago `key` was last noted, in seconds, and note it now.
@@ -5967,16 +6149,9 @@ impl Store {
                 }
             }
         }
-        let detail: Option<(Vec<u8>, u64)> = {
-            let ro = self.env.begin_ro()?;
-            match (
-                ro.get(self.tables.entry_detail, &candidate.key)?,
-                ro.get(self.tables.entries, &candidate.key)?
-                    .and_then(index::EntryRow::decode),
-            ) {
-                (Some(d), Some(row)) => Some((d.to_vec(), row.cost_ms.max(0) as u64)),
-                _ => None,
-            }
+        let detail = match self.indexed_detail(&candidate.key)? {
+            None => self.detail(candidate),
+            found => found,
         };
         let Some((detail, cost_ms)) = detail else {
             return decline("entry_gone", None);
@@ -6589,7 +6764,9 @@ impl Store {
         // Which results were used lately decides what is evicted. Five minutes
         // keeps hot shared dependencies fresh even under high churn while
         // keeping repeated reuses read-only.
-        if now() - candidate.used > LRU_TOUCH_INTERVAL_US || self.never_used(candidate) {
+        if !candidate.kept_here()
+            && (now() - candidate.used > LRU_TOUCH_INTERVAL_US || self.never_used(candidate))
+        {
             self.used.push(candidate.key);
         }
         Ok(Some(Restored {
@@ -7034,6 +7211,10 @@ impl Store {
     /// and the first missing file. Never delete the replacement. Only
     /// failed readers pay for decoding the current record again.
     pub(crate) fn forget(&mut self, rejected: Rejected) {
+        if rejected.id == KEPT_HERE {
+            self.kept.remove(&rejected.key);
+            return;
+        }
         if let Ok(true) = self.retire_inner(&rejected.key, Some(&rejected)) {
             self.count("damaged", 1);
         }
@@ -7193,6 +7374,16 @@ impl Store {
         self.stage_many_inner(files, roots, clone, hot, one_pass, false, max_threads)
     }
 
+    /// Learn what each of these files is, as staging does, for a record
+    /// that stays in the target directory they are in. The cache gets no
+    /// copy and is not asked for one.
+    pub fn name_many(&mut self, files: &[&Path], roots: &Roots) -> Vec<Result<Staged>> {
+        self.name_only = true;
+        let named = self.stage_many_inner(files, roots, false, false, false, false, 24);
+        self.name_only = false;
+        named
+    }
+
     /// Re-stage specific outputs unconditionally into fresh temporary object
     /// files (never skipping on `existing.is_file()`), used to recover from a
     /// concurrent capacity eviction while a build was being recorded.
@@ -7253,6 +7444,7 @@ impl Store {
                 }
             };
             scratch.batch = batch.as_ref();
+            scratch.name_only = store.name_only;
             loop {
                 let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(file) = files.get(at) else {
@@ -7373,7 +7565,29 @@ impl Store {
         secondary: RecordIndex<'_>,
         queue: &mut Option<crate::ofd_lock::OfdLock>,
     ) -> Result<CommitOutcome> {
-        let (key, manifest) = record.encode_with_key(recipe)?;
+        let encoded = Encoded::new(record, recipe)?;
+        self.commit_encoded(
+            producer, recipe, record, &encoded, detail, cost_ms, staged, secondary, queue,
+        )
+    }
+
+    /// The same for a record that is encoded already. A build's takes a
+    /// while, and may be offered several times.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_encoded(
+        &mut self,
+        producer: &str,
+        recipe: &Digest,
+        record: &Manifest,
+        encoded: &Encoded,
+        detail: &[u8],
+        cost_ms: u64,
+        staged: &mut [Staged],
+        secondary: RecordIndex<'_>,
+        queue: &mut Option<crate::ofd_lock::OfdLock>,
+    ) -> Result<CommitOutcome> {
+        let key = encoded.key;
+        let manifest = Arc::clone(&encoded.record);
         let limit = self.budget()?;
         let metadata_bytes = (manifest.len() + detail.len()) as u64;
         if metadata_bytes > limit / 2 {
@@ -7469,26 +7683,7 @@ impl Store {
         }
         // Authenticate the selection against the final manifest key before
         // taking the writer. No separate publication can race eviction.
-        let markers = match secondary {
-            RecordIndex::Build {
-                selected: Some(selection),
-                ..
-            } => {
-                let (kind, payload) = match selection {
-                    TestSelection::Files(files) => (index::AUX_KIND_TEST_FILES, files.as_slice()),
-                    TestSelection::Bits(bits) => (index::AUX_KIND_TEST_MARKERS, bits.as_slice()),
-                };
-                let stamp = blake3::keyed_hash(&key, payload);
-                Some((kind, [payload, stamp.as_bytes()].concat()))
-            }
-            _ => None,
-        };
-        let launch = match secondary {
-            RecordIndex::Build {
-                exec: Some(bytes), ..
-            } => Some(crate::direct_exec::seal(&key, record, bytes)),
-            _ => None,
-        };
+        let (markers, launch) = beside_build(&key, record, secondary);
         outputs.truncate(private_count);
         let entry = PreparedEntry {
             key,
@@ -8502,6 +8697,10 @@ impl Store {
             crate::diag::OVERLAYS.prune(&dir, None);
             crate::direct_test::overlays().prune(&dir, None);
         }
+        if limit == 0 {
+            // Whoever clears the cache means all it knew, wherever it is.
+            crate::kept::forget_all(&dir)?;
+        }
         if limit == 0
             && let Ok(pool) = Directory::in_cache(&dir, "direct-test")
         {
@@ -8844,7 +9043,7 @@ impl Store {
         // A slow filesystem or btrfs subprocess must not pin old index pages
         // while other builds are publishing results.
         let limit_bytes = limit.unwrap_or_else(|| default_budget(&self.dir));
-        for &name in crate::stamps::COUNTER_NAMES {
+        for name in crate::stamps::counter_names() {
             counters.entry(name.to_owned()).or_insert(0);
         }
         // Read related counters together. Sampling the filesystem and the

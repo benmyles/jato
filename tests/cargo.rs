@@ -174,6 +174,7 @@ impl Project {
             .env_remove("JATO_REMOTE_TOKEN")
             .env_remove("JATO_CACHE_SCRIPTS")
             .env_remove("JATO_RECORD_EDITS")
+            .env_remove("JATO_KEPT_BUILDS")
             .env_remove("JATO_MOUNT")
             .env_remove("JATO_SUBVOLUME")
             .env_remove("JATO_DIRECT_TEST")
@@ -188,6 +189,9 @@ impl Project {
             // Tests edit and build within seconds and expect each result to
             // be recorded. The test of editing spells says otherwise.
             .env("JATO_EDIT_WINDOW", "0")
+            // Every build is given to the cache, as most tests look for it
+            // there. The test of what stays in its target says otherwise.
+            .env("JATO_PUBLISH_EDITS", "0")
             // What is recorded must not depend on what else this machine
             // is doing. The test of a busy machine says otherwise.
             .env("JATO_BUSY", "0")
@@ -66770,4 +66774,531 @@ fn diag_restates_shown_incremental_state_without_violating_clippy_no_deps() {
         0,
         "nightly restated shown state must have zero diag_fb_rustc_inc: {stats_nightly}"
     );
+}
+
+/// The records of builds that a target directory keeps itself.
+fn kept_records(target: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<_> = fs::read_dir(target)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(".jato-kept-")
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The cache gives up all it holds, as it does for room, and goes on.
+fn give_all_up(p: &Project) {
+    p.run(&["gc", "1"]);
+    let stats = p.stats();
+    assert_eq!(stats["entries"], 0, "{stats}");
+}
+
+/// A workspace whose application has a build script and uses two libraries,
+/// so that a build has something of every kind to go on from.
+fn add_script(root: &Path) {
+    add_side(root);
+    write(
+        root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=said");
+            let said = std::fs::read_to_string("said").unwrap();
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(out.join("said.rs"), format!("{:?}", said.trim())).unwrap();
+        }"#,
+    );
+    write(root.join("said"), "script");
+    write(
+        root.join("src/main.rs"),
+        "fn main() { println!(\"{} {} {}\", leaf::value(), side::side(), include!(concat!(env!(\"OUT_DIR\"), \"/said.rs\"))); }",
+    );
+}
+
+#[test]
+fn a_target_goes_on_from_its_own_build_once_the_cache_has_given_the_record_up() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_script(&p.root);
+    let target = p.root.join("target");
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let mut cmd = p.command();
+        cmd.envs(env.iter().copied()).env("JATO_LOG", "debug");
+        let out = success(cmd.args(args));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let says = || {
+        let out = success(&mut Command::new(target.join("debug/app")));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["build"], &[]);
+    assert_eq!(kept_records(&target).len(), 1);
+    assert_eq!(says(), "one:none 5 script\n");
+
+    // Nothing changed: every file is in its place, and nothing runs.
+    give_all_up(&p);
+    const KEPT: &str = "this target directory kept one";
+    let hits = p.count("build_hit");
+    let log = run(&["build"], &[]);
+    assert_eq!(p.count("build_hit"), hits + 1, "{log}");
+    assert!(log.contains("0 of") && !log.contains("Compiling"), "{log}");
+    assert!(log.contains(KEPT), "{log}");
+    assert_eq!(p.count("kept_record_used"), 1);
+
+    // An edit compiles what reads it, and nothing else is asked for.
+    edit_leaf(&p.root, "two");
+    let (hits, misses) = (p.hits(), p.misses());
+    let log = run(&["build"], &[]);
+    assert!(log.contains("continuing in-place"), "{log}");
+    assert!(log.contains(KEPT), "{log}");
+    assert_eq!(p.count("kept_record_used"), 2);
+    assert_eq!((p.hits(), p.misses()), (hits, misses + 2), "{log}");
+    assert!(!log.contains("] side: "), "{log}");
+    assert_eq!(says(), "two 5 script\n");
+    assert_eq!(kept_records(&target).len(), 1, "only the newest is kept");
+
+    // A changed input of the build script has that run again.
+    give_all_up(&p);
+    write(p.root.join("said"), "again");
+    let log = run(&["build"], &[]);
+    assert!(log.contains("continuing in-place"), "{log}");
+    assert_eq!(says(), "two 5 again\n");
+
+    // Another command goes on from it too, and has a record of its own.
+    give_all_up(&p);
+    let log = run(&["build", "--locked"], &[]);
+    assert!(
+        log.contains("up-to-date build") || log.contains("resting on another command's build"),
+        "{log}"
+    );
+    assert!(!log.contains("Compiling"), "{log}");
+    assert_eq!(kept_records(&target).len(), 2);
+
+    // What came of all this is what Cargo makes of the same sources.
+    edit_leaf(&p.root, "three");
+    run(&["build"], &[]);
+    let used = p.count("kept_record_used");
+    edit_leaf(&p.root, "four");
+    let log = run(&["build"], &[]);
+    assert!(log.contains("continuing in-place"), "{log}");
+    assert!(!log.contains(KEPT), "the cache has this one: {log}");
+    assert_eq!(p.count("kept_record_used"), used);
+    assert_eq!(p.count("build_kept_here"), 0, "{}", p.stats());
+    assert_eq!(p.stale_for_cargo(&p.root, &target), 0);
+    assert_eq!(p.count("build_uncacheable"), 0, "{}", p.stats());
+    assert_as_from_nothing(&p, &target, "kept-from-nothing");
+}
+
+#[test]
+fn a_kept_record_is_believed_only_whole_and_only_for_the_cache_it_was_made_with() {
+    if !observes() {
+        return;
+    }
+    type Spoil = fn(&Project);
+    let cases: [(&str, Spoil); 6] = [
+        ("cut short", |p| {
+            let file = kept_records(&p.root.join("target")).remove(0);
+            let bytes = fs::read(&file).unwrap();
+            fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+        }),
+        ("changed", |p| {
+            let file = kept_records(&p.root.join("target")).remove(0);
+            let mut bytes = fs::read(&file).unwrap();
+            let at = bytes.len() - 100;
+            bytes[at] ^= 1;
+            fs::write(&file, bytes).unwrap();
+        }),
+        ("a link", |p| {
+            let file = kept_records(&p.root.join("target")).remove(0);
+            let moved = p.temp.path().join("moved");
+            fs::copy(&file, &moved).unwrap();
+            fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(moved, file).unwrap();
+        }),
+        ("gone", |p| {
+            let file = kept_records(&p.root.join("target")).remove(0);
+            fs::remove_file(file).unwrap();
+        }),
+        ("another secret", |p| {
+            fs::write(p.temp.path().join("cache/kept.key"), [7; 32]).unwrap();
+        }),
+        // Clearing the cache clears what it knew, wherever that is.
+        ("cleared", |p| {
+            p.run(&["gc", "0"]);
+        }),
+    ];
+    for (what, spoil) in cases {
+        let p = Project::whole();
+        p.run(&["build"]);
+        give_all_up(&p);
+        spoil(&p);
+        let hits = p.count("build_hit");
+        edit_leaf(&p.root, "two");
+        let out = success(p.command().env("JATO_LOG", "debug").arg("build"));
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(!log.contains("continuing in-place"), "{what}: {log}");
+        assert_eq!(p.count("build_hit"), hits, "{what}: {log}");
+        let ran = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(ran.stdout, b"two\n", "{what}");
+        // What was built since is kept anew, and is one to go on from.
+        give_all_up(&p);
+        edit_leaf(&p.root, "three");
+        let out = success(p.command().env("JATO_LOG", "debug").arg("build"));
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(log.contains("continuing in-place"), "{what}: {log}");
+    }
+
+    // Neither is it written nor read where it is not wanted.
+    let p = Project::whole();
+    let off = ("JATO_KEPT_BUILDS", "0");
+    success(p.command().env(off.0, off.1).arg("build"));
+    let target = p.root.join("target");
+    assert!(kept_records(&target).is_empty());
+    p.run(&["build"]);
+    assert_eq!(kept_records(&target).len(), 1, "a hit keeps it as well");
+    give_all_up(&p);
+    edit_leaf(&p.root, "two");
+    let out = success(
+        p.command()
+            .env(off.0, off.1)
+            .env("JATO_LOG", "debug")
+            .arg("build"),
+    );
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(!log.contains("continuing in-place"), "{log}");
+}
+
+#[test]
+fn programs_and_tests_start_from_a_kept_record_without_cargo() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("tests/said.rs"),
+        "#[test] fn said() { assert_eq!(leaf::value().len(), 8); }",
+    );
+    let log = p.temp.path().join("decisions.log");
+    let run = |args: &[&str]| -> (Output, String) {
+        let _ = fs::remove_file(&log);
+        let out = success(p.command().env("JATO_LOG", &log).args(args));
+        (out, fs::read_to_string(&log).unwrap_or_default())
+    };
+    // Twice, so that what is started the second time is known to be
+    // started without Cargo while the cache still has the record.
+    for args in [&["run"][..], &["test", "--test", "said"]] {
+        run(args);
+        let (_, before) = run(args);
+        give_all_up(&p);
+        let (out, after) = run(args);
+        let direct = |log: &str| log.contains("without target lock");
+        assert_eq!(
+            direct(&before),
+            direct(&after),
+            "{args:?}\n{before}\n{after}"
+        );
+        assert!(!after.contains("Cargo ran"), "{args:?}: {after}");
+        if args[0] == "run" {
+            assert_eq!(out.stdout, b"one:none\n");
+        }
+    }
+}
+
+#[test]
+fn a_build_the_cache_cannot_hold_is_one_to_go_on_from_where_it_was_made() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    // Room for each of the seven programs a build makes, but not for all
+    // of them: a third of what a cache with room for them stores.
+    for n in 0..6 {
+        write(
+            p.root.join(format!("src/bin/p{n}.rs")),
+            &format!("fn main() {{ println!(\"{n} {{}}\", leaf::value()); }}"),
+        );
+    }
+    let roomy = |args: &[&str]| {
+        let cache = p.temp.path().join("roomy");
+        success(p.command().env("JATO_CACHE_DIR", cache).args(args))
+    };
+    roomy(&["build"]);
+    let stats = roomy(&["stats", "--json"]).stdout;
+    let stats: serde_json::Value = serde_json::from_slice(&stats).unwrap();
+    let limit = stats["stored_bytes"].as_u64().unwrap() / 3;
+    let program = p.root.join("target/debug/p0");
+    p.clean();
+    let build = || {
+        let out = success(
+            p.command()
+                .env("JATO_MAX_SIZE", limit.to_string())
+                .env("JATO_LOG", "debug")
+                .arg("build"),
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let log = build();
+    assert!(log.contains("larger than half the cache"), "{log}");
+    assert!(
+        log.contains("This target directory keeps its record"),
+        "{log}"
+    );
+    edit_leaf(&p.root, "two");
+    let log = build();
+    assert!(log.contains("continuing in-place"), "{log}");
+    let ran = success(&mut Command::new(program));
+    assert_eq!(ran.stdout, b"0 two\n");
+}
+
+#[test]
+fn a_build_tied_to_its_checkout_stays_in_its_target_while_it_is_edited() {
+    if !observes() {
+        return;
+    }
+    // One that names its checkout and has a script that could, and one
+    // without either.
+    for tied in [true, false] {
+        let p = Project::whole();
+        let target = p.root.join("target");
+        if tied {
+            add_script(&p.root);
+        } else {
+            add_side(&p.root);
+        }
+        let main = |says: &str| {
+            let (forms, more) = if tied {
+                (
+                    " {} {}",
+                    ", include!(concat!(env!(\"OUT_DIR\"), \"/said.rs\")), env!(\"CARGO_MANIFEST_DIR\")",
+                )
+            } else {
+                ("", "")
+            };
+            write(
+                p.root.join("src/main.rs"),
+                &format!(
+                    "fn main() {{ println!(\"{says} {{}} {{}}{forms}\", leaf::value(), side::side(){more}); }}"
+                ),
+            );
+        };
+        let more = |said: &str| {
+            if tied {
+                format!(" {said} {}", p.root.display())
+            } else {
+                String::new()
+            }
+        };
+        let run = |args: &[&str], every: &str| {
+            let out = success(
+                p.command()
+                    .env("JATO_PUBLISH_EDITS", every)
+                    .env("JATO_LOG", "debug")
+                    .args(args),
+            );
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let says = || {
+            let out = success(&mut Command::new(target.join("debug/app")));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let given = || {
+            p.stats()["churn"]["whole build"]["published"]
+                .as_u64()
+                .unwrap()
+        };
+        const STAYS: &str = "this target directory alone keeps its record";
+
+        main("a");
+        let log = run(&["build"], "600");
+        assert!(!log.contains(STAYS), "nothing to go on from: {log}");
+        assert_eq!(given(), 1);
+
+        // Edit after edit, each from the one before it.
+        for (n, text) in ["two", "three"].into_iter().enumerate() {
+            edit_leaf(&p.root, text);
+            let log = run(&["build"], "600");
+            assert!(log.contains("continuing in-place"), "{log}");
+            assert_eq!(log.contains(STAYS), tied, "{log}");
+            assert_eq!(given(), if tied { 1 } else { n as u64 + 2 }, "{log}");
+            assert_eq!(
+                p.count("build_kept_here"),
+                if tied { n as u64 + 1 } else { 0 },
+                "{log}"
+            );
+            assert_eq!(says(), format!("a {text} 5{}\n", more("script")));
+            assert_eq!(kept_records(&target).len(), 1);
+            // The same again is answered where it is.
+            let hits = p.count("build_hit");
+            let log = run(&["build"], "600");
+            assert_eq!(p.count("build_hit"), hits + 1, "{log}");
+            assert!(!log.contains("Compiling"), "{log}");
+        }
+        if !tied {
+            continue;
+        }
+        // Another command rests on it. The cache has none of that one.
+        let log = run(&["build", "--locked"], "600");
+        assert!(
+            log.contains("up-to-date build") || log.contains("resting on another command's build"),
+            "{log}"
+        );
+        assert!(!log.contains("Compiling") && !log.contains(STAYS), "{log}");
+        assert_eq!(given(), 2);
+
+        // A changed input of the build script, and what it says instead.
+        write(p.root.join("said"), "again");
+        let log = run(&["build"], "600");
+        assert!(log.contains("continuing in-place"), "{log}");
+        assert!(log.contains(STAYS), "{log}");
+        assert_eq!(says(), format!("a three 5{}\n", more("again")));
+
+        // Another checkout starts from the one the cache was given.
+        let copy = checkout(&p, "beside");
+        add_script(&copy);
+        fs::copy(p.root.join("src/main.rs"), copy.join("src/main.rs")).unwrap();
+        fs::copy(p.root.join("build.rs"), copy.join("build.rs")).unwrap();
+        fs::copy(p.root.join("Cargo.toml"), copy.join("Cargo.toml")).unwrap();
+        let near = p.count("build_near");
+        success(p.command_in(&copy).arg("build"));
+        assert_eq!(p.count("build_near"), near + 1, "{}", p.stats());
+
+        // After a while the cache is given another, and at once where it
+        // was asked for every build.
+        main("b");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let log = run(&["build"], "2");
+        assert!(!log.contains(STAYS), "{log}");
+        main("c");
+        let log = run(&["build"], "600");
+        assert!(log.contains(STAYS), "{log}");
+        let before = given();
+        main("d");
+        run(&["build"], "0");
+        assert_eq!(given(), before + 1);
+        main("e");
+        let log = run(&["build"], "600");
+        assert!(log.contains(STAYS), "{log}");
+        assert_eq!(says(), format!("e three 5{}\n", more("again")));
+        assert_eq!(p.stale_for_cargo(&p.root, &target), 0);
+        assert_eq!(p.count("build_uncacheable"), 0, "{}", p.stats());
+
+        // File for file what a build of the same sources from nothing is.
+        let ours = files_in(&target);
+        p.clean();
+        success(
+            p.command()
+                .env("JATO_CACHE_DIR", p.temp.path().join("another-cache"))
+                .arg("build"),
+        );
+        let nothing = files_in(&target);
+        assert_eq!(
+            ours.keys().collect::<Vec<_>>(),
+            nothing.keys().collect::<Vec<_>>()
+        );
+        for (file, bytes) in &ours {
+            let name = file.file_name().unwrap().to_string_lossy();
+            assert!(
+                bytes == &nothing[file]
+                    || file.extension().is_some_and(|kind| kind == "rlib")
+                    || name.starts_with("dep-"),
+                "{} differs",
+                file.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_build_that_stays_in_its_target_is_given_to_the_cache_where_it_cannot() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { println!(\"{} {}\", env!(\"CARGO_MANIFEST_DIR\"), leaf::value()); }",
+    );
+    let build = |env: &[(&str, &str)]| {
+        let out = success(
+            p.command()
+                .env("JATO_PUBLISH_EDITS", "600")
+                .env("JATO_LOG", "debug")
+                .envs(env.iter().copied())
+                .arg("build"),
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let given = || {
+        p.stats()["churn"]["whole build"]["published"]
+            .as_u64()
+            .unwrap()
+    };
+    build(&[]);
+    assert_eq!(given(), 1);
+    // Where target directories keep nothing, and where other machines are
+    // given what is built here.
+    edit_leaf(&p.root, "two");
+    build(&[("JATO_KEPT_BUILDS", "0")]);
+    assert_eq!(given(), 2);
+    edit_leaf(&p.root, "three");
+    let remote = format!("file://{}", p.temp.path().join("remote").display());
+    let log = build(&[("JATO_REMOTE", &remote)]);
+    assert_eq!(given(), 3, "{log}");
+    edit_leaf(&p.root, "four");
+    let log = build(&[]);
+    assert_eq!(given(), 3, "{log}");
+    assert!(log.contains("alone keeps its record"), "{log}");
+}
+
+/// Tests built ahead in one process and run by another, as a script and a
+/// person do in turn, with the mask of each its own.
+#[test]
+fn a_command_under_another_umask_rests_on_a_kept_record() {
+    use std::os::unix::process::CommandExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_script(&p.root);
+    write(
+        p.root.join("tests/said.rs"),
+        "#[test] fn said() { assert!(!leaf::value().is_empty()); }",
+    );
+    let run = |mask: libc::mode_t, args: &[&str]| {
+        let mut cmd = p.command();
+        cmd.env("JATO_LOG", "debug").env("JATO_DIRECT_TEST", "0");
+        cmd.args(args);
+        // SAFETY: the child sets its own mask before it becomes Jato.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        String::from_utf8_lossy(&success(&mut cmd).stderr).into_owned()
+    };
+    let ahead = &["test", "--test", "said", "--no-run"][..];
+    let test = &["test", "--test", "said"][..];
+    run(0o077, ahead);
+    give_all_up(&p);
+    let log = run(0o022, test);
+    assert!(log.contains("resting on another command's build"), "{log}");
+    assert!(!log.contains("Compiling"), "{log}");
+    assert_eq!(p.count("kept_record_used"), 1);
+
+    // In turn, each time after an edit: the second has nothing to compile
+    // that the first one did not.
+    for text in ["two", "three"] {
+        edit_leaf(&p.root, text);
+        let log = run(0o077, ahead);
+        assert!(log.contains("Compiling leaf"), "{log}");
+        give_all_up(&p);
+        let log = run(0o022, test);
+        assert!(!log.contains("Compiling"), "{text}: {log}");
+    }
+    assert_eq!(p.count("build_uncacheable"), 0, "{}", p.stats());
 }

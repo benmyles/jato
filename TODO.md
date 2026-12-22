@@ -2,12 +2,18 @@
 
 ## Unreleased
 
+- [x] Keep a build’s record in its target directory, where the cache can give it up minutes after it was made: on one host every command in 25 worktrees started from another checkout’s build and had 220 to 300 of 700 compilations made again (0.22.330).
+- [x] Leave builds that went on in place and name their checkout out of the index: 243 an hour were stored there, each with up to 17,000 rows, for one that was ever put back (0.22.330).
+- [ ] Take a build made in this target directory under another umask for the same command where every file is in its place, instead of resting on it.
+- [ ] Rest on another command’s build after an edit where a script of that build made a directory in the target (`rest_on_over_stale` gives up there today, `rest_on_target` does not).
+- [ ] Where a start from another checkout’s build lacks files the cache has given up, have their compilations made again instead of turning the whole start down.
+- [ ] Give an existing stamp cache the in-place attribute: it can only be set on an empty file, so the file has to be copied while nobody writes to it.
 - [x] Give target directories a Btrfs subvolume of their own: 44 threads on one host waited at any moment for the one tree that holds every name below `/home` (0.22.329).
 - [ ] Divide the objects of a cache among several subvolumes. All builds of a host store there, and staged files are linked into place, which cannot cross a subvolume.
 - [ ] Give an existing target directory a subvolume when a command is about to replace all of it anyway.
 - [x] Hand out compiler places without a lock that every wrapper shares: 817 waiting compilers of 29 builds left 4 to 9 of 64 places in use, because each turn went through all of them (0.22.328).
 - [x] Spare watched programs the wait for the disk when they sync a file of the target directory: `cc` does it in every build script that looks for a C compiler, and on Btrfs it was behind 20 of 31 commits in a sample of one host (0.22.328).
-- [ ] A `jato test` straight after the same `jato test --no-run` in one target directory took a pinned record of another checkout to start from, put back 4 of 11,840 files and had 218 of 602 compilations made again, 309 s, where the target already held everything (`shiftup-v2`, December 22). Weigh what the target holds before starting from another checkout’s record, and let the two commands share one.
+- [x] A `jato test` straight after the same `jato test --no-run` in one target directory took a pinned record of another checkout to start from, put back 4 of 11,840 files and had 218 of 602 compilations made again, 309 s, where the target already held everything (`shiftup-v2`, December 22). The first ran under `umask 077` and the second under 022, which are two commands, and by then the cache had given the first one’s record up. The target directory has it now and the second rests on it (0.22.330).
 - [ ] A build script that runs unwatched still waits for the disk, as does a test that is run without being recorded.
 - [ ] Measure how long a place stays free between two compilers while many wait: 17 ms on average at a load of 200, where the wrapper that looks does so every 4 ms.
 - [x] Keep a command line by what giving its results up has cost as well as by its uses, remember a result that goes for a newer one of its command line, and say in `jato why` when a result that was made again is one the cache had held (0.22.301).

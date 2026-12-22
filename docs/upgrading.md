@@ -1,5 +1,13 @@
 # Upgrading Jato
 
+## Records in the target directory in 0.22.330
+
+Keep your cache and target directories. Existing records still work, and the first command of each kind in a target directory leaves its record there.
+
+You will see files named `.jato-kept-…` in your target directories, 1 to 4 MB each for a large workspace and one for each command you use there. `cargo clean` removes them with the rest. They are worthless without the cache directory they were written for. A copied target directory can bring them along, and nothing is believed that does not match the files beside it.
+
+A build that goes on where it was made and names its checkout is now given to the cache once an hour instead of every time. If something of yours reads `jato stats` to count recorded builds, add `build_kept_here` to `build_stored`’s share: a build that stays in its target directory counts in both. Set `JATO_PUBLISH_EDITS=0` to have every build stored in the cache, and `JATO_KEPT_BUILDS=0` to have nothing kept in target directories.
+
 ## Target directories in a Btrfs subvolume in 0.22.329
 
 Keep your cache. Existing records still work.

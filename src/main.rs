@@ -53,6 +53,7 @@ mod diag {
 mod facts;
 mod install_lock;
 mod jobs;
+mod kept;
 mod manifest;
 mod mount;
 mod observe;
@@ -1472,6 +1473,13 @@ fn report(stats: &cas::Stats) -> String {
                 "           {continued} of those made continued in-place in an already-built target"
             );
         }
+        let (stayed, reused) = (count("build_kept_here"), count("kept_record_used"));
+        if stayed + reused > 0 {
+            let _ = writeln!(
+                out,
+                "           {stayed} recorded in their target directory alone, {reused} records found there that the cache had not"
+            );
+        }
         const LEFT_TO_CARGO_REASONS: &[(&str, &str)] = &[
             ("left_to_cargo_edit_window", "edit_window"),
             ("left_to_cargo_busy", "busy"),
@@ -2141,6 +2149,8 @@ fn report(stats: &cas::Stats) -> String {
         "build_near",
         "build_seeded",
         "build_continued",
+        "build_kept_here",
+        "kept_record_used",
         "tool_hit",
         "tool_miss",
         "tool_stored",

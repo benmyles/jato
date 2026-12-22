@@ -65,7 +65,10 @@ macro_rules! counters {
         pub fn counter_slot(name: &str) -> Option<usize> {
             match name {
                 $(stringify!($key) => Some(Counter::$key as usize),)+
-                _ => None,
+                _ => MORE_COUNTERS
+                    .iter()
+                    .position(|more| *more == name)
+                    .map(|at| MAX_COUNTERS + at),
             }
         }
     };
@@ -267,6 +270,18 @@ counters! {
     index_worker_syncs,
     index_flushes,
     hidden_again,
+}
+
+/// The table above is full: the counts of misses follow it. These are kept
+/// where the last writer classes would have been, and their slots go on
+/// from `MAX_COUNTERS`. APPEND ONLY as well.
+const MORE_COUNTERS: &[&str] = &["build_kept_here", "kept_record_used"];
+const MORE_SLOTS: usize = 24;
+const _: () = assert!(MORE_COUNTERS.len() <= MORE_SLOTS);
+
+/// The names of all counters that have a slot.
+pub fn counter_names() -> impl Iterator<Item = &'static str> {
+    COUNTER_NAMES.iter().chain(MORE_COUNTERS).copied()
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -713,7 +728,33 @@ struct Slot {
     mtime: AtomicI64,
     ctime: AtomicI64,
     digest: [AtomicU64; 4],
-    _pad: [u64; 5],
+    /// Says that the fields belong together, where `seq` has `CHECKED`.
+    check: AtomicU64,
+    _pad: [u64; 4],
+}
+
+/// Set in the sequence of a slot that has a check word, which an earlier
+/// Jato neither writes nor looks at. A slot takes two cache lines. Where the
+/// machine goes down while the page is written out, one can reach the disk
+/// without the other, and the sequence is in only one of them. A filesystem
+/// that writes in place does nothing about that.
+const CHECKED: u64 = 1 << 63;
+
+#[inline]
+fn slot_check(stamp: &Stamp, digest: &[u64; 4]) -> u64 {
+    let fields = [
+        stamp.dev,
+        stamp.ino,
+        stamp.size,
+        stamp.mtime as u64,
+        stamp.ctime as u64,
+    ];
+    let mut z = 0x9e37_79b9_7f4a_7c15_u64;
+    for word in fields.iter().chain(digest) {
+        z = (z ^ word).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^= z >> 29;
+    }
+    z
 }
 
 const _: () = assert!(std::mem::size_of::<Slot>() == SLOT_BYTES);
@@ -765,9 +806,9 @@ struct WriterCounters {
     unlink_us: AtomicU64,
 }
 
-// Keep the first 17 groups in place. The last two unused writer
-// reservations in the zeroed v3 page now hold DirectTest counters.
-const WRITER_SLOTS: usize = 22;
+// Keep the first 17 groups in place. The last unused writer reservations
+// in the zeroed v3 page now hold more counters and the DirectTest ones.
+const WRITER_SLOTS: usize = 19;
 const TEST_FALLBACK_SLOTS: usize = 16;
 const _: () = assert!(WRITERS.len() <= WRITER_SLOTS);
 const _: () = assert!(TestFallback::ALL.len() <= TEST_FALLBACK_SLOTS);
@@ -783,6 +824,7 @@ struct Header {
     /// Lock-free monotonic telemetry counters shared across all processes.
     counters: [AtomicU64; MAX_COUNTERS],
     writers: [WriterCounters; WRITER_SLOTS],
+    more: [AtomicU64; MORE_SLOTS],
     test_fallbacks: [AtomicU64; TEST_FALLBACK_SLOTS],
     removals: [RemovalCounters; 13],
     /// Keep the seconds field for older writers. Only trust the precise
@@ -798,6 +840,7 @@ struct Header {
 const _: () = assert!(std::mem::offset_of!(Header, counters) == 32);
 const _: () = assert!(std::mem::offset_of!(Header, writers) == 2112);
 const _: () = assert!(std::mem::size_of::<WriterCounters>() == 64);
+const _: () = assert!(std::mem::offset_of!(Header, more) == 3328);
 const _: () = assert!(std::mem::offset_of!(Header, test_fallbacks) == 3520);
 const _: () = assert!(std::mem::offset_of!(Header, removals) == 3648);
 const _: () = assert!(std::mem::size_of::<RemovalCounters>() == 32);
@@ -911,8 +954,8 @@ fn default_stamps_mb() -> usize {
         return 128;
     }
     let ram_mib = (pages as u128 * page_size as u128) >> 20;
-    let target = (ram_mib / 512).clamp(128, 512) as usize;
-    // Floor to power of 2 (128, 256, or 512).
+    let target = (ram_mib / 512).clamp(128, 1024) as usize;
+    // Floor to power of 2 (128, 256, 512 or 1024).
     1usize << (usize::BITS - 1 - target.leading_zeros())
 }
 
@@ -1028,6 +1071,9 @@ impl StampCache {
             // Truncate to 0 first so stale bytes are guaranteed zeroed via
             // sparse pages without allocating physical blocks up front.
             file.set_len(0)?;
+            // Every process writes to pages all over this file. Copied on
+            // write, each page written out is a new extent.
+            crate::own_tree::write_in_place(&file);
             file.set_len(map_len as u64)?;
         }
 
@@ -1175,7 +1221,10 @@ impl StampCache {
         for (dst, &w) in slot.digest.iter().zip(&words) {
             dst.store(w, Ordering::Relaxed);
         }
-        slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+        slot.check
+            .store(slot_check(&stamp, &words), Ordering::Relaxed);
+        slot.seq
+            .store(seq.wrapping_add(2) | CHECKED, Ordering::Release);
     }
 
     /// Approximate count of populated slots (for `jato stats`).
@@ -1217,8 +1266,11 @@ impl StampCache {
     /// Increment a lock-free monotonic counter in the shared mmap header.
     #[inline]
     pub fn add_counter(&self, slot: usize, delta: u64) {
-        if delta > 0 && slot < MAX_COUNTERS {
-            self.header().counters[slot].fetch_add(delta, Ordering::Relaxed);
+        let hdr = self.header();
+        if delta > 0
+            && let Some(counter) = hdr.counters.iter().chain(&hdr.more).nth(slot)
+        {
+            counter.fetch_add(delta, Ordering::Relaxed);
         }
     }
 
@@ -1312,8 +1364,9 @@ impl StampCache {
     pub fn read_counters(&self) -> Vec<(&'static str, u64)> {
         let hdr = self.header();
         let mut out = Vec::new();
-        for (idx, &name) in COUNTER_NAMES.iter().enumerate() {
-            let v = hdr.counters[idx].load(Ordering::Relaxed);
+        let more = MORE_COUNTERS.iter().zip(&hdr.more);
+        for (&name, counter) in COUNTER_NAMES.iter().zip(&hdr.counters).chain(more) {
+            let v = counter.load(Ordering::Relaxed);
             if v > 0 {
                 out.push((name, v));
             }
@@ -1494,19 +1547,21 @@ fn read_slot(slot: &Slot) -> Option<(Stamp, Digest)> {
             slot.digest[2].load(Ordering::Relaxed),
             slot.digest[3].load(Ordering::Relaxed),
         ];
+        let check = slot.check.load(Ordering::Relaxed);
         fence(Ordering::Acquire);
         let s2 = slot.seq.load(Ordering::Relaxed);
         if s1 == s2 {
-            return Some((
-                Stamp {
-                    dev,
-                    ino,
-                    size,
-                    mtime,
-                    ctime,
-                },
-                words_to_digest(w),
-            ));
+            let stamp = Stamp {
+                dev,
+                ino,
+                size,
+                mtime,
+                ctime,
+            };
+            if s1 & CHECKED != 0 && check != slot_check(&stamp, &w) {
+                return None;
+            }
+            return Some((stamp, words_to_digest(w)));
         }
     }
     None
@@ -1515,6 +1570,79 @@ fn read_slot(slot: &Slot) -> Option<(Stamp, Digest)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slot_that_reached_the_disk_by_halves_is_not_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = StampCache::open(dir.path()).unwrap();
+        let stamp = Stamp {
+            dev: 9,
+            ino: 70,
+            size: 5,
+            mtime: 1_700_000_000_000_000_000,
+            ctime: 1_700_000_000_000_000_001,
+        };
+        let edited = Stamp {
+            size: 6,
+            mtime: stamp.mtime + 77,
+            ctime: stamp.ctime + 77,
+            ..stamp
+        };
+        let slot = || {
+            let found = cache.bucket(stamp.dev, stamp.ino).iter().find(|slot| {
+                slot.seq.load(Ordering::Relaxed) != 0
+                    && slot.ino.load(Ordering::Relaxed) == stamp.ino
+            });
+            found.unwrap()
+        };
+        let line = |at: usize| {
+            let start = std::ptr::from_ref(slot()).cast::<u8>();
+            unsafe { start.add(at * 64).cast::<[u8; 64]>() }
+        };
+        let read = |at: usize| unsafe { line(at).read_volatile() };
+        let write = |at: usize, bytes: [u8; 64]| unsafe {
+            line(at).cast_mut().write_volatile(bytes);
+        };
+        cache.put(&stamp, [1; 32]);
+        assert_eq!(cache.get(&stamp), Some([1; 32]));
+        let before = [read(0), read(1)];
+        cache.put(&edited, [2; 32]);
+        let after = [read(0), read(1)];
+        assert_eq!(cache.get(&edited), Some([2; 32]));
+
+        // Either half can be the one that was written.
+        write(1, before[1]);
+        assert_eq!(cache.get(&edited), None);
+        assert_eq!(cache.get(&stamp), None);
+        write(0, before[0]);
+        assert_eq!(cache.get(&stamp), Some([1; 32]));
+        write(1, after[1]);
+        assert_eq!(cache.get(&stamp), None);
+        assert_eq!(cache.get(&edited), None);
+        // The next one to look at the file writes the slot again.
+        cache.put(&edited, [2; 32]);
+        assert_eq!(cache.get(&edited), Some([2; 32]));
+
+        // An earlier Jato writes no check, and what it wrote is taken as
+        // it always was. Over a slot that has one it leaves the old one.
+        let seq = slot().seq.load(Ordering::Relaxed);
+        slot().check.store(0, Ordering::Relaxed);
+        assert_eq!(cache.get(&edited), None);
+        slot().seq.store(seq & !CHECKED, Ordering::Relaxed);
+        assert_eq!(cache.get(&edited), Some([2; 32]));
+    }
+
+    #[test]
+    fn a_new_stamp_cache_is_written_in_place_on_btrfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = StampCache::open(dir.path()).unwrap();
+        let file = fs::File::open(dir.path().join("stamps-v3.cache")).unwrap();
+        assert_eq!(
+            crate::own_tree::is_written_in_place(&file),
+            crate::own_tree::is_on_btrfs(dir.path())
+        );
+        drop(cache);
+    }
 
     #[test]
     fn legacy_file_digests_cannot_answer_raw_or_hardlink_lookups() {
@@ -2130,14 +2258,37 @@ mod tests {
         for (index, name) in COUNTER_NAMES.iter().enumerate() {
             assert_eq!(counter_slot(name), Some(index));
         }
+        for (index, name) in MORE_COUNTERS.iter().enumerate() {
+            assert_eq!(counter_slot(name), Some(MAX_COUNTERS + index));
+        }
         assert_eq!(counter_slot("index_worker_syncs"), Some(190));
         assert_eq!(counter_slot("index_flushes"), Some(191));
         // The last one there is room for before the counts of misses.
         assert_eq!(counter_slot("hidden_again"), Some(192));
         assert_eq!(COUNTER_NAMES.len() + PRODUCERS.len(), MISSES_END);
+        assert_eq!(counter_slot("build_kept_here"), Some(256));
+        assert_eq!(counter_slot("kept_record_used"), Some(257));
         assert_eq!(counter_slot("index_writer_typo"), None);
-        let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
-        assert_eq!(unique.len(), COUNTER_NAMES.len());
+        let unique: std::collections::HashSet<&str> = counter_names().collect();
+        assert_eq!(unique.len(), COUNTER_NAMES.len() + MORE_COUNTERS.len());
+        // Each is counted by itself, and by nothing else in the page.
+        let dir = tempfile::tempdir().unwrap();
+        let stamps = StampCache::open(dir.path()).unwrap();
+        for (index, name) in counter_names().enumerate() {
+            stamps.add_counter(counter_slot(name).unwrap(), index as u64 + 1);
+        }
+        stamps.add_counter(MAX_COUNTERS + MORE_SLOTS, 1);
+        let read: HashMap<_, _> = stamps.read_counters().into_iter().collect();
+        for (index, name) in counter_names().enumerate() {
+            assert_eq!(read[name], index as u64 + 1, "{name}");
+        }
+        assert!(stamps.churn().values().all(|kind| kind.published == 0));
+        assert!(
+            stamps
+                .index_writers()
+                .values()
+                .all(|class| class.writes == 0)
+        );
     }
 
     #[test]

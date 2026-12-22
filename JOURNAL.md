@@ -1,5 +1,42 @@
 # Work journal
 
+## 2026-12-22 · Jato 0.22.330
+
+Every command in a ShiftUp worktree on the shared host compiled 220 to 300 crates again, whatever had been edited.
+
+Findings (25 worktrees and one cache of 220 GiB, `jato why` of live commands):
+
+- `build`, `test` and `test` in three worktrees started from the build of another worktree, because the cache had no record of their own last build. They had 272 of 640, 253 of 698 and 253 of 698 compilations made again and 69 to 73 build scripts run again. The files of their own last build were all in place.
+- A build’s record lasted 1 to 20 minutes. About half went for newer builds of the same command in other worktrees and half for room. 69 records of builds named 164.8 GB of files.
+- 243 whole builds an hour were stored and 455 given up. Each has up to 17,000 rows in the index, and storing or removing one held the index’s writer for 1 to 2.5 s. In 48 hours of explanations 18 commands were answered by a recorded build.
+- `just evals-build` ran under `umask 077` and `just evals` after it under 022, which makes two commands of them. The second found no record of the first and had 218 of 602 compilations made again.
+
+Changes:
+
+- `src/kept.rs`: the target directory keeps the record of its newest build of each command, with what the index holds beside it (the output, the launch record, the test selection). `Store::entry_here`, `record`, `detail`, `get_aux` and `get_check_plan` fall back to it. It has a stamp made with a secret of the cache directory. A whole hit writes the file where there is none yet.
+- A build that went on in place and is tied to its checkout is kept there and nowhere else (`stays_here`). Its outputs are named without staging them (`Store::name_many`). The cache is given one an hour from each target directory, unless another gave it that command within ten minutes.
+- `rest_on_target` and `rest_on_over_stale` say why they pass over another command’s build.
+- A new stamp cache on Btrfs is written in place and may have 1 GiB on a machine with that much memory. The host’s had been the file with the most small writes: 23% of all new extents. Btrfs keeps no checksums of such a file, so each slot has a check word of its own.
+- Two counters, `build_kept_here` and `kept_record_used`, in the last three unused groups of the stamp cache’s header. The table of counters was full.
+
+Checked on a private clone of that workspace (728 compilations, 74 build scripts, 13,373 files) on a second disk, with a cache of its own:
+
+- From nothing with 16 compilers at a time, next to the host’s other work: 1,357 s. The record in the target directory takes 1.6 MB.
+- After an edit to one program: 4.2 s for the whole command, 1 of 728 compilations made again. Recording took 0.5 s of it, mostly to look at the inputs. Writing the record took 23 ms, and nothing went to the index.
+
+Tests added:
+
+| test | without the change | with it |
+|---|---|---|
+| `cargo::a_target_goes_on_from_its_own_build_once_the_cache_has_given_the_record_up` | Cargo looks at everything, and the build is answered crate by crate | an unchanged build is put back in place, an edit compiles two crates, a changed input runs the script again, `--locked` rests on it; the files are those of a build from nothing |
+| `cargo::a_kept_record_is_believed_only_whole_and_only_for_the_cache_it_was_made_with` | – | a record cut short, changed, linked, gone, under another secret or from before `gc 0` is left alone |
+| `cargo::programs_and_tests_start_from_a_kept_record_without_cargo` | Cargo runs | they start at once, as they do while the cache has the record |
+| `cargo::a_build_the_cache_cannot_hold_is_one_to_go_on_from_where_it_was_made` | the next build starts over | it goes on in place |
+| `cargo::a_command_under_another_umask_rests_on_a_kept_record` | compiles again | compiles nothing |
+| `cargo::a_build_tied_to_its_checkout_stays_in_its_target_while_it_is_edited` | every build is stored | one is; the rest stay, and the files are those of a build from nothing |
+| `cargo::a_build_that_stays_in_its_target_is_given_to_the_cache_where_it_cannot` | – | stored with a writable remote cache and with `JATO_KEPT_BUILDS=0` |
+| `kept::tests` (3), `stamps::tests::a_slot_that_reached_the_disk_by_halves_is_not_believed`, `stamps::tests::a_new_stamp_cache_is_written_in_place_on_btrfs` | – | the forms on disk |
+
 ## 2026-12-22 · Jato 0.22.329
 
 With compiler places handed out again (0.22.328), the builds on the shared host waited for the next thing: the one tree in which Btrfs keeps every name below `/home`.

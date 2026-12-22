@@ -153,6 +153,13 @@ impl Drop for NewTarget {
     }
 }
 
+/// Have this file, which is still empty, written where it is and not
+/// copied on every write. The filesystem then keeps no checksums of it: only
+/// for a file whose records say themselves whether they are whole.
+pub fn write_in_place(file: &std::fs::File) {
+    let _ = sys::write_in_place(file);
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -204,6 +211,22 @@ mod sys {
 
     pub(super) fn on_btrfs(dir: &Path) -> bool {
         File::open(dir).is_ok_and(|dir| is_btrfs(&dir))
+    }
+
+    /// From linux/fs.h.
+    const NOCOW: libc::c_long = 0x0080_0000;
+
+    pub(super) fn write_in_place(file: &File) -> io::Result<()> {
+        if !is_btrfs(file) {
+            return Ok(());
+        }
+        let want = flags(file)? | NOCOW;
+        check(unsafe { libc::ioctl(file.as_raw_fd(), SETFLAGS as _, &raw const want) })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_written_in_place(file: &File) -> bool {
+        flags(file).is_ok_and(|flags| flags & NOCOW != 0)
     }
 
     /// With quotas, every subvolume leaves a group behind that somebody has
@@ -369,6 +392,15 @@ mod sys {
         false
     }
 
+    pub(super) fn write_in_place(_: &std::fs::File) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_written_in_place(_: &std::fs::File) -> bool {
+        false
+    }
+
     pub(super) fn create(_: &Path) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
@@ -376,6 +408,16 @@ mod sys {
     pub(super) fn replace(_: &Path) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn is_written_in_place(file: &std::fs::File) -> bool {
+    sys::is_written_in_place(file)
+}
+
+#[cfg(test)]
+pub(crate) fn is_on_btrfs(dir: &Path) -> bool {
+    sys::on_btrfs(dir)
 }
 
 #[cfg(test)]
