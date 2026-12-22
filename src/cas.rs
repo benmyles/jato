@@ -336,7 +336,33 @@ pub fn cache_dir() -> Result<PathBuf> {
         })
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache/jato")))
         .context("set JATO_CACHE_DIR to a private local directory")?;
-    Ok(env::current_dir()?.join(dir))
+    Ok(without_going_up(&env::current_dir()?.join(dir)))
+}
+
+/// `dir` by a name that nowhere goes up again. What a program did in the
+/// cache is told from what else it did by the names the kernel has for the
+/// files, and none of them holds a `..`: with one in the cache's own name
+/// every compiler seemed to change files it had read, and nothing was kept.
+fn without_going_up(dir: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut plain = PathBuf::new();
+    for part in dir.components() {
+        match part {
+            Component::CurDir => (),
+            Component::ParentDir => {
+                // The way up from a link starts where the link leads. What
+                // is not there yet is no link.
+                if fs::symlink_metadata(&plain).is_ok_and(|m| m.is_symlink())
+                    && let Ok(real) = fs::canonicalize(&plain)
+                {
+                    plain = real;
+                }
+                plain.pop();
+            }
+            other => plain.push(other),
+        }
+    }
+    plain
 }
 
 /// The first command that needs the cache directory makes it. It gets a
@@ -17579,6 +17605,32 @@ mod tests {
         }
         assert_eq!(store.get_check_plan(b"test-plan").unwrap(), b"verified");
         assert!(store.has_object(&digest));
+    }
+
+    #[test]
+    fn the_name_of_the_cache_goes_nowhere_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(tmp.join("a/b/c")).unwrap();
+        std::os::unix::fs::symlink("a/b/c", tmp.join("link")).unwrap();
+        std::os::unix::fs::symlink("a", tmp.join("short")).unwrap();
+        for (said, meant) in [
+            ("a/cache", "a/cache"),
+            ("a/../cache", "cache"),
+            ("a/b/../../cache", "cache"),
+            ("a/./b/../cache", "a/cache"),
+            // Not there yet: made on the way, and left out all the same.
+            ("new/../cache", "cache"),
+            // Up from where a link leads. A link that is gone through and
+            // not left again keeps its name.
+            ("link/../cache", "a/b/cache"),
+            ("link/../../cache", "a/cache"),
+            ("short/b/../cache", "short/cache"),
+            ("link/cache", "link/cache"),
+        ] {
+            assert_eq!(without_going_up(&tmp.join(said)), tmp.join(meant), "{said}");
+        }
+        assert_eq!(without_going_up(Path::new("/../../x")), Path::new("/x"));
     }
 
     #[test]

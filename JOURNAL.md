@@ -1,5 +1,23 @@
 # Work journal
 
+## 2026-12-22 · Jato 0.22.334
+
+Five faults that showed on the shared host while 0.22.333 was tested there, each in a run in twenty or fewer.
+
+Findings:
+
+- Two processes that opened the index while the last one that had used it was still unmapping it were refused: “Resource temporarily unavailable”. The lock on the data file belongs to the open file, and a mapping keeps that open. With 3.7 GB of index the unmapping takes a while.
+- A build whose script looks for a C compiler had looked at every mounted filesystem of the machine. libmdbx goes through all of them to learn whether the index is on a network filesystem, until one has the index’s device. A Btrfs subvolume has a device no mount has. A disk taken out or a session that ended was then reason enough not to put the build back.
+- With `..` in the name of the cache directory no compilation was recorded: the names the kernel reports for files in the cache hold none, so what Jato itself did there counted as the compiler’s doing.
+- rustc gives its temporary directory six random letters. Two compilers that begin in the same instant draw the same ones. The second is refused the name and takes another, and its record asked for the first one’s directory from then on.
+
+Changes:
+
+- `lck_destroy` gives up the lock on the data file before it closes the lock file, and `Env::open` comes back when it is refused, because an earlier Jato still closes the other way.
+- `osal_check_fs_local` asks no mount where `statfs` already says that the filesystem is a local one.
+- `cache_dir` takes the way up out of the name once, following links as the kernel would.
+- `Report::forget_taken_names`: a name of that form that was refused at the first look, never looked at again and given up for another of the same form is no input.
+
 ## 2026-12-22 · Jato 0.22.333
 
 What builds had left behind on the shared host, and builds that were not recorded for reasons of no concern to them.

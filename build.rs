@@ -31,6 +31,10 @@ fn main() {
         // Reopen an idle index without flushing the temporary IPC header on Btrfs.
         .define("JATO_MDBX_TRANSIENT_LCK", "1")
         .define("JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE", "1")
+        // The last to close leaves the data file unlocked before anybody is let in.
+        .define("JATO_MDBX_DATA_LOCK_GOES_FIRST", "1")
+        // Nobody's mounts are gone through to learn that a filesystem is local.
+        .define("JATO_MDBX_KNOWS_LOCAL_FILESYSTEMS", "1")
         .opt_level(2)
         .warnings(false)
         .compile("jato_mdbx");

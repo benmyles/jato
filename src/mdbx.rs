@@ -112,6 +112,8 @@ unsafe extern "C" {
     fn jato_mdbx_is_unusable_handle(rc: c_int) -> c_int;
     #[cfg(test)]
     fn jato_mdbx_test_close_as_before(on: c_int);
+    #[cfg(test)]
+    fn jato_mdbx_test_linger(ms: std::ffi::c_uint);
     fn jato_mdbx_is_readers_full(rc: c_int) -> c_int;
 }
 
@@ -268,7 +270,8 @@ impl Drop for EnvInner {
     }
 }
 
-/// How often an index is opened again whose lock file had no mutexes.
+/// How often an index is opened again whose lock file had no mutexes, or
+/// whose data file another process was still leaving.
 const LOCKLESS_TRIES: u32 = 400;
 
 /// How often this process opened an index again for that.
@@ -292,10 +295,18 @@ fn apart(tries: u32) -> std::time::Duration {
 }
 
 /// Close as an earlier Jato did, which destroyed the mutexes of a lock
-/// file it left in place.
+/// file it left in place and kept the data file locked until it had
+/// unmapped it.
 #[cfg(test)]
 pub(crate) fn close_as_an_earlier_jato(on: bool) {
     unsafe { jato_mdbx_test_close_as_before(i32::from(on)) }
+}
+
+/// Take that long over every close, between giving up the locks and
+/// unmapping the data file.
+#[cfg(test)]
+pub(crate) fn linger_in_closing(ms: u32) {
+    unsafe { jato_mdbx_test_linger(ms) }
 }
 
 /// Shared handle to an open `libmdbx` environment. Cloning is cheap (`Arc`).
@@ -370,6 +381,15 @@ impl Env {
                     &mut raw,
                 )
             };
+            // The last process to close, if it is an earlier Jato, lets
+            // others in while it still holds the data file, and two of
+            // them that come at once are refused. It is gone in a moment.
+            if rc == libc::EAGAIN && !exclusive && tries < LOCKLESS_TRIES {
+                tries += 1;
+                OPENED_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(apart(tries));
+                continue;
+            }
             if let Err(error) = check(rc, "opening libmdbx environment") {
                 registry.release(&reg_key);
                 return Err(error);
@@ -1179,6 +1199,111 @@ mod tests {
             unusable, 0,
             "rounds in which a process could not use the index"
         );
+    }
+
+    /// The last process to close an index unmaps it after it has given up
+    /// its locks, and that takes as long as the index is large. Whoever
+    /// opens the index meanwhile is let in, two at once as well: the data
+    /// file used to be locked until it was unmapped, and two that had met
+    /// on the lock file were told that it was "temporarily unavailable". A
+    /// process of an earlier Jato still closes that way, and is waited for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_can_open_an_index_that_its_last_user_is_still_unmapping() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "JATO_TEST_OPENS_WHILE_UNMAPPED";
+        const LINGER: u64 = 1500;
+        let wait_for = |path: &Path| {
+            let since = std::time::Instant::now();
+            while !path.exists() {
+                assert!(since.elapsed().as_secs() < 30, "{}", path.display());
+                std::hint::spin_loop();
+            }
+        };
+        if let Some(spec) = std::env::var_os(CHILD) {
+            let spec = spec.into_string().unwrap();
+            let (dir, role) = spec.split_once('\n').unwrap();
+            let dir = Path::new(dir);
+            let path = dir.join("index-v3.mdbx");
+            if let Some(how) = role.strip_prefix("closes") {
+                close_as_an_earlier_jato(how == "-as-before");
+                let env = Env::open(&path, Geometry::default()).unwrap();
+                let mut rw = env.begin_rw().unwrap();
+                let dbi = rw.open_or_create_db("t").unwrap();
+                rw.put(dbi, b"kept", b"yes").unwrap();
+                rw.commit().unwrap();
+                linger_in_closing(LINGER as u32);
+                fs::write(dir.join("closing"), "").unwrap();
+                drop(env);
+                fs::write(dir.join("closed"), "").unwrap();
+                return;
+            }
+            fs::write(dir.join(format!("ready-{role}")), "").unwrap();
+            wait_for(&dir.join("go"));
+            let opened = Env::open(&path, Geometry::default()).and_then(|env| {
+                let still = !dir.join("closed").exists();
+                let ro = env.begin_ro()?;
+                let dbi = ro.open_db("t")?;
+                Ok((still, ro.exists(dbi, b"kept")?, opened_again()))
+            });
+            match opened {
+                Ok((still, true, again)) => {
+                    fs::write(dir.join(format!("said-{role}")), format!("{still} {again}"))
+                        .unwrap();
+                }
+                other => {
+                    let _ = writeln!(std::io::stderr(), "opener {role}: {other:?}");
+                    std::process::exit(5);
+                }
+            }
+            return;
+        }
+        for earlier in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let start = |role: &str| {
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "mdbx::tests::two_can_open_an_index_that_its_last_user_is_still_unmapping",
+                    ])
+                    .env(CHILD, format!("{}\n{role}", dir.display()))
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            };
+            let openers = ["1", "2"].map(&start);
+            for role in ["1", "2"] {
+                wait_for(&dir.join(format!("ready-{role}")));
+            }
+            let mut last = start(if earlier {
+                "closes-as-before"
+            } else {
+                "closes"
+            });
+            wait_for(&dir.join("closing"));
+            // The locks go in a moment. The mapping stays for a while.
+            std::thread::sleep(std::time::Duration::from_millis(LINGER / 5));
+            fs::write(dir.join("go"), "").unwrap();
+            for mut opener in openers {
+                assert!(
+                    opener.wait().unwrap().success(),
+                    "closed as before: {earlier}"
+                );
+            }
+            assert!(last.wait().unwrap().success());
+            let said = ["1", "2"].map(|role| {
+                let said = fs::read_to_string(dir.join(format!("said-{role}"))).unwrap();
+                let (still, again) = said.split_once(' ').unwrap();
+                (still == "true", again.parse::<u32>().unwrap())
+            });
+            if earlier {
+                assert!(said.iter().any(|(_, again)| *again > 0), "{said:?}");
+            } else {
+                assert_eq!(said, [(true, 0); 2]);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

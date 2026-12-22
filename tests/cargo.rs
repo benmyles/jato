@@ -1477,6 +1477,43 @@ fn a_new_cache_has_a_tree_of_its_own_unless_it_is_a_scratch_cache() {
     }
 }
 
+/// A name that goes up on its way to the cache is one none of the files in
+/// it is known by. Every compiler seemed to change what it had read there,
+/// and nothing was kept.
+#[test]
+fn a_cache_named_by_a_way_that_goes_up_again_keeps_results() {
+    if !observes() {
+        return;
+    }
+    for whole in [false, true] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        fs::create_dir(p.temp.path().join("beside")).unwrap();
+        let build = |log: &str| {
+            let log = p.temp.path().join(log);
+            success(
+                p.command()
+                    .env("JATO_CACHE_DIR", p.temp.path().join("beside/../up/cache"))
+                    .env("JATO_LOG", &log)
+                    .arg("build"),
+            );
+            fs::read_to_string(log).unwrap()
+        };
+        build("first");
+        assert!(p.temp.path().join("up/cache/objects").is_dir());
+        p.clean();
+        let second = build("second");
+        let answered = if whole { "[cargo] hit" } else { "[app] hit" };
+        assert!(
+            second.contains(answered) && !second.contains("had been read"),
+            "{second}"
+        );
+    }
+}
+
 #[test]
 fn why_reads_build_history_without_waiting_for_a_place() {
     if !observes() {
@@ -31632,6 +31669,69 @@ pub fn attempt(input:TokenStream)->TokenStream {
     assert_eq!(p.count("build_hit"), 1, "{}", why());
     assert_eq!(output(), b"false:false");
     assert!(scratch.is_dir());
+}
+
+/// Two compilers that begin in the same instant draw the same letters for
+/// the directory of their temporary files. The one that comes second is
+/// refused the name, takes another and has nothing to do with the first.
+#[test]
+fn a_name_another_compiler_had_drawn_is_no_input() {
+    if !observes() {
+        return;
+    }
+    for (whole, taken, other, counts) in [
+        (false, "rustcAAAAAA", "rustcBBBBBB", false),
+        (true, "rmetaAAAAAA", "rmetaBBBBBB", false),
+        // It took no other name of that kind: what it found counts.
+        (false, "rmetaAAAAAA", "rustcBBBBBB", true),
+        (false, "rustcAAAAA", "rustcBBBBB", true),
+    ] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let drawn = p.temp.path().join("drawn");
+        let source = p.temp.path().join("drawing.rs");
+        write(
+            &source,
+            r#"use std::{env, fs, os::unix::process::CommandExt, process::Command};
+fn main() {
+    let at = |name| std::path::Path::new(&env::var_os("DRAWN").unwrap()).join(env::var_os(name).unwrap());
+    if fs::create_dir(at("TAKEN")).is_ok() {
+        fs::remove_dir(at("TAKEN")).unwrap();
+    }
+    fs::create_dir(at("OTHER")).unwrap();
+    fs::remove_dir(at("OTHER")).unwrap();
+    panic!("{}", Command::new("rustc").args(env::args_os().skip(1)).exec());
+}"#,
+        );
+        let rustc = p.temp.path().join("drawing/rustc");
+        fs::create_dir(rustc.parent().unwrap()).unwrap();
+        success(Command::new("rustc").arg(&source).arg("-o").arg(&rustc));
+        // The compilers of one build would draw the same letters here.
+        let build = || {
+            let mut cmd = p.command();
+            cmd.env("RUSTC", &rustc)
+                .env("DRAWN", &drawn)
+                .env("TAKEN", taken)
+                .env("OTHER", other)
+                .args(["run", "-q", "-j1"]);
+            assert_eq!(success(&mut cmd).stdout, b"one:none\n");
+        };
+        fs::create_dir_all(drawn.join(taken)).unwrap();
+        build();
+        fs::remove_dir(drawn.join(taken)).unwrap();
+        p.clean();
+        let found = p.during(build);
+        let stats = p.stats();
+        if whole {
+            assert_eq!(p.count("build_hit"), 1, "{stats}");
+        } else {
+            let all = if counts { (0, 2) } else { (2, 0) };
+            assert_eq!(found, all, "{taken} {other} {stats}");
+        }
+    }
 }
 
 #[test]

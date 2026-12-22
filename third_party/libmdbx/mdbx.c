@@ -21545,6 +21545,10 @@ __cold int env_open(MDBX_env *env, mdbx_mode_t mode) {
   return rc;
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+extern unsigned jato_mdbx_lingers;
+#endif
+
 __cold int env_close(MDBX_env *env, bool resurrect_after_fork) {
   const unsigned flags = env->flags;
   env->flags &= ~ENV_INTERNAL_FLAGS;
@@ -21559,6 +21563,10 @@ __cold int env_close(MDBX_env *env, bool resurrect_after_fork) {
   rthc_lock();
   int rc = rthc_remove(env);
   rthc_unlock();
+#if !defined(_WIN32) && !defined(_WIN64)
+  if (unlikely(jato_mdbx_lingers))
+    usleep(1000 * jato_mdbx_lingers);
+#endif
 
 #if MDBX_ENABLE_DBI_LOCKFREE
   for (defer_free_item_t *next, *ptr = env->defer_free; ptr; ptr = next) {
@@ -24933,10 +24941,11 @@ int lck_upgrade(MDBX_env *env, bool dont_wait) {
   return rc;
 }
 
-#if defined(JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE)
-/* Jato: for tests of what an earlier Jato leaves behind as it closes. */
-int jato_mdbx_drowns_locks_as_before;
-#endif
+/* Jato: for tests of what an earlier Jato leaves behind as it closes, and
+ * of what others find while a process is between giving the locks up and
+ * unmapping the data file: how long it stays there, in milliseconds. */
+int jato_mdbx_closes_as_before;
+unsigned jato_mdbx_lingers;
 
 #if defined(JATO_MDBX_TRANSIENT_LCK) && defined(__linux__) && !MDBX_MMAP_NEEDS_JOLT
 /* Only used while holding both exclusive locks. The padding following
@@ -24991,7 +25000,7 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const uint32
      * their transactions (EINVAL), until all of them had gone at the same
      * moment. Nobody holds either mutex now, and whoever does take the
      * file for itself makes both anew. */
-    if (synced || jato_mdbx_drowns_locks_as_before)
+    if (synced || jato_mdbx_closes_as_before)
 #endif
     {
       rc = lck_ipclock_destroy(&lck->rdt_lock);
@@ -25036,6 +25045,15 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const uint32
    * be closed. But to avoid false-positive EACCESS and EDEADLK from the kernel,
    * locks should be released here explicitly with properly order. */
 
+#if defined(JATO_MDBX_DATA_LOCK_GOES_FIRST)
+  /* Jato: the data file is still mapped here, and a mapping keeps the open
+   * file. A lock that belongs to the open file goes with the last that
+   * keeps it, so closing the descriptor below would leave the data file
+   * locked until env_close() unmaps it, while the lock file, unmapped
+   * above, is free as soon as it is closed. */
+  if (op_setlk != F_SETLK && env->lazy_fd != INVALID_HANDLE_VALUE && !jato_mdbx_closes_as_before)
+    (void)lck_op(env->lazy_fd, op_setlk, F_UNLCK, 0, OFF_T_MAX);
+#endif
   /* close dxb and restore lock */
   if (env->dsync_fd != INVALID_HANDLE_VALUE) {
     if (unlikely(close(env->dsync_fd) != 0) && rc == MDBX_SUCCESS)
@@ -29735,6 +29753,25 @@ int osal_check_fs_incore(mdbx_filehandle_t handle) {
   return MDBX_RESULT_FALSE;
 }
 
+#if defined(JATO_MDBX_KNOWS_LOCAL_FILESYSTEMS) && (defined(__linux__) || defined(__gnu_linux__))
+static bool jato_local_filesystem(const unsigned type) {
+  switch (type) {
+  case 0xEF53 /* ext2, ext3, ext4 */:
+  case 0x9123683E /* Btrfs */:
+  case 0x58465342 /* XFS */:
+  case 0xF2F52010 /* F2FS */:
+  case 0xCA451A4E /* bcachefs */:
+  case 0x2FC12FC1 /* ZFS */:
+  case 0x01021994 /* tmpfs */:
+  case 0x858458F6 /* ramfs */:
+  case 0x794C7630 /* overlayfs */:
+    return true;
+  default:
+    return false;
+  }
+}
+#endif
+
 int osal_check_fs_local(mdbx_filehandle_t handle, int flags) {
 #if defined(_WIN32) || defined(_WIN64)
   if (globals.running_under_Wine && !(flags & MDBX_EXCLUSIVE))
@@ -29904,10 +29941,17 @@ int osal_check_fs_local(mdbx_filehandle_t handle, int flags) {
 
   char pathbuf[PATH_MAX];
   FILE *mounted = nullptr;
+#if defined(JATO_MDBX_KNOWS_LOCAL_FILESYSTEMS) && (defined(__linux__) || defined(__gnu_linux__))
+  /* Jato: these are on this machine, whatever they are mounted from. */
+  const bool local = jato_local_filesystem(type);
+#else
+  const bool local = false;
+#endif
 #if defined(__linux__) || defined(__gnu_linux__)
-  mounted = setmntent("/proc/mounts", "r");
+  if (!local)
+    mounted = setmntent("/proc/mounts", "r");
 #endif /* Linux */
-  if (!mounted)
+  if (!mounted && !local)
     mounted = setmntent("/etc/mtab", "r");
   if (mounted) {
     const struct mntent *ent;

@@ -1051,6 +1051,10 @@ impl DirectoryAttempt {
 #[derive(Default, Debug)]
 pub struct Report {
     pub(crate) directories: HashMap<PathBuf, DirectoryAttempt>,
+    /// Directories a program could not make because each was there, where
+    /// nothing had looked before. Like `directories` never sent across the
+    /// wire: see [`Report::forget_taken_names`].
+    refused: HashSet<PathBuf>,
     pub paths: HashMap<PathBuf, Access>,
     /// The stamp cache retains only the latest digest for an inode. Keep
     /// the earlier digest here until the whole build is recorded. Only
@@ -1094,6 +1098,44 @@ pub struct Report {
 }
 
 impl Report {
+    /// rustc gives a directory for its temporary files a name of its own:
+    /// six letters at random after `rustc` or `rmeta`. Two compilers that
+    /// begin to draw in the same instant draw the same letters. The second
+    /// is refused the name, takes another and never looks at the first
+    /// again, which is gone as soon as the other compiler is done. Which
+    /// names were free says nothing about what it made, and a record that
+    /// asked for that directory would never hold again.
+    pub(crate) fn forget_taken_names(&mut self) {
+        fn drawn(path: &Path) -> Option<(&Path, &[u8])> {
+            let (kind, letters) = path.file_name()?.as_bytes().split_at_checked(5)?;
+            (matches!(kind, b"rustc" | b"rmeta")
+                && letters.len() == 6
+                && letters.iter().all(u8::is_ascii_alphanumeric))
+            .then_some((path.parent()?, kind))
+        }
+        for path in std::mem::take(&mut self.refused) {
+            let Some(name) = drawn(&path) else { continue };
+            let left_alone = self.paths.get(&path).is_some_and(|a| {
+                a.kind == Kind::Dir
+                    && a.link.is_none()
+                    && a.listing.is_none()
+                    && !(a.repeated || a.read || a.executed || a.written || a.removed)
+            });
+            let took_another = left_alone
+                && self.paths.iter().any(|(other, a)| {
+                    a.kind == Kind::Absent
+                        && a.exclusive_create
+                        && a.created
+                        && a.removed
+                        && drawn(other) == Some(name)
+                });
+            if took_another {
+                self.paths.remove(&path);
+                self.directories.remove(&path);
+            }
+        }
+    }
+
     /// The loader can stat Cargo's search directory once, after an unsuccessful
     /// lookup there and before opening the compiler's own driver elsewhere.
     /// Keep every file probe, including the failed lookup. Only this directory
@@ -3436,6 +3478,13 @@ mod imp {
             let Some(path) = self.at_path(tid, fd, name, how, false) else {
                 return;
             };
+            if self.report.refused.len() < 64
+                && self.report.paths.get(&path).is_some_and(|a| {
+                    a.kind == Kind::Dir && a.probed && a.first == self.now && !a.repeated
+                })
+            {
+                self.report.refused.insert(path.clone());
+            }
             if self.report.directories.len() < 64
                 && self.config.programs_in.is_none()
                 && self.config.test_event_limit.is_none()
@@ -5019,6 +5068,7 @@ mod imp {
             state.owner.retain(|_, (scope, _)| *scope != Some(root));
             let mut report = tracker.report;
             report.events = state.events;
+            report.forget_taken_names();
             Some(report)
         }
     }
@@ -5321,6 +5371,7 @@ mod imp {
                 .explain(state.whole.config.recheck.as_ref());
             let mut report = std::mem::take(&mut state.whole.report);
             report.events = state.events;
+            report.forget_taken_names();
             match survivors {
                 Ok(Some(listener)) => {
                     report.survivors = true;
@@ -6712,6 +6763,69 @@ os.rmdir(sess)
         let (mut child, session) = spawn(&mut cmd, cfg).unwrap();
         assert!(child.wait().unwrap().success());
         session.finish()
+    }
+
+    /// Whoever starts a compiler through Jato has Jato open the index. In a
+    /// tree of its own the index is on a device no mount has, and libmdbx
+    /// went through all of them for it: a build whose script looked for a C
+    /// compiler had looked at every disk and every session of the machine,
+    /// and was not put back once one of them had gone.
+    #[test]
+    fn who_opens_the_index_asks_about_nobodys_mounts() {
+        const CHILD: &str = "JATO_TEST_OPENS_AN_INDEX";
+        const NAME: &str = "observe::tests::who_opens_the_index_asks_about_nobodys_mounts";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            if !dir.is_empty() {
+                let path = Path::new(&dir).join("index");
+                crate::mdbx::Env::open(&path, Default::default()).unwrap();
+            }
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap().join("cache");
+        crate::own_tree::create_dir(&dir).unwrap();
+        let mounts: Vec<PathBuf> = fs::read_to_string("/proc/self/mounts")
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split(' ').nth(1))
+            .filter(|at| !at.contains('\\'))
+            .map(PathBuf::from)
+            .collect();
+        let looked_at = |dir: &Path| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", NAME])
+                .env(CHILD, dir)
+                .stdout(std::process::Stdio::null());
+            let cfg = Config {
+                roots: crate::roots::Roots::default(),
+                test_event_limit: None,
+                fast: None,
+                ignore: Vec::new(),
+                unlisted: Vec::new(),
+                state: None,
+                programs_in: None,
+                vouched: Default::default(),
+                mount: None,
+                shown: None,
+                recheck: None,
+                predecessors: None,
+            };
+            let (mut child, session) = spawn(&mut cmd, cfg).unwrap();
+            assert!(child.wait().unwrap().success());
+            let report = session.finish();
+            let opened = report.paths.contains_key(&dir.join("index"));
+            let mut seen: Vec<PathBuf> = mounts
+                .iter()
+                .filter(|at| report.paths.contains_key(*at))
+                .cloned()
+                .collect();
+            seen.sort();
+            seen.dedup();
+            (opened, seen)
+        };
+        let (opened, without) = looked_at(Path::new(""));
+        assert!(!opened);
+        assert_eq!(looked_at(&dir), (true, without));
     }
 
     /// Whether a program waited is told by a pipe with a name: the kernel

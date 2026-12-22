@@ -61,7 +61,31 @@
  *   size is looked at in check_fstat), a kept one cannot. Whoever joins
  *   a kept file clears the idle hint, so that only a last close in good
  *   order leaves one. jato_mdbx_test_close_as_before() has a test close
- *   as an earlier Jato did, which other processes can still do. */
+ *   as an earlier Jato did, which other processes can still do.
+ *
+ * - JATO_MDBX_DATA_LOCK_GOES_FIRST, which build.rs defines, has a closing
+ *   process give up its lock on the data file before it closes the lock
+ *   file (lck_destroy). The data file is unmapped only later, in
+ *   env_close(), and until then a lock of the open file outlives its
+ *   descriptor. In between the lock file was free and all of the data
+ *   file still locked by the last process to close. One process that
+ *   opened the index then tried again until the mapping was gone. Two or
+ *   more found one another on the lock file, then no byte of the data
+ *   file free to say that they are there, and were refused (EAGAIN:
+ *   "Resource temporarily unavailable"). Env::open() comes back for that
+ *   error, because a process of an earlier Jato still closes that way.
+ *   jato_mdbx_test_linger() has a test stay in between.
+ *
+ * - JATO_MDBX_KNOWS_LOCAL_FILESYSTEMS, which build.rs defines, leaves the
+ *   list of mounts alone where statfs() already says that the filesystem
+ *   is a local one (osal_check_fs_local). The original goes through every
+ *   mount and asks about its directory until one is the data file's
+ *   device. A Btrfs subvolume, as a new cache of Jato's is one, has a
+ *   device of its own that no mount has, so all of them were asked about,
+ *   by every process that opens the index. Where a build script starts
+ *   such a process, for a C compiler, they became what the build had
+ *   looked at: a disk taken out or a session that ended was reason
+ *   enough not to put the build back. */
 #include "mdbx.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -130,18 +154,20 @@ int jato_mdbx_open(
     return MDBX_SUCCESS;
 }
 
-#if defined(JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE)
-extern int jato_mdbx_drowns_locks_as_before;
-#endif
+extern int jato_mdbx_closes_as_before;
+extern unsigned jato_mdbx_lingers;
 
 /* For tests: close as an earlier Jato did, which destroyed the mutexes of
- * a lock file it left in place. */
+ * a lock file it left in place, and kept the data file locked until it had
+ * unmapped it. */
 void jato_mdbx_test_close_as_before(int on) {
-#if defined(JATO_MDBX_LOCKS_OUTLIVE_AN_UNSTEADY_CLOSE)
-    jato_mdbx_drowns_locks_as_before = on;
-#else
-    (void)on;
-#endif
+    jato_mdbx_closes_as_before = on;
+}
+
+/* For tests: how long to stay between giving up the locks and unmapping
+ * the data file, in milliseconds. */
+void jato_mdbx_test_linger(unsigned ms) {
+    jato_mdbx_lingers = ms;
 }
 
 /* A transaction that could not start because the mutexes in the lock file
