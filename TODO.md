@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Compile a crate of a direct check as soon as those below have written their metadata, not when their compilers have also saved their state, which was about 8% of the time that 110 checks spent compiling (0.22.336). Going by each crate’s own dependencies would bring nothing on top: with every compiler waited for to its end it was 19,953 s level by level and 19,908 s crate by crate.
+- [x] Read the plans of a direct check ahead and decode them on several threads, and look at the libraries it needs on several (0.22.336).
+- [ ] Do the same for a single test, which prepares and compiles its crates one step after the other (`src/direct_test.rs`).
 - [x] Start a compiler from another checkout’s state where its own was saved under other options or is far from the sources: 31 of 219 crates in 28 target directories had such state (0.22.335).
 - [x] Keep the index in memory on a host whose builds need most of it, without reading more than is asked for (0.22.335).
 - [x] Name the file that sends a quick check to Cargo (0.22.335).
@@ -12,7 +15,6 @@
 - [x] Go on from the state of an earlier check, here or in another worktree, whatever a build script has told the source meanwhile: a digest in a variable had a crate of one workspace compiled from nothing, 165 s instead of 20 (0.22.334).
 - [x] Answer an unchanged check whatever else the shell has set: a variable with another number for every command kept all of them from being answered (0.22.334).
 - [ ] Leave a crate that was asked about uncompiled where nothing changed since a build compiled it, and show what the compiler said then: a check of the files of a whole task compiles them all today, and every crate between them.
-- [ ] Start a crate of a direct check as soon as the crates it uses are there, not when all of the crates before it are.
 - [ ] Go on with a direct check where a build script read a source that has changed and Cargo ran the script since: the newer plan of another command says what it printed.
 - [x] Find out why a large crate takes 20 s and more in a direct check with its saved state although nothing in it changed: what goes by the size of the crate (reading, expanding and lowering it, its metadata, the saved graph) is done each time, and a new type in a crate below has nearly all of it checked again (journal, 0.22.335).
 - [x] Compress large programs in their place where Btrfs could not: mold reserves their room first, and 436 of them took 130 GB on one host (0.22.333).

@@ -28,10 +28,10 @@ use crate::ofd_lock::{OfdLock, key_offset};
 use crate::overlay::{DirectRecord, IncIdentity};
 use crate::roots::{self, PlanLocation, Root, Roots};
 use crate::scan::{self, Digest};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -39,9 +39,11 @@ use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -3864,6 +3866,15 @@ pub(crate) fn digest_file_fast(path: &Path, stamps: &crate::stamps::StampCache) 
         return None;
     }
     digest_stamped_file(path, Stamp::of(&meta), stamps)
+}
+
+/// The digest of metadata whose compiler may still be at work. Having given
+/// the file this name, rustc links it into the state it saves, which moves
+/// the time of the last change and nothing else.
+fn digest_new_metadata(path: &Path, stamps: &crate::stamps::StampCache) -> io::Result<Digest> {
+    let (digest, stamp, _) = scan::digest_file(path, &[])?;
+    stamps.put(&stamp, digest);
+    Ok(digest)
 }
 
 pub(crate) fn digest_stamped_file(
@@ -9869,34 +9880,73 @@ fn format_slow_notice(tool_label: &str, elapsed_secs: u64, load1: f64, cpus: usi
     }
 }
 
+/// What somebody else wants of a compiler while it runs.
+struct Watch<'a> {
+    /// Set where its answer is no longer wanted.
+    stopped: &'a AtomicBool,
+    /// Where the metadata will be, which wasn't there before. rustc gives the
+    /// file this name when all of it is written, and another crate can be
+    /// compiled against it then. The compiler goes on to save its state,
+    /// which takes a tenth of its time and more.
+    metadata: &'a Path,
+    /// Called once when it is there.
+    metadata_written: &'a dyn Fn(),
+}
+
 fn wait_for_diagnostic(
     child: &mut std::process::Child,
     budget: &DiagBudget,
+    completion: Option<std::os::fd::OwnedFd>,
+) -> Result<ExitStatus> {
+    wait_watching(child, budget, completion, None)
+}
+
+fn wait_watching(
+    child: &mut std::process::Child,
+    budget: &DiagBudget,
     mut completion: Option<std::os::fd::OwnedFd>,
+    watch: Option<&Watch<'_>>,
 ) -> Result<ExitStatus> {
     use std::os::fd::AsRawFd;
-    let deadline = budget
-        .hard_deadline
-        .map(|(at, _)| at)
-        .or_else(|| budget.started.checked_add(budget.slow_goal));
+    let mut awaited = watch;
     loop {
         // Always collect an already-exited child before applying the deadline.
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        if let Some((end, secs)) = budget.hard_deadline {
-            if Instant::now() >= end {
-                // Each diagnostic child starts a dedicated process group.
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(budget.timeout_error(secs));
+        let given_up = match budget.hard_deadline {
+            Some((end, secs)) if Instant::now() >= end => Some(budget.timeout_error(secs)),
+            _ if watch.is_some_and(|w| w.stopped.load(Ordering::Acquire)) => {
+                Some(anyhow!(NOT_WANTED))
             }
-        } else {
-            budget.maybe_report_slow();
-            if budget.was_slow_reported() {
-                return Ok(child.wait()?);
-            }
+            _ => None,
+        };
+        if let Some(why) = given_up {
+            // Each diagnostic child starts a dedicated process group.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(why);
+        }
+        budget.maybe_report_slow();
+        let goal = || budget.started.checked_add(budget.slow_goal);
+        let mut deadline = match budget.hard_deadline {
+            Some((end, _)) => Some(end),
+            None if budget.was_slow_reported() => None,
+            None => goal(),
+        };
+        if let Some(watch) = awaited
+            && watch.metadata.exists()
+        {
+            (watch.metadata_written)();
+            awaited = None;
+        }
+        if watch.is_some() {
+            let tick = Duration::from_millis(if awaited.is_some() { 20 } else { 100 });
+            let next = Instant::now() + tick;
+            deadline = Some(deadline.map_or(next, |at| at.min(next)));
+        } else if deadline.is_none() {
+            return Ok(child.wait()?);
         }
         if let Some(fd) = &completion {
             let mut pfd = libc::pollfd {
@@ -9919,12 +9969,19 @@ fn wait_for_diagnostic(
     }
 }
 
+/// Why a compiler was stopped whose answer nobody waits for any more.
+const NOT_WANTED: &str = "stopped because a crate below failed";
+
+/// Why Cargo is asked where a compiler that had written its metadata failed
+/// all the same, or wrote other metadata the second time.
+const BUILT_UPON_NOTHING: &str = "a compiler failed after its metadata was used";
+
 fn capture_command_with_budget(
     cmd: Command,
     cwd: &Path,
     budget: &DiagBudget,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    capture_observed(cmd, cwd, budget, None)
+    capture_observed(cmd, cwd, budget, None, None)
 }
 
 fn capture_observed(
@@ -9932,6 +9989,7 @@ fn capture_observed(
     cwd: &Path,
     budget: &DiagBudget,
     compiler: Option<&mut crate::overlay::CompilerReads<'_>>,
+    watch: Option<&Watch<'_>>,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     budget.check_before_step()?;
     let mut stdout = tempfile::tempfile()?;
@@ -9949,7 +10007,7 @@ fn capture_observed(
         "starting compiler for diagnostics",
     ))?;
     let completion = crate::command::child_exit_fd(&child);
-    let status = wait_for_diagnostic(&mut child, budget, completion)?;
+    let status = wait_watching(&mut child, budget, completion, watch)?;
     stdout.rewind()?;
     stderr.rewind()?;
     let mut out_bytes = Vec::new();
@@ -9957,6 +10015,107 @@ fn capture_observed(
     stdout.read_to_end(&mut out_bytes)?;
     stderr.read_to_end(&mut err_bytes)?;
     Ok((status, out_bytes, err_bytes))
+}
+
+/// The compilers of a direct check, each with a thread that waits for it.
+struct Compilers<'scope, 'env, T> {
+    scope: &'scope thread::Scope<'scope, 'env>,
+    tell: mpsc::Sender<(usize, Word<T>)>,
+    said: mpsc::Receiver<(usize, Word<T>)>,
+    has_metadata: HashSet<usize>,
+    answers: HashMap<usize, T>,
+    stopped: Arc<AtomicBool>,
+    workers: Vec<thread::ScopedJoinHandle<'scope, ()>>,
+}
+
+/// What a thread says of the compiler it waits for.
+enum Word<T> {
+    /// Its metadata is written, and it goes on.
+    Metadata,
+    /// It has ended. Nothing where the thread panicked.
+    Answer(Option<T>),
+}
+
+impl<'scope, 'env, T: Send + 'scope> Compilers<'scope, 'env, T> {
+    fn new(scope: &'scope thread::Scope<'scope, 'env>) -> Self {
+        let (tell, said) = mpsc::channel();
+        Self {
+            scope,
+            tell,
+            said,
+            has_metadata: HashSet::new(),
+            answers: HashMap::new(),
+            stopped: Arc::new(AtomicBool::new(false)),
+            workers: Vec::new(),
+        }
+    }
+
+    /// Compile some crates that use nothing of one another. `run` stops its
+    /// compiler when the flag is set, and calls the function once when the
+    /// metadata is written.
+    fn start<I: Send + 'scope>(
+        &mut self,
+        items: Vec<(usize, I)>,
+        max_threads: usize,
+        run: impl Fn(&I, &AtomicBool, &dyn Fn()) -> T + Send + Sync + 'scope,
+    ) {
+        let threads = items.len().min(max_threads);
+        let shared = Arc::new((std::sync::Mutex::new(items.into_iter()), run));
+        self.workers.extend((0..threads).map(|_| {
+            let (tell, stopped, shared) = (self.tell.clone(), self.stopped.clone(), shared.clone());
+            self.scope.spawn(move || {
+                let (items, run) = &*shared;
+                loop {
+                    let next = items.lock().unwrap_or_else(|e| e.into_inner()).next();
+                    let Some((unit, item)) = next else { break };
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let say = |word| {
+                        let _ = tell.send((unit, word));
+                    };
+                    let answer = catch_unwind(AssertUnwindSafe(|| {
+                        run(&item, &stopped, &|| say(Word::Metadata))
+                    }));
+                    say(Word::Answer(answer.ok()));
+                }
+            })
+        }));
+    }
+
+    /// Wait for one more word from any of them.
+    fn listen(&mut self) -> Result<()> {
+        match self.said.recv()? {
+            (unit, Word::Metadata) => {
+                self.has_metadata.insert(unit);
+            }
+            (unit, Word::Answer(answer)) => {
+                let answer = answer.context("a diagnostic worker failed")?;
+                self.answers.insert(unit, answer);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T> Drop for Compilers<'_, '_, T> {
+    fn drop(&mut self) {
+        // Nobody asks for the answers of those that are still at work.
+        self.stopped.store(true, Ordering::Release);
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Crates that were given to compilers together, and what was known of them
+/// then for whoever takes the answers in.
+struct Level {
+    units: Vec<usize>,
+    fingerprints: HashMap<usize, Digest>,
+    state_dirs: HashMap<String, String>,
+    /// Crates above may be compiled against what these made.
+    built_upon: bool,
 }
 
 /// Record each completed phase, including the one where a direct check
@@ -11444,221 +11603,627 @@ fn try_direct_diag(
     let store_clones = store.supports_clones();
     let max_threads = thread::available_parallelism().map_or(8, |n| n.get());
 
-    let mut probe_marks = ProbeMarks::default();
-    for wave in waves {
-        budget.check_before_step()?;
+    struct WaveItemResult {
+        /// A crate above may have been given metadata that this compiler
+        /// announced and then lost to a second run.
+        took_back_metadata: bool,
+        quiet: bool,
+        observed: Option<CompilerInputs>,
+        unverified: Option<String>,
+        idx: usize,
+        success: bool,
+        raw_stderr: Vec<u8>,
+        retry: Option<tempfile::TempDir>,
+        diags: Vec<DiagItem>,
+        other_errors: Vec<DiagItem>,
+        saw_filtered_error: bool,
+        saw_other_error: bool,
+        fallback: RustcFallback,
+        depfile: PathBuf,
+        rmeta_path: PathBuf,
+    }
 
-        // Compute content-addressed fingerprints for this wave and reuse:
-        // 1. Previously rebuilt upstream `.rmeta`s (from `overlay/cache/` or
-        //    `<cache>/diag/shared/` across sibling worktrees) without re-running
-        //    `rustc`.
-        // 2. Strictly-verified cached diagnostic verdicts (`DiagVerdict`) when
-        //    every source, `.d` depfile input, upstream `.rmeta`, guard file,
-        //    compiler stamp, flags, and watched env match bit-for-bit.
-        let mut wave_fps: HashMap<usize, Digest> = HashMap::new();
-        let mut to_compile: Vec<usize> = Vec::with_capacity(wave.len());
-        let mut rmeta_hits = 0u64;
-        let mut verdict_hits = 0u64;
-        for idx in wave {
-            if reobserve.contains(&idx) {
-                // No fingerprint for this invocation. Neither consume
-                // nor publish cached metadata or a verdict for this plan.
-                to_compile.push(idx);
+    struct WaveItem {
+        idx: usize,
+        started_from: Option<String>,
+    }
+
+    // `made` is the metadata that was made or put back here so far.
+    let compile = |item: &WaveItem,
+                   made: &HashMap<String, PathBuf>,
+                   retry: Option<tempfile::TempDir>,
+                   stopped: &AtomicBool,
+                   metadata_written: &dyn Fn()|
+     -> Result<WaveItemResult> {
+        let idx = item.idx;
+        let incremental = retry.as_ref().map_or(overlay_inc.as_path(), |d| d.path());
+        let plan = plans[idx];
+        let requested = Instant::now();
+        let permit = budget.take_metadata(cache_dir_ref)?;
+        let permit_ms = requested.elapsed().as_millis();
+
+        let mut cmd = Command::new(&plan.program);
+        cmd.env_clear();
+        let has_out_dir_materialized = redirected.contains_key(&idx);
+        crate::overlay::compiler_env(&mut cmd, &plan.env, &plan.env_defaults, &reloc_roots);
+        // A compiler started here that crashes is dealt with here. Its
+        // report goes beside the overlay and not into the directory it
+        // runs in, which is the person's checkout.
+        if let Some(dir) = &crash_reports {
+            cmd.env("RUSTC_ICE", dir);
+        }
+
+        // For `clippy-driver` (`RUSTC_WORKSPACE_WRAPPER`), `plan.args[0]` is
+        // the wrapped `rustc` binary path and MUST stay at argv[1] ahead of
+        // any `-L` flags we prepend!
+        let mut a_idx = 0;
+        if plan.is_clippy
+            && let Some(first) = plan.args.first()
+            && !first.starts_with(b"-")
+            && Path::new(OsStr::from_bytes(first))
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|n| n.contains("rustc"))
+        {
+            let unm = reloc_roots
+                .unmark(first)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|| first.clone());
+            cmd.arg(OsString::from_vec(unm));
+            a_idx = 1;
+        }
+
+        // Prepend per-stem `-L dependency=<overlay>/deps/<stem>` ONLY for
+        // this plan's transitive rebuilt upstream stems (and materialized
+        // overlay target dirs for this plan) BEFORE Cargo's `-L` flags so
+        // freshly emitted `.rmeta`s shadow `target/` without exposing
+        // unrelated feature-unification stems to `rustc`.
+        if let Some(up_stems) = plan_up_stems.get(&idx) {
+            for stem in up_stems {
+                if made.contains_key(stem) {
+                    let d = overlay_deps.join(stem);
+                    if d.is_dir() {
+                        cmd.arg("-L").arg(format!("dependency={}", d.display()));
+                    }
+                }
+            }
+        }
+        let mat_dirs_for_plan = plan_mat_dirs.get(&idx).unwrap_or(&materialized_dirs);
+        for dir_rel in mat_dirs_for_plan {
+            let d = overlay_target.join(dir_rel);
+            if d.is_dir() {
+                cmd.arg("-L").arg(format!("dependency={}", d.display()));
+            }
+        }
+        // Remap checkout and target prefixes identically to `command.rs`
+        // (before user args so any user `--remap-path-prefix` still wins).
+        // Only add `overlay_target` when `OUT_DIR` was materialized there;
+        // omitting an unused 3rd remap keeps `dep-graph.bin`'s option hash
+        // identical to Cargo's `jato check` incremental sessions!
+        for (path, alias) in [
+            (workspace_root, "/proc/self/cwd"),
+            (effective_target.as_path(), "/proc/self/cwd/target"),
+        ] {
+            let mut map = OsString::from("--remap-path-prefix=");
+            map.push(path);
+            map.push("=");
+            map.push(alias);
+            cmd.arg(map);
+        }
+        if has_out_dir_materialized {
+            let mut map = OsString::from("--remap-path-prefix=");
+            map.push(&overlay_target);
+            map.push("=/proc/self/cwd/target");
+            cmd.arg(map);
+        }
+
+        let mut omit_profile = isolated.contains(&idx)
+            && plan.profile_deps_rel.ends_with("deps")
+            && plan_up_stems[&idx].iter().all(|s| made.contains_key(s));
+        while a_idx < plan.args.len() {
+            let raw_arg = &plan.args[a_idx];
+            // Drop only Cargo's own profile search. Keep native,
+            // user-supplied and cross-target paths unchanged.
+            if omit_profile
+                && raw_arg == b"-L"
+                && let Some(value) = plan.args.get(a_idx + 1)
+                && value.starts_with(b"dependency=")
+                && extract_target_rel_from_search_arg(value, &reloc_roots, &effective_target)
+                    .as_ref()
+                    == Some(&plan.profile_deps_rel)
+            {
+                omit_profile = false;
+                a_idx += 2;
                 continue;
             }
-            let plan = plans[idx];
-            let has_out_dir_mat = redirected.contains_key(&idx);
-            let plan_extra: &[OsString] = if selected.contains(&idx) {
-                effective_extra_args(plan, extra_args)
-            } else {
-                &[]
-            };
-            let mut sources = FingerprintedSources::default();
-            let fp = diag_unit_fingerprint(
-                plan,
-                &mut sources,
+            // Handle `--extern <name>=<path>` rewriting for rebuilt or materialized crates.
+            if raw_arg == b"--extern"
+                && let Some(val_bytes) = plan.args.get(a_idx + 1)
+            {
+                let rewritten = rewrite_extern_arg(
+                    val_bytes,
+                    &reloc_roots,
+                    made,
+                    &materialized_rel,
+                    &overlay_target,
+                    &effective_target,
+                );
+                cmd.arg("--extern").arg(OsString::from_vec(rewritten));
+                a_idx += 2;
+                continue;
+            }
+            if let Some(rest) = raw_arg.strip_prefix(b"--extern=") {
+                let rewritten = rewrite_extern_arg(
+                    rest,
+                    &reloc_roots,
+                    made,
+                    &materialized_rel,
+                    &overlay_target,
+                    &effective_target,
+                );
+                let mut full = b"--extern=".to_vec();
+                full.extend_from_slice(&rewritten);
+                cmd.arg(OsString::from_vec(full));
+                a_idx += 1;
+                continue;
+            }
+            let unm = reloc_roots
+                .unmark(raw_arg)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|| raw_arg.clone());
+            cmd.arg(OsString::from_vec(unm));
+            a_idx += 1;
+        }
+
+        let plan_extra: &[OsString] = if selected.contains(&idx) {
+            effective_extra_args(plan, extra_args)
+        } else {
+            &[]
+        };
+        if !plan_extra.is_empty() {
+            cmd.args(plan_extra);
+        }
+        let stem_out_dir = overlay_deps.join(&plan.produced_stem);
+        fs::create_dir_all(&stem_out_dir)?;
+        cmd.arg("--emit=dep-info,metadata")
+            .arg("--out-dir")
+            .arg(&stem_out_dir)
+            .arg("-C")
+            .arg(format!("incremental={}", incremental.display()))
+            .arg("--error-format=json");
+
+        // Enter a single namespace, including for an unsaved edit
+        // in a crate that uses restored build-script output.
+        let files = editor_overlay.map_or(&[][..], |ed| ed.files.as_slice());
+        match redirected.get(&idx) {
+            Some(binding) if files.is_empty() => {
+                crate::mount::attach_files(&mut cmd, std::slice::from_ref(binding))?;
+            }
+            Some(binding) => {
+                let mut combined = files.to_vec();
+                combined.push(binding.clone());
+                crate::mount::attach_files(&mut cmd, &combined)?;
+            }
+            None if !files.is_empty() => crate::mount::attach_files(&mut cmd, files)?,
+            None => {}
+        }
+
+        let run_cwd = if plan.cwd.as_os_str().is_empty() {
+            workspace_root.to_path_buf()
+        } else {
+            workspace_root.join(&plan.cwd)
+        };
+        let compiling = Instant::now();
+        let metadata_ms = std::cell::Cell::new(None);
+        let rmeta_path = stem_out_dir.join(&plan.produced_rmeta_name);
+        let was_there = rmeta_path.exists();
+        let watch = Watch {
+            stopped,
+            metadata: &rmeta_path,
+            metadata_written: &|| {
+                if !was_there {
+                    metadata_ms.set(Some(compiling.elapsed().as_millis()));
+                    metadata_written();
+                }
+            },
+        };
+        let mut compiler = crate::overlay::CompilerReads::new(cache_dir_ref);
+        let profile_search = (isolated.contains(&idx)
+            && cmd
+                .get_envs()
+                .find_map(|(key, value)| {
+                    (key == "LD_LIBRARY_PATH").then(|| env::split_paths(value?).next())?
+                })
+                .is_some_and(|first| first == effective_target.join(&plan.profile_deps_rel)))
+        .then_some(plan.profile_deps_rel.as_path());
+        if stopped.load(Ordering::Acquire) {
+            bail!(NOT_WANTED);
+        }
+        let captured = capture_observed(cmd, &run_cwd, budget, Some(&mut compiler), Some(&watch));
+        let report = compiler.finish();
+        drop(permit);
+        note(&format!(
+            "package={} crate={} kind={} permit_ms={} metadata_ms={} compiler_ms={} state: {}",
+            plan.package_name,
+            plan.crate_name,
+            plan.target_kind,
+            permit_ms,
+            metadata_ms.get().map_or("none".into(), |ms| ms.to_string()),
+            compiling.elapsed().as_millis(),
+            item.started_from.as_deref().unwrap_or("none")
+        ));
+        let (status, _stdout, stderr) = captured?;
+        let parsed = parse_rustc_json_diagnostics(
+            &stderr,
+            workspace_root,
+            canon_cwd,
+            &filter_set,
+            max_sev,
+            source_label,
+        );
+        let mut fallback = parsed.fallback;
+        if !status.success() && fallback == RustcFallback::None {
+            let raw = String::from_utf8_lossy(&stderr);
+            if raw.lines().any(|line| {
+                line.starts_with("error: internal compiler error: ")
+                    && (line.contains("missing optimized MIR")
+                        || line.contains("incremental compilation error"))
+            }) {
+                fallback = RustcFallback::Incremental;
+            }
+        }
+        let dep_stem = format!("{}{}", plan.crate_name, plan.extra_filename);
+        let depfile = stem_out_dir.join(format!("{dep_stem}.d"));
+        let mat_dirs_for_plan = plan_mat_dirs.get(&idx).unwrap_or(&materialized_dirs);
+        let unverified = unverified_local_read(
+            has_opaque_dependency,
+            report.as_ref(),
+            &effective_target,
+            |rel, stem, name| {
+                if verified_live_ws_deps.contains_key(rel) && !rebuilt_stems.contains(stem) {
+                    return true;
+                }
+                if is_probed_proc_macro_rmeta(
+                    plan,
+                    rel,
+                    &plans,
+                    &by_stem,
+                    &meta.non_proc_macro_libs,
+                ) {
+                    return true;
+                }
+                if by_stem.contains_key(stem) {
+                    let shadowed_clean = !rebuilt_stems.contains(stem)
+                        && expected_ws_rmeta.contains_key(rel)
+                        && materialized_rel.contains(rel)
+                        && rel.parent().is_some_and(|d| mat_dirs_for_plan.contains(d));
+                    return (rebuilt_stems.contains(stem) || shadowed_clean)
+                        && declared().only_local_edges(name);
+                }
+                let paths = declared();
+                !paths.contains(name)
+                    || (paths.external_directory(name).is_some()
+                        && plan.target_deps.iter().any(|d| d.rel_path == rel))
+            },
+        );
+        let observed = report.and_then(|r| {
+            CompilerInputs::collect(
+                r,
+                profile_search,
+                &plan.guard_files,
                 workspace_root,
                 &effective_target,
                 stamps,
-                editor_buffers,
-                &produced_rmeta_digests,
-                &verified_live_ws_deps,
-                &expected_ws_rmeta,
-                &materialized_digests,
-                &rebuilt_stems,
-                has_out_dir_mat,
-                plan_extra,
-            );
-            if let Some(fp) = fp {
-                wave_fps.insert(idx, fp);
-                let is_selected = selected.contains(&idx);
-                let has_downstreams = dependents.get(&idx).is_some_and(|d| !d.is_empty());
-                let mut restore = |quiet| {
-                    if plan.test_profile() {
-                        return false;
-                    }
-                    let local_meta = overlay_cache.join(format!("{}.meta", plan.produced_stem));
-                    let local_rmeta = overlay_cache.join(format!("{}.rmeta", plan.produced_stem));
-                    let reused = try_reuse_cached_rmeta(
-                        quiet,
-                        &local_meta,
-                        &local_rmeta,
-                        fp,
-                        (workspace_root, &effective_target),
-                        store,
-                        editor_buffers,
-                        &sources,
-                    )
-                    .or_else(|| {
-                        if editor_overlay.is_some() {
-                            return None;
-                        }
-                        let hex = blake3::Hash::from(fp).to_hex();
-                        let shard = shared_rmeta_root.join(&hex[..2]);
-                        try_reuse_cached_rmeta(
-                            quiet,
-                            &shard.join(format!("{hex}.meta")),
-                            &shard.join(format!("{hex}.rmeta")),
-                            fp,
-                            (workspace_root, &effective_target),
-                            store,
-                            editor_buffers,
-                            &sources,
-                        )
-                    });
-                    let Some(cached) = reused else {
-                        return false;
-                    };
-                    produced_rmeta_digests.insert(plan.produced_stem.clone(), cached.digest);
-                    pending_rmeta.push((idx, cached));
-                    rmeta_hits += 1;
-                    true
-                };
-                // A metadata hit alone cannot replay a warning. For
-                // those dependencies use the same verified verdict and
-                // live display filters as a selected crate.
-                if !is_selected && restore(true) {
-                    executed.insert(idx);
-                    continue;
-                }
-                if verdict_cache_enabled {
-                    let lookup = |path: &Path| {
-                        try_reuse_cached_verdict(
-                            path,
-                            fp,
-                            workspace_root,
-                            &effective_target,
-                            canon_cwd,
-                            &filter_set,
-                            max_sev,
-                            source_label,
-                            stamps,
-                            editor_buffers,
-                            &sources,
-                        )
-                    };
-                    let cached_verdict = [true, false]
-                        .into_iter()
-                        .find_map(|success| {
-                            lookup(&local_verdict_path(
-                                &overlay_cache,
-                                &plan.produced_stem,
-                                success,
-                            ))
-                        })
-                        .or_else(|| {
-                            if editor_overlay.is_some() {
-                                return None;
-                            }
-                            let hex = blake3::Hash::from(fp).to_hex();
-                            let shard = shared_rmeta_root.join(&hex[..2]);
-                            lookup(&shard.join(format!("{hex}.verdict")))
-                        });
-                    if let Some((success, parsed, covered)) = cached_verdict
-                        && (!success || (is_selected && !has_downstreams) || restore(false))
-                    {
-                        executed.insert(idx);
-                        if success {
-                            covered_files.extend(covered);
-                        } else {
-                            any_failed = true;
-                            any_other_failed |= parsed.saw_other_error;
-                            failed_other_errors.extend(parsed.other_errors);
-                        }
-                        all_diags.extend(parsed.diags);
-                        verdict_hits += 1;
+            )
+        });
+        Ok(WaveItemResult {
+            took_back_metadata: false,
+            quiet: parsed.quiet,
+            unverified,
+            observed,
+            idx,
+            success: status.success(),
+            raw_stderr: stderr,
+            retry,
+            diags: parsed.diags,
+            other_errors: parsed.other_errors,
+            saw_filtered_error: parsed.saw_filtered_error,
+            saw_other_error: parsed.saw_other_error,
+            fallback,
+            depfile,
+            rmeta_path,
+        })
+    };
+
+    let run_one = |item: &WaveItem,
+                   made: &HashMap<String, PathBuf>,
+                   stopped: &AtomicBool,
+                   metadata_written: &dyn Fn()|
+     -> Result<WaveItemResult> {
+        let idx = item.idx;
+        let announced = std::cell::Cell::new(false);
+        let written = &|| {
+            announced.set(true);
+            metadata_written();
+        };
+        if fresh_incremental.contains(&idx) {
+            let fresh = tempfile::tempdir_in(&overlay_deps)?;
+            return compile(item, made, Some(fresh), stopped, written);
+        }
+        let first = compile(item, made, None, stopped, written)?;
+        if first.success || !incremental_ice(&first.raw_stderr, false) {
+            return Ok(first);
+        }
+        budget.check_before_step()?;
+        // Same filesystem as inc/. Interrupted retries are reclaimed
+        // with the rest of this overlay's private compiler outputs.
+        let fresh = tempfile::tempdir_in(&overlay_deps)?;
+        for file in [&first.depfile, &first.rmeta_path] {
+            if let Err(e) = fs::remove_file(file)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        }
+        crate::command::log(
+            "diag",
+            format_args!(
+                "{} hit an incremental compiler error, retrying with fresh state",
+                plan_target_label(plans[idx])
+            ),
+        );
+        budget.incremental_retries.fetch_add(1, Ordering::Relaxed);
+        let took_back_metadata = announced.get();
+        Ok(WaveItemResult {
+            took_back_metadata,
+            ..compile(item, made, Some(fresh), stopped, written)?
+        })
+    };
+
+    let mut probe_marks = ProbeMarks::default();
+    // A terminal binary is checked by its verdict alone. Its empty metadata
+    // is neither an upstream library nor an answer to a later diagnostic
+    // request.
+    let terminal_bin = |idx: usize| {
+        plans[idx].target_kind == "bin"
+            && selected.contains(&idx)
+            && dependents.get(&idx).is_none_or(Vec::is_empty)
+    };
+    let mut waves = waves.into_iter();
+    let mut unverified = false;
+    let early = thread::scope(|scope| -> Result<Option<DirectOutcome>> {
+        let mut compilers = Compilers::new(scope);
+        let mut levels: VecDeque<Level> = VecDeque::new();
+        loop {
+            // A level starts when all of the one below have written their
+            // metadata. Those go on to save their state meanwhile.
+            if !any_failed
+                && levels.back().is_none_or(|below| below.built_upon)
+                && let Some(wave) = waves.next()
+            {
+                budget.check_before_step()?;
+
+                // Compute content-addressed fingerprints for this wave and reuse:
+                // 1. Previously rebuilt upstream `.rmeta`s (from `overlay/cache/` or
+                //    `<cache>/diag/shared/` across sibling worktrees) without re-running
+                //    `rustc`.
+                // 2. Strictly-verified cached diagnostic verdicts (`DiagVerdict`) when
+                //    every source, `.d` depfile input, upstream `.rmeta`, guard file,
+                //    compiler stamp, flags, and watched env match bit-for-bit.
+                let mut wave_fps: HashMap<usize, Digest> = HashMap::new();
+                let mut to_compile: Vec<usize> = Vec::with_capacity(wave.len());
+                let mut rmeta_hits = 0u64;
+                let mut verdict_hits = 0u64;
+                for idx in wave {
+                    if reobserve.contains(&idx) {
+                        // No fingerprint for this invocation. Neither consume
+                        // nor publish cached metadata or a verdict for this plan.
+                        to_compile.push(idx);
                         continue;
                     }
+                    let plan = plans[idx];
+                    let has_out_dir_mat = redirected.contains_key(&idx);
+                    let plan_extra: &[OsString] = if selected.contains(&idx) {
+                        effective_extra_args(plan, extra_args)
+                    } else {
+                        &[]
+                    };
+                    let mut sources = FingerprintedSources::default();
+                    let fp = diag_unit_fingerprint(
+                        plan,
+                        &mut sources,
+                        workspace_root,
+                        &effective_target,
+                        stamps,
+                        editor_buffers,
+                        &produced_rmeta_digests,
+                        &verified_live_ws_deps,
+                        &expected_ws_rmeta,
+                        &materialized_digests,
+                        &rebuilt_stems,
+                        has_out_dir_mat,
+                        plan_extra,
+                    );
+                    if let Some(fp) = fp {
+                        wave_fps.insert(idx, fp);
+                        let is_selected = selected.contains(&idx);
+                        let has_downstreams = dependents.get(&idx).is_some_and(|d| !d.is_empty());
+                        let mut restore = |quiet| {
+                            if plan.test_profile() {
+                                return false;
+                            }
+                            let local_meta =
+                                overlay_cache.join(format!("{}.meta", plan.produced_stem));
+                            let local_rmeta =
+                                overlay_cache.join(format!("{}.rmeta", plan.produced_stem));
+                            let reused = try_reuse_cached_rmeta(
+                                quiet,
+                                &local_meta,
+                                &local_rmeta,
+                                fp,
+                                (workspace_root, &effective_target),
+                                store,
+                                editor_buffers,
+                                &sources,
+                            )
+                            .or_else(|| {
+                                if editor_overlay.is_some() {
+                                    return None;
+                                }
+                                let hex = blake3::Hash::from(fp).to_hex();
+                                let shard = shared_rmeta_root.join(&hex[..2]);
+                                try_reuse_cached_rmeta(
+                                    quiet,
+                                    &shard.join(format!("{hex}.meta")),
+                                    &shard.join(format!("{hex}.rmeta")),
+                                    fp,
+                                    (workspace_root, &effective_target),
+                                    store,
+                                    editor_buffers,
+                                    &sources,
+                                )
+                            });
+                            let Some(cached) = reused else {
+                                return false;
+                            };
+                            produced_rmeta_digests
+                                .insert(plan.produced_stem.clone(), cached.digest);
+                            pending_rmeta.push((idx, cached));
+                            rmeta_hits += 1;
+                            true
+                        };
+                        // A metadata hit alone cannot replay a warning. For
+                        // those dependencies use the same verified verdict and
+                        // live display filters as a selected crate.
+                        if !is_selected && restore(true) {
+                            executed.insert(idx);
+                            continue;
+                        }
+                        if verdict_cache_enabled {
+                            let lookup = |path: &Path| {
+                                try_reuse_cached_verdict(
+                                    path,
+                                    fp,
+                                    workspace_root,
+                                    &effective_target,
+                                    canon_cwd,
+                                    &filter_set,
+                                    max_sev,
+                                    source_label,
+                                    stamps,
+                                    editor_buffers,
+                                    &sources,
+                                )
+                            };
+                            let cached_verdict = [true, false]
+                                .into_iter()
+                                .find_map(|success| {
+                                    lookup(&local_verdict_path(
+                                        &overlay_cache,
+                                        &plan.produced_stem,
+                                        success,
+                                    ))
+                                })
+                                .or_else(|| {
+                                    if editor_overlay.is_some() {
+                                        return None;
+                                    }
+                                    let hex = blake3::Hash::from(fp).to_hex();
+                                    let shard = shared_rmeta_root.join(&hex[..2]);
+                                    lookup(&shard.join(format!("{hex}.verdict")))
+                                });
+                            if let Some((success, parsed, covered)) = cached_verdict
+                                && (!success || (is_selected && !has_downstreams) || restore(false))
+                            {
+                                executed.insert(idx);
+                                if success {
+                                    covered_files.extend(covered);
+                                } else {
+                                    any_failed = true;
+                                    any_other_failed |= parsed.saw_other_error;
+                                    failed_other_errors.extend(parsed.other_errors);
+                                }
+                                all_diags.extend(parsed.diags);
+                                verdict_hits += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    to_compile.push(idx);
                 }
-            }
-            to_compile.push(idx);
-        }
-        if rmeta_hits > 0 {
-            total_rmeta_hits += rmeta_hits;
-        }
-        if verdict_hits > 0 {
-            total_verdict_hits += verdict_hits;
-        }
-        if to_compile.is_empty() {
-            if any_failed {
-                break;
-            }
-            continue;
-        }
-        // Materialize the same per-stem search paths as an eager restore
-        // before allowing any compiler in this wave to start. A shared
-        // entry may have changed or been evicted since the earlier check.
-        for (idx, cached) in pending_rmeta.drain(..) {
-            let plan = plans[idx];
-            let dest = overlay_deps
-                .join(&plan.produced_stem)
-                .join(&plan.produced_rmeta_name);
-            if cached.stage(store, &dest).is_none() {
-                return Ok(DirectOutcome::fallback(
-                    "cached diagnostic metadata unavailable before compilation",
-                ));
-            }
-            produced_rmeta.insert(plan.produced_stem.clone(), dest);
-        }
-        // Seed `overlay/inc/<inc_dir_name>` for crates in `to_compile` via
-        // `.bin`-only copy-on-write reflinks from authenticated metadata-only
-        // sources (exact/captured `options_mark`, metadata-only CAS `saved
-        // state`, or `.jato-inc-v2` sibling overlays with matching `.jato-opts`)
-        // so the first `jato diag` after a merge or restore runs warm while
-        // never importing `--emit=link` dep-graphs.
-        let mut seeded_stems: HashSet<&str> = HashSet::new();
-        let mut started_from: HashMap<usize, String> = HashMap::new();
-        let mut inc_dir_by_stem: HashMap<String, String> = HashMap::new();
-        let mut identities = HashMap::new();
-        let mut pending = Vec::new();
-        let inc_args = |idx: usize| {
-            if selected.contains(&idx) {
-                effective_extra_args(plans[idx], extra_args)
-            } else {
-                &[]
-            }
-        };
-        for &idx in &to_compile {
-            if fresh_incremental.contains(&idx)
-                || !seeded_stems.insert(plans[idx].produced_stem.as_str())
-            {
-                continue;
-            }
-            if let Some(id) = prepare_inc_probe(
-                store,
-                idx,
-                &mut pending,
-                plans[idx],
-                &reloc_roots,
-                workspace_root,
-                &effective_target,
-                &overlay_target,
-                redirected.contains_key(&idx),
-                inc_args(idx),
-            ) {
-                identities.insert(idx, id);
-            }
-            if pending.len() == 16 {
+                if rmeta_hits > 0 {
+                    total_rmeta_hits += rmeta_hits;
+                }
+                if verdict_hits > 0 {
+                    total_verdict_hits += verdict_hits;
+                }
+                if to_compile.is_empty() {
+                    continue;
+                }
+                // Materialize the same per-stem search paths as an eager restore
+                // before allowing any compiler in this wave to start. A shared
+                // entry may have changed or been evicted since the earlier check.
+                for (idx, cached) in pending_rmeta.drain(..) {
+                    let plan = plans[idx];
+                    let dest = overlay_deps
+                        .join(&plan.produced_stem)
+                        .join(&plan.produced_rmeta_name);
+                    if cached.stage(store, &dest).is_none() {
+                        return Ok(Some(DirectOutcome::fallback(
+                            "cached diagnostic metadata unavailable before compilation",
+                        )));
+                    }
+                    produced_rmeta.insert(plan.produced_stem.clone(), dest);
+                }
+                // Seed `overlay/inc/<inc_dir_name>` for crates in `to_compile` via
+                // `.bin`-only copy-on-write reflinks from authenticated metadata-only
+                // sources (exact/captured `options_mark`, metadata-only CAS `saved
+                // state`, or `.jato-inc-v2` sibling overlays with matching `.jato-opts`)
+                // so the first `jato diag` after a merge or restore runs warm while
+                // never importing `--emit=link` dep-graphs.
+                let mut seeded_stems: HashSet<&str> = HashSet::new();
+                let mut started_from: HashMap<usize, String> = HashMap::new();
+                let mut inc_dir_by_stem: HashMap<String, String> = HashMap::new();
+                let mut identities = HashMap::new();
+                let mut pending = Vec::new();
+                let inc_args = |idx: usize| {
+                    if selected.contains(&idx) {
+                        effective_extra_args(plans[idx], extra_args)
+                    } else {
+                        &[]
+                    }
+                };
+                for &idx in &to_compile {
+                    if fresh_incremental.contains(&idx)
+                        || !seeded_stems.insert(plans[idx].produced_stem.as_str())
+                    {
+                        continue;
+                    }
+                    if let Some(id) = prepare_inc_probe(
+                        store,
+                        idx,
+                        &mut pending,
+                        plans[idx],
+                        &reloc_roots,
+                        workspace_root,
+                        &effective_target,
+                        &overlay_target,
+                        redirected.contains_key(&idx),
+                        inc_args(idx),
+                    ) {
+                        identities.insert(idx, id);
+                    }
+                    if pending.len() == 16 {
+                        run_inc_probes(
+                            store,
+                            &mut probe_marks,
+                            &mut pending,
+                            &mut identities,
+                            budget,
+                            max_threads,
+                        )?;
+                    }
+                }
                 run_inc_probes(
                     store,
                     &mut probe_marks,
@@ -11667,585 +12232,308 @@ fn try_direct_diag(
                     budget,
                     max_threads,
                 )?;
-            }
-        }
-        run_inc_probes(
-            store,
-            &mut probe_marks,
-            &mut pending,
-            &mut identities,
-            budget,
-            max_threads,
-        )?;
-        // Preserve the wave's original order when touching the live overlay.
-        let mut cas_state_used = Vec::new();
-        for &idx in &to_compile {
-            if let Some(id) = identities.remove(&idx)
-                && let Some(seeded_inc) = seed_overlay_inc_for_crate(
-                    store,
-                    &mut probe_marks,
-                    budget,
-                    &overlay_inc,
-                    workspace_root,
-                    &effective_target,
-                    &reloc_roots,
-                    plans[idx],
-                    id,
-                    store_clones,
-                    inc_args(idx),
-                )
-            {
-                inc_dir_by_stem.insert(plans[idx].produced_stem.clone(), seeded_inc.dir_name);
-                started_from.insert(idx, seeded_inc.from);
-                if seeded_inc.seeded {
-                    total_inc_seeded += 1;
-                }
-                match seeded_inc.restated_counter {
-                    Some("diag_inc_shown_restated") => total_inc_shown_restated += 1,
-                    Some("diag_inc_mounted_restated") => total_inc_mounted_restated += 1,
-                    _ => {}
-                }
-                if let Some(key) = seeded_inc.cas_key {
-                    cas_state_used.push(key);
-                }
-            }
-        }
-        store.touch_if_free(&cas_state_used);
-
-        struct WaveItemResult {
-            quiet: bool,
-            observed: Option<CompilerInputs>,
-            unverified: Option<String>,
-            idx: usize,
-            success: bool,
-            raw_stderr: Vec<u8>,
-            retry: Option<tempfile::TempDir>,
-            diags: Vec<DiagItem>,
-            other_errors: Vec<DiagItem>,
-            saw_filtered_error: bool,
-            saw_other_error: bool,
-            fallback: RustcFallback,
-            depfile: PathBuf,
-            rmeta_path: PathBuf,
-        }
-
-        let compile = |idx: usize, retry: Option<tempfile::TempDir>| -> Result<WaveItemResult> {
-            let incremental = retry.as_ref().map_or(overlay_inc.as_path(), |d| d.path());
-            let plan = plans[idx];
-            let requested = Instant::now();
-            let permit = budget.take_metadata(cache_dir_ref)?;
-            let permit_ms = requested.elapsed().as_millis();
-
-            let mut cmd = Command::new(&plan.program);
-            cmd.env_clear();
-            let has_out_dir_materialized = redirected.contains_key(&idx);
-            crate::overlay::compiler_env(&mut cmd, &plan.env, &plan.env_defaults, &reloc_roots);
-            // A compiler started here that crashes is dealt with here. Its
-            // report goes beside the overlay and not into the directory it
-            // runs in, which is the person's checkout.
-            if let Some(dir) = &crash_reports {
-                cmd.env("RUSTC_ICE", dir);
-            }
-
-            // For `clippy-driver` (`RUSTC_WORKSPACE_WRAPPER`), `plan.args[0]` is
-            // the wrapped `rustc` binary path and MUST stay at argv[1] ahead of
-            // any `-L` flags we prepend!
-            let mut a_idx = 0;
-            if plan.is_clippy
-                && let Some(first) = plan.args.first()
-                && !first.starts_with(b"-")
-                && Path::new(OsStr::from_bytes(first))
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|n| n.contains("rustc"))
-            {
-                let unm = reloc_roots
-                    .unmark(first)
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|| first.clone());
-                cmd.arg(OsString::from_vec(unm));
-                a_idx = 1;
-            }
-
-            // Prepend per-stem `-L dependency=<overlay>/deps/<stem>` ONLY for
-            // this plan's transitive rebuilt upstream stems (and materialized
-            // overlay target dirs for this plan) BEFORE Cargo's `-L` flags so
-            // freshly emitted `.rmeta`s shadow `target/` without exposing
-            // unrelated feature-unification stems to `rustc`.
-            if let Some(up_stems) = plan_up_stems.get(&idx) {
-                for stem in up_stems {
-                    if produced_rmeta.contains_key(stem) {
-                        let d = overlay_deps.join(stem);
-                        if d.is_dir() {
-                            cmd.arg("-L").arg(format!("dependency={}", d.display()));
-                        }
-                    }
-                }
-            }
-            let mat_dirs_for_plan = plan_mat_dirs.get(&idx).unwrap_or(&materialized_dirs);
-            for dir_rel in mat_dirs_for_plan {
-                let d = overlay_target.join(dir_rel);
-                if d.is_dir() {
-                    cmd.arg("-L").arg(format!("dependency={}", d.display()));
-                }
-            }
-            // Remap checkout and target prefixes identically to `command.rs`
-            // (before user args so any user `--remap-path-prefix` still wins).
-            // Only add `overlay_target` when `OUT_DIR` was materialized there;
-            // omitting an unused 3rd remap keeps `dep-graph.bin`'s option hash
-            // identical to Cargo's `jato check` incremental sessions!
-            for (path, alias) in [
-                (workspace_root, "/proc/self/cwd"),
-                (effective_target.as_path(), "/proc/self/cwd/target"),
-            ] {
-                let mut map = OsString::from("--remap-path-prefix=");
-                map.push(path);
-                map.push("=");
-                map.push(alias);
-                cmd.arg(map);
-            }
-            if has_out_dir_materialized {
-                let mut map = OsString::from("--remap-path-prefix=");
-                map.push(&overlay_target);
-                map.push("=/proc/self/cwd/target");
-                cmd.arg(map);
-            }
-
-            let mut omit_profile = isolated.contains(&idx)
-                && plan.profile_deps_rel.ends_with("deps")
-                && plan_up_stems[&idx]
-                    .iter()
-                    .all(|s| produced_rmeta.contains_key(s));
-            while a_idx < plan.args.len() {
-                let raw_arg = &plan.args[a_idx];
-                // Drop only Cargo's own profile search. Keep native,
-                // user-supplied and cross-target paths unchanged.
-                if omit_profile
-                    && raw_arg == b"-L"
-                    && let Some(value) = plan.args.get(a_idx + 1)
-                    && value.starts_with(b"dependency=")
-                    && extract_target_rel_from_search_arg(value, &reloc_roots, &effective_target)
-                        .as_ref()
-                        == Some(&plan.profile_deps_rel)
-                {
-                    omit_profile = false;
-                    a_idx += 2;
-                    continue;
-                }
-                // Handle `--extern <name>=<path>` rewriting for rebuilt or materialized crates.
-                if raw_arg == b"--extern"
-                    && let Some(val_bytes) = plan.args.get(a_idx + 1)
-                {
-                    let rewritten = rewrite_extern_arg(
-                        val_bytes,
-                        &reloc_roots,
-                        &produced_rmeta,
-                        &materialized_rel,
-                        &overlay_target,
-                        &effective_target,
-                    );
-                    cmd.arg("--extern").arg(OsString::from_vec(rewritten));
-                    a_idx += 2;
-                    continue;
-                }
-                if let Some(rest) = raw_arg.strip_prefix(b"--extern=") {
-                    let rewritten = rewrite_extern_arg(
-                        rest,
-                        &reloc_roots,
-                        &produced_rmeta,
-                        &materialized_rel,
-                        &overlay_target,
-                        &effective_target,
-                    );
-                    let mut full = b"--extern=".to_vec();
-                    full.extend_from_slice(&rewritten);
-                    cmd.arg(OsString::from_vec(full));
-                    a_idx += 1;
-                    continue;
-                }
-                let unm = reloc_roots
-                    .unmark(raw_arg)
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|| raw_arg.clone());
-                cmd.arg(OsString::from_vec(unm));
-                a_idx += 1;
-            }
-
-            let plan_extra: &[OsString] = if selected.contains(&idx) {
-                effective_extra_args(plan, extra_args)
-            } else {
-                &[]
-            };
-            if !plan_extra.is_empty() {
-                cmd.args(plan_extra);
-            }
-            let stem_out_dir = overlay_deps.join(&plan.produced_stem);
-            fs::create_dir_all(&stem_out_dir)?;
-            cmd.arg("--emit=dep-info,metadata")
-                .arg("--out-dir")
-                .arg(&stem_out_dir)
-                .arg("-C")
-                .arg(format!("incremental={}", incremental.display()))
-                .arg("--error-format=json");
-
-            // Enter a single namespace, including for an unsaved edit
-            // in a crate that uses restored build-script output.
-            let files = editor_overlay.map_or(&[][..], |ed| ed.files.as_slice());
-            match redirected.get(&idx) {
-                Some(binding) if files.is_empty() => {
-                    crate::mount::attach_files(&mut cmd, std::slice::from_ref(binding))?;
-                }
-                Some(binding) => {
-                    let mut combined = files.to_vec();
-                    combined.push(binding.clone());
-                    crate::mount::attach_files(&mut cmd, &combined)?;
-                }
-                None if !files.is_empty() => crate::mount::attach_files(&mut cmd, files)?,
-                None => {}
-            }
-
-            let run_cwd = if plan.cwd.as_os_str().is_empty() {
-                workspace_root.to_path_buf()
-            } else {
-                workspace_root.join(&plan.cwd)
-            };
-            let compiling = Instant::now();
-            let mut compiler = crate::overlay::CompilerReads::new(cache_dir_ref);
-            let profile_search = (isolated.contains(&idx)
-                && cmd
-                    .get_envs()
-                    .find_map(|(key, value)| {
-                        (key == "LD_LIBRARY_PATH").then(|| env::split_paths(value?).next())?
-                    })
-                    .is_some_and(|first| first == effective_target.join(&plan.profile_deps_rel)))
-            .then_some(plan.profile_deps_rel.as_path());
-            let captured = capture_observed(cmd, &run_cwd, budget, Some(&mut compiler));
-            let report = compiler.finish();
-            drop(permit);
-            note(&format!(
-                "package={} crate={} kind={} permit_ms={} compiler_ms={} state: {}",
-                plan.package_name,
-                plan.crate_name,
-                plan.target_kind,
-                permit_ms,
-                compiling.elapsed().as_millis(),
-                started_from.get(&idx).map_or("none", |from| from)
-            ));
-            let (status, _stdout, stderr) = captured?;
-            let parsed = parse_rustc_json_diagnostics(
-                &stderr,
-                workspace_root,
-                canon_cwd,
-                &filter_set,
-                max_sev,
-                source_label,
-            );
-            let mut fallback = parsed.fallback;
-            if !status.success() && fallback == RustcFallback::None {
-                let raw = String::from_utf8_lossy(&stderr);
-                if raw.lines().any(|line| {
-                    line.starts_with("error: internal compiler error: ")
-                        && (line.contains("missing optimized MIR")
-                            || line.contains("incremental compilation error"))
-                }) {
-                    fallback = RustcFallback::Incremental;
-                }
-            }
-            let dep_stem = format!("{}{}", plan.crate_name, plan.extra_filename);
-            let depfile = stem_out_dir.join(format!("{dep_stem}.d"));
-            let rmeta_path = stem_out_dir.join(&plan.produced_rmeta_name);
-            let mat_dirs_for_plan = plan_mat_dirs.get(&idx).unwrap_or(&materialized_dirs);
-            let unverified = unverified_local_read(
-                has_opaque_dependency,
-                report.as_ref(),
-                &effective_target,
-                |rel, stem, name| {
-                    if verified_live_ws_deps.contains_key(rel) && !rebuilt_stems.contains(stem) {
-                        return true;
-                    }
-                    if is_probed_proc_macro_rmeta(
-                        plan,
-                        rel,
-                        &plans,
-                        &by_stem,
-                        &meta.non_proc_macro_libs,
-                    ) {
-                        return true;
-                    }
-                    if by_stem.contains_key(stem) {
-                        let shadowed_clean = !rebuilt_stems.contains(stem)
-                            && expected_ws_rmeta.contains_key(rel)
-                            && materialized_rel.contains(rel)
-                            && rel.parent().is_some_and(|d| mat_dirs_for_plan.contains(d));
-                        return (rebuilt_stems.contains(stem) || shadowed_clean)
-                            && declared().only_local_edges(name);
-                    }
-                    let paths = declared();
-                    !paths.contains(name)
-                        || (paths.external_directory(name).is_some()
-                            && plan.target_deps.iter().any(|d| d.rel_path == rel))
-                },
-            );
-            let observed = report.and_then(|r| {
-                CompilerInputs::collect(
-                    r,
-                    profile_search,
-                    &plan.guard_files,
-                    workspace_root,
-                    &effective_target,
-                    stamps,
-                )
-            });
-            Ok(WaveItemResult {
-                quiet: parsed.quiet,
-                unverified,
-                observed,
-                idx,
-                success: status.success(),
-                raw_stderr: stderr,
-                retry,
-                diags: parsed.diags,
-                other_errors: parsed.other_errors,
-                saw_filtered_error: parsed.saw_filtered_error,
-                saw_other_error: parsed.saw_other_error,
-                fallback,
-                depfile,
-                rmeta_path,
-            })
-        };
-
-        let run_one = |idx: usize| -> Result<WaveItemResult> {
-            if fresh_incremental.contains(&idx) {
-                return compile(idx, Some(tempfile::tempdir_in(&overlay_deps)?));
-            }
-            let first = compile(idx, None)?;
-            if first.success || !incremental_ice(&first.raw_stderr, false) {
-                return Ok(first);
-            }
-            budget.check_before_step()?;
-            // Same filesystem as inc/. Interrupted retries are reclaimed
-            // with the rest of this overlay's private compiler outputs.
-            let fresh = tempfile::tempdir_in(&overlay_deps)?;
-            for file in [&first.depfile, &first.rmeta_path] {
-                if let Err(e) = fs::remove_file(file)
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(e.into());
-                }
-            }
-            crate::command::log(
-                "diag",
-                format_args!(
-                    "{} hit an incremental compiler error, retrying with fresh state",
-                    plan_target_label(plans[idx])
-                ),
-            );
-            budget.incremental_retries.fetch_add(1, Ordering::Relaxed);
-            compile(idx, Some(fresh))
-        };
-
-        let run_indexed = |idx| (idx, run_one(idx));
-        let wave_results: Vec<_> = if to_compile.len() <= 1 {
-            to_compile.into_iter().map(run_indexed).collect()
-        } else {
-            let workers = to_compile.len().min(max_threads);
-            let queue = std::sync::Mutex::new(to_compile.into_iter());
-            thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut lane = Vec::new();
-                            loop {
-                                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
-                                let Some(idx) = next else { break };
-                                lane.push(run_indexed(idx));
-                            }
-                            lane
-                        })
-                    })
-                    .collect();
-                crate::parallel::join_chunks(handles)
-            })
-            .context("a diagnostic worker failed")?
-        };
-
-        for (idx, res) in wave_results {
-            let item = match res {
-                Err(err)
-                    if redirected.contains_key(&idx)
-                        && err.is::<crate::overlay::CompilerStart>() =>
-                {
-                    crate::command::log("diag", format_args!("compiler overlay failed: {err:#}"));
-                    return Ok(DirectOutcome::fallback(crate::overlay::OUT_DIR_UNAVAILABLE));
-                }
-                other => other?,
-            };
-            if let Some(name) = item.unverified {
-                store.count("unverified_ws_dep_fallback", 1);
-                return Ok(DirectOutcome::unverified_upstream(
-                    Some(&name),
-                    "compiler_read",
-                ));
-            }
-            executed.insert(item.idx);
-            let stem = &plans[item.idx].produced_stem;
-            if (item.retry.is_some() || item.fallback == RustcFallback::Incremental)
-                && let Some(dir_name) = inc_dir_by_stem.get(stem)
-            {
-                // Replace only this direct compiler's directory, never a
-                // Cargo session. Keep the successful retry for the next edit
-                // with its normal options digest and rustc's own checks.
-                let dest = overlay_inc.join(dir_name);
-                let _ = fs::remove_dir_all(&dest);
-                let replaced = item.success
-                    && item.retry.as_ref().is_some_and(|fresh| {
-                        let src = fresh.path().join(dir_name);
-                        newest_completed_session(&src).is_some() && fs::rename(src, &dest).is_ok()
-                    });
-                if !replaced {
-                    inc_dir_by_stem.remove(stem);
-                    let _ = write_atomic_bytes(&dest.join(DIAG_INC_OPTS_FILE), REJECTED_SESSION);
-                }
-            }
-            match item.fallback {
-                RustcFallback::Incremental => {
-                    return Ok(DirectOutcome::fallback(
-                        "direct rustc reported incremental/MIR cache mismatch",
-                    ));
-                }
-                RustcFallback::Extern { code, message } => {
-                    let reason = if crate::command::crate_id_collision(&message) {
-                        "direct rustc reported colliding crate identities"
-                    } else {
-                        "direct rustc reported missing extern/metadata"
-                    };
-                    let compiler = CompilerFailure {
-                        target: plan_target_label(plans[item.idx]),
-                        code,
-                        message,
-                    };
-                    crate::command::log("diag", &compiler);
-                    return Ok(DirectOutcome::Fallback(DiagFallback {
-                        compiler: Some(Box::new(compiler)),
-                        ..DiagFallback::new(reason)
-                    }));
-                }
-                RustcFallback::None => {}
-            }
-            if !item.success && !item.saw_filtered_error && !item.saw_other_error {
-                // Unexpected failure with no parsed compiler error (e.g. missing
-                // tool/flag or linker/plugin issue): fall back cleanly to Cargo.
-                return Ok(DirectOutcome::fallback(
-                    "direct rustc failed without diagnostic JSON",
-                ));
-            }
-            // Share the complete read between metadata, verdict and file
-            // coverage. A partial depfile cannot validate a cached answer.
-            let deps = parse_depfile_sources(&item.depfile, workspace_root).unwrap_or_default();
-            let plan = plans[item.idx];
-            let fp = wave_fps.get(&item.idx).copied();
-            let mut observed = item.observed;
-            let sources = fp.and_then(|_| {
-                observed.as_mut()?.guard_sources(&deps, workspace_root)?;
-                diagnostic_sources(
-                    plan,
-                    &deps,
-                    workspace_root,
-                    &effective_target,
-                    &overlay_target,
-                    stamps,
-                    editor_buffers,
-                )
-            });
-            if item.success {
-                let plan_extra: &[OsString] = if selected.contains(&item.idx) {
-                    effective_extra_args(plan, extra_args)
-                } else {
-                    &[]
-                };
-                if let Some(dir_name) = inc_dir_by_stem.get(&plan.produced_stem) {
-                    let crate_inc = overlay_inc.join(dir_name);
-                    if crate_inc.is_dir() {
-                        let path = crate_inc.join(DIAG_INC_OPTS_FILE);
-                        let opts = diag_inc_opts_hash(plan, plan_extra);
-                        if !fs::symlink_metadata(&path)
-                            .is_ok_and(|m| m.is_file() && m.len() == opts.len() as u64)
-                            || fs::read(&path).ok().as_deref() != Some(opts.as_slice())
-                        {
-                            let _ = write_atomic_bytes(&path, &opts);
-                        }
-                        // The compiler has saved its state anew.
-                        if let Some(sources) = &sources {
-                            SeenSources::of(sources.iter().map(|(p, d)| (&**p, d)))
-                                .write(&crate_inc);
-                        }
-                    }
-                }
-                // A terminal binary is checked by its verdict alone. Its
-                // empty metadata is neither an upstream library nor an
-                // answer to a later diagnostic request.
-                let terminal_bin = plan.target_kind == "bin"
-                    && selected.contains(&item.idx)
-                    && dependents.get(&item.idx).is_none_or(Vec::is_empty);
-                if !terminal_bin && item.rmeta_path.is_file() {
-                    produced_rmeta.insert(plan.produced_stem.clone(), item.rmeta_path.clone());
-                    let rmeta_digest = if !plan.test_profile()
-                        && let Some(fp) = fp
-                    {
-                        save_cached_rmeta(
-                            plan,
-                            item.quiet,
-                            fp,
-                            &item.rmeta_path,
-                            &deps,
-                            &overlay_cache,
-                            &shared_rmeta_root,
+                // Preserve the wave's original order when touching the live overlay.
+                let mut cas_state_used = Vec::new();
+                for &idx in &to_compile {
+                    if let Some(id) = identities.remove(&idx)
+                        && let Some(seeded_inc) = seed_overlay_inc_for_crate(
+                            store,
+                            &mut probe_marks,
+                            budget,
+                            &overlay_inc,
                             workspace_root,
                             &effective_target,
-                            sources.as_deref(),
-                            observed.as_ref(),
-                            stamps,
-                            editor_overlay.is_none(),
+                            &reloc_roots,
+                            plans[idx],
+                            id,
+                            store_clones,
+                            inc_args(idx),
                         )
-                    } else {
-                        digest_file_fast(&item.rmeta_path, stamps)
-                    };
-                    if let Some(d) = rmeta_digest {
-                        produced_rmeta_digests.insert(plan.produced_stem.clone(), d);
+                    {
+                        inc_dir_by_stem
+                            .insert(plans[idx].produced_stem.clone(), seeded_inc.dir_name);
+                        started_from.insert(idx, seeded_inc.from);
+                        if seeded_inc.seeded {
+                            total_inc_seeded += 1;
+                        }
+                        match seeded_inc.restated_counter {
+                            Some("diag_inc_shown_restated") => total_inc_shown_restated += 1,
+                            Some("diag_inc_mounted_restated") => total_inc_mounted_restated += 1,
+                            _ => {}
+                        }
+                        if let Some(key) = seeded_inc.cas_key {
+                            cas_state_used.push(key);
+                        }
                     }
                 }
-            }
-            if verdict_cache_enabled
-                && let (Some(fp), Some(sources), Some(observed)) = (fp, sources, observed)
-            {
-                save_cached_verdict(
-                    plan,
-                    fp,
-                    item.success,
-                    &item.raw_stderr,
-                    &deps,
-                    &overlay_cache,
-                    &shared_rmeta_root,
-                    workspace_root,
-                    &effective_target,
-                    sources,
-                    observed,
-                    editor_overlay.is_none(),
+                store.touch_if_free(&cas_state_used);
+
+                let level = Level {
+                    units: to_compile,
+                    fingerprints: wave_fps,
+                    state_dirs: inc_dir_by_stem,
+                    built_upon: false,
+                };
+                let mut items = Vec::with_capacity(level.units.len());
+                for &idx in &level.units {
+                    let started_from = started_from.remove(&idx);
+                    items.push((idx, WaveItem { idx, started_from }));
+                }
+                let made = produced_rmeta.clone();
+                let run_one = &run_one;
+                compilers.start(
+                    items,
+                    max_threads,
+                    move |item: &WaveItem, stopped: &AtomicBool, written: &dyn Fn()| {
+                        run_one(item, &made, stopped, written)
+                    },
                 );
+                levels.push_back(level);
+                continue;
             }
-            if item.success {
-                covered_files.extend(deps.files);
-            } else {
-                any_failed = true;
-                any_other_failed |= item.saw_other_error;
-                failed_other_errors.extend(item.other_errors);
+            if waves.len() > 0
+                && !any_failed
+                && let Some(level) = levels.back_mut()
+                && !level.built_upon
+                && level.units.iter().all(|unit| {
+                    // One that ended soon after may never have been seen.
+                    let answer = compilers.answers.get(unit);
+                    compilers.has_metadata.contains(unit)
+                        || answer.is_some_and(|a| a.as_ref().is_ok_and(|item| item.success))
+                })
+            {
+                let libraries = level.units.iter().filter(|&&idx| !terminal_bin(idx));
+                let made = libraries.map(|&idx| {
+                    let plan = plans[idx];
+                    let dir = overlay_deps.join(&plan.produced_stem);
+                    let rmeta = dir.join(&plan.produced_rmeta_name);
+                    let digest = digest_new_metadata(&rmeta, stamps).ok()?;
+                    Some((plan.produced_stem.clone(), rmeta, digest))
+                });
+                if let Some(made) = made.collect::<Option<Vec<_>>>() {
+                    for (stem, rmeta, digest) in made {
+                        produced_rmeta_digests.insert(stem.clone(), digest);
+                        produced_rmeta.insert(stem, rmeta);
+                    }
+                    level.built_upon = true;
+                    continue;
+                }
             }
-            all_diags.extend(item.diags);
+            // What they found is taken in level by level, as they were started.
+            let Some(oldest) = levels.front() else {
+                return Ok(None);
+            };
+            let mut units = oldest.units.iter();
+            if !units.all(|unit| compilers.answers.contains_key(unit)) {
+                compilers.listen()?;
+                continue;
+            }
+            let Some(Level {
+                units,
+                fingerprints: wave_fps,
+                state_dirs: mut inc_dir_by_stem,
+                built_upon,
+            }) = levels.pop_front()
+            else {
+                return Ok(None);
+            };
+            let mut failed = false;
+            for idx in units {
+                let Some(res) = compilers.answers.remove(&idx) else {
+                    continue;
+                };
+                let item = match res {
+                    Err(err)
+                        if redirected.contains_key(&idx)
+                            && err.is::<crate::overlay::CompilerStart>() =>
+                    {
+                        crate::command::log(
+                            "diag",
+                            format_args!("compiler overlay failed: {err:#}"),
+                        );
+                        return Ok(Some(DirectOutcome::fallback(
+                            crate::overlay::OUT_DIR_UNAVAILABLE,
+                        )));
+                    }
+                    other => other?,
+                };
+                if built_upon && (item.took_back_metadata || !item.success) {
+                    return Ok(Some(DirectOutcome::fallback(BUILT_UPON_NOTHING)));
+                }
+                if let Some(name) = item.unverified {
+                    unverified = true;
+                    return Ok(Some(DirectOutcome::unverified_upstream(
+                        Some(&name),
+                        "compiler_read",
+                    )));
+                }
+                executed.insert(item.idx);
+                let stem = &plans[item.idx].produced_stem;
+                if (item.retry.is_some() || item.fallback == RustcFallback::Incremental)
+                    && let Some(dir_name) = inc_dir_by_stem.get(stem)
+                {
+                    // Replace only this direct compiler's directory, never a
+                    // Cargo session. Keep the successful retry for the next edit
+                    // with its normal options digest and rustc's own checks.
+                    let dest = overlay_inc.join(dir_name);
+                    let _ = fs::remove_dir_all(&dest);
+                    let replaced = item.success
+                        && item.retry.as_ref().is_some_and(|fresh| {
+                            let src = fresh.path().join(dir_name);
+                            newest_completed_session(&src).is_some()
+                                && fs::rename(src, &dest).is_ok()
+                        });
+                    if !replaced {
+                        inc_dir_by_stem.remove(stem);
+                        let _ =
+                            write_atomic_bytes(&dest.join(DIAG_INC_OPTS_FILE), REJECTED_SESSION);
+                    }
+                }
+                match item.fallback {
+                    RustcFallback::Incremental => {
+                        return Ok(Some(DirectOutcome::fallback(
+                            "direct rustc reported incremental/MIR cache mismatch",
+                        )));
+                    }
+                    RustcFallback::Extern { code, message } => {
+                        let reason = if crate::command::crate_id_collision(&message) {
+                            "direct rustc reported colliding crate identities"
+                        } else {
+                            "direct rustc reported missing extern/metadata"
+                        };
+                        let compiler = CompilerFailure {
+                            target: plan_target_label(plans[item.idx]),
+                            code,
+                            message,
+                        };
+                        crate::command::log("diag", &compiler);
+                        return Ok(Some(DirectOutcome::Fallback(DiagFallback {
+                            compiler: Some(Box::new(compiler)),
+                            ..DiagFallback::new(reason)
+                        })));
+                    }
+                    RustcFallback::None => {}
+                }
+                if !item.success && !item.saw_filtered_error && !item.saw_other_error {
+                    // Unexpected failure with no parsed compiler error (e.g. missing
+                    // tool/flag or linker/plugin issue): fall back cleanly to Cargo.
+                    return Ok(Some(DirectOutcome::fallback(
+                        "direct rustc failed without diagnostic JSON",
+                    )));
+                }
+                // Share the complete read between metadata, verdict and file
+                // coverage. A partial depfile cannot validate a cached answer.
+                let deps = parse_depfile_sources(&item.depfile, workspace_root).unwrap_or_default();
+                let plan = plans[item.idx];
+                let fp = wave_fps.get(&item.idx).copied();
+                let mut observed = item.observed;
+                let sources = fp.and_then(|_| {
+                    observed.as_mut()?.guard_sources(&deps, workspace_root)?;
+                    diagnostic_sources(
+                        plan,
+                        &deps,
+                        workspace_root,
+                        &effective_target,
+                        &overlay_target,
+                        stamps,
+                        editor_buffers,
+                    )
+                });
+                if item.success {
+                    let plan_extra: &[OsString] = if selected.contains(&item.idx) {
+                        effective_extra_args(plan, extra_args)
+                    } else {
+                        &[]
+                    };
+                    if let Some(dir_name) = inc_dir_by_stem.get(&plan.produced_stem) {
+                        let crate_inc = overlay_inc.join(dir_name);
+                        if crate_inc.is_dir() {
+                            let path = crate_inc.join(DIAG_INC_OPTS_FILE);
+                            let opts = diag_inc_opts_hash(plan, plan_extra);
+                            if !fs::symlink_metadata(&path)
+                                .is_ok_and(|m| m.is_file() && m.len() == opts.len() as u64)
+                                || fs::read(&path).ok().as_deref() != Some(opts.as_slice())
+                            {
+                                let _ = write_atomic_bytes(&path, &opts);
+                            }
+                            // The compiler has saved its state anew.
+                            if let Some(sources) = &sources {
+                                SeenSources::of(sources.iter().map(|(p, d)| (&**p, d)))
+                                    .write(&crate_inc);
+                            }
+                        }
+                    }
+                    if !terminal_bin(item.idx) && item.rmeta_path.is_file() {
+                        produced_rmeta.insert(plan.produced_stem.clone(), item.rmeta_path.clone());
+                        let rmeta_digest = if !plan.test_profile()
+                            && let Some(fp) = fp
+                        {
+                            save_cached_rmeta(
+                                plan,
+                                item.quiet,
+                                fp,
+                                &item.rmeta_path,
+                                &deps,
+                                &overlay_cache,
+                                &shared_rmeta_root,
+                                workspace_root,
+                                &effective_target,
+                                sources.as_deref(),
+                                observed.as_ref(),
+                                stamps,
+                                editor_overlay.is_none(),
+                            )
+                        } else {
+                            digest_file_fast(&item.rmeta_path, stamps)
+                        };
+                        if let Some(d) = rmeta_digest {
+                            let stem = plan.produced_stem.clone();
+                            let used = produced_rmeta_digests.insert(stem, d);
+                            if built_upon && used.is_some_and(|used| used != d) {
+                                return Ok(Some(DirectOutcome::fallback(BUILT_UPON_NOTHING)));
+                            }
+                        }
+                    }
+                }
+                if verdict_cache_enabled
+                    && let (Some(fp), Some(sources), Some(observed)) = (fp, sources, observed)
+                {
+                    save_cached_verdict(
+                        plan,
+                        fp,
+                        item.success,
+                        &item.raw_stderr,
+                        &deps,
+                        &overlay_cache,
+                        &shared_rmeta_root,
+                        workspace_root,
+                        &effective_target,
+                        sources,
+                        observed,
+                        editor_overlay.is_none(),
+                    );
+                }
+                if item.success {
+                    covered_files.extend(deps.files);
+                } else {
+                    failed = true;
+                    any_other_failed |= item.saw_other_error;
+                    failed_other_errors.extend(item.other_errors);
+                }
+                all_diags.extend(item.diags);
+            }
+            any_failed |= failed;
+            if failed {
+                // Stop before compiling downstream waves against missing failed `.rmeta`s.
+                return Ok(None);
+            }
         }
-        if any_failed {
-            // Stop before compiling downstream waves against missing failed `.rmeta`s.
-            break;
-        }
+    })?;
+    if unverified {
+        store.count("unverified_ws_dep_fallback", 1);
+    }
+    if let Some(outcome) = early {
+        return Ok(outcome);
     }
 
     probe_marks.flush(store);
@@ -18577,6 +18865,115 @@ exclude = ["crates/skipped"]
         let (st2, out2, _) = capture_command_with_budget(cmd2, Path::new("/"), &budget).unwrap();
         assert!(st2.success());
         assert_eq!(out2, b"second-ok");
+    }
+
+    #[test]
+    fn a_compiler_is_watched_for_its_metadata_and_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (metadata, late) = (dir.path().join("a.rmeta"), dir.path().join("late"));
+        let budget = DiagBudget::new(Instant::now(), None, Duration::from_secs(600), "rustc");
+        let run = |script: &str, stopped: &AtomicBool, written: &dyn Fn()| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            let watch = Watch {
+                stopped,
+                metadata: &metadata,
+                metadata_written: written,
+            };
+            capture_observed(cmd, dir.path(), &budget, None, Some(&watch))
+        };
+        // Long before the end, and once.
+        let stopped = AtomicBool::new(false);
+        let told = AtomicUsize::new(0);
+        let (status, out, err) = run(
+            "echo said >&2; : >new; mv new a.rmeta
+             until [ -e told ]; do sleep 0.01; done; sleep 0.3; echo out; exit 3",
+            &stopped,
+            &|| {
+                told.fetch_add(1, Ordering::Relaxed);
+                fs::write(dir.path().join("told"), "").unwrap();
+            },
+        )
+        .unwrap();
+        assert_eq!((status.code(), &*out), (Some(3), &b"out\n"[..]));
+        assert_eq!(err, b"said\n");
+        assert_eq!(told.load(Ordering::Relaxed), 1);
+        // Stopped: the process and what it started are gone.
+        let begun = Instant::now();
+        let script = "(sleep 1; : >late) & sleep 600; : >late";
+        let error = run(script, &stopped, &|| stopped.store(true, Ordering::Release));
+        assert_eq!(error.unwrap_err().to_string(), NOT_WANTED);
+        assert!(begun.elapsed() < Duration::from_secs(300));
+        thread::sleep(Duration::from_millis(1500));
+        assert!(!late.exists());
+    }
+
+    #[test]
+    fn new_metadata_is_read_while_it_gets_other_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("cache")).unwrap();
+        let (path, other) = (dir.path().join("a.rmeta"), dir.path().join("first"));
+        let bytes = vec![7; 1 << 20];
+        fs::write(&path, &bytes).unwrap();
+        let stopped = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stopped.load(Ordering::Relaxed) {
+                    fs::hard_link(&path, &other).unwrap();
+                    fs::remove_file(&other).unwrap();
+                }
+            });
+            for _ in 0..200 {
+                let digest = digest_new_metadata(&path, store.stamps()).unwrap();
+                assert_eq!(digest, *blake3::hash(&bytes).as_bytes());
+            }
+            stopped.store(true, Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn compilers_are_heard_as_they_go_and_stopped_with_their_owner() {
+        let ended = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let mut compilers = Compilers::new(scope);
+            let (go, wait) = mpsc::channel::<()>();
+            let wait = std::sync::Mutex::new(wait);
+            compilers.start(vec![(7, "a"), (8, "b")], 1, move |item, _, written| {
+                written();
+                if *item == "b" {
+                    wait.lock().unwrap().recv().unwrap();
+                }
+                item.len()
+            });
+            while !compilers.has_metadata.contains(&8) {
+                compilers.listen().unwrap();
+            }
+            // One thread for both, so the first has ended and the second not.
+            assert_eq!(compilers.answers.remove(&7), Some(1));
+            assert!(!compilers.answers.contains_key(&8));
+            // Others are started meanwhile, one that never ends by itself.
+            let ended = &ended;
+            compilers.start(vec![(9, "c")], 4, move |_, stopped, written| {
+                written();
+                while !stopped.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                ended.fetch_add(1, Ordering::Relaxed);
+                0
+            });
+            while !compilers.has_metadata.contains(&9) {
+                compilers.listen().unwrap();
+            }
+            go.send(()).unwrap();
+            while !compilers.answers.contains_key(&8) {
+                compilers.listen().unwrap();
+            }
+            // A thread that panics is heard as well, and waited for by nobody.
+            compilers.start(vec![(10, "d")], 4, |_, _, _| panic!("on purpose"));
+            let error = compilers.listen().unwrap_err();
+            assert_eq!(error.to_string(), "a diagnostic worker failed");
+        });
+        assert_eq!(ended.load(Ordering::Relaxed), 1);
     }
 
     #[test]

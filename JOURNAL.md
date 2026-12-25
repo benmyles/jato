@@ -1,5 +1,23 @@
 # Work journal
 
+## 2026-12-25 · Jato 0.22.336
+
+Quick checks that spent seconds on their preparation and waited for compilers that had already made what the next one needs.
+
+Findings (one host with 64 processors, load 60 to 200, two large workspaces; 110 checks that compiled something within six hours):
+
+- Their compilers took 20,475 s. For a chain of crates each was started when the one below had ended. Of the largest crate’s 52.5 s under Clippy, the metadata was there after 47.9 s; the rest is the state for the next check. Starting at the metadata would have saved about 8% of all of it. Starting each crate by its own dependencies and not level by level saves nothing: 19,908 instead of 19,953 s.
+- Before the first compiler, 141 checks read their plans in 3.85 s at the median and placed the libraries they need in 1.25 s, 4.1 s on average and up to 31 s. Both were done by one thread, a page or a file at a time, mostly from an index that was not in memory. The advice that 0.22.335 gives the kernel is not enough for an index of 13 GB there: 0.3 to 0.6 GB were left after three minutes.
+- rustc says when its metadata is written only if it is started with `--json=artifacts`, and counts that option among those its saved state depends on. It gives the finished file its name in one step, so the file says the same.
+
+Changes:
+
+- `Compilers` and `Level` (`src/diag.rs`): the compilers of all levels report to one thread. A level is started when all of the one below have their metadata in place, and the answers are taken in level by level in the order they were started. A failure without metadata stops the check where it did before. One after it, or a second run after a crash, goes to Cargo (`BUILT_UPON_NOTHING`), and so does metadata that is another when its compiler has ended. A compiler whose answer nobody wants any more is stopped (`Watch`). The log says when the metadata was there (`metadata_ms`).
+- `RoCursor::ask_ahead` (`src/mdbx.rs`, `jato_mdbx_ask_ahead`): asks for all pages of a range of rows before the first is read. On a private copy, with nothing in memory, 3,173 plans took 0.443, 0.159 and 0.212 s instead of 1.610, 1.251 and 1.790 s.
+- `PlanLookup::visit` decodes and checks groups of 16 plans on up to 8 threads (`parallel::in_order`), from 96 plans on, and takes them in the order of the index.
+- `place_needed_files`: libraries whose stamp says what they hold cost no thread, the rest are read by 8 threads and copied by 2. More threads made copying slower, because files in one Btrfs subvolume are changed one at a time. 140 libraries of 143 MB: reading 54 to 16 ms, and 864 to 186 ms with none in memory; copying 52 to 62 ms, the same within the noise.
+- `SharedGuards` and `SourceDigests` remember 65,536 names, sixteen times as many: a check of a workspace asked for more than the 4,096 they held, and looked at the rest again for every plan.
+
 ## 2026-12-25 · Jato 0.22.335
 
 Compilers that started from state of little use although a better one lay in the next worktree, and an index that didn’t stay in memory.

@@ -42871,6 +42871,229 @@ exit 101
     );
 }
 
+/// Three libraries above one another with a fourth beside the lowest, and a
+/// compiler that does something of its own with those that `jato diag`
+/// starts. `$crate` is the crate and `$dir` a directory for the script.
+fn libraries_and_a_compiler_that(does: &str) -> (Project, std::ffi::OsString) {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['low','side','mid','top']\nresolver='2'\n",
+    );
+    for (name, below) in [
+        ("low", &[][..]),
+        ("side", &[]),
+        ("mid", &["low", "side"]),
+        ("top", &["mid"]),
+    ] {
+        let below: String = below
+            .iter()
+            .map(|b| format!("{b}={{path='../{b}'}}\n"))
+            .collect();
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{below}"
+            ),
+        );
+    }
+    write(
+        p.root.join("low/src/lib.rs"),
+        "pub const SIZE: usize = 1;\n",
+    );
+    write(p.root.join("side/src/lib.rs"), "");
+    write(p.root.join("mid/src/lib.rs"), "pub use low::SIZE;\n");
+    write(p.root.join("top/src/lib.rs"), "pub use mid::SIZE;\n");
+    let dir = p.temp.path().join("seen");
+    fs::create_dir(&dir).unwrap();
+    let wrapper = p.temp.path().join("other-rustc");
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let script = r#"#!/bin/sh
+crate= inc= next=
+for a do
+    [ "$next" = --crate-name ] && crate=$a
+    case "$a" in *incremental=*/diag/*/inc|*incremental=*/deps/.tmp*) inc=1 ;; esac
+    next=$a
+done
+[ -n "$inc" ] || exec '@rustc@' "$@"
+dir='@dir@'
+# Until there is such a file, or a minute at most.
+await() {
+    n=0
+    while [ ! -e "$dir/$1" ]; do
+        n=$((n + 1)); [ $n -lt 600 ] || { echo "$crate" >>"$dir/waited-in-vain"; return; }
+        sleep 0.1
+    done
+}
+touch "$dir/begun-$crate"
+@does@
+"#;
+    write(
+        &wrapper,
+        &script
+            .replace("@rustc@", compiler.to_str().unwrap())
+            .replace("@dir@", dir.to_str().unwrap())
+            .replace(
+                "@does@",
+                &does.replace("@rustc@", compiler.to_str().unwrap()),
+            ),
+    );
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapper = wrapper.into_os_string();
+    let mut cmd = p.command();
+    success(cmd.env("RUSTC", &wrapper).args(["check", "--workspace"]));
+    (p, wrapper)
+}
+
+#[test]
+fn a_crate_is_checked_as_soon_as_the_one_below_has_written_its_metadata() {
+    if !observes() {
+        return;
+    }
+    // A compiler that goes on until the one above it has begun. Waited for
+    // to its end, it goes on for a minute and says so.
+    let (p, rustc) = libraries_and_a_compiler_that(
+        r#"'@rustc@' "$@" || exit
+[ "$crate" != low ] || await begun-mid
+[ "$crate" != mid ] || await begun-top"#,
+    );
+    let seen = p.temp.path().join("seen");
+    let diag = |plain: bool, status: i32| {
+        for file in fs::read_dir(&seen).unwrap() {
+            fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        let mut cmd = p.command();
+        if !plain {
+            cmd.env("RUSTC", &rustc);
+        }
+        cmd.env("JATO_LOG", "debug")
+            .args(["diag", "--json", "--no-fallback", "--workspace"]);
+        let out = output_retry_etxtbsy(&mut cmd);
+        assert_eq!(out.status.code(), Some(status), "{out:?}");
+        assert!(!seen.join("waited-in-vain").exists(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (report, compiled_by_diag(&out))
+    };
+    let edit = |size: usize| {
+        for (name, body) in [
+            ("low", format!("pub const SIZE: usize = {size};")),
+            ("side", String::new()),
+            ("mid", "pub use low::SIZE;".into()),
+            ("top", "pub use mid::SIZE;".into()),
+        ] {
+            write(
+                p.root.join(name).join("src/lib.rs"),
+                &format!("{body}\nfn unused_{size}() {{}}\n"),
+            );
+        }
+    };
+    let warned_in = |report: &Value| -> Vec<String> {
+        let found = report["diagnostics"].as_array().unwrap().iter();
+        found
+            .map(|d| d["file"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let all = ["low", "mid", "side", "top"];
+    let files = all.map(|name| format!("{name}/src/lib.rs"));
+    edit(2);
+    let (report, compiled) = diag(false, 0);
+    assert_eq!(compiled, all);
+    assert_eq!(report["compiler_check"], "passed", "{report}");
+    assert_eq!(warned_in(&report), files, "{report}");
+    // What a crate is compiled against is what the edit below it made.
+    edit(3);
+    write(
+        p.root.join("top/src/lib.rs"),
+        "const _: [(); 2] = [(); mid::SIZE];\n",
+    );
+    let (report, compiled) = diag(false, 1);
+    assert_eq!(compiled, all);
+    assert!(report.to_string().contains("E0308"), "{report}");
+    // A crate that fails has no metadata, and nothing above it is begun.
+    write(
+        p.root.join("low/src/lib.rs"),
+        "pub const SIZE: usize = '3';\n",
+    );
+    let (report, compiled) = diag(false, 1);
+    assert_eq!(compiled, ["low", "side"]);
+    assert!(!seen.join("begun-mid").exists());
+    assert_eq!(
+        report["unchecked_packages"],
+        serde_json::json!(["mid", "top"]),
+        "{report}"
+    );
+    // The answers are kept like any other, which those of the compiler above
+    // cannot be: it looks at files that come and go.
+    edit(4);
+    p.run(&["check", "--workspace"]);
+    edit(5);
+    let (report, compiled) = diag(true, 0);
+    assert_eq!(compiled, all);
+    assert_eq!(warned_in(&report), files, "{report}");
+    let (again, compiled) = diag(true, 0);
+    assert!(compiled.is_empty(), "{compiled:?}");
+    assert_eq!(again["diagnostics"], report["diagnostics"]);
+}
+
+#[test]
+fn a_compiler_that_fails_after_writing_its_metadata_leaves_the_check_to_cargo() {
+    if !observes() {
+        return;
+    }
+    // The lowest crate's compiler writes its metadata and crashes once the
+    // next one is at work, which would never end by itself.
+    let (p, rustc) = libraries_and_a_compiler_that(
+        r#"if [ "$crate" = mid ]; then sleep 600; touch "$dir/ended-mid"; exit 1; fi
+'@rustc@' "$@" || exit
+[ "$crate" = low ] && [ ! -e "$dir/crashed" ] || exit 0
+await begun-mid
+touch "$dir/crashed"
+echo '{"$message_type":"diagnostic","message":"internal compiler error: encountered incremental compilation error with evaluate_obligation(fixture)","level":"error","code":null,"spans":[],"children":[],"rendered":"error: internal compiler error: encountered incremental compilation error with evaluate_obligation(fixture)"}' >&2
+exit 101"#,
+    );
+    let seen = p.temp.path().join("seen");
+    write(
+        p.root.join("low/src/lib.rs"),
+        "pub const SIZE: usize = 2;\n",
+    );
+    write(
+        p.root.join("top/src/lib.rs"),
+        "const _: [(); 3] = [(); mid::SIZE];\n",
+    );
+    let diag = |args: &[&str]| {
+        let _ = fs::remove_file(seen.join("crashed"));
+        let _ = fs::remove_file(seen.join("begun-mid"));
+        let mut cmd = p.command();
+        cmd.env("RUSTC", &rustc)
+            .env("JATO_LOG", "debug")
+            .args(["diag", "--json", "--workspace"])
+            .args(args);
+        let begun = std::time::Instant::now();
+        let out = output_retry_etxtbsy(&mut cmd);
+        assert!(begun.elapsed().as_secs() < 500, "{out:?}");
+        assert!(seen.join("crashed").exists(), "{out:?}");
+        assert!(!seen.join("waited-in-vain").exists(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), report)
+    };
+    let (code, report) = diag(&["--no-fallback"]);
+    assert_eq!(code, Some(2), "{report}");
+    assert_eq!(report["compiler_check"], "incomplete", "{report}");
+    assert_eq!(report["diagnostics"], serde_json::json!([]), "{report}");
+    assert!(
+        report
+            .to_string()
+            .contains("a compiler failed after its metadata was used"),
+        "{report}"
+    );
+    // Cargo's own compilers are not in the way of anything.
+    let (code, report) = diag(&[]);
+    assert_eq!(code, Some(1), "{report}");
+    assert!(report.to_string().contains("E0308"), "{report}");
+    assert!(!seen.join("ended-mid").exists());
+}
+
 #[test]
 fn diag_does_not_import_a_rejected_incremental_session_on_the_next_edit() {
     use std::os::unix::fs::PermissionsExt;
