@@ -530,13 +530,26 @@ pub fn file_holds_any(path: &Path, names: &[Vec<u8>]) -> io::Result<bool> {
     }
 }
 
+/// Why nobody can say what code a process runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Untold {
+    /// It had ended before anybody looked.
+    Gone,
+    /// It is not a compiler laid out as known: a script that starts one.
+    Strange,
+}
+
 /// The code the compiler running as `pid` has loaded that is not its own:
 /// a procedural macro, or anything else that is neither beside the
 /// compiler nor one of the system's libraries nor the library Jato watches
-/// it with. `Err` where that cannot be told: the process is gone, or is
-/// not a compiler laid out as known.
-pub fn loaded_plugin(pid: u32, ours: impl Fn(&Path) -> bool) -> Result<Option<PathBuf>, ()> {
-    let maps = fs::read(format!("/proc/{pid}/maps")).map_err(drop)?;
+/// it with.
+pub fn loaded_plugin(pid: u32, ours: impl Fn(&Path) -> bool) -> Result<Option<PathBuf>, Untold> {
+    // A process that has ended and that nobody has asked about yet has no
+    // memory left to list.
+    let maps = fs::read(format!("/proc/{pid}/maps")).unwrap_or_default();
+    if maps.is_empty() {
+        return Err(Untold::Gone);
+    }
     let mut files: Vec<&Path> = maps
         .split(|b| *b == b'\n')
         .filter_map(|line| {
@@ -553,8 +566,11 @@ pub fn loaded_plugin(pid: u32, ours: impl Fn(&Path) -> bool) -> Result<Option<Pa
     let driver = files
         .iter()
         .find(|file| named(file, b"librustc_driver"))
-        .ok_or(())?;
-    let sysroot = driver.parent().and_then(Path::parent).ok_or(())?;
+        .ok_or(Untold::Strange)?;
+    let sysroot = driver
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(Untold::Strange)?;
     Ok(files
         .iter()
         .find(|path| {
@@ -1380,8 +1396,19 @@ mod tests {
     #[test]
     fn a_program_that_is_no_compiler_is_not_said_to_have_loaded_nothing() {
         // This test binary has no compiler's library in it.
-        assert_eq!(loaded_plugin(std::process::id(), |_| false), Err(()));
-        assert_eq!(loaded_plugin(u32::MAX - 7, |_| false), Err(()));
+        assert_eq!(
+            loaded_plugin(std::process::id(), |_| false),
+            Err(Untold::Strange)
+        );
+        assert_eq!(loaded_plugin(u32::MAX - 7, |_| false), Err(Untold::Gone));
+        // One that has ended keeps its number until somebody asks how.
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        let mut how: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let leave = libc::WEXITED | libc::WNOWAIT;
+        let waited = unsafe { libc::waitid(libc::P_PID, ended.id(), &raw mut how, leave) };
+        assert_eq!(waited, 0);
+        assert_eq!(loaded_plugin(ended.id(), |_| false), Err(Untold::Gone));
+        assert!(ended.wait().unwrap().success());
     }
 
     #[cfg(target_os = "linux")]

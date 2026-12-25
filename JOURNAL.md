@@ -16,6 +16,8 @@ Changes:
 - A compilation that waited says so in the decision log, and for how long.
 - A build records the list of a workspace’s targets in the directory a quick check would use. Where no check followed, the directory had no mark of its last use and stayed for good, a Btrfs subvolume each: 271 on that host. One that holds nothing but the list goes after 48 hours (`listed_alone`, `src/overlay.rs`).
 
+- A small crate’s compiler can be gone before anybody has looked at the libraries it loaded, which is how a macro is known to have run. It then runs again where its target directory is, and that was remembered of the crate for a day. It says nothing of the crate, and no command remembers it any more (`Untold::Gone`, `src/mount.rs`). A program that is no compiler, such as a script that starts one, is remembered as before: it will be one the next time. Found in the suite on Rust 1.89, where forgetting it again waited for the index while a test held that. In the decision logs of three days of real builds it does not appear.
+
 - Four unit tests took for granted what a busy host delays, and three of them failed at a load of 125 to 145. A batch in the queue for a cleanup slot may look at the slots for the first time when one is free already: the round is done again until the batch had to wait. A closed report stays open in the children other tests start until they run their programs: the test waits for that. An overlay’s own thread may still look through the others when the test asks for the same: the test ends it first.
 
 What 0.22.336 brought in its first hour, against the five hours before (quick checks of the same agents, load 50 to 150):

@@ -819,12 +819,6 @@ mod tests {
         }
         assert_eq!(done.unwrap(), bytes.len() as u64);
         assert_eq!(heard, [8 << 20, 16 << 20, bytes.len() as u64]);
-        file.sync_all().unwrap();
-        assert!(sys::lies_plainly(&file).unwrap().unwrap() < bytes.len() as u64 / 10);
-        // Once is enough.
-        let again = pack(&file, 3, &mut |_| panic!("it is compressed already"));
-        assert_eq!(again.unwrap(), 0);
-        // And a stop is a stop.
         let other = tmp.path().join("other");
         let reserve = |bytes: &[u8]| {
             let mut file = fs::File::create(&other).unwrap();
@@ -835,6 +829,22 @@ mod tests {
             file.sync_all().unwrap();
             fs::File::open(&other).unwrap()
         };
+        // Where there is no memory to compress a piece in, Btrfs writes it
+        // as it was. That is seldom so five times running.
+        let mut file = file;
+        for round in 1.. {
+            file.sync_all().unwrap();
+            if sys::lies_plainly(&file).unwrap().unwrap() < bytes.len() as u64 / 10 {
+                break;
+            }
+            assert!(round < 5, "it lies there as it was written");
+            file = reserve(&bytes);
+            pack(&file, 3, &mut |_| true).unwrap();
+        }
+        // Once is enough.
+        let again = pack(&file, 3, &mut |_| panic!("it is compressed already"));
+        assert_eq!(again.unwrap(), 0);
+        // And a stop is a stop.
         let file = reserve(&bytes);
         assert_eq!(pack(&file, 3, &mut |_| false).unwrap(), 8 << 20);
         assert_eq!(fs::read(&other).unwrap(), bytes);

@@ -10,6 +10,7 @@ use crate::manifest::{
     CompilerChange, Difference, Encoding, Env, Here, Input, Manifest, Output, Part, Place, Script,
     Stale, State, Told, Walk, path_dirs, which,
 };
+use crate::mount::Untold;
 use crate::observe::{self, Kind, Report, Stamp};
 use crate::roots::{self, Roots, Surroundings};
 use crate::scan::Digest;
@@ -3031,7 +3032,13 @@ impl Job {
     /// held against is remembered as that, where second runs are
     /// compared: without the word it would read as written before they
     /// were, which is not in force and is written over here.
+    ///
+    /// That a compiler was gone too early to be looked at is remembered of
+    /// no command.
     pub fn remember_real(&self, store: &Store, recipe: &Digest, why: &str) {
+        if why.contains(GONE_TOO_EARLY) {
+            return;
+        }
         let key = real_key(recipe);
         let twice = looks_twice();
         let times = match store
@@ -6602,6 +6609,10 @@ fn before<'a>(text: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
 /// using direct `include!(env!(...))` / `include_bytes!(env!(...))` or
 /// comments mentioning the variable re-measure immediately on upgrade.
 const LEGACY_INCLUDE_WHY: &str = "for more than including a file";
+/// Why a compiler ran again that was gone before anybody could look at the
+/// libraries it had loaded, as a small crate's is on a busy machine. That
+/// says nothing of the crate, and the next one is found in time.
+const GONE_TOO_EARLY: &str = "it had ended before anybody saw what code it ran";
 
 fn is_rust_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
@@ -6897,7 +6908,9 @@ pub fn knows_mount(
             "it runs code that is not the compiler's own, {}",
             code.display()
         )),
-        Err(()) => Some("the code it runs could not be told".to_owned()),
+        Err(Untold::Gone) => Some(GONE_TOO_EARLY.to_owned()),
+        // A script that starts the compiler does so every time.
+        Err(Untold::Strange) => Some("the code it runs could not be told".to_owned()),
     };
     let real = |path: &Path| {
         crate::mount::unmount_path(path, hide.mp, hide.real)
@@ -29663,6 +29676,64 @@ mod tests {
             asks_for_more(dep.as_bytes(), &[b"OUT_DIR"], |p| p.to_path_buf()),
             Knows::Name(_)
         ));
+    }
+
+    #[test]
+    fn a_compiler_that_was_gone_too_early_is_no_reason_to_tell_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let target = work.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let store = Store::at(dir.path().join("cache")).unwrap();
+        let recipe = [0x43; 32];
+        let hidden = || {
+            let request = Request {
+                program: OsString::from("/usr/bin/rustc"),
+                args: ["--crate-name", "unit8", "src/lib.rs"]
+                    .map(Into::into)
+                    .into(),
+                cwd: work.clone(),
+                env: BTreeMap::new(),
+                spare: false,
+            };
+            let mut job = Job::unit(request, Some(target.as_path()));
+            job.mount = Some(dir.path().join("mnt/target"));
+            job.hidden.store(true, HIDDEN_ORDER);
+            job
+        };
+        let remembered = || store.get_aux(crate::index::AUX_KIND_PROBE, &real_key(&recipe));
+        let mp = dir.path().join("mnt/target");
+        let hide = Hide {
+            real: &target,
+            mp: &mp,
+            packed: false,
+            local: true,
+            bare: false,
+            said: false,
+            proof: None,
+            work: None,
+            twice: false,
+        };
+        let dep = dir.path().join("unit8.d");
+        fs::write(&dep, "unit8.d: src/lib.rs\n\nsrc/lib.rs:\n").unwrap();
+        let line = serde_json::json!({ "artifact": dep });
+        let why = |pid| match knows_mount(pid, &line, &work, hide, false) {
+            Knows::Name(why) => why,
+            _ => panic!("this is no compiler"),
+        };
+        // What counts is that the process has ended, whichever it was.
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let job = hidden();
+        job.went_real(&store, &recipe, true, &why(gone.id()));
+        assert!(!job.hidden() && remembered().is_none());
+        // A script that starts the compiler is as strange the next time.
+        let job = hidden();
+        job.went_real(&store, &recipe, true, &why(std::process::id()));
+        assert!(remembered().is_some());
+        let job = hidden();
+        job.settle_hidden(&store, &recipe);
+        assert!(!job.hidden());
     }
 
     #[test]
