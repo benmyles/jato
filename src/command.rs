@@ -139,17 +139,21 @@ pub(crate) const DIAG_EXTERN_EPOCH: u32 = 77;
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
+/// The same with a search path known by the programs it finds.
+pub(crate) const DIAG_FINDS_EPOCH: &str = "jato diagnostic Cargo environment v5";
 /// Keep ordinary files with a matching crate stem separate from the
 /// compiler metadata substituted for an upstream dependency.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 18;
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 19;
 /// Substitute only upstream crate artifacts in a direct test fingerprint.
 /// Store rendered warnings with ANSI styling, without rustc’s trailing count.
-pub(crate) const DIRECT_UNIT_EPOCH: u32 = 19;
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 20;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v9";
 /// A plan can only answer diagnostics in the same Cargo feature context.
-pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v2";
+pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v3";
 pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
+/// A plan that goes by what a search path finds, never by its text.
+pub(crate) const DIAG_FINDS_MAGIC: &[u8; 4] = b"JCP4";
 // Linked plans also record whether rustc rendered diagnostics.
 pub(crate) const TEST_PLAN_EPOCH: u32 = 80;
 pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 81;
@@ -420,12 +424,20 @@ pub fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
 // They can become literal env! inputs on the next edit. A search path
 // resolving the same programs or libraries cannot certify the string.
 pub(crate) fn hash_direct_paths(h: &mut blake3::Hasher) {
-    for name in ["PATH", "LD_LIBRARY_PATH", "HOME"] {
-        let value = env::var_os(name);
-        h.update(&[u8::from(value.is_some())]);
-        if let Some(value) = value {
-            field(h, value.as_bytes());
-        }
+    hash_optional(h, env::var_os("PATH").as_deref());
+    hash_loader_and_home(h);
+}
+
+fn hash_optional(h: &mut blake3::Hasher, value: Option<&OsStr>) {
+    h.update(&[u8::from(value.is_some())]);
+    if let Some(value) = value {
+        field(h, value.as_bytes());
+    }
+}
+
+fn hash_loader_and_home(h: &mut blake3::Hasher) {
+    for name in ["LD_LIBRARY_PATH", "HOME"] {
+        hash_optional(h, env::var_os(name).as_deref());
     }
 }
 
@@ -433,7 +445,53 @@ pub(crate) fn hash_direct_paths(h: &mut blake3::Hasher) {
 /// may never see the original environment, even when it changes the arguments.
 /// Used by direct diagnostics and test selections.
 pub(crate) fn hash_cargo_build_env(h: &mut blake3::Hasher) {
-    hash_direct_paths(h);
+    hash_cargo_build_env_along(h, env::var_os("PATH").as_deref());
+}
+
+/// The same for a process that differs from this one in its search path.
+pub(crate) fn hash_cargo_build_env_along(h: &mut blake3::Hasher, search: Option<&OsStr>) {
+    hash_optional(h, search);
+    hash_loader_and_home(h);
+    hash_cargo_settings(h);
+}
+
+/// The directories of a search path, or None if one of them is another
+/// directory to every process.
+pub(crate) fn search_dirs(search: &OsStr) -> Option<Vec<PathBuf>> {
+    env::split_paths(search)
+        .map(|dir| dir.is_absolute().then_some(dir))
+        .collect()
+}
+
+/// The same where a search path is known by the programs of a toolchain
+/// that it finds. A shell, an editor and a job seldom have the same one,
+/// and most find the same programs. None where the text matters: rustup's
+/// proxies put their own directory in front of a path that lacks it, and
+/// Cargo's compilers are then given another path than Cargo.
+pub(crate) fn hash_cargo_build_env_by_finds(
+    h: &mut blake3::Hasher,
+    search: Option<&OsStr>,
+) -> Option<()> {
+    let dirs = search_dirs(search?)?;
+    let cargo = which(OsStr::new("cargo"), &dirs);
+    if cargo.as_ref()?.with_file_name("rustup").exists() {
+        let home = env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(Path::new(&env::var_os("HOME")?).join(".cargo")))?;
+        if !dirs.contains(&home.join("bin")) {
+            return None;
+        }
+    }
+    for name in ["cargo", "cargo-clippy", "clippy-driver", "rustc", "rustup"] {
+        let found = which(OsStr::new(name), &dirs).and_then(|path| fs::canonicalize(path).ok());
+        hash_optional(h, found.as_deref().map(Path::as_os_str));
+    }
+    hash_loader_and_home(h);
+    hash_cargo_settings(h);
+    Some(())
+}
+
+fn hash_cargo_settings(h: &mut blake3::Hasher) {
     let mut env_affecting: Vec<(Vec<u8>, Vec<u8>)> = env::vars_os()
         .filter_map(|(k, v)| {
             let kb = k.as_bytes();
@@ -1245,7 +1303,7 @@ enum RecipeEnv {
 /// Environment variables that never change what a plain `rustc`, `cc`, `c++`,
 /// or assembler unit produces (unless read via `env!`/`option_env!`, which
 /// `rustc` records in dep-info, or declared in `JATO_KEY_ENV`).
-fn unit_omitted_env(clippy: bool, name: &[u8]) -> bool {
+pub(crate) fn unit_omitted_env(clippy: bool, name: &[u8]) -> bool {
     matches!(name, b"RUST_RECURSION_COUNT" | b"RUSTUP_TOOLCHAIN_SOURCE")
         || (!clippy && matches!(name, b"CLIPPY_ARGS" | b"CLIPPY_TERMINAL_WIDTH"))
 }
@@ -6546,6 +6604,19 @@ fn is_rust_ident_byte(b: u8) -> bool {
 /// name cannot trigger false rejections while string literals and code remain
 /// intact. Fails closed (`None`) on unterminated literals or block comments.
 fn strip_rust_comments(text: &[u8]) -> Option<Vec<u8>> {
+    strip_rust(text, true)
+}
+
+/// Rust source without what its comments and its literals say. A literal
+/// leaves a pair of quotes behind.
+pub(crate) fn rust_code_alone(text: &[u8]) -> Option<Vec<u8>> {
+    strip_rust(text, false)
+}
+
+fn strip_rust(text: &[u8], literals: bool) -> Option<Vec<u8>> {
+    let keep = |out: &mut Vec<u8>, literal: &[u8]| {
+        out.extend_from_slice(if literals { literal } else { b"\"\"" });
+    };
     let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
     let len = text.len();
@@ -6608,7 +6679,7 @@ fn strip_rust_comments(text: &[u8]) -> Option<Vec<u8>> {
                             k += 1;
                         }
                         if matched == hashes {
-                            out.extend_from_slice(&text[i..k]);
+                            keep(&mut out, &text[i..k]);
                             i = k;
                             closed = true;
                             break;
@@ -6644,7 +6715,7 @@ fn strip_rust_comments(text: &[u8]) -> Option<Vec<u8>> {
             if !closed {
                 return None;
             }
-            out.extend_from_slice(&text[start..i]);
+            keep(&mut out, &text[start..i]);
             continue;
         }
         // 5. Char / byte-char literal (`'a'`, `'"'`, `'\''`, `'\u{1234}'`) vs lifetime (`'a`, `'static`)
@@ -6659,7 +6730,7 @@ fn strip_rust_comments(text: &[u8]) -> Option<Vec<u8>> {
                     j += 1;
                 }
                 if j < len && text[j] == b'\'' {
-                    out.extend_from_slice(&text[i..=j]);
+                    keep(&mut out, &text[i..=j]);
                     i = j + 1;
                     continue;
                 }
@@ -6684,7 +6755,7 @@ fn strip_rust_comments(text: &[u8]) -> Option<Vec<u8>> {
                     && text[close] == b'\''
                     && std::str::from_utf8(&text[i + 1..close]).is_ok()
                 {
-                    out.extend_from_slice(&text[i..=close]);
+                    keep(&mut out, &text[i..=close]);
                     i = close + 1;
                     continue;
                 }

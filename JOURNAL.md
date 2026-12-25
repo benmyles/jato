@@ -1,10 +1,34 @@
 # Work journal
 
-## 2026-12-22 · Jato 0.22.334
+## 2026-12-25 · Jato 0.22.334
 
-Five faults that showed on the shared host while 0.22.333 was tested there, each in a run in twenty or fewer.
+Quick checks that went to Cargo or compiled from nothing, and five faults that showed on the shared host while 0.22.333 was tested there, each in a run in twenty or fewer.
 
-Findings:
+Findings on quick checks (`jato diag`, December 25, two large workspaces, one host):
+
+- 6,432 of 8,224 had gone to Cargo, which takes 2 to 10 minutes there. In 32 minutes, 9 of them took 2,674 s of the 16,000 s that the agents waited for Jato.
+- One worktree’s plans existed under three or four environments that differed in `PATH` alone: the shells of three kinds of agents, and jobs. The 48 plans that a repository keeps for each crate were full of them.
+- `jato diag FILE` asked for the features of `cargo check -p`. The builds before it had been of the workspace.
+- Every file with steps of behaviour tests was taken for test code, because patterns in it held `test`.
+- `jato diag --clippy FILE` after `clippy -- -D warnings` compiled 17 crates from nothing. The compiler counts lint options among those its saved state depends on.
+- An unchanged second check compiled everything again under a shell that sets a variable to something else for every command.
+- The checks that did go to the compiler directly took 170 to 560 s. The state a check had saved was known by every variable of the compilation, and a build script of that workspace puts a digest of some sources in one: 7 values in 29 plans of the largest crate. Whenever one of those sources changed, the state in the worktree was thrown away, and no other worktree’s would do. Clippy on that crate takes 165 s from nothing and 19 to 22 s from its own state with nothing changed (7 s of that for expanding macros and lints, 2.4 s for writing the state again).
+- Every check waited up to 3 s to empty its own log: the file was in the tree that all of `/home` shares. The host keeps the logs on another disk now.
+
+Changes:
+
+- `CheckPlan::by_finds`, `GuardCheck::Found`, `SearchPaths` (`src/diag.rs`): a plan names what was looked for along the path and what was found. It has a form of its own (`JCP4`) that an earlier Jato doesn’t read. A plan recorded under another path is brought to that form where everything it guards is found the same.
+- `Selection`: the digest of a selection says first which manifests there were and then what was asked for. For files, any selection under the same manifests will do, and the one that leaves the least to compile is taken. `Selection::recorded_before` knows the digests an earlier Jato made.
+- `lints_in_force`, `last_linted`: files are linted as they last were, and saved state is dropped only where the lints in force differ.
+- `mentions_test_attribute`: test code is told by its attributes, not by its words.
+- `hash_compiler_env` takes the variables that compilers are known to read, and `CompilerInputs::asked` keeps what the source asked for.
+- `diag_inc_opts_hash` holds the options and no longer everything that was set. What a build script says to the source is not among them.
+- `SeenSources`: with that, a dozen worktrees have state for the same crate. The newest one was taken, also in place of what the last check here had left, as soon as a build here was newer than that. Now it is the one whose sources are nearest, and what lies here stays unless another is nearer.
+- The log says why each crate is compiled again, whose saved state its compiler started from, how long it took and why a result is not kept for the next check. The reason for going to Cargo is that of the plan that came nearest: “Cargo feature selection changed” had hidden all others.
+
+Three files of a workspace with 27 packages, checked after a test, a build and a Clippy run, on the busy host (load 100 to 150, one run each): 473 s before and 70 s after, with `--clippy` 472 and 108 s, a second time without a change 78 and 1.9 s, with `--clippy` 82 and 0.9 s.
+
+Findings on the five faults:
 
 - Two processes that opened the index while the last one that had used it was still unmapping it were refused: “Resource temporarily unavailable”. The lock on the data file belongs to the open file, and a mapping keeps that open. With 3.7 GB of index the unmapping takes a while.
 - A build whose script looks for a C compiler had looked at every mounted filesystem of the machine. libmdbx goes through all of them to learn whether the index is on a network filesystem, until one has the index’s device. A Btrfs subvolume has a device no mount has. A disk taken out or a session that ended was then reason enough not to put the build back.

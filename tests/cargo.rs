@@ -205,13 +205,15 @@ impl Project {
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove("RUSTC_BOOTSTRAP")
             .env_remove("LEAF_ENV");
-        if let (Some(stand_ins), Some(path)) =
-            (std::env::var_os("JATO_STAND_INS"), std::env::var_os("PATH"))
-        {
-            let kept = std::env::split_paths(&path).filter(|dir| dir.as_os_str() != stand_ins);
-            if let Ok(cleaned) = std::env::join_paths(kept) {
-                cmd.env("PATH", cleaned);
-            }
+        // As in anybody's shell, with the directory that rustup would put
+        // in front by itself.
+        let stand_ins = std::env::var_os("JATO_STAND_INS");
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let kept = std::env::split_paths(&inherited)
+            .filter(|dir| stand_ins.as_deref() != Some(dir.as_os_str()));
+        let own = self.temp.path().join("cargo/bin");
+        if let Ok(path) = std::env::join_paths(std::iter::once(own).chain(kept)) {
+            cmd.env("PATH", path);
         }
         if !self.whole {
             cmd.env("JATO_WHOLE_BUILDS", "0");
@@ -37519,10 +37521,12 @@ fn a_passing_test_replays_after_removing_jatos_own_compiler_directory_from_path(
         }"#,
     );
     let run = |tools: &str| {
+        let mut cmd = p.command();
+        let path = cmd.get_envs().find(|(name, _)| *name == "PATH");
+        let path = path.unwrap().1.unwrap().to_owned();
         success(
-            p.command()
-                .env("JATO_TOOLS", tools)
-                .env("EXPECTED_PATH", std::env::var_os("PATH").unwrap())
+            cmd.env("JATO_TOOLS", tools)
+                .env("EXPECTED_PATH", path)
                 .args(["test", "--test", "env"]),
         )
     };
@@ -44332,7 +44336,7 @@ fn same_stem_selection(git_checkout: bool) {
         (out.status.code(), report)
     };
     p.run(&["check", "--workspace"]);
-    let (code, first) = diag(&["app/src/lib.rs"]);
+    let (code, first) = diag(&["-p", "app"]);
     assert_eq!(code, Some(0), "{first}");
     assert_eq!(
         first["fallback_reason"], "Cargo feature selection changed",
@@ -44341,7 +44345,7 @@ fn same_stem_selection(git_checkout: bool) {
     // The narrow request recorded a second plan under the same stem.
     // Give neither selection a source match when asking for them again.
     write(&source, "pub fn value() -> u32 { 2 }");
-    for args in [&["--workspace"][..], &["app/src/lib.rs"]] {
+    for args in [&["--workspace"][..], &["-p", "app"], &["app/src/lib.rs"]] {
         let mut direct = vec!["--no-fallback"];
         direct.extend_from_slice(args);
         let (code, result) = diag(&direct);
@@ -44349,7 +44353,7 @@ fn same_stem_selection(git_checkout: bool) {
         assert_eq!(result["source"], "rustc-direct", "{result}");
     }
     write(&source, "pub fn value() -> u32 { false }");
-    for arg in ["--workspace", "app/src/lib.rs"] {
+    for arg in ["--workspace", "--package=app", "app/src/lib.rs"] {
         let (code, result) = diag(&["--no-fallback", arg]);
         assert_eq!(code, Some(1), "{result}");
         assert_eq!(result["source"], "rustc-direct", "{result}");
@@ -44502,24 +44506,865 @@ fn diagnostics_require_cargos_feature_selection_for_the_requested_packages() {
         success(p.command().arg("check").args(wide));
         let diag =
             |args: &[&str]| output_retry_etxtbsy(p.command().args(["diag", "--json"]).args(args));
-        for args in [&["-p", "app"][..], &["app/src/lib.rs"]] {
-            let failed = diag(args);
-            assert_eq!(failed.status.code(), Some(1), "{args:?}: {failed:?}");
-            assert!(
-                String::from_utf8_lossy(&failed.stdout).contains("E0308"),
-                "{failed:?}"
-            );
-        }
+        // Files name no command. They are checked as they were compiled.
+        let same = diag(&["--no-fallback", "app/src/lib.rs"]);
+        assert!(same.status.success(), "{same:?}");
+        let report: Value = serde_json::from_slice(&same.stdout).unwrap();
+        assert_eq!(report["features"], "recorded", "{report}");
+        // A package that is named gets what Cargo gives it alone.
+        let failed = diag(&["-p", "app"]);
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stdout).contains("E0308"),
+            "{failed:?}"
+        );
         write(&source, "const _: [();1]=[();base::SIZE];");
         assert!(diag(&["-p", "app"]).status.success());
+        // Of two recorded commands, go by the one that leaves nothing
+        // to compile. The other’s features do not fit this source.
         let warm = diag(&["--no-fallback", "app/src/lib.rs"]);
         assert!(warm.status.success(), "{warm:?}");
+        let report: Value = serde_json::from_slice(&warm.stdout).unwrap();
+        assert!(report.get("features").is_none(), "{report}");
         let failed = diag(wide);
         assert_eq!(failed.status.code(), Some(1), "{failed:?}");
         assert!(
             String::from_utf8_lossy(&failed.stdout).contains("E0308"),
             "{failed:?}"
         );
+    }
+}
+
+/// Three packages of which one asks for a feature of the first, so that
+/// every command that names packages gives them other features.
+fn packages_with_a_feature_between_them() -> Project {
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['base','middle','app','helper']\n",
+    );
+    for (name, deps) in [
+        ("base", "[features]\nextra=[]\n"),
+        ("middle", "[dependencies]\nbase={path='../base'}\n"),
+        (
+            "app",
+            "[dependencies]\nbase={path='../base'}\nmiddle={path='../middle'}\n",
+        ),
+        (
+            "helper",
+            "[dependencies]\nbase={path='../base',features=['extra']}\n",
+        ),
+    ] {
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2021'\n{deps}"),
+        );
+    }
+    write(
+        p.root.join("base/src/lib.rs"),
+        r#"pub const SIZE: usize = if cfg!(feature = "extra") { 2 } else { 1 };"#,
+    );
+    write(
+        p.root.join("middle/src/lib.rs"),
+        "pub const SIZE: usize = base::SIZE;\n",
+    );
+    write(
+        p.root.join("app/src/lib.rs"),
+        "pub const SIZE: usize = middle::SIZE;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn same() { assert_eq!(super::SIZE, base::SIZE); }\n}\n",
+    );
+    write(
+        p.root.join("helper/src/lib.rs"),
+        "pub const VALUE: usize = base::SIZE;\n",
+    );
+    p
+}
+
+#[test]
+fn files_are_checked_with_the_features_of_a_recorded_command() {
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let (check, direct) = if clippy {
+            ("clippy", "clippy-direct")
+        } else {
+            ("check", "rustc-direct")
+        };
+        let p = packages_with_a_feature_between_them();
+        let diag = |args: &[&str]| {
+            let mut cmd = p.command();
+            cmd.args(["diag", "--json"]).args(args);
+            if clippy {
+                cmd.arg("--clippy");
+            }
+            let out = output_retry_etxtbsy(&mut cmd);
+            (
+                out.status.code(),
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            )
+        };
+        p.run(&[check, "--workspace", "--all-targets"]);
+        // Whatever files are edited together, their packages are not a new
+        // selection that Cargo has to compile for.
+        let app = p.root.join("app/src/lib.rs");
+        let middle = p.root.join("middle/src/lib.rs");
+        let helper = p.root.join("helper/src/lib.rs");
+        write(&app, "pub const SIZE: usize = middle::SIZE + 0;\n");
+        write(&helper, "pub const VALUE: usize = base::SIZE + 1;\n");
+        for files in [
+            &["app/src/lib.rs"][..],
+            &["helper/src/lib.rs"],
+            &["middle/src/lib.rs", "app/src/lib.rs"],
+            &["--all-targets", "app/src/lib.rs"],
+        ] {
+            let mut args = vec!["--no-fallback"];
+            args.extend_from_slice(files);
+            let (code, report) = diag(&args);
+            assert_eq!(code, Some(0), "{files:?}: {report}");
+            assert_eq!(report["mode"], direct, "{files:?}: {report}");
+            assert_eq!(report["features"], "recorded", "{files:?}: {report}");
+        }
+        // What the files are wrong about under those features is found,
+        // also where a crate between has to be compiled for it.
+        write(&middle, "pub const SIZE: usize = base::SIZE + 1;\n");
+        write(&app, "const _: [(); 2] = [(); middle::SIZE];\n");
+        let (code, report) = diag(&["--no-fallback", "app/src/lib.rs"]);
+        assert_eq!(code, Some(1), "{report}");
+        assert!(report.to_string().contains("E0308"), "{report}");
+        write(&app, "const _: [(); 3] = [(); middle::SIZE];\n");
+        let (code, report) = diag(&["--no-fallback", "app/src/lib.rs"]);
+        assert_eq!(code, Some(0), "{report}");
+        // A package somebody names is checked for that request alone.
+        let (code, report) = diag(&["--no-fallback", "-p", "app"]);
+        assert_eq!(code, Some(2), "{report}");
+        assert_eq!(
+            report["fallback_reason"], "Cargo feature selection changed",
+            "{report}"
+        );
+        let (code, report) = diag(&["-p", "app"]);
+        assert_eq!(code, Some(1), "{report}");
+        // The note says how to ask for that.
+        write(&app, "const _: [(); 9] = [(); middle::SIZE];\n");
+        write(&middle, "pub const SIZE: usize = base::SIZE + 0;\n");
+        p.run(&[check, "-p", "helper", "-p", "middle"]);
+        let mut cmd = p.command();
+        cmd.args(["diag", "--no-fallback", "app/src/lib.rs"]);
+        if clippy {
+            cmd.arg("--clippy");
+        }
+        let out = output_retry_etxtbsy(&mut cmd);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("-p PACKAGE checks a package by itself"),
+            "{out:?}"
+        );
+        // What a manifest says now may give every package other features,
+        // also one that the file’s package has nothing to do with.
+        write(&app, "const _: [(); 2] = [(); middle::SIZE];\n");
+        let (code, report) = diag(&["--no-fallback", "app/src/lib.rs"]);
+        assert_eq!(code, Some(0), "{report}");
+        write(
+            p.root.join("helper/Cargo.toml"),
+            "[package]\nname='helper'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nbase={path='../base'}\n",
+        );
+        let (code, report) = diag(&["--no-fallback", "app/src/lib.rs"]);
+        assert_eq!(code, Some(2), "{report}");
+        assert_eq!(report["compiler_check"], "incomplete", "{report}");
+        let (code, report) = diag(&["app/src/lib.rs"]);
+        assert_eq!(code, Some(1), "{report}");
+        assert!(report.to_string().contains("E0308"), "{report}");
+    }
+}
+
+#[test]
+fn files_are_checked_as_compiled_by_the_command_that_leaves_the_least_to_do() {
+    if !observes() {
+        return;
+    }
+    let p = packages_with_a_feature_between_them();
+    let app = p.root.join("app/src/lib.rs");
+    let diag = |args: &[&str]| {
+        let out = output_retry_etxtbsy(
+            p.command()
+                .args(["diag", "--json", "--no-fallback"])
+                .args(args),
+        );
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    write(&app, "pub fn size() -> usize { middle::SIZE }\n");
+    p.run(&["check", "--workspace"]);
+    p.run(&["check", "-p", "app"]);
+    // Both are complete. The request itself decides.
+    let report = diag(&["app/src/lib.rs"]);
+    assert!(report.get("features").is_none(), "{report}");
+    // An edit further down that only the workspace has seen compiled.
+    write(
+        p.root.join("base/src/lib.rs"),
+        r#"pub const SIZE: usize = if cfg!(feature = "extra") { 4 } else { 3 };"#,
+    );
+    p.run(&["check", "--workspace"]);
+    let report = diag(&["app/src/lib.rs"]);
+    assert_eq!(report["features"], "recorded", "{report}");
+    // And the reverse.
+    write(
+        p.root.join("base/src/lib.rs"),
+        r#"pub const SIZE: usize = if cfg!(feature = "extra") { 6 } else { 5 };"#,
+    );
+    p.run(&["check", "-p", "app"]);
+    let report = diag(&["app/src/lib.rs"]);
+    assert!(report.get("features").is_none(), "{report}");
+}
+
+/// The search path of this project's commands with `first` in front.
+fn search_path_through(p: &Project, first: &Path) -> std::ffi::OsString {
+    let cmd = p.command();
+    let usual = cmd
+        .get_envs()
+        .find_map(|(name, value)| (name == "PATH").then_some(value?))
+        .unwrap();
+    std::env::join_paths(std::iter::once(first.to_owned()).chain(std::env::split_paths(usual)))
+        .unwrap()
+}
+
+/// The crates that `jato diag` had compiled, by its log.
+fn compiled_by_diag(out: &Output) -> Vec<String> {
+    let mut crates: Vec<_> = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|line| line.contains("compiler_ms="))
+        .filter_map(|line| Some(line.split_once(" crate=")?.1.split(' ').next()?.to_owned()))
+        .collect();
+    crates.sort();
+    crates
+}
+
+/// What a quick check of `src/lib.rs` in `root` said and, for each crate it
+/// compiled, whose saved state the compiler started from.
+fn check_and_its_state(p: &Project, root: &Path) -> (Value, Vec<String>) {
+    let out = output_retry_etxtbsy(p.command_in(root).env("JATO_LOG", "debug").args([
+        "diag",
+        "--json",
+        "--no-fallback",
+        "src/lib.rs",
+    ]));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let states = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|line| line.contains("compiler_ms="))
+        .filter_map(|line| Some(line.split_once(" state: ")?.1.to_owned()))
+        .collect();
+    (report, states)
+}
+
+#[test]
+fn a_check_goes_on_from_saved_state_whatever_a_build_script_says() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let fill = |root: &Path, rules: &str| {
+        write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            root.join("build.rs"),
+            r#"fn main() {
+                println!("cargo:rerun-if-changed=rules.txt");
+                let rules = std::fs::read_to_string("rules.txt").unwrap();
+                println!("cargo:rustc-env=RULES={}", rules.trim());
+            }"#,
+        );
+        write(root.join("rules.txt"), rules);
+    };
+    let edit = |root: &Path, n: u32| {
+        write(
+            root.join("src/lib.rs"),
+            &format!("pub const RULES: &str = env!(\"RULES\");\npub fn n() -> u32 {{ {n} }}\n"),
+        );
+    };
+    let build = |root: &Path| success(p.command_in(root).args(["build", "--lib"]));
+    let check = |root: &Path, n: u32| {
+        edit(root, n);
+        let (report, states) = check_and_its_state(&p, root);
+        assert_eq!(report["compiler_check"], "passed", "{report}");
+        assert_eq!(report["source"], "rustc-direct", "{report}");
+        states
+    };
+    fs::remove_file(p.root.join("src/main.rs")).unwrap();
+    fill(&p.root, "one");
+    edit(&p.root, 1);
+    build(&p.root);
+    // A build saves its state under other options.
+    assert_eq!(check(&p.root, 2), ["none"]);
+    assert_eq!(check(&p.root, 3), ["a check here, 1 source differs"]);
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert!(
+        why.contains("crate=app") && why.contains("state: a check here"),
+        "{why}"
+    );
+    write(p.root.join("rules.txt"), "two");
+    build(&p.root);
+    assert_eq!(check(&p.root, 4), ["a check here, 1 source differs"]);
+    // Another checkout has something else in the file.
+    let other = p.temp.path().join("other/project");
+    fill(&other, "three");
+    edit(&other, 1);
+    build(&other);
+    assert_eq!(
+        check(&other, 5),
+        ["a check in another checkout, 1 source differs"]
+    );
+    // The source sees what its own script says.
+    write(
+        other.join("src/lib.rs"),
+        "pub const RULES: &str = env!(\"RULES\");\npub fn n() -> u32 { 5 }\n\
+         const _: () = assert!(RULES.len() == 3);\n",
+    );
+    let (report, states) = check_and_its_state(&p, &other);
+    assert_eq!(report["compiler_check"], "failed", "{report}");
+    assert_eq!(states, ["a check here, 1 source differs"]);
+}
+
+#[test]
+fn a_check_starts_from_the_state_made_of_the_nearest_sources() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let root = |name: &str| p.temp.path().join(name).join("project");
+    // Four parts, each with a branch's own letter in it.
+    let fill = |name: &str, parts: &str| {
+        let root = root(name);
+        write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        for (part, letter) in ["a", "b", "c", "d"].iter().zip(parts.chars()) {
+            write(
+                root.join(format!("src/{part}.rs")),
+                &format!("pub const LETTER: char = '{letter}';\n"),
+            );
+        }
+        write(
+            root.join("src/lib.rs"),
+            "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n",
+        );
+        // Newer than whatever a check saved before.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        success(p.command_in(&root).args(["build", "--lib"]));
+    };
+    let edits = std::cell::Cell::new(0);
+    let check = |name: &str| {
+        let root = root(name);
+        let mut lib = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        edits.set(edits.get() + 1);
+        lib.push_str(&format!("// edit {}\n", edits.get()));
+        write(root.join("src/lib.rs"), &lib);
+        let (report, states) = check_and_its_state(&p, &root);
+        assert_eq!(report["compiler_check"], "passed", "{report}");
+        states
+    };
+    fill("near", "xooo");
+    assert_eq!(check("near"), ["none"]);
+    fill("far", "yyyo");
+    // The one that was checked before is the only one there is.
+    assert_eq!(
+        check("far"),
+        ["a check in another checkout, 4 sources differ"]
+    );
+    // The farther one is the newer one.
+    fill("third", "oooo");
+    assert_eq!(
+        check("third"),
+        ["a check in another checkout, 2 sources differ"]
+    );
+    // A build here doesn't make another checkout's state the better one.
+    fill("far", "yyyo");
+    assert_eq!(check("far"), ["a check here, 1 source differs"]);
+    // Another branch here does.
+    fill("far", "oooz");
+    assert_eq!(
+        check("far"),
+        ["a check in another checkout, 2 sources differ"]
+    );
+    assert_eq!(check("far"), ["a check here, 1 source differs"]);
+}
+
+#[test]
+fn a_check_is_answered_again_whatever_else_its_caller_sets() {
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nresolver='2'\nmembers=['low','app']\n",
+        );
+        write(
+            p.root.join("low/Cargo.toml"),
+            "[package]\nname='low'\nversion='1.0.0'\nedition='2021'\n",
+        );
+        let low = p.root.join("low/src/lib.rs");
+        write(&low, "pub const SAID: Option<&str> = None;\n");
+        write(
+            p.root.join("app/Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nlow={path='../low'}\n",
+        );
+        let app = p.root.join("app/src/lib.rs");
+        write(&app, "pub const SAID: Option<&str> = low::SAID;\n");
+        success(
+            p.command()
+                .args([if clippy { "clippy" } else { "check" }, "--workspace"]),
+        );
+        // What an agent's shell sets differs from command to command.
+        let mut call = 0;
+        let mut diag = |said: Option<&str>| {
+            call += 1;
+            let mut cmd = p.command();
+            cmd.env("JATO_LOG", "debug")
+                .env("SOMEBODYS_CALL_ID", call.to_string())
+                .env("SOMEBODYS_PATH", format!("/somebody/{call}"))
+                .args([
+                    "diag",
+                    "--json",
+                    "--no-fallback",
+                    "low/src/lib.rs",
+                    "app/src/lib.rs",
+                ]);
+            if clippy {
+                cmd.arg("--clippy");
+            }
+            match said {
+                Some(said) => cmd.env("SOMEBODY_SAID", said),
+                None => cmd.env_remove("SOMEBODY_SAID"),
+            };
+            let out = output_retry_etxtbsy(&mut cmd);
+            assert!(out.status.success(), "{out:?}");
+            compiled_by_diag(&out)
+        };
+        assert_eq!(diag(None), ["app", "low"]);
+        assert_eq!(diag(None), [""; 0]);
+        // A variable a source asks for is another matter.
+        write(
+            &low,
+            "pub const SAID: Option<&str> = option_env!(\"SOMEBODY_SAID\");\n",
+        );
+        assert_eq!(diag(None), ["app", "low"]);
+        assert_eq!(diag(None), [""; 0]);
+        assert_eq!(diag(Some("this")), ["app", "low"]);
+        assert_eq!(diag(Some("this")), [""; 0]);
+        assert_eq!(diag(Some("that")), ["app", "low"]);
+        write(
+            &app,
+            "pub const SAID: Option<&str> = low::SAID; // edited\n",
+        );
+        assert_eq!(diag(Some("that")), ["app"]);
+        assert_eq!(diag(Some("that")), [""; 0]);
+    }
+}
+
+#[test]
+fn a_check_goes_by_what_its_search_path_finds() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let check = if clippy { "clippy" } else { "check" };
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nresolver='2'\nmembers=['low','app']\n",
+        );
+        write(
+            p.root.join("low/Cargo.toml"),
+            "[package]\nname='low'\nversion='1.0.0'\nedition='2021'\n",
+        );
+        // A script that looks for a program along the path.
+        write(
+            p.root.join("low/build.rs"),
+            r#"fn main() {
+    let found = std::process::Command::new("jato-test-tool").status().is_ok();
+    println!("cargo:rustc-env=TOOL={found}");
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+        );
+        write(
+            p.root.join("low/src/lib.rs"),
+            "pub const TOOL: &str = env!(\"TOOL\");\n",
+        );
+        write(
+            p.root.join("app/Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nlow={path='../low'}\n",
+        );
+        let app = p.root.join("app/src/lib.rs");
+        write(&app, "pub const TOOL: &str = low::TOOL;\n");
+        let job = p.temp.path().join("job");
+        let shell = p.temp.path().join("somebodys-shell");
+        fs::create_dir_all(&job).unwrap();
+        fs::create_dir_all(&shell).unwrap();
+        let of_job = search_path_through(&p, &job);
+        let of_shell = search_path_through(&p, &shell);
+        let diag = |path: &std::ffi::OsStr| {
+            let mut cmd = p.command();
+            cmd.env("PATH", path).env("JATO_LOG", "debug").args([
+                "diag",
+                "--json",
+                "--no-fallback",
+                "app/src/lib.rs",
+            ]);
+            if clippy {
+                cmd.arg("--clippy");
+            }
+            let out = output_retry_etxtbsy(&mut cmd);
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            (out.status.code(), report, out)
+        };
+        success(
+            p.command()
+                .env("PATH", &of_job)
+                .args([check, "--workspace"]),
+        );
+        let (code, report, _) = diag(&of_job);
+        assert_eq!(code, Some(0), "{report}");
+        // Another path that finds the same is no other environment, and
+        // Cargo need not say again which targets there are.
+        write(&app, "pub const TOOL: &str = low::TOOL; // edited\n");
+        let (code, report, out) = diag(&of_shell);
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(compiled_by_diag(&out), ["app"], "{out:?}");
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(log.contains("reused verified Cargo target list"), "{log}");
+        // An edit that asks for the path is told the caller's.
+        write(
+            &app,
+            &format!(
+                "pub const TOOL: &str = low::TOOL;\nconst _: [(); {}] = [(); env!(\"PATH\").len()];\n",
+                of_shell.len()
+            ),
+        );
+        let (code, report, _) = diag(&of_shell);
+        assert_eq!(code, Some(0), "{report}");
+        let (code, report, _) = diag(&of_job);
+        assert_eq!(code, Some(1), "{report}");
+        write(&app, "pub const TOOL: &str = low::TOOL;\n");
+        // A program the script would find now.
+        write(shell.join("jato-test-tool"), "#!/bin/sh\n");
+        fs::set_permissions(
+            shell.join("jato-test-tool"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let (code, report, _) = diag(&of_shell);
+        assert_eq!(code, Some(2), "{report}");
+        assert_eq!(
+            report["fallback_reason"], "structural guard file changed",
+            "{report}"
+        );
+        let (code, report, _) = diag(&of_job);
+        assert_eq!(code, Some(0), "{report}");
+        fs::remove_file(shell.join("jato-test-tool")).unwrap();
+        assert_eq!(diag(&of_shell).0, Some(0));
+        // Another toolchain in front.
+        write(shell.join("rustc"), "#!/bin/sh\n");
+        fs::set_permissions(shell.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, report, _) = diag(&of_shell);
+        assert_eq!(code, Some(2), "{report}");
+        assert_eq!(
+            report["fallback_reason"], "Cargo build environment changed",
+            "{report}"
+        );
+        fs::remove_file(shell.join("rustc")).unwrap();
+        // A library that asks for the path was compiled for that one.
+        write(
+            p.root.join("low/src/lib.rs"),
+            "pub const TOOL: &str = env!(\"TOOL\");\npub const SEARCH: Option<&str> = option_env!(\"PATH\");\n",
+        );
+        success(
+            p.command()
+                .env("PATH", &of_job)
+                .args([check, "--workspace"]),
+        );
+        let (code, report, _) = diag(&of_job);
+        assert_eq!(code, Some(0), "{report}");
+        let (code, report, _) = diag(&of_shell);
+        assert_eq!(code, Some(2), "{report}");
+        assert_eq!(
+            report["fallback_reason"], "watched environment changed",
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn a_search_path_that_rustup_adds_to_is_known_by_its_text() {
+    if !observes() {
+        return;
+    }
+    let p = packages_with_a_feature_between_them();
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    // Beside a rustup, `$CARGO_HOME/bin` comes first for whoever Cargo
+    // starts, if the path lacks it.
+    let toolchain = p.temp.path().join("proxies");
+    fs::create_dir_all(&toolchain).unwrap();
+    for name in ["cargo", "rustup"] {
+        std::os::unix::fs::symlink(env!("CARGO"), toolchain.join(name)).unwrap();
+    }
+    let with = |first: &str| {
+        let dir = p.temp.path().join(first);
+        fs::create_dir_all(&dir).unwrap();
+        std::env::join_paths(
+            [dir, toolchain.clone()]
+                .into_iter()
+                .chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap()
+    };
+    let (one, another) = (with("one"), with("another"));
+    success(
+        p.command()
+            .env("PATH", &one)
+            .args(["check", "--workspace", "--all-targets"]),
+    );
+    let diag = |path: &std::ffi::OsStr| {
+        let out = output_retry_etxtbsy(p.command().env("PATH", path).args([
+            "diag",
+            "--json",
+            "--no-fallback",
+            "app/src/lib.rs",
+        ]));
+        (
+            out.status.code(),
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    let (code, report) = diag(&one);
+    assert_eq!(code, Some(0), "{report}");
+    let (code, report) = diag(&another);
+    assert_eq!(code, Some(2), "{report}");
+    assert_eq!(
+        report["fallback_reason"], "Cargo build environment changed",
+        "{report}"
+    );
+}
+
+#[test]
+fn files_are_linted_as_they_were_last_linted() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = packages_with_a_feature_between_them();
+    let app = p.root.join("app/src/lib.rs");
+    let diag = |args: &[&str]| {
+        let out = output_retry_etxtbsy(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .args(["diag", "--clippy", "--json"])
+                .args(args),
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), report, out)
+    };
+    p.run(&[
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ]);
+    let edit = |n: u8| {
+        write(
+            &app,
+            &format!("pub fn same(on: bool) -> bool {{ on == true }} // {n}\n"),
+        );
+    };
+    edit(0);
+    let seeded = p.count("diag_inc_seeded");
+    let (code, report, out) = diag(&["--no-fallback", "app/src/lib.rs"]);
+    assert_eq!(code, Some(1), "{report}");
+    assert_eq!(report["errors"], 1, "{report}");
+    assert_eq!(
+        report["recorded_lints"],
+        serde_json::json!(["-D", "warnings"]),
+        "{report}"
+    );
+    assert_eq!(compiled_by_diag(&out), ["app"], "{out:?}");
+    // What the recorded compiler saved is good for this one, also where
+    // only `--no-deps` is new, which says nothing about this package.
+    assert_eq!(p.count("diag_inc_seeded"), seeded + 1);
+    fs::remove_dir_all(p.temp.path().join("cache/diag")).unwrap();
+    edit(1);
+    let (code, report, out) = diag(&["--no-fallback", "--no-deps", "app/src/lib.rs"]);
+    assert_eq!(code, Some(1), "{report}");
+    assert_eq!(
+        report["recorded_lints"],
+        serde_json::json!(["-D", "warnings"]),
+        "{report}"
+    );
+    assert_eq!(compiled_by_diag(&out), ["app"], "{out:?}");
+    assert_eq!(p.count("diag_inc_seeded"), seeded + 2);
+    // The note says where the level comes from.
+    let out = output_retry_etxtbsy(p.command().args([
+        "diag",
+        "--clippy",
+        "--no-fallback",
+        "app/src/lib.rs",
+    ]));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("linted with `-D warnings` as before"),
+        "{out:?}"
+    );
+    // Whoever says something about lints is taken at their word.
+    for (own, errors, warnings) in [
+        (&["--"][..], 0, 1),
+        (&["--", "-A", "clippy::all"], 0, 0),
+        (&["--", "-D", "clippy::bool_comparison"], 1, 0),
+    ] {
+        let mut args = vec!["--no-fallback", "app/src/lib.rs"];
+        args.extend_from_slice(own);
+        let (_, report, _) = diag(&args);
+        assert_eq!(report["errors"], errors, "{own:?}: {report}");
+        assert_eq!(report["warnings"], warnings, "{own:?}: {report}");
+        assert!(report.get("recorded_lints").is_none(), "{own:?}: {report}");
+    }
+    // Cargo is told the same where it has to take over.
+    let manifest = p.root.join("app/Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    write(&manifest, &format!("{text}# changed\n"));
+    let (code, report, _) = diag(&["app/src/lib.rs"]);
+    assert_eq!(code, Some(1), "{report}");
+    assert_eq!(report["mode"], "clippy", "{report}");
+    assert_eq!(report["errors"], 1, "{report}");
+    assert_eq!(
+        report["recorded_lints"],
+        serde_json::json!(["-D", "warnings"]),
+        "{report}"
+    );
+    // A package somebody names is linted as they say.
+    write(&manifest, &text);
+    let (_, report, _) = diag(&["-p", "app"]);
+    assert_eq!(report["warnings"], 1, "{report}");
+    assert_eq!(report["errors"], 0, "{report}");
+    assert!(report.get("recorded_lints").is_none(), "{report}");
+}
+
+#[test]
+fn what_a_checked_file_uses_stays_as_it_was_compiled() {
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let check = if clippy { "clippy" } else { "check" };
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nresolver='2'\nmembers=['words','low','middle','app']\n",
+        );
+        for (name, rest) in [
+            ("words", "[lib]\nproc-macro=true\n"),
+            ("low", "[dependencies]\nwords={path='../words'}\n"),
+            ("middle", "[dependencies]\nlow={path='../low'}\n"),
+            (
+                "app",
+                "[dependencies]\nmiddle={path='../middle'}\nwords={path='../words'}\n",
+            ),
+        ] {
+            write(
+                p.root.join(name).join("Cargo.toml"),
+                &format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2021'\n{rest}"),
+            );
+        }
+        write(
+            p.root.join("words/src/lib.rs"),
+            r#"use proc_macro::TokenStream;
+#[proc_macro_attribute]
+pub fn then(_: TokenStream, item: TokenStream) -> TokenStream { item }
+"#,
+        );
+        write(
+            p.root.join("low/src/lib.rs"),
+            "#[words::then(low)]\npub const fn low() -> usize { 1 }\n",
+        );
+        write(
+            p.root.join("middle/src/lib.rs"),
+            "pub const fn middle() -> usize { low::low() }\n",
+        );
+        // The pattern of a step is no test, whatever it says.
+        let app = p.root.join("app/src/lib.rs");
+        let source = |n: usize| {
+            write(
+                &app,
+                &format!(
+                    "#[words::then(regex = r{h}\"^\"([^\"]+)\" is (found|left) by the test$\"{h})]\npub const fn app() -> usize {{ middle::middle() + {n} }}\n",
+                    h = "#"
+                ),
+            );
+        };
+        source(0);
+        write(
+            p.root.join("app/tests/it.rs"),
+            "#[test]\nfn it() { assert!(app::app() > 0); }\n",
+        );
+        p.run(&[check, "--workspace"]);
+        let diag = |args: &[&str]| {
+            let mut cmd = p.command();
+            cmd.env("JATO_LOG", "debug")
+                .args(["diag", "--json", "--no-fallback"])
+                .args(args);
+            if clippy {
+                cmd.arg("--clippy");
+            }
+            let out = output_retry_etxtbsy(&mut cmd);
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            (out.status.code(), report, out)
+        };
+        source(1);
+        let (code, report, out) = diag(&["app/src/lib.rs"]);
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(compiled_by_diag(&out), ["app"], "{out:?}");
+        assert_eq!(
+            report["targets_skipped"],
+            serde_json::json!(["app (lib tests)", "app (test:it)"]),
+            "{report}"
+        );
+        if clippy {
+            source(2);
+            let (code, report, out) = diag(&["--no-deps", "app/src/lib.rs"]);
+            assert_eq!(code, Some(0), "{report}");
+            assert_eq!(compiled_by_diag(&out), ["app"], "{out:?}");
+        }
+        // Cargo leaves the libraries as they are for a command that names
+        // the package alone, and so does a check of it.
+        p.run(&[check, "-p", "app"]);
+        source(3);
+        let (code, report, out) = diag(&["-p", "app"]);
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(compiled_by_diag(&out), ["app"], "{out:?}");
+        // What was edited is compiled again, with all that uses it.
+        write(
+            p.root.join("low/src/lib.rs"),
+            "#[words::then(low)]\npub const fn low() -> usize { 2 }\n",
+        );
+        source(4);
+        let (code, report, out) = diag(&["app/src/lib.rs"]);
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(compiled_by_diag(&out), ["app", "low", "middle"], "{out:?}");
     }
 }
 

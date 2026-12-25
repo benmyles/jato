@@ -1761,6 +1761,7 @@ pub fn prepare_unit_plan(
         manifest,
         store,
         guards,
+        None,
     ) else {
         return;
     };

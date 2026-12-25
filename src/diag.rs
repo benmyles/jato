@@ -158,6 +158,10 @@ fn can_record_plans(args: &[OsString], work: &Path) -> bool {
 }
 
 fn cargo_build_env() -> Digest {
+    cargo_build_env_along(env::var_os("PATH").as_deref())
+}
+
+fn cargo_build_env_along(search: Option<&OsStr>) -> Digest {
     let mut h = blake3::Hasher::new_derive_key(crate::command::DIAG_ENV_EPOCH);
     if let Some(config) = std::env::current_dir()
         .ok()
@@ -165,8 +169,22 @@ fn cargo_build_env() -> Digest {
     {
         h.update(&config.digest);
     }
-    crate::command::hash_cargo_build_env(&mut h);
+    crate::command::hash_cargo_build_env_along(&mut h, search);
     *h.finalize().as_bytes()
+}
+
+/// The same with a search path known by the programs it finds, where that
+/// says enough.
+fn cargo_build_env_by_finds(search: Option<&OsStr>) -> Option<Digest> {
+    let mut h = blake3::Hasher::new_derive_key(crate::command::DIAG_FINDS_EPOCH);
+    if let Some(config) = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::overlay::direct_config(&cwd))
+    {
+        h.update(&config.digest);
+    }
+    crate::command::hash_cargo_build_env_by_finds(&mut h, search)?;
+    Some(*h.finalize().as_bytes())
 }
 const DIAG_SLOW_GOAL_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
@@ -182,10 +200,16 @@ const DIAG_SHARED_MAX_VERDICT_BYTES: u64 = 64 << 20;
 const DIAG_INC_COPY_CAP_BYTES: u64 = 64 << 20;
 const DIAG_INC_VERSION_MARKER: &str = ".jato-inc-v2";
 const DIAG_INC_OPTS_FILE: &str = ".jato-opts";
+/// Seconds between a compilation's plan and the state kept of it.
+const SAVED_WITH_ITS_PLAN: u64 = 600;
+/// Beside a crate's saved state: which sources it was made of.
+const DIAG_INC_SEEN_FILE: &str = ".jato-seen";
 // Cannot match a 32-byte options digest. Until a local compilation
 // succeeds, leave this overlay cold instead of importing the same donor.
 const REJECTED_SESSION: &[u8] = b"rejected";
 const CHECK_PLAN_BIN_MAGIC: &[u8; 4] = crate::command::DIAG_PLAN_MAGIC;
+/// What cargo-clippy writes after each argument it hands to its driver.
+const CLIPPY_ARGS_END: &str = "__CLIPPY_HACKERY__";
 const REPO_GUARD_VARIANTS: usize = 48;
 const LOCAL_SELECTIONS: usize = 8;
 
@@ -220,6 +244,8 @@ Options:
   --timeout SECS              Hard max seconds to wait before aborting (1..=86400; default: none; reports if still running after 600 s)
   --json                      Emit structured JSON output
   -- CLIPPY_ARGS...           Extra lint flags forwarded to `clippy-driver` / `jato clippy` (e.g. `-- -D warnings`)
+                              Without `--`, files are linted with the flags of the last Clippy command
+                              that compiled them; `--` alone asks for Clippy's own levels
   -h, --help                  Show this help
 
 When no FILE, -p, or --workspace is given, checks modified/untracked `.rs`
@@ -266,6 +292,9 @@ pub(crate) enum GuardCheck {
     Update,
     Probed,
     LinkProbed,
+    /// What the search path finds for a name. Only in plans that go by
+    /// what it finds.
+    Found,
 }
 
 impl GuardCheck {
@@ -281,6 +310,7 @@ impl GuardCheck {
             7 => GuardCheck::Update,
             8 => GuardCheck::Probed,
             9 => GuardCheck::LinkProbed,
+            10 => GuardCheck::Found,
             _ => return None,
         })
     }
@@ -386,6 +416,11 @@ struct CheckPlan {
     pinned: bool,
     #[serde(default)]
     marker: crate::overlay::PackageMarker,
+    /// Whether `cargo_env` and the guards go by what the search path of the
+    /// compilation found. The path in `env` is then only that of whoever
+    /// had it recorded, and `watched_env` says where the source asks for it.
+    #[serde(default)]
+    by_finds: bool,
 }
 
 /// Negative filters only. A retained record still needs complete decoding,
@@ -436,6 +471,14 @@ impl CheckPlan {
         !self.is_clippy || self.env.iter().any(|(k, _)| k == b"CARGO_PRIMARY_PACKAGE")
     }
 
+    /// Whether a macro may have run in this compilation, and with it code
+    /// that reads what it likes without the compiler saying so.
+    fn may_run_macros(&self) -> bool {
+        let shared = |path: &Path| path.extension() == Some(OsStr::new("so"));
+        self.externs.iter().any(|ext| shared(&ext.target_rel))
+            || self.target_deps.iter().any(|dep| shared(&dep.rel_path))
+    }
+
     /// The options a saved state was made under describe the invocation
     /// that was recorded. Once this plan stands for another one, keep
     /// rustc's own check and take that state from nowhere.
@@ -444,47 +487,95 @@ impl CheckPlan {
         self.state_recipe = None;
     }
 
+    /// Have this plan compile its crate as the command at hand would:
+    /// told whether its package is primary, and with Clippy's options,
+    /// `--no-deps` first. Says why what the crate was compiled to before
+    /// is not to be used then, if it is not. None where Clippy was given
+    /// something only Cargo can repeat.
+    fn restate(
+        &mut self,
+        primary: bool,
+        lints: Option<(bool, &[OsString])>,
+    ) -> Option<Option<&'static str>> {
+        let lints = lints.filter(|_| self.is_clippy);
+        let before = match lints {
+            Some(_) => self.lints_in_force()?,
+            None => None,
+        };
+        // With --no-deps, clippy-driver itself checks whether the
+        // marker exists. This can change even when the crate never
+        // read the variable, for example when the caller exports it.
+        let told = self.supports_primary();
+        let selected_anew = self.marker.select(&mut self.env, primary);
+        // Its source asks for the marker. Whether a macro did, nothing
+        // says, and Cargo goes on using what it finds.
+        let mut why = (selected_anew && !self.may_run_macros())
+            .then_some("its source asks whether its package is primary");
+        if let Some((no_deps, options)) = lints {
+            let changed = self.set_clippy_lints(no_deps, options)?;
+            if no_deps && told != self.supports_primary() {
+                why = Some("it was told otherwise whether its package is primary");
+            } else if changed {
+                why.get_or_insert("it was linted with other options");
+            }
+            if self.lints_in_force()? != before {
+                // What Cargo's run saved was made under the options of
+                // that run. Its mark is never rewritten for others.
+                self.forget_saved_state();
+            }
+        }
+        Some(why)
+    }
+
+    /// What cargo-clippy handed to its driver: whether `--no-deps` was
+    /// said, and the lint options. None where it was anything else, which
+    /// only Cargo can repeat.
+    fn clippy_arguments(&self) -> Option<(bool, Vec<OsString>)> {
+        let (_, flags) = self.env.iter().find(|(k, _)| k == b"CLIPPY_ARGS")?;
+        let flags = std::str::from_utf8(flags).ok()?;
+        if !flags.is_empty() && !flags.ends_with(CLIPPY_ARGS_END) {
+            return None;
+        }
+        let mut no_deps = false;
+        let mut lints = Vec::new();
+        for arg in flags.split(CLIPPY_ARGS_END).filter(|arg| !arg.is_empty()) {
+            if arg == "--no-deps" {
+                no_deps = true;
+            } else {
+                lints.push(OsString::from(arg));
+            }
+        }
+        extra_args_are_lint_only(&lints).then_some((no_deps, lints))
+    }
+
+    /// The lint options that reach the compiler. Under `--no-deps` a
+    /// clippy-driver that isn't told its package is primary compiles as the
+    /// plain compiler: without any, and without the lints Clippy knows.
+    fn lints_in_force(&self) -> Option<Option<Vec<OsString>>> {
+        let (no_deps, lints) = self.clippy_arguments()?;
+        Some((!no_deps || self.supports_primary()).then_some(lints))
+    }
+
     /// cargo-clippy passes lint arguments in the environment. Leaving
     /// a previous -A there can even override a new -D on the command line.
     /// Only replace a known lint-only invocation. Other driver settings
     /// may affect compilation, so leave those invocations to Cargo.
     fn set_clippy_lints(&mut self, no_deps: bool, extra: &[OsString]) -> Option<bool> {
-        const SEP: &str = "__CLIPPY_HACKERY__";
-        let (_, flags) = self.env.iter_mut().find(|(k, _)| k == b"CLIPPY_ARGS")?;
-        let old = std::str::from_utf8(flags).ok()?;
-        if !old.is_empty() && !old.ends_with(SEP) {
-            return None;
-        }
-        let previous = old
-            .strip_suffix(SEP)
-            .unwrap_or(old)
-            .split(SEP)
-            .filter(|s| !s.is_empty())
-            .filter(|s| *s != "--no-deps")
-            .map(OsString::from)
-            .collect::<Vec<_>>();
-        if !extra_args_are_lint_only(&previous) {
-            return None;
-        }
         let mut current = Vec::new();
         for arg in no_deps
             .then_some(OsStr::new("--no-deps"))
             .into_iter()
             .chain(extra.iter().map(OsString::as_os_str))
         {
-            if memchr::memmem::find(arg.as_bytes(), SEP.as_bytes()).is_some() {
+            if memchr::memmem::find(arg.as_bytes(), CLIPPY_ARGS_END.as_bytes()).is_some() {
                 return None;
             }
             current.extend_from_slice(arg.as_bytes());
-            current.extend_from_slice(SEP.as_bytes());
+            current.extend_from_slice(CLIPPY_ARGS_END.as_bytes());
         }
+        let (_, flags) = self.env.iter_mut().find(|(k, _)| k == b"CLIPPY_ARGS")?;
         let changed = *flags != current;
-        if changed {
-            *flags = current;
-            // The saved options describe the earlier invocation. Keep
-            // rustc's own check and never translate that mark here.
-            self.forget_saved_state();
-        }
+        *flags = current;
         Some(changed)
     }
 
@@ -645,6 +736,7 @@ impl CheckPlan {
             captured_inc_mark,
             pinned,
             marker,
+            by_finds,
         } = self;
         *version == other.version
             && *is_clippy == other.is_clippy
@@ -664,7 +756,13 @@ impl CheckPlan {
             && *rustc_stamp == other.rustc_stamp
             && *args == other.args
             && *cwd == other.cwd
-            && *env == other.env
+            && *by_finds == other.by_finds
+            && (*env == other.env
+                || (*by_finds
+                    && env
+                        .iter()
+                        .filter(|(k, _)| k != b"PATH")
+                        .eq(other.env.iter().filter(|(k, _)| k != b"PATH"))))
             && *env_defaults == other.env_defaults
             && *required_overrides == other.required_overrides
             && *out_dir_rel == other.out_dir_rel
@@ -728,7 +826,11 @@ impl CheckPlan {
         let push_str = |b: &mut Vec<u8>, s: &str| {
             push_bytes(b, s.as_bytes());
         };
-        buf.extend_from_slice(CHECK_PLAN_BIN_MAGIC);
+        buf.extend_from_slice(if self.by_finds {
+            crate::command::DIAG_FINDS_MAGIC
+        } else {
+            CHECK_PLAN_BIN_MAGIC
+        });
         buf.extend_from_slice(&self.version.to_le_bytes());
         buf.extend_from_slice(&self.recorded_at_secs.to_le_bytes());
         let flags = u8::from(self.is_clippy)
@@ -859,7 +961,10 @@ impl CheckPlan {
     }
 
     fn decode_bin(raw: &[u8], interest: PlanInterest<'_>) -> Option<Self> {
-        let mut cur = raw.strip_prefix(CHECK_PLAN_BIN_MAGIC)?;
+        let (mut cur, by_finds) = match raw.strip_prefix(CHECK_PLAN_BIN_MAGIC) {
+            Some(rest) => (rest, false),
+            None => (raw.strip_prefix(crate::command::DIAG_FINDS_MAGIC)?, true),
+        };
         fn take<'a>(c: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             if c.len() < n {
                 return None;
@@ -1045,7 +1150,8 @@ impl CheckPlan {
         } else {
             None
         };
-        if !cur.is_empty() {
+        // A later Jato may write more behind the newer form.
+        if !cur.is_empty() && !by_finds {
             return None;
         }
         Some(Self {
@@ -1092,6 +1198,7 @@ impl CheckPlan {
                 3 => crate::overlay::PackageMarker::Script,
                 _ => return None,
             },
+            by_finds,
         })
     }
 
@@ -1101,7 +1208,8 @@ impl CheckPlan {
     }
 
     fn decode_raw(raw: &[u8], interest: PlanInterest<'_>) -> Option<Self> {
-        let plan: Self = if raw.starts_with(CHECK_PLAN_BIN_MAGIC) {
+        let binary = [CHECK_PLAN_BIN_MAGIC, crate::command::DIAG_FINDS_MAGIC];
+        let plan: Self = if binary.iter().any(|magic| raw.starts_with(*magic)) {
             Self::decode_bin(raw, interest)?
         } else {
             serde_json::from_slice(raw).ok()?
@@ -1208,7 +1316,7 @@ impl CheckPlan {
     /// Fast header-only peek of `recorded_at_secs` without deserializing full
     /// `args`/`target_deps` vectors.
     fn recorded_at_raw(raw: &[u8]) -> u64 {
-        if raw.starts_with(CHECK_PLAN_BIN_MAGIC) && raw.len() >= 16 {
+        if raw.starts_with(b"JCP") && raw.len() >= 16 {
             return u64::from_le_bytes(raw[8..16].try_into().unwrap());
         }
         serde_json::from_slice::<Self>(raw).map_or(0, |p| p.recorded_at_secs)
@@ -2055,6 +2163,10 @@ pub(crate) struct CompilerInputs {
     location: Option<Digest>,
     #[serde(default)]
     loader_probe: Option<PathBuf>,
+    /// The variables its source asked for, by the compiler's own list, and
+    /// what the caller gave for each.
+    #[serde(default)]
+    asked: Vec<(Vec<u8>, Option<Digest>)>,
 }
 
 /// An edit can make the compiler open a transitive dependency for the
@@ -2098,6 +2210,14 @@ impl CompilerInputs {
         target: &Path,
         stamps: &crate::stamps::StampCache,
     ) -> Option<Self> {
+        // The next check of the same sources compiles them again then.
+        let not_kept = |why: &str, path: &Path| {
+            crate::command::log(
+                "direct-input",
+                format_args!("not kept for the next check: {why} {}", path.display()),
+            );
+            None
+        };
         if report.incomplete.is_some()
             || report.network
             || !report.sockets.is_empty()
@@ -2106,7 +2226,7 @@ impl CompilerInputs {
             || report.paths.is_empty()
             || report.paths.len() > 32768
         {
-            return None;
+            return not_kept("the compiler was not seen completely", Path::new(""));
         }
         let mut inputs = Self::default();
         if let Some(rel) = profile_search
@@ -2132,12 +2252,12 @@ impl CompilerInputs {
         for (path, a) in report.paths {
             bytes += path.as_os_str().len();
             if bytes > 4 << 20 || !path.is_absolute() || a.appeared {
-                return None;
+                return not_kept("too many names, or a file came meanwhile:", &path);
             }
             // Linker scratch files created and removed in the same
             // invocation are still checked for absence.
             if (a.written || a.removed) && (a.kind != Kind::Absent || !a.created || !a.removed) {
-                return None;
+                return not_kept("the compiler wrote", &path);
             }
             // realpath probes each parent on its way to the file.
             // Neither an ordinary directory containing the workspace
@@ -2175,7 +2295,12 @@ impl CompilerInputs {
                     GuardFile::directory(a.listing.map(crate::observe::listing_digest), a.mode)
                 }
                 Kind::File => {
-                    let raw = digest_stamped_file(&path, a.stamp?, stamps)?;
+                    let Some(raw) = a
+                        .stamp
+                        .and_then(|stamp| digest_stamped_file(&path, stamp, stamps))
+                    else {
+                        return not_kept("another file by now:", &path);
+                    };
                     let check = if a.executed {
                         GuardCheck::Program
                     } else {
@@ -2183,7 +2308,7 @@ impl CompilerInputs {
                     };
                     (check, Some(guarded_file(raw, a.mode, a.links)))
                 }
-                Kind::Other => return None,
+                Kind::Other => return not_kept("neither a file nor a directory:", &path),
             };
             files.push(GuardFile::observation(
                 name,
@@ -2193,7 +2318,7 @@ impl CompilerInputs {
             ));
         }
         if !inputs.holds(work, target, stamps, None) {
-            return None;
+            return not_kept("changed meanwhile", Path::new(""));
         }
         inputs.files.retain(|g| !known.contains(g));
         Some(inputs)
@@ -2228,6 +2353,15 @@ impl CompilerInputs {
             .is_some_and(|d| d != crate::overlay::location(work, target))
         {
             return false;
+        }
+        for (name, value) in &self.asked {
+            if crate::overlay::asked_env(name) != *value {
+                crate::command::log(
+                    "direct-input",
+                    format_args!("changed variable {}", String::from_utf8_lossy(name)),
+                );
+                return false;
+            }
         }
         for (guards, base, known) in [
             (&self.files, work, Some(sources)),
@@ -2312,6 +2446,26 @@ impl GuardFile {
         )
     }
 
+    /// What a search path finds for a name. A program in the workspace is
+    /// known by its place there.
+    fn found(name: &OsStr, dirs: &[PathBuf], work: &Path) -> Self {
+        let place = crate::manifest::which(name, dirs).map(|path| {
+            let mut h = blake3::Hasher::new_derive_key("jato diagnostic program found v1");
+            let (own, path) = match path.strip_prefix(work) {
+                Ok(rel) => (true, rel),
+                Err(_) => (false, path.as_path()),
+            };
+            h.update(&[u8::from(own)]);
+            crate::command::field(&mut h, path.as_os_str().as_bytes());
+            *h.finalize().as_bytes()
+        });
+        Self {
+            check: GuardCheck::Found,
+            rel_path: name.into(),
+            digest: place,
+        }
+    }
+
     fn with_link(digest: Option<Digest>, link: Option<&[u8]>) -> Option<Digest> {
         let Some(link) = link else {
             return digest;
@@ -2339,6 +2493,14 @@ impl GuardFile {
         source: Option<&mut Option<Digest>>,
     ) -> io::Result<Option<Digest>> {
         let meta = match self.check {
+            GuardCheck::Found => {
+                let (Some(work), Some(search)) = (path.parent(), env::var_os("PATH")) else {
+                    return Err(io::Error::other("no search path"));
+                };
+                let dirs = crate::command::search_dirs(&search)
+                    .ok_or_else(|| io::Error::other("search path with a relative directory"))?;
+                return Ok(Self::found(self.rel_path.as_os_str(), &dirs, work).digest);
+            }
             GuardCheck::Link => {
                 return fs::read_link(path)
                     .map(|p| Some(*blake3::hash(p.as_os_str().as_bytes()).as_bytes()));
@@ -2414,7 +2576,7 @@ impl GuardFile {
                     None
                 });
             }
-            GuardCheck::Link => unreachable!(),
+            GuardCheck::Link | GuardCheck::Found => unreachable!(),
             GuardCheck::Program if !crate::manifest::executable(path) => {
                 return Err(io::Error::other("program is not executable"));
             }
@@ -2495,10 +2657,46 @@ impl<'a> UnitGuards<'a> {
     }
 }
 
+/// Say what a search path finds for the names that were looked for along
+/// it, and no longer what each of its directories lacks: a shell and a job
+/// have different ones and find the same programs. `recorded` is the path
+/// the guards were observed along. False if this one finds another program
+/// for one of the names.
+fn go_by_finds(
+    guards: &mut Vec<GuardFile>,
+    mut names: BTreeSet<OsString>,
+    recorded: &[PathBuf],
+    here: &[PathBuf],
+    work: &Path,
+) -> bool {
+    let along = |guard: &GuardFile| {
+        let path = &guard.rel_path;
+        let dir = path.parent()?;
+        (path.is_absolute() && recorded.iter().any(|d| d == dir))
+            .then(|| path.file_name().map(OsStr::to_owned))
+            .flatten()
+    };
+    names.extend(guards.iter().filter_map(along));
+    if recorded != here
+        && names.iter().any(|name| {
+            crate::manifest::which(name, recorded) != crate::manifest::which(name, here)
+        })
+    {
+        return false;
+    }
+    guards.retain(|guard| {
+        guard.check != GuardCheck::Observed || guard.digest.is_some() || along(guard).is_none()
+    });
+    guards.extend(names.iter().map(|name| GuardFile::found(name, here, work)));
+    guards.sort_by(|a, b| (&a.rel_path, a.check as u8).cmp(&(&b.rel_path, b.check as u8)));
+    true
+}
+
 // A direct plan never runs the build script. Carry what the observed script
 // actually read into its structural guards, even when it emitted only env
 // directives or the watched directory was empty. A missing observation
 // leaves the package to Cargo.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn observed_plan_guards(
     files: &mut Vec<GuardFile>,
     work: &Path,
@@ -2507,6 +2705,7 @@ pub(crate) fn observed_plan_guards(
     unit: &Manifest,
     store: &Store,
     guards: Option<&mut UnitGuards<'_>>,
+    along: Option<&[PathBuf]>,
 ) -> Result<WatchedEnv, &'static str> {
     let mut shared = guards.filter(|g| g.work.as_os_str() == work.as_os_str());
     let script = match out {
@@ -2620,6 +2819,27 @@ pub(crate) fn observed_plan_guards(
             }
             files.push(guard);
         }
+    }
+    if let Some(dirs) = along {
+        let mut names = BTreeSet::new();
+        for (name, place) in std::iter::once(unit)
+            .chain(script.as_ref())
+            .flat_map(|record| &record.which)
+        {
+            let name = OsStr::from_bytes(name);
+            let found = crate::manifest::which(name, dirs);
+            let same = match place {
+                None => found.is_none(),
+                Some((roots::WORK, rel)) => found.as_deref() == Some(work.join(rel).as_path()),
+                Some((roots::TARGET, _)) => false,
+                Some((_, path)) => found.as_deref() == Some(path.as_path()),
+            };
+            if !same {
+                return Err("program_moved");
+            }
+            names.insert(name.to_owned());
+        }
+        go_by_finds(files, names, dirs, dirs, work);
     }
     files.sort_by(|a, b| (&a.rel_path, a.check as u8).cmp(&(&b.rel_path, b.check as u8)));
     files.dedup_by(|a, b| a.rel_path == b.rel_path && a.check == b.check && a.digest == b.digest);
@@ -2956,7 +3176,7 @@ pub fn prepare_unit_plan(
     // settings. Read the configuration once when recording those plans.
     // Validation still takes a fresh snapshot on each load. Watch starts
     // a new Jato process for every command.
-    static RECORDED_ENV: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
+    static SEARCH: std::sync::OnceLock<SearchPaths> = std::sync::OnceLock::new();
     let Some(selection) = &job.record_check_plan else {
         return;
     };
@@ -3457,6 +3677,12 @@ pub fn prepare_unit_plan(
     {
         return selection.skip(&crate_name, "local_dependencies");
     }
+    // Only a compiler that was given the search path as the caller has it
+    // can be given another caller's.
+    let search = SEARCH.get_or_init(SearchPaths::here);
+    let by_finds = search
+        .by_finds
+        .filter(|_| job.request.env.get(OsStr::new("PATH")) == search.text.as_ref());
     let script_env = match observed_plan_guards(
         &mut guard_files,
         &canon_work,
@@ -3465,6 +3691,7 @@ pub fn prepare_unit_plan(
         manifest,
         store,
         guards,
+        by_finds.map(|_| search.dirs.as_slice()),
     ) {
         Ok(env) => env,
         Err(reason) => return selection.skip(&crate_name, reason),
@@ -3475,6 +3702,14 @@ pub fn prepare_unit_plan(
         return selection.skip(&crate_name, "cargo_environment");
     };
     watched_env.extend(inherited_bins);
+    if by_finds.is_some()
+        && watched_env_keys.contains(b"PATH".as_slice())
+        && !watched_env.iter().any(|(k, _)| k == b"PATH")
+    {
+        // Its source asks for the text.
+        let text = search.text.as_deref().map(|v| v.as_bytes().to_vec());
+        watched_env.push((b"PATH".to_vec(), text));
+    }
     let mut required_overrides = Vec::new();
     let Some(env_defaults) = crate::overlay::supplied_env(
         &canon_work,
@@ -3530,7 +3765,7 @@ pub fn prepare_unit_plan(
         externs,
         target_deps,
         guard_files,
-        cargo_env: *RECORDED_ENV.get_or_init(cargo_build_env),
+        cargo_env: by_finds.unwrap_or(search.by_text),
         selection,
         watched_env,
         target_alias: PlanLocation::new(&canon_work, job.roots.target.as_ref())
@@ -3541,6 +3776,7 @@ pub fn prepare_unit_plan(
         is_metadata_only,
         captured_inc_mark,
         pinned: !manifest.pins.is_empty(),
+        by_finds: by_finds.is_some(),
     };
 
     // Only hits need to refresh a plan or recover observations omitted
@@ -3845,6 +4081,9 @@ struct GitSources {
 struct DiagnosticFiles<'a> {
     present: &'a [PathBuf],
     check_owners: bool,
+    /// Whether the person named packages or the workspace. Otherwise
+    /// the packages are only those the files belong to.
+    named: bool,
 }
 
 fn parse_git_porcelain_z(stdout: &[u8], repo_root: &Path, workspace_root: &Path) -> GitSources {
@@ -3972,38 +4211,37 @@ fn mentions_test_attribute(text: &str) -> bool {
     if !text.contains("test") {
         return false;
     }
-    let has_test = |s: &str| {
-        s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|word| word == "test")
+    let has_test = |code: &[u8]| {
+        code.split(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+            .any(|word| word == b"test")
     };
-    let mut rest = text;
-    while let Some((_, after)) = rest.split_once('#') {
-        let head = after.trim_start();
-        let head = head.strip_prefix('!').unwrap_or(head).trim_start();
-        if head.starts_with('/') {
-            // A comment before the bracket can contain delimiters.
-            return has_test(head);
-        }
-        let Some(body) = head.strip_prefix('[') else {
-            rest = after;
+    // The text an attribute is given says nothing. The steps of a
+    // behaviour test are found by patterns with brackets and quotes.
+    let Some(code) = crate::command::rust_code_alone(text.as_bytes()) else {
+        return has_test(text.as_bytes());
+    };
+    let mut rest = code.as_slice();
+    while let Some(at) = memchr::memchr(b'#', rest) {
+        rest = &rest[at + 1..];
+        let head = rest.trim_ascii_start();
+        let head = head.strip_prefix(b"!").unwrap_or(head).trim_ascii_start();
+        let Some(body) = head.strip_prefix(b"[") else {
             continue;
         };
-        let Some((attr, tail)) = body.split_once(']') else {
-            return has_test(body);
-        };
+        let mut depth = 1_usize;
+        let end = body.iter().position(|b| {
+            match b {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        let (attr, after) = body.split_at(end.unwrap_or(body.len()));
         if has_test(attr) {
             return true;
         }
-        // An inner bracket or a closing bracket inside a string or
-        // comment can truncate a predicate. Widen if in doubt.
-        if attr.contains('[')
-            || !attr.matches('"').count().is_multiple_of(2)
-            || attr.contains("/*")
-            || attr.contains("//")
-        {
-            return has_test(tail);
-        }
-        rest = tail;
+        rest = after;
     }
     false
 }
@@ -4918,21 +5156,65 @@ fn crash_report_dir(overlay: &Path, said: impl Fn(&str) -> bool) -> Option<PathB
 /// incremental `dep-graph.bin` EXCEPT `--remap-path-prefix`, `-L`, and
 /// `--extern`. Used to authenticate `.jato-inc-v2` sibling diag overlays
 /// before adopting their `dep-graph.bin` across checkouts.
+///
+/// A variable that only the crate's own source asks for is no option. The
+/// compiler expands every macro anew, whatever state it starts from, and a
+/// digest that a build script puts there is another in every checkout.
 fn diag_inc_opts_hash(plan: &CheckPlan, extra_args: &[OsString]) -> Digest {
+    let mut h = blake3::Hasher::new_derive_key("jato diag inc opts v2");
+    feed_inc_opts(&mut h, plan, extra_args);
+    // Whether a clippy-driver lints is all it takes from the marker.
+    let lints = plan.is_clippy.then(|| plan.lints_in_force()).flatten();
+    if let Some(lints) = &lints {
+        h.update(&[u8::from(lints.is_some())]);
+        for lint in lints.iter().flatten() {
+            crate::command::field(&mut h, lint.as_bytes());
+        }
+    }
+    feed_inc_env(&mut h, plan, |name| match name {
+        b"CARGO_PRIMARY_PACKAGE" => plan.is_clippy && lints.is_none(),
+        b"CLIPPY_ARGS" => lints.is_none(),
+        _ => crate::facts::keyed(name) && !crate::command::unit_omitted_env(true, name),
+    });
+    *h.finalize().as_bytes()
+}
+
+/// What a Jato before 0.22.334 knew the same options by.
+fn diag_inc_opts_hash_before(plan: &CheckPlan, extra_args: &[OsString]) -> Digest {
     let mut h = blake3::Hasher::new_derive_key("jato diag inc opts v1");
-    let feed = |h: &mut blake3::Hasher, b: &[u8]| {
-        h.update(&(b.len() as u64).to_le_bytes());
-        h.update(b);
-    };
-    feed(&mut h, plan.program.as_os_str().as_bytes());
+    feed_inc_opts(&mut h, plan, extra_args);
+    feed_inc_env(&mut h, plan, |_| true);
+    *h.finalize().as_bytes()
+}
+
+fn feed_inc_env(h: &mut blake3::Hasher, plan: &CheckPlan, counts: impl Fn(&[u8]) -> bool) {
+    let mut env_sorted: Vec<(&[u8], &[u8])> = plan
+        .env
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(k.as_slice(), b"PATH" | b"HOME" | b"LD_LIBRARY_PATH") && counts(k)
+        })
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    env_sorted.sort_unstable();
+    h.update(&(env_sorted.len() as u64).to_le_bytes());
+    for (k, v) in env_sorted {
+        crate::command::field(h, k);
+        crate::command::field(h, v);
+    }
+}
+
+fn feed_inc_opts(h: &mut blake3::Hasher, plan: &CheckPlan, extra_args: &[OsString]) {
+    use crate::command::field as feed;
+    feed(h, plan.program.as_os_str().as_bytes());
     for word in plan.rustc_stamp {
         h.update(&word.to_le_bytes());
     }
     h.update(&[u8::from(plan.is_clippy), u8::from(plan.test_harness)]);
-    feed(&mut h, plan.crate_name.as_bytes());
-    feed(&mut h, plan.target_kind.as_bytes());
-    feed(&mut h, plan.produced_stem.as_bytes());
-    feed(&mut h, plan.cwd.as_os_str().as_bytes());
+    feed(h, plan.crate_name.as_bytes());
+    feed(h, plan.target_kind.as_bytes());
+    feed(h, plan.produced_stem.as_bytes());
+    feed(h, plan.cwd.as_os_str().as_bytes());
     let mut i = 0;
     while i < plan.args.len() {
         let arg = plan.args[i].as_slice();
@@ -4947,25 +5229,12 @@ fn diag_inc_opts_hash(plan: &CheckPlan, extra_args: &[OsString]) -> Digest {
             i += 1;
             continue;
         }
-        feed(&mut h, arg);
+        feed(h, arg);
         i += 1;
     }
     for arg in extra_args {
-        feed(&mut h, arg.as_os_str().as_bytes());
+        feed(h, arg.as_os_str().as_bytes());
     }
-    let mut env_sorted: Vec<(&[u8], &[u8])> = plan
-        .env
-        .iter()
-        .filter(|(k, _)| !matches!(k.as_slice(), b"PATH" | b"HOME" | b"LD_LIBRARY_PATH"))
-        .map(|(k, v)| (k.as_slice(), v.as_slice()))
-        .collect();
-    env_sorted.sort_unstable();
-    h.update(&(env_sorted.len() as u64).to_le_bytes());
-    for (k, v) in env_sorted {
-        feed(&mut h, k);
-        feed(&mut h, v);
-    }
-    *h.finalize().as_bytes()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5235,9 +5504,65 @@ fn stage_inc_session_from_cas_manifests(
     None
 }
 
+/// The sources that saved state was made of, by a digest of the name each,
+/// with how the digest of its contents begins. Several checks may have left
+/// state for one crate, and the one with the nearest sources leaves the
+/// compiler the least to do. Nothing else goes by this.
+#[derive(Default)]
+struct SeenSources(HashMap<[u8; 8], [u8; 8]>);
+
+impl SeenSources {
+    fn start(digest: &Digest) -> [u8; 8] {
+        *digest.first_chunk().unwrap()
+    }
+
+    fn of<'a>(sources: impl Iterator<Item = (&'a Path, &'a Digest)>) -> Self {
+        Self(
+            sources
+                .map(|(path, digest)| {
+                    let name = blake3::hash(path.as_os_str().as_bytes());
+                    (Self::start(name.as_bytes()), Self::start(digest))
+                })
+                .collect(),
+        )
+    }
+
+    /// What a plan says its compiler read. The state that compiler saved
+    /// was made of the same.
+    fn recorded(plan: &CheckPlan) -> Self {
+        Self::of(plan.sources.iter().map(|s| (&*s.rel_path, &s.digest)))
+    }
+
+    fn read(crate_dir: &Path) -> Option<Self> {
+        let bytes = fs::read(crate_dir.join(DIAG_INC_SEEN_FILE)).ok()?;
+        let (pairs, []) = bytes.as_chunks::<16>() else {
+            return None;
+        };
+        let half = |pair: &[u8; 16], at: usize| *pair[at..].first_chunk().unwrap();
+        let seen: HashMap<_, _> = pairs.iter().map(|p| (half(p, 0), half(p, 8))).collect();
+        (!seen.is_empty()).then_some(Self(seen))
+    }
+
+    fn write(&self, crate_dir: &Path) {
+        let mut pairs: Vec<_> = self.0.iter().map(|(a, b)| [*a, *b].concat()).collect();
+        pairs.sort_unstable();
+        let _ = fs::write(crate_dir.join(DIAG_INC_SEEN_FILE), pairs.concat());
+    }
+
+    /// How many of the sources are other ones now.
+    fn apart(&self, now: &Self) -> usize {
+        now.0
+            .iter()
+            .filter(|(name, digest)| self.0.get(*name) != Some(*digest))
+            .count()
+    }
+}
+
 struct SeededInc {
     dir_name: String,
     seeded: bool,
+    /// Whose state it is, for whoever wonders how long a check took.
+    from: String,
     cas_key: Option<Digest>,
     restated_counter: Option<&'static str>,
 }
@@ -5279,18 +5604,23 @@ fn seed_overlay_inc_for_crate(
     extra_args: &[OsString],
 ) -> Option<SeededInc> {
     let opts_hash = diag_inc_opts_hash(plan, extra_args);
+    let opts_before = diag_inc_opts_hash_before(plan, extra_args);
+    let same_opts = |stored: Option<&[u8]>| {
+        stored.is_some_and(|stored| stored == opts_hash || stored == opts_before)
+    };
     let dst_crate_dir = overlay_inc.join(&id.dir_name);
     let previous = fs::read(dst_crate_dir.join(DIAG_INC_OPTS_FILE)).ok();
     if previous.as_deref() == Some(REJECTED_SESSION) {
         return Some(SeededInc {
             dir_name: id.dir_name,
             seeded: false,
+            from: "none, the compiler refused it here".to_owned(),
             cas_key: None,
             restated_counter: None,
         });
     }
     let existing_mtime = newest_completed_session(&dst_crate_dir).and_then(|(mt, _, _)| {
-        if previous.as_deref() == Some(opts_hash.as_slice()) {
+        if same_opts(previous.as_deref()) {
             Some(mt)
         } else {
             let _ = fs::remove_dir_all(&dst_crate_dir);
@@ -5298,8 +5628,29 @@ fn seed_overlay_inc_for_crate(
         }
     });
     let profile = profile_dir_of(&plan.profile_deps_rel);
-    let write_opts = |dir: &Path| {
+    let write_opts = |dir: &Path, seen: Option<&SeenSources>| {
         let _ = write_atomic_bytes(&dir.join(DIAG_INC_OPTS_FILE), &opts_hash);
+        match seen {
+            Some(seen) => seen.write(dir),
+            None => drop(fs::remove_file(dir.join(DIAG_INC_SEEN_FILE))),
+        }
+    };
+    let recorded = SeenSources::recorded(plan);
+    let live: Vec<_> = plan
+        .sources
+        .iter()
+        .filter_map(|source| {
+            let path = &*source.rel_path;
+            let digest = live_file_digest(workspace_root, path, store.stamps(), &BTreeMap::new());
+            Some((path, digest?))
+        })
+        .collect();
+    let now = SeenSources::of(live.iter().map(|(path, digest)| (*path, digest)));
+    let own = existing_mtime.and_then(|_| SeenSources::read(&dst_crate_dir));
+    let described = |whose: &str, seen: Option<&SeenSources>| match seen.map(|s| s.apart(&now)) {
+        Some(1) => format!("{whose}, 1 source differs"),
+        Some(n) => format!("{whose}, {n} sources differ"),
+        None => whose.to_owned(),
     };
     let can_restate_alt = extra_args.is_empty()
         && plan.is_metadata_only
@@ -5404,10 +5755,11 @@ fn seed_overlay_inc_for_crate(
         && existing_mtime.is_none_or(|em| src_mt > em)
     {
         if stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, local_mode, clones) {
-            write_opts(&dst_crate_dir);
+            write_opts(&dst_crate_dir, Some(&recorded));
             return Some(SeededInc {
                 dir_name: id.dir_name,
                 seeded: true,
+                from: described("Cargo's compiler here", Some(&recorded)),
                 cas_key: None,
                 restated_counter: None,
             });
@@ -5419,14 +5771,27 @@ fn seed_overlay_inc_for_crate(
             effective_target,
             plan.captured_target_dir != effective_target || plan.captured_inc_mark.is_none(),
         ) {
-            write_opts(&dst_crate_dir);
+            write_opts(&dst_crate_dir, Some(&recorded));
             return Some(SeededInc {
                 dir_name: id.dir_name,
                 seeded: true,
+                from: described("Cargo's compiler here", Some(&recorded)),
                 cas_key: None,
                 restated_counter: Some(counter),
             });
         }
+        // Whoever wonders why a first check takes long sees it here.
+        let mark = read_dep_graph_mark(&src_sess.join("dep-graph.bin"), &id.header);
+        crate::command::log(
+            "diag",
+            format_args!(
+                "the state Cargo's compiler saved for {} in {} is not this compiler's: marked {mark:?}, wanted {:?} or {:?}",
+                plan.crate_name,
+                src_sess.display(),
+                id.mark,
+                plan.captured_inc_mark
+            ),
+        );
     }
 
     // If `overlay/inc/` already has a session at least as new as this
@@ -5442,10 +5807,19 @@ fn seed_overlay_inc_for_crate(
         return Some(SeededInc {
             dir_name: id.dir_name,
             seeded: false,
+            from: described("a check here", own.as_ref()),
             cas_key: None,
             restated_counter: None,
         });
     }
+
+    // Since then a command was recorded here. If it came with other sources,
+    // as after a merge, state that was made of nearer ones is the better
+    // start. Of equally near ones what lies here stays, and so does what
+    // lies here without a note: the check it is used for leaves one.
+    let own_apart = existing_mtime.map(|_| own.as_ref().map_or(0, |seen| seen.apart(&now)));
+    let nearer = |apart: usize| own_apart.is_none_or(|own| apart < own);
+    let recorded_apart = recorded.apart(&now);
 
     // Priority 2a: sibling worktree's `captured_target_dir` if still on disk,
     // strictly gated on metadata-only plan + matching `captured_inc_mark` (or
@@ -5458,8 +5832,8 @@ fn seed_overlay_inc_for_crate(
     {
         let cap_inc_root = plan.captured_target_dir.join(&profile).join("incremental");
         let cap_src_dir = cap_inc_root.join(&id.dir_name);
-        if let Some((cap_mt, sname, src_sess)) = newest_completed_session(&cap_src_dir)
-            && existing_mtime.is_none_or(|em| cap_mt > em)
+        if let Some((_, sname, src_sess)) = newest_completed_session(&cap_src_dir)
+            && nearer(recorded_apart)
         {
             if stage_inc_session_from_dir(
                 &src_sess,
@@ -5469,10 +5843,14 @@ fn seed_overlay_inc_for_crate(
                 MarkAdoption::ExactOrCaptured(plan.captured_inc_mark),
                 clones,
             ) {
-                write_opts(&dst_crate_dir);
+                write_opts(&dst_crate_dir, Some(&recorded));
                 return Some(SeededInc {
                     dir_name: id.dir_name,
                     seeded: true,
+                    from: described(
+                        "Cargo's compiler in another target directory",
+                        Some(&recorded),
+                    ),
                     cas_key: None,
                     restated_counter: None,
                 });
@@ -5484,10 +5862,14 @@ fn seed_overlay_inc_for_crate(
                 &plan.captured_target_dir,
                 false,
             ) {
-                write_opts(&dst_crate_dir);
+                write_opts(&dst_crate_dir, Some(&recorded));
                 return Some(SeededInc {
                     dir_name: id.dir_name,
                     seeded: true,
+                    from: described(
+                        "Cargo's compiler in another target directory",
+                        Some(&recorded),
+                    ),
                     cas_key: None,
                     restated_counter: Some(counter),
                 });
@@ -5495,15 +5877,13 @@ fn seed_overlay_inc_for_crate(
         }
     }
 
-    // Priority 2b/2c: compare freshness between a `.jato-inc-v2` sibling diag
-    // overlay (matching `.jato-opts` byte-for-byte, zero decompression) and
-    // Jato's BLAKE3-verified CAS `saved state` (`plan.state_recipe`, gated on
-    // `plan.is_metadata_only`), trying the fresher source first with automatic
-    // fallback to the other so a minutes-old sibling diag overlay is never
-    // shadowed by an older CAS entry (and only replacing an existing stale
-    // overlay session when strictly newer).
+    // Priority 2b/2c: compare a `.jato-inc-v2` sibling diag overlay
+    // (matching `.jato-opts` byte-for-byte, zero decompression) with Jato's
+    // BLAKE3-verified CAS `saved state` (`plan.state_recipe`, gated on
+    // `plan.is_metadata_only`). The one made of the nearest sources comes
+    // first, then the fresher, with automatic fallback to the other.
     let diag_root = store.dir.join("diag");
-    let mut best_sibling: Option<(SystemTime, OsString, PathBuf)> = None;
+    let mut best_sibling: Option<(usize, SystemTime, OsString, PathBuf)> = None;
     if let Ok(entries) = fs::read_dir(&diag_root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -5515,16 +5895,17 @@ fn seed_overlay_inc_for_crate(
                 continue;
             }
             let cand_dir = sib_inc.join(&id.dir_name);
-            if fs::read(cand_dir.join(DIAG_INC_OPTS_FILE)).ok().as_deref()
-                != Some(opts_hash.as_slice())
-            {
+            if !same_opts(fs::read(cand_dir.join(DIAG_INC_OPTS_FILE)).ok().as_deref()) {
                 continue;
             }
-            if let Some((mt, sname, sess)) = newest_completed_session(&cand_dir)
-                && existing_mtime.is_none_or(|em| mt > em)
-                && best_sibling.as_ref().is_none_or(|(bt, _, _)| mt > *bt)
+            let apart = SeenSources::read(&cand_dir).map_or(usize::MAX, |seen| seen.apart(&now));
+            if nearer(apart)
+                && let Some((mt, sname, sess)) = newest_completed_session(&cand_dir)
+                && best_sibling.as_ref().is_none_or(|(best, at, ..)| {
+                    (apart, std::cmp::Reverse(mt)) < (*best, std::cmp::Reverse(*at))
+                })
             {
-                best_sibling = Some((mt, sname, sess));
+                best_sibling = Some((apart, mt, sname, sess));
             }
         }
     }
@@ -5542,34 +5923,44 @@ fn seed_overlay_inc_for_crate(
     } else {
         Vec::new()
     };
-    let sib_secs = best_sibling
-        .as_ref()
-        .and_then(|(mt, _, _)| mt.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    let cas_manifests: Vec<_> = cas_manifests
-        .into_iter()
-        .filter(|(_, m)| existing_mtime.is_none() || m.saved_at > existing_secs)
-        .collect();
-    let cas_secs = cas_manifests.first().map_or(0, |(_, m)| m.saved_at);
-    let try_sib = || {
-        best_sibling.as_ref().is_some_and(|(_, sname, src_sess)| {
-            stage_inc_session_from_dir(
-                src_sess,
-                sname,
-                &dst_crate_dir,
-                &id,
-                MarkAdoption::SameOptionsDifferentRoot,
-                clones,
-            )
-        })
-    };
-    let try_cas = || {
-        if cas_manifests.is_empty() || (existing_mtime.is_some() && cas_secs <= existing_secs) {
-            return None;
+    // The compiler this plan is of saved the state that was kept with it.
+    let cas_apart = |m: &Manifest| {
+        if m.saved_at.abs_diff(plan.recorded_at_secs) <= SAVED_WITH_ITS_PLAN {
+            recorded_apart
+        } else {
+            usize::MAX
         }
-        stage_inc_session_from_cas_manifests(store, &cas_manifests, &dst_crate_dir, &id, clones)
     };
-    let order = if sib_secs >= cas_secs {
+    let mut cas_manifests: Vec<_> = cas_manifests
+        .into_iter()
+        .filter(|(_, m)| nearer(cas_apart(m)))
+        .collect();
+    cas_manifests.sort_by_key(|(_, m)| (cas_apart(m), std::cmp::Reverse(m.saved_at)));
+    let rank = |apart: usize, at: u64| (apart, std::cmp::Reverse(at));
+    let sib_rank = best_sibling.as_ref().map(|(apart, mt, ..)| {
+        let at = mt.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        rank(*apart, at)
+    });
+    let cas_rank = cas_manifests
+        .first()
+        .map(|(_, m)| rank(cas_apart(m), m.saved_at));
+    let try_sib = || {
+        best_sibling
+            .as_ref()
+            .is_some_and(|(_, _, sname, src_sess)| {
+                stage_inc_session_from_dir(
+                    src_sess,
+                    sname,
+                    &dst_crate_dir,
+                    &id,
+                    MarkAdoption::SameOptionsDifferentRoot,
+                    clones,
+                )
+            })
+    };
+    let try_cas =
+        || stage_inc_session_from_cas_manifests(store, &cas_manifests, &dst_crate_dir, &id, clones);
+    let order = if cas_rank.is_none_or(|cas| sib_rank.is_some_and(|sib| sib <= cas)) {
         [true, false]
     } else {
         [false, true]
@@ -5589,10 +5980,22 @@ fn seed_overlay_inc_for_crate(
         }
     }
     if seeded {
-        write_opts(&dst_crate_dir);
+        let from_cache = cas_key
+            .and_then(|key| cas_manifests.iter().find(|(k, _)| *k == key))
+            .map(|(_, m)| cas_apart(m) != usize::MAX);
+        let (from, seen) = match (from_cache, &best_sibling) {
+            (Some(of_this_plan), _) => ("the cache", of_this_plan.then_some(recorded)),
+            (None, Some((_, _, _, session))) => (
+                "a check in another checkout",
+                session.parent().and_then(SeenSources::read),
+            ),
+            (None, None) => ("another place", None),
+        };
+        write_opts(&dst_crate_dir, seen.as_ref());
         return Some(SeededInc {
             dir_name: id.dir_name,
             seeded: true,
+            from: described(from, seen.as_ref()),
             cas_key,
             restated_counter: None,
         });
@@ -5601,6 +6004,11 @@ fn seed_overlay_inc_for_crate(
     Some(SeededInc {
         dir_name: id.dir_name,
         seeded: false,
+        from: if existing_mtime.is_some() {
+            described("a check here", own.as_ref())
+        } else {
+            "none".to_owned()
+        },
         cas_key: None,
         restated_counter: None,
     })
@@ -6242,6 +6650,9 @@ struct DiagRunResult {
     unverified_files: Vec<String>,
     source_tag: &'static str,
     mode_tag: &'static str,
+    /// The features are those of an earlier command that compiled
+    /// these packages with others.
+    recorded_features: bool,
     fallback: Option<DiagFallback>,
 }
 
@@ -7005,6 +7416,32 @@ struct LoadedPlan {
     guard_failure: Option<GuardFailure>,
     live_rmeta_matches: bool,
     sources_match: bool,
+    /// Other selections this very compilation was recorded under. Its
+    /// name says which features it and everything below it have.
+    also: Vec<Digest>,
+}
+
+impl LoadedPlan {
+    fn selections(&self) -> impl Iterator<Item = &Digest> {
+        std::iter::once(&self.plan.selection).chain(&self.also)
+    }
+
+    fn recorded_under(&self, selection: Option<Digest>) -> bool {
+        selection.is_some_and(|wanted| self.selections().any(|known| *known == wanted))
+    }
+
+    /// One compilation, recorded for two commands.
+    fn join(&mut self, other: &Self) {
+        const MAX: usize = 32;
+        if self.guard_failure.is_some() || other.guard_failure.is_some() {
+            return;
+        }
+        for known in other.selections() {
+            if self.also.len() < MAX && !self.selections().any(|mine| mine == known) {
+                self.also.push(*known);
+            }
+        }
+    }
 }
 
 /// A live metadata file can outlast its repository variants. Remember
@@ -7315,7 +7752,12 @@ fn lookup_candidates<'s>(
     };
     let mut metadata = LiveMetadata::default();
     let location = PlanLocation::new(workspace_root, Root::target(effective_target).as_ref());
-    let mut consider = |plan: CheckPlan, relocated: bool, matched: bool, relevant: bool| {
+    let mut consider = |mut plan: CheckPlan, relocated: bool, matched: bool, relevant: bool| {
+        if relevant {
+            shared
+                .search()
+                .follow(&mut plan, workspace_root, effective_target, matched);
+        }
         let guard_failure = if !relevant {
             Some(GuardFailure::OutsideSelection)
         } else if plan.target_alias == location.for_unit(plan.out_dir_rel.is_some()) {
@@ -7376,7 +7818,15 @@ fn lookup_candidates<'s>(
             plan.target_deps.len(),
             plan.recorded_at_secs,
         );
-        match previous {
+        let mut candidate = LoadedPlan {
+            plan,
+            relocated,
+            guard_failure,
+            live_rmeta_matches,
+            sources_match,
+            also: Vec::new(),
+        };
+        match best.get_mut(&dedup_key) {
             Some(prev)
                 if (
                     prev.guard_failure.is_none(),
@@ -7389,18 +7839,16 @@ fn lookup_candidates<'s>(
                     prev.plan.target_deps.len() > prev.plan.externs.len(),
                     prev.plan.target_deps.len(),
                     prev.plan.recorded_at_secs,
-                ) >= rank => {}
-            _ => {
-                best.insert(
-                    dedup_key,
-                    LoadedPlan {
-                        plan,
-                        relocated,
-                        guard_failure,
-                        live_rmeta_matches,
-                        sources_match,
-                    },
-                );
+                ) >= rank =>
+            {
+                prev.join(&candidate);
+            }
+            Some(prev) => {
+                candidate.join(prev);
+                *prev = candidate;
+            }
+            None => {
+                best.insert(dedup_key, candidate);
             }
         }
     };
@@ -7566,7 +8014,11 @@ fn extend_upstream_plans<'a>(
             return None;
         }
         remaining = remaining.checked_sub(size)?;
-        let plan = artifact_plan(&blob, work, driver, rel, digest, now)?;
+        let mut plan = artifact_plan(&blob, work, driver, rel, digest, now)?;
+        let live = digest_file_fast(&target.join(rel), store.stamps());
+        shared
+            .search()
+            .follow(&mut plan, work, target, live == Some(digest));
         if plan.target_kind != "lib"
             || plan.test_profile()
             || plan.crate_name != name
@@ -7577,7 +8029,6 @@ fn extend_upstream_plans<'a>(
         {
             return None;
         }
-        let live = digest_file_fast(&target.join(rel), store.stamps());
         if live.is_some_and(|d| d != digest) || (live.is_none() && !store.has_object(&digest)) {
             return None;
         }
@@ -7587,6 +8038,7 @@ fn extend_upstream_plans<'a>(
             guard_failure: None,
             live_rmeta_matches: live.is_some(),
             sources_match: true,
+            also: Vec::new(),
         })
     };
     let mut start = 0;
@@ -7737,7 +8189,7 @@ pub(crate) fn watched_env_valid(watched: &WatchedEnv, compiler_env: &[(Vec<u8>, 
 pub(crate) struct SharedGuards {
     cache_source_stamps: bool,
     sources: SourceDigests,
-    cargo_env: Option<Digest>,
+    search: Option<SearchPaths>,
     compiler: Option<(OsString, Option<[u64; 4]>)>,
     contents: HashMap<OsString, Option<Digest>>,
     observed: HashMap<OsString, Option<Digest>>,
@@ -7747,6 +8199,7 @@ pub(crate) struct SharedGuards {
     attributes: HashMap<OsString, Option<Digest>>,
     probed: HashMap<OsString, Option<Digest>>,
     link_probed: HashMap<OsString, Option<Digest>>,
+    found: HashMap<OsString, Option<Digest>>,
     directories: HashMap<OsString, Option<Digest>>,
     links: HashMap<OsString, Option<Digest>>,
     returns_to_root: HashMap<OsString, bool>,
@@ -7811,7 +8264,119 @@ struct AttributeRead {
     source: Option<Digest>,
 }
 
+/// The search path of this process beside those that plans were recorded
+/// under.
+struct SearchPaths {
+    text: Option<OsString>,
+    dirs: Vec<PathBuf>,
+    /// The environment Cargo plans in here, by the path's text and by the
+    /// programs it finds.
+    by_text: Digest,
+    by_finds: Option<Digest>,
+    /// Paths that a Jato before 0.22.334 took by their text: what it took
+    /// this environment with such a path for, and the directories, where
+    /// they find the toolchain that this one finds.
+    recorded: HashMap<Vec<u8>, Option<(Digest, Vec<PathBuf>)>>,
+}
+
+impl SearchPaths {
+    fn here() -> Self {
+        let text = env::var_os("PATH");
+        Self {
+            dirs: text
+                .as_deref()
+                .and_then(crate::command::search_dirs)
+                .unwrap_or_default(),
+            by_text: cargo_build_env(),
+            by_finds: cargo_build_env_by_finds(text.as_deref()),
+            recorded: HashMap::new(),
+            text,
+        }
+    }
+
+    fn admits(&self, plan: &CheckPlan) -> bool {
+        if plan.by_finds {
+            self.by_finds == Some(plan.cargo_env)
+        } else {
+            self.by_text == plan.cargo_env
+        }
+    }
+
+    /// Give a compilation that was recorded under another search path the
+    /// one here, where that finds the same programs. `live` says that what
+    /// it made is in the target directory.
+    fn follow(&mut self, plan: &mut CheckPlan, work: &Path, target: &Path, live: bool) {
+        let Some(here) = self.by_finds else {
+            return;
+        };
+        let Some(at) = plan.env.iter().position(|(k, _)| k == b"PATH") else {
+            return;
+        };
+        if !plan.by_finds {
+            if plan.cargo_env == self.by_text {
+                return;
+            }
+            let recorded = &plan.env[at].1;
+            let Some((environment, dirs)) = self
+                .recorded
+                .entry(recorded.clone())
+                .or_insert_with(|| {
+                    // A marked path names the workspace it was recorded in.
+                    let text = (!recorded.contains(&0)).then_some(OsStr::from_bytes(recorded));
+                    (cargo_build_env_by_finds(text) == Some(here))
+                        .then(|| {
+                            let dirs = crate::command::search_dirs(text?)?;
+                            Some((cargo_build_env_along(text), dirs))
+                        })
+                        .flatten()
+                })
+                .as_ref()
+            else {
+                return;
+            };
+            // Nothing in such a record says whether the source asked for
+            // the text of the path. The compiler did, beside a library.
+            if plan.cargo_env != *environment
+                || (plan.upstream_library() && !(live && ignores_search_path(plan, target)))
+                || !go_by_finds(
+                    &mut plan.guard_files,
+                    BTreeSet::new(),
+                    dirs,
+                    &self.dirs,
+                    work,
+                )
+            {
+                return;
+            }
+            plan.by_finds = true;
+            plan.cargo_env = here;
+        }
+        if plan.cargo_env == here
+            && let Some(text) = &self.text
+        {
+            plan.env[at].1 = text.as_bytes().to_vec();
+        }
+    }
+}
+
+/// Whether the source of a library in the target directory doesn't ask for
+/// the search path, by the list of what it asked for that its compiler
+/// wrote.
+fn ignores_search_path(plan: &CheckPlan, target: &Path) -> bool {
+    let name = format!("{}{}.d", plan.crate_name, plan.extra_filename);
+    fs::read(target.join(&plan.profile_deps_rel).join(name)).is_ok_and(|text| {
+        !text.split(|b| *b == b'\n').any(|line| {
+            line.strip_prefix(b"# env-dep:PATH")
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'=')))
+        })
+    })
+}
+
 impl SharedGuards {
+    fn search(&mut self) -> &mut SearchPaths {
+        self.search.get_or_insert_with(SearchPaths::here)
+    }
+
     const MAX_NAMES: usize = 4096;
     const MAX_NAME_BYTES: usize = 1 << 20;
 
@@ -7967,6 +8532,7 @@ impl SharedGuards {
             + self.attributes.len()
             + self.probed.len()
             + self.link_probed.len()
+            + self.found.len()
             + self.observed.len()
             + self.directories.len()
             + self.links.len();
@@ -7977,6 +8543,7 @@ impl SharedGuards {
             GuardCheck::Attributes => &mut self.attributes,
             GuardCheck::Probed => &mut self.probed,
             GuardCheck::LinkProbed => &mut self.link_probed,
+            GuardCheck::Found => &mut self.found,
             // Permission checks differ even on the same regular file.
             // Only share a successful observation of the same kind.
             GuardCheck::Program => &mut self.programs,
@@ -8108,11 +8675,11 @@ fn plan_guard_failure(
     if stamp != Some(plan.rustc_stamp) {
         return Some(GuardFailure::Compiler);
     }
-    let current = match &mut shared {
-        Some(cache) => *cache.cargo_env.get_or_insert_with(cargo_build_env),
-        None => cargo_build_env(),
+    let admitted = match &mut shared {
+        Some(cache) => cache.search().admits(plan),
+        None => SearchPaths::here().admits(plan),
     };
-    if plan.cargo_env != current {
+    if !admitted {
         return Some(GuardFailure::CargoEnvironment);
     }
     let changed = match shared {
@@ -8362,18 +8929,23 @@ fn refresh_fresh_plans(
         let Some(expected_digest) = plan.produced_rmeta_digest else {
             continue;
         };
+        // Cargo found the crate fresh along the search path here, which it
+        // would not have if the source asked for another one's text.
+        let mut updated = plan.clone();
+        shared
+            .search()
+            .follow(&mut updated, workspace_root, effective_target, true);
         if plan.target_alias != location.for_unit(plan.out_dir_rel.is_some())
             || live_digest != Some(expected_digest)
             || &plan.package_manifest != manifest
             || plan.artifact_path() != rel
             || shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp)
-            || plan.cargo_env != *shared.cargo_env.get_or_insert_with(cargo_build_env)
+            || !shared.search().admits(&updated)
             || !crate::overlay::has_overrides(&plan.required_overrides)
             || !watched_env_valid(&plan.watched_env, &plan.env)
         {
             continue;
         }
-        let mut updated = plan.clone();
         // Cargo freshness can refresh manifest/lockfile bookkeeping. It
         // cannot establish that a macro observed newly added inputs.
         let mut valid = true;
@@ -8851,6 +9423,8 @@ pub(crate) struct Depfile {
     // Coverage uses canonical paths. Before storing an answer, guard
     // each noncanonical spelling that led to one of them as well.
     pub(crate) routes: Vec<(PathBuf, PathBuf)>,
+    /// The variables the source asked for.
+    asked: BTreeSet<Vec<u8>>,
     unresolved: bool,
 }
 
@@ -8868,6 +9442,11 @@ impl CompilerInputs {
         if deps.unresolved || deps.files.is_empty() {
             return None;
         }
+        self.asked = deps
+            .asked
+            .iter()
+            .map(|name| (name.clone(), crate::overlay::asked_env(name)))
+            .collect();
         let mut guarded = HashMap::new();
         let mut budget = MAX_SOURCE_ROUTE_BYTES;
         for (via, resolved) in &deps.routes {
@@ -8948,6 +9527,10 @@ pub(crate) fn read_depfile(reader: impl BufRead, workspace_root: &Path) -> io::R
             // paths outside the workspace. A slash is enough to decline
             // sharing, even when a compiler escaped the path in this file.
             deps.location_dependent |= env.contains(&b'/');
+            let name = env.split(|b| *b == b'=').next().unwrap_or(env);
+            // rustc writes some bytes otherwise than they are.
+            deps.unresolved |= name.contains(&b'\\');
+            deps.asked.insert(name.to_vec());
             continue;
         }
         let Some(raw) = line.strip_suffix(b":") else {
@@ -9205,9 +9788,14 @@ impl DirectTrace {
             self.phase,
             self.since.elapsed().as_millis()
         );
-        crate::command::log("diag", &line);
-        crate::why::event("diag", &line);
+        note(&line);
     }
+}
+
+/// A line for whoever asks what a check did, now or afterwards.
+fn note(line: &str) {
+    crate::command::log("diag", line);
+    crate::why::event("diag", line);
 }
 
 impl Drop for DirectTrace {
@@ -9252,13 +9840,15 @@ fn try_direct_diag(
     all_targets: bool,
     want_clippy: bool,
     want_no_deps: bool,
-    extra_args: &[OsString],
+    own_lints: Option<&[OsString]>,
+    recorded_lints: &mut Option<Vec<OsString>>,
     max_sev: u8,
     budget: &DiagBudget,
     editor_buffers: &BTreeMap<PathBuf, String>,
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<DirectOutcome> {
     let target_files = files.present;
+    let extra_args = own_lints.unwrap_or_default();
     if !extra_args.is_empty() && !extra_args_are_lint_only(extra_args) {
         return Ok(DirectOutcome::fallback(
             "extra compiler flags require Cargo",
@@ -9313,12 +9903,15 @@ fn try_direct_diag(
                 editor_buffers,
             )
             .context("could not resolve file selection")?;
-            let selection = query.identity(&inventory, workspace_root, canon_cwd, store, None);
+            let ids = query.identities(&inventory, workspace_root, canon_cwd, store, None);
+            let mut before = Selection::recorded_before(&inventory, workspace_root, store);
+            before.extend(ids.map(|(now, before)| (before, now)));
             Ok((
                 inventory_metadata(inventory)?,
-                selection,
+                ids.map(|(now, _)| now),
                 query,
                 exact_targets,
+                before,
             ))
         })
     };
@@ -9326,7 +9919,7 @@ fn try_direct_diag(
     // A cold lookup may find nothing, so keep that query lazy.
     let inventory_result = std::sync::OnceLock::new();
     let requested = || match inventory_result.get_or_init(inventory) {
-        Ok((_, digest, query, _)) => (*digest, Some(query)),
+        Ok((_, digest, query, ..)) => (*digest, Some(query)),
         Err(_) => (None, None),
     };
     let load = || {
@@ -9387,11 +9980,18 @@ fn try_direct_diag(
     // Existing plans witness individual compilations. Even a
     // complete set of matching inputs for one target cannot say
     // whether Cargo would have selected a sibling or a new member.
-    let Ok((meta, selection, query, exact_targets)) =
+    let Ok((meta, selection, query, exact_targets, before)) =
         inventory_result.into_inner().unwrap_or_else(inventory)
     else {
         return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
     };
+    for item in &mut loaded {
+        for known in std::iter::once(&mut item.plan.selection).chain(&mut item.also) {
+            if let Some(now) = before.get(known) {
+                *known = *now;
+            }
+        }
+    }
     // Clippy runs rustc for non-member dependencies. Their plans can
     // supply an exact upstream stem but must never satisfy a lint request.
     let primaries = loaded.len();
@@ -9510,98 +10110,8 @@ fn try_direct_diag(
         }
     }
 
-    // Rank logical target plans preferring live on-disk `.rmeta` match, complete
-    // extern backing, and local target / source affinity before `recorded_at_secs`,
-    // so stale pre-merge `SCOPE_WORKSPACE` plans never shadow freshly restored
-    // artifacts and sibling feature stems never hijack an active worktree.
-    let overlay_cache_probe = store
-        .dir
-        .join("diag")
-        .join(overlay_dir_name(workspace_root, want_clippy))
-        .join("cache");
-    let mut target_exists_cache: HashMap<PathBuf, bool> = HashMap::new();
-    let mut target_file_present = |rel: &Path| -> bool {
-        if let Some(&hit) = target_exists_cache.get(rel) {
-            return hit;
-        }
-        let full = effective_target.join(rel);
-        let ok = full.is_file()
-            || (full.extension() == Some(OsStr::new("rlib"))
-                && full.with_extension("rmeta").is_file());
-        target_exists_cache.insert(rel.to_path_buf(), ok);
-        ok
-    };
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    struct PrimaryPlanRank {
-        selection_matches: bool,
-        guards_valid: bool,
-        supports_primary: bool,
-        live_rmeta_matches: bool,
-        all_externs_backed: bool,
-        self_present: bool,
-        sources_match: bool,
-        local: bool,
-        has_rmeta_digest: bool,
-        is_metadata_only: bool,
-        has_transitive_deps: bool,
-        target_present: u32,
-        overlay_cached: bool,
-        recorded_at_secs: u64,
-    }
-    let primary_indices = primary_targets(
-        plans[..primaries].iter().map(|p| p.target_id_hash()),
-        |idx| {
-            let item = &loaded[idx];
-            let plan = &item.plan;
-            let dep_rels: HashSet<&Path> = plan
-                .target_deps
-                .iter()
-                .map(|d| d.rel_path.as_path())
-                .collect();
-            let mut all_externs_backed = true;
-            let mut target_present = 0u32;
-            for ext in &plan.externs {
-                let on_disk = target_file_present(&ext.target_rel);
-                if on_disk {
-                    target_present = target_present.saturating_add(1);
-                    continue;
-                }
-                if by_stem.contains_key(&ext.stem)
-                    || dep_rels.contains(ext.target_rel.as_path())
-                    || (ext.target_rel.extension() == Some(OsStr::new("rlib"))
-                        && dep_rels.contains(ext.target_rel.with_extension("rmeta").as_path()))
-                {
-                    continue;
-                }
-                all_externs_backed = false;
-            }
-            let self_rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
-            let self_present = target_file_present(&self_rel);
-            let overlay_cached = overlay_cache_probe
-                .join(format!("{}.meta", plan.produced_stem))
-                .is_file();
-            PrimaryPlanRank {
-                selection_matches: selection == Some(plan.selection),
-                guards_valid: item.guard_failure.is_none(),
-                supports_primary: plan.supports_primary(),
-                live_rmeta_matches: item.live_rmeta_matches,
-                all_externs_backed,
-                self_present,
-                sources_match: item.sources_match,
-                local: !item.relocated,
-                has_rmeta_digest: plan.produced_rmeta_digest.is_some(),
-                is_metadata_only: plan.is_metadata_only,
-                has_transitive_deps: plan.target_deps.len() > plan.externs.len(),
-                target_present,
-                overlay_cached,
-                recorded_at_secs: plan.recorded_at_secs,
-            }
-        },
-    );
-
     // 1. Select initially requested plans. `-p PKG` and `--workspace` match
     //    `jato check` (lib + bin targets only) unless `--all-targets` is set.
-    let mut selected: BTreeSet<usize> = BTreeSet::new();
     let mut skipped_targets: BTreeSet<String> = BTreeSet::new();
     // A successful plan is evidence for one compilation. A sibling
     // may have failed on the same source, named it through another
@@ -9618,6 +10128,27 @@ fn try_direct_diag(
         return Ok(DirectOutcome::fallback(
             "missing CheckPlan for requested package",
         ));
+    }
+    // Files say nothing of lint options either. Without any of its own a
+    // check lints them as they were last linted here: that is what their
+    // command will say of them, and what its compilers saved holds for no
+    // other options. Cargo is told the same if it has to take over.
+    let last_linted = |plans: &mut dyn Iterator<Item = &CheckPlan>| {
+        plans
+            .filter(|plan| plan.is_clippy && plan.supports_primary())
+            .max_by_key(|plan| plan.recorded_at_secs)
+            .and_then(CheckPlan::clippy_arguments)
+            .map(|(_, lints)| lints)
+            .filter(|lints| !lints.is_empty())
+    };
+    let by_recorded_lints = want_clippy && !files.named && own_lints.is_none();
+    if by_recorded_lints {
+        *recorded_lints = last_linted(
+            &mut plans[..primaries]
+                .iter()
+                .copied()
+                .filter(|plan| wanted.contains(plan.package_name.as_str())),
+        );
     }
     let mut needed: BTreeSet<&String> = BTreeSet::new();
     if exact_targets {
@@ -9659,6 +10190,182 @@ fn try_direct_diag(
             "Cargo must resolve feature-gated or ambiguous targets",
         ));
     }
+
+    // Rank logical target plans preferring live on-disk `.rmeta` match, complete
+    // extern backing, and local target / source affinity before `recorded_at_secs`,
+    // so stale pre-merge `SCOPE_WORKSPACE` plans never shadow freshly restored
+    // artifacts and sibling feature stems never hijack an active worktree.
+    let overlay_cache_probe = store
+        .dir
+        .join("diag")
+        .join(overlay_dir_name(workspace_root, want_clippy))
+        .join("cache");
+    let mut target_exists_cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut target_file_present = |rel: &Path| -> bool {
+        if let Some(&hit) = target_exists_cache.get(rel) {
+            return hit;
+        }
+        let full = effective_target.join(rel);
+        let ok = full.is_file()
+            || (full.extension() == Some(OsStr::new("rlib"))
+                && full.with_extension("rmeta").is_file());
+        target_exists_cache.insert(rel.to_path_buf(), ok);
+        ok
+    };
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct PrimaryPlanRank {
+        selection_matches: bool,
+        guards_valid: bool,
+        supports_primary: bool,
+        live_rmeta_matches: bool,
+        all_externs_backed: bool,
+        self_present: bool,
+        sources_match: bool,
+        local: bool,
+        has_rmeta_digest: bool,
+        is_metadata_only: bool,
+        has_transitive_deps: bool,
+        target_present: u32,
+        overlay_cached: bool,
+        recorded_at_secs: u64,
+    }
+    let mut rank_plan = |idx: usize, selection: Option<Digest>| {
+        let item = &loaded[idx];
+        let plan = &item.plan;
+        let dep_rels: HashSet<&Path> = plan
+            .target_deps
+            .iter()
+            .map(|d| d.rel_path.as_path())
+            .collect();
+        let mut all_externs_backed = true;
+        let mut target_present = 0u32;
+        for ext in &plan.externs {
+            let on_disk = target_file_present(&ext.target_rel);
+            if on_disk {
+                target_present = target_present.saturating_add(1);
+                continue;
+            }
+            if by_stem.contains_key(&ext.stem)
+                || dep_rels.contains(ext.target_rel.as_path())
+                || (ext.target_rel.extension() == Some(OsStr::new("rlib"))
+                    && dep_rels.contains(ext.target_rel.with_extension("rmeta").as_path()))
+            {
+                continue;
+            }
+            all_externs_backed = false;
+        }
+        let self_rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
+        let self_present = target_file_present(&self_rel);
+        let overlay_cached = overlay_cache_probe
+            .join(format!("{}.meta", plan.produced_stem))
+            .is_file();
+        PrimaryPlanRank {
+            selection_matches: item.recorded_under(selection),
+            guards_valid: item.guard_failure.is_none(),
+            supports_primary: plan.supports_primary(),
+            live_rmeta_matches: item.live_rmeta_matches,
+            all_externs_backed,
+            self_present,
+            sources_match: item.sources_match,
+            local: !item.relocated,
+            has_rmeta_digest: plan.produced_rmeta_digest.is_some(),
+            is_metadata_only: plan.is_metadata_only,
+            has_transitive_deps: plan.target_deps.len() > plan.externs.len(),
+            target_present,
+            overlay_cached,
+            recorded_at_secs: plan.recorded_at_secs,
+        }
+    };
+    // Which features a package gets depends on what else a command asks
+    // for. Files name packages but no command. So they are checked as they
+    // were compiled for a command recorded under these manifests, the one
+    // that leaves the least to compile. A package somebody names is
+    // checked as Cargo checks it for that request.
+    let asked = selection;
+    let mut selection = selection;
+    if !files.named
+        && let Some(asked) = asked
+    {
+        let left = |roots: Vec<usize>| {
+            let (mut missing, mut stale) = (0_usize, 0_usize);
+            let mut seen = HashSet::new();
+            let mut stack = roots;
+            while let Some(idx) = stack.pop() {
+                if !seen.insert(idx) {
+                    continue;
+                }
+                let item = &loaded[idx];
+                stale += usize::from(
+                    item.guard_failure.is_some() || !item.sources_match || !item.live_rmeta_matches,
+                );
+                for ext in &item.plan.externs {
+                    if let Some(&up) = by_stem.get(&ext.stem) {
+                        stack.push(up);
+                    } else if artifact_crate_name(&ext.target_rel)
+                        .is_some_and(|(_, name)| meta.non_proc_macro_libs.contains(name))
+                    {
+                        missing += 1;
+                    }
+                }
+            }
+            (missing, stale)
+        };
+        let mut found: HashMap<Digest, HashMap<&str, (PrimaryPlanRank, usize)>> = HashMap::new();
+        for (idx, item) in loaded[..primaries].iter().enumerate() {
+            let plan = &item.plan;
+            if !plan.supports_primary() || !wanted.contains(plan.package_name.as_str()) {
+                continue;
+            }
+            let Some(label) = meta
+                .target_label(workspace_root, plan)
+                .and_then(|label| needed.get(&label).copied())
+            else {
+                continue;
+            };
+            let rank = rank_plan(idx, None);
+            for known in item.selections() {
+                if !under_same_manifests(known, &asked) {
+                    continue;
+                }
+                found
+                    .entry(*known)
+                    .or_default()
+                    .entry(label)
+                    .and_modify(|best| *best = (*best).max((rank, idx)))
+                    .or_insert((rank, idx));
+            }
+        }
+        selection = found
+            .into_iter()
+            .filter(|(_, targets)| targets.len() == needed.len())
+            .min_by_key(|(known, targets)| {
+                let ranks = || targets.values().map(|(rank, _)| rank);
+                (
+                    // With such a one Cargo has to be asked. What it stumbled
+                    // over is then the reason that is given.
+                    ranks().filter(|rank| !rank.guards_valid).count(),
+                    left(targets.values().map(|(_, idx)| *idx).collect()),
+                    ranks().filter(|rank| !rank.all_externs_backed).count(),
+                    *known != asked,
+                    std::cmp::Reverse(ranks().map(|r| r.recorded_at_secs).max()),
+                    *known,
+                )
+            })
+            .map_or(Some(asked), |(known, _)| Some(known));
+    }
+    let recorded_features = selection != asked;
+    if recorded_features {
+        crate::command::log(
+            "diag",
+            format_args!("checking the files with the features of an earlier command"),
+        );
+    }
+    let primary_indices = primary_targets(
+        plans[..primaries].iter().map(|p| p.target_id_hash()),
+        |idx| rank_plan(idx, selection),
+    );
+
+    let mut selected: BTreeSet<usize> = BTreeSet::new();
     for &idx in &primary_indices {
         let plan = plans[idx];
         if !wanted.contains(plan.package_name.as_str()) {
@@ -9699,7 +10406,7 @@ fn try_direct_diag(
     }
     if selected
         .iter()
-        .any(|&idx| Some(plans[idx].selection) != selection)
+        .any(|&idx| !loaded[idx].recorded_under(selection))
     {
         let reason = if selected
             .iter()
@@ -9714,7 +10421,7 @@ fn try_direct_diag(
             None,
             selected
                 .iter()
-                .filter(|&&idx| Some(plans[idx].selection) != selection)
+                .filter(|&&idx| !loaded[idx].recorded_under(selection))
                 .map(|&idx| plans[idx].package_name.clone()),
             declared().missing_libraries(&plans, &meta),
         ));
@@ -9998,7 +10705,13 @@ fn try_direct_diag(
             .any(|ext| !by_stem.contains_key(&ext.stem))
     });
     let mut dirty = selected.clone();
-    dirty.extend(closure.intersection(&reobserve).copied());
+    // Why a crate nobody asked about is compiled again.
+    let mut because: HashMap<usize, &str> = HashMap::new();
+    for &idx in closure.intersection(&reobserve) {
+        if dirty.insert(idx) {
+            because.insert(idx, "its files have to be observed again");
+        }
+    }
     let primary_packages: HashSet<_> = selected
         .iter()
         .map(|&i| plans[i].package_manifest.clone())
@@ -10007,32 +10720,30 @@ fn try_direct_diag(
     // fresh workspace dependency may never have been linted, or may
     // have been checked under a different warning level. Keep stored
     // records unchanged and hash the new context before verdict lookup.
+    // Files name no packages. What they use stays as the command they
+    // are checked by compiled it, with its lints and its marker, unless
+    // the caller sets the marker for every package. What has to be
+    // compiled again in any case is compiled as this command says.
+    let as_recorded =
+        !files.named && env::var_os("CARGO_PRIMARY_PACKAGE").is_none() && selection.is_some();
+    if by_recorded_lints {
+        *recorded_lints = last_linted(&mut selected.iter().map(|&idx| plans[idx]));
+    }
+    let extra_args = recorded_lints.as_deref().unwrap_or(extra_args);
+    let lints = want_clippy.then_some((want_no_deps, extra_args));
     for &idx in &closure {
         let plan = &mut loaded[idx].plan;
         let primary = primary_packages.contains(&plan.package_manifest);
-        // With --no-deps, clippy-driver itself checks whether the
-        // marker exists. This can change even when the crate never
-        // read the variable, for example when the caller exports it.
-        let linted = plan.supports_primary();
-        let selected_anew = plan.marker.select(&mut plan.env, primary);
-        if linted != plan.supports_primary() {
-            // Under --no-deps a clippy-driver that is not told its
-            // package is primary compiles as the plain compiler: with
-            // other options, and without the lints the linter knows.
-            // What Cargo's run saved was made as the other of the two,
-            // and its mark is never rewritten for this one.
-            plan.forget_saved_state();
-            dirty.insert(idx);
-        } else if selected_anew {
-            dirty.insert(idx);
+        if as_recorded && !primary {
+            continue;
         }
-        if want_clippy && plan.is_clippy {
-            let Some(changed) = plan.set_clippy_lints(want_no_deps, extra_args) else {
-                return Ok(DirectOutcome::fallback("Clippy arguments require Cargo"));
-            };
-            if changed {
-                dirty.insert(idx);
-            }
+        let Some(why) = plan.restate(primary, lints) else {
+            return Ok(DirectOutcome::fallback("Clippy arguments require Cargo"));
+        };
+        if let Some(why) = why
+            && dirty.insert(idx)
+        {
+            because.insert(idx, why);
         }
     }
     let extra_args = if want_clippy { &[][..] } else { extra_args };
@@ -10048,10 +10759,12 @@ fn try_direct_diag(
         let up = plans[idx];
         if plan_sources_changed(up, workspace_root, stamps, editor_buffers) {
             dirty.insert(idx);
+            because.insert(idx, "its sources changed");
             continue;
         }
         if up.pinned && (loaded[idx].relocated || effective_target != up.captured_target_dir) {
             dirty.insert(idx);
+            because.insert(idx, "its result is tied to another place");
             continue;
         }
         let mut needs_rebuild = false;
@@ -10109,6 +10822,7 @@ fn try_direct_diag(
         }
         if needs_rebuild {
             dirty.insert(idx);
+            because.insert(idx, "its files here are not those on record");
         } else {
             for (rel, digest) in live_refs {
                 if let Some(d) = digest {
@@ -10125,18 +10839,38 @@ fn try_direct_diag(
         }
     }
     for d in stale_downstreams {
-        dirty.insert(d);
+        if dirty.insert(d) {
+            because.insert(d, "it read another version of a library");
+        }
     }
     let mut prop: Vec<usize> = dirty.iter().copied().collect();
     while let Some(u) = prop.pop() {
         if let Some(downstreams) = rev_deps.get(&u) {
             for &d in downstreams {
                 if dirty.insert(d) {
+                    because.insert(d, "a library it uses is compiled again");
                     prop.push(d);
                 }
             }
         }
     }
+    for (idx, why) in &because {
+        note(&format!(
+            "compiling {} again: {why}",
+            plans[*idx].produced_stem
+        ));
+    }
+    if as_recorded {
+        for &idx in &dirty {
+            let plan = &mut loaded[idx].plan;
+            if !primary_packages.contains(&plan.package_manifest)
+                && plan.restate(false, lints).is_none()
+            {
+                return Ok(DirectOutcome::fallback("Clippy arguments require Cargo"));
+            }
+        }
+    }
+    let plans: Vec<_> = loaded.iter().map(|l| &l.plan).collect();
     // Older plans did not distinguish a script-supplied marker from
     // Cargo's own. Do not guess when recompiling one of those packages.
     if dirty.iter().any(|&idx| {
@@ -10709,6 +11443,7 @@ fn try_direct_diag(
         // so the first `jato diag` after a merge or restore runs warm while
         // never importing `--emit=link` dep-graphs.
         let mut seeded_stems: HashSet<&str> = HashSet::new();
+        let mut started_from: HashMap<usize, String> = HashMap::new();
         let mut inc_dir_by_stem: HashMap<String, String> = HashMap::new();
         let mut identities = HashMap::new();
         let mut pending = Vec::new();
@@ -10777,6 +11512,7 @@ fn try_direct_diag(
                 )
             {
                 inc_dir_by_stem.insert(plans[idx].produced_stem.clone(), seeded_inc.dir_name);
+                started_from.insert(idx, seeded_inc.from);
                 if seeded_inc.seeded {
                     total_inc_seeded += 1;
                 }
@@ -11002,17 +11738,15 @@ fn try_direct_diag(
             let captured = capture_observed(cmd, &run_cwd, budget, Some(&mut compiler));
             let report = compiler.finish();
             drop(permit);
-            crate::command::log(
-                "diag",
-                format_args!(
-                    "package={} crate={} kind={} permit_ms={} compiler_ms={}",
-                    plan.package_name,
-                    plan.crate_name,
-                    plan.target_kind,
-                    permit_ms,
-                    compiling.elapsed().as_millis()
-                ),
-            );
+            note(&format!(
+                "package={} crate={} kind={} permit_ms={} compiler_ms={} state: {}",
+                plan.package_name,
+                plan.crate_name,
+                plan.target_kind,
+                permit_ms,
+                compiling.elapsed().as_millis(),
+                started_from.get(&idx).map_or("none", |from| from)
+            ));
             let (status, _stdout, stderr) = captured?;
             let parsed = parse_rustc_json_diagnostics(
                 &stderr,
@@ -11256,6 +11990,11 @@ fn try_direct_diag(
                         {
                             let _ = write_atomic_bytes(&path, &opts);
                         }
+                        // The compiler has saved its state anew.
+                        if let Some(sources) = &sources {
+                            SeenSources::of(sources.iter().map(|(p, d)| (&**p, d)))
+                                .write(&crate_inc);
+                        }
                     }
                 }
                 // A terminal binary is checked by its verdict alone. Its
@@ -11424,6 +12163,7 @@ fn try_direct_diag(
     }
     store.count("diag_direct", 1);
     Ok(DirectOutcome::Complete(Box::new(DiagRunResult {
+        recorded_features,
         diags: all_diags,
         failed: any_failed,
         other_failed: any_other_failed,
@@ -11804,6 +12544,43 @@ impl Selection {
         store: &Store,
         linked_targets: Option<&mut LinkedTargets>,
     ) -> Option<Digest> {
+        self.identities(inventory, work, cwd, store, linked_targets)
+            .map(|(now, _)| now)
+    }
+
+    /// The usual selections, the workspace and each package by itself, by
+    /// the digest a Jato before 0.22.334 gave them.
+    fn recorded_before(
+        inventory: &CargoInventory,
+        work: &Path,
+        store: &Store,
+    ) -> HashMap<Digest, Digest> {
+        let names = inventory.packages.iter().map(|pkg| Some(&pkg.name));
+        std::iter::once(None)
+            .chain(names)
+            .flat_map(|name| [(name, false), (name, true)])
+            .filter_map(|(name, dev)| {
+                let selection = Self {
+                    all: name.is_none(),
+                    packages: name.into_iter().cloned().collect(),
+                    dev,
+                };
+                selection.identities(inventory, work, work, store, None)
+            })
+            .map(|(now, before)| (before, now))
+            .collect()
+    }
+
+    /// What tells this selection from others, and what a Jato before
+    /// 0.22.334 told it by.
+    fn identities(
+        &self,
+        inventory: &CargoInventory,
+        work: &Path,
+        cwd: &Path,
+        store: &Store,
+        linked_targets: Option<&mut LinkedTargets>,
+    ) -> Option<(Digest, Digest)> {
         let mut members = BTreeMap::new();
         for pkg in &inventory.packages {
             if members.insert(pkg.name.as_str(), pkg).is_some() {
@@ -11858,7 +12635,7 @@ impl Selection {
                     .is_some_and(|deps| deps.iter().all(|dep| dep.member(&members).is_some()))
         });
         if plain {
-            return Some([0; 32]);
+            return Some(([0; 32], [0; 32]));
         }
 
         let mut active = chosen.clone();
@@ -11884,22 +12661,41 @@ impl Selection {
                 }
             }
         }
-        let mut h = blake3::Hasher::new_derive_key(crate::command::DIAG_SELECTION_EPOCH);
+        let mut manifests = blake3::Hasher::new_derive_key(crate::command::DIAG_SELECTION_EPOCH);
+        let mut before = blake3::Hasher::new_derive_key("jato diagnostic selection v2");
+        let mut flags = Vec::with_capacity(members.len() * 2);
         for (name, pkg) in &members {
             let path = &pkg.manifest_path;
-            crate::command::field(&mut h, path.strip_prefix(work).ok()?.as_os_str().as_bytes());
-            h.update(&digest_file_fast(path, store.stamps())?);
+            let digest = digest_file_fast(path, store.stamps())?;
+            let path = path.strip_prefix(work).ok()?.as_os_str().as_bytes();
+            for known in [&mut manifests, &mut before] {
+                crate::command::field(known, path);
+                known.update(&digest);
+            }
             // A featureless package with no dependencies cannot add
             // requests to any other package in the selection.
             let isolated =
                 pkg.features.as_ref()?.is_empty() && pkg.dependencies.as_ref()?.is_empty();
-            h.update(&[
+            let asked = [
                 u8::from(active.contains(name) && !isolated),
                 u8::from(dev.contains(name)),
-            ]);
+            ];
+            before.update(&asked);
+            flags.extend(asked);
         }
-        Some(*h.finalize().as_bytes())
+        // The first half says which manifests there were, the whole
+        // what a command asked for under them.
+        let mut identity = *manifests.finalize().as_bytes();
+        let asked = blake3::keyed_hash(&identity, &flags);
+        identity[16..].copy_from_slice(&asked.as_bytes()[..16]);
+        Some((identity, *before.finalize().as_bytes()))
     }
+}
+
+/// Whether both selections were made under the same manifests, whatever
+/// each of them asked for.
+fn under_same_manifests(a: &Digest, b: &Digest) -> bool {
+    a[..16] == b[..16]
 }
 
 #[derive(Serialize, Deserialize)]
@@ -13509,6 +14305,7 @@ fn run_cargo_diag(
 
     store.count("diag_cargo", 1);
     Ok(DiagRunResult {
+        recorded_features: false,
         diags,
         failed,
         other_failed,
@@ -13538,7 +14335,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let mut no_fallback = false;
     let mut want_clippy = false;
     let mut want_no_deps = false;
-    let mut extra_args: Vec<OsString> = Vec::new();
+    // A `--` with nothing behind it asks for Clippy's own levels.
+    let mut own_lints: Option<Vec<OsString>> = None;
+    let mut recorded_lints: Option<Vec<OsString>> = None;
     let mut packages: Vec<OsString> = Vec::new();
     let mut max_sev: u8 = 2; // error + warning
     let mut json_out = false;
@@ -13561,7 +14360,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             "--clippy" => want_clippy = true,
             "--no-deps" => want_no_deps = true,
             "--" => {
-                extra_args.extend(args[i + 1..].iter().cloned());
+                own_lints = Some(args[i + 1..].to_vec());
                 break;
             }
             "-p" | "--package" => packages.push(next_flag_value(args, &mut i, s)?.to_owned()),
@@ -13612,7 +14411,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     if !packages.is_empty() && workspace_all {
         bail!("choose either --workspace or --package for diagnostics");
     }
-    if !extra_args.is_empty() && !want_clippy {
+    if own_lints.as_ref().is_some_and(|lints| !lints.is_empty()) && !want_clippy {
         bail!("trailing compiler arguments after `--` are only supported with `--clippy`");
     }
     if want_no_deps && !want_clippy {
@@ -13742,12 +14541,15 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         .filter_map(|p| fs::metadata(p).ok().map(|m| (p.clone(), Stamp::of(&m))))
         .collect();
 
+    // What a deleted or moved file adds to the packages is nobody's request.
+    let named = !packages.is_empty() || workspace_all;
     let mut pending_fallback = None;
     let run_res: Result<DirectOutcome> = (|| {
         budget.check_before_step()?;
         let files = DiagnosticFiles {
             present: &target_files,
             check_owners: !owner_paths.is_empty() || linked_sources,
+            named,
         };
         if !owner_paths.is_empty() {
             // Ask Cargo about ownership, including the other modified
@@ -13780,6 +14582,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             None
         } else {
             let mut check = |all_targets| {
+                recorded_lints = None;
                 try_direct_diag(
                     &mut store,
                     &workspace_root,
@@ -13791,7 +14594,8 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     all_targets,
                     want_clippy,
                     want_no_deps,
-                    &extra_args,
+                    own_lints.as_deref(),
+                    &mut recorded_lints,
                     max_sev,
                     &budget,
                     &editor_buffers,
@@ -13855,7 +14659,10 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             pending_fallback.as_ref().and_then(|f| f.recovery.as_ref()),
             want_clippy,
             want_no_deps,
-            &extra_args,
+            own_lints
+                .as_deref()
+                .or(recorded_lints.as_deref())
+                .unwrap_or_default(),
             max_sev,
             &budget,
             &editor_buffers,
@@ -13995,6 +14802,17 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         if !run.targets_skipped.is_empty() {
             payload["targets_skipped"] = json!(run.targets_skipped);
         }
+        if run.recorded_features {
+            payload["features"] = json!("recorded");
+        }
+        if let Some(lints) = &recorded_lints {
+            payload["recorded_lints"] = json!(
+                lints
+                    .iter()
+                    .map(|lint| lint.to_string_lossy())
+                    .collect::<Vec<_>>()
+            );
+        }
         if let Some(fallback) = &run.fallback {
             fallback.add_to(&mut payload);
         }
@@ -14069,6 +14887,23 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             println!(
                 "note: checked targets: {}",
                 summarize_target_list(&run.targets_checked)
+            );
+        }
+        if let Some(lints) = &recorded_lints
+            && errors > 0
+        {
+            println!(
+                "note: linted with `{}` as before; end the command with `--` for Clippy's own levels",
+                lints
+                    .iter()
+                    .map(|lint| lint.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
+        if run.recorded_features && errors > 0 {
+            println!(
+                "note: checked with the features an earlier command compiled these files with; -p PACKAGE checks a package by itself"
             );
         }
         if run.failed && errors == 0 {
@@ -14402,6 +15237,7 @@ mod tests {
         CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            by_finds: false,
             selection: [0; 32],
             recorded_at_secs: now_secs(),
             is_clippy: false,
@@ -14441,6 +15277,93 @@ mod tests {
             pinned: false,
             marker: Default::default(),
         }
+    }
+
+    #[test]
+    fn saved_state_is_known_by_the_options_that_reach_the_compiler() {
+        let ws = Path::new("/ws");
+        let hash = |change: &dyn Fn(&mut CheckPlan)| {
+            let mut plan = example_plan(ws);
+            change(&mut plan);
+            diag_inc_opts_hash(&plan, &[])
+        };
+        let set = |name: &str, value: &str| {
+            let (name, value) = (name.as_bytes().to_vec(), value.as_bytes().to_vec());
+            move |plan: &mut CheckPlan| plan.env.push((name.clone(), value.clone()))
+        };
+        let plain = hash(&|_| ());
+        // What a build script says to the source, how the compiler was
+        // started and whether Cargo calls the package primary.
+        for (name, value) in [
+            ("RULES", "4f1c"),
+            ("PATH", "/bin"),
+            ("RUST_RECURSION_COUNT", "2"),
+            ("RUSTUP_TOOLCHAIN_SOURCE", "env"),
+            ("CARGO_PRIMARY_PACKAGE", "1"),
+        ] {
+            assert_eq!(hash(&set(name, value)), plain, "{name}");
+        }
+        for (name, value) in [
+            ("RUSTC_BOOTSTRAP", "1"),
+            ("OUT_DIR", "/ws/target/out"),
+            ("CLIPPY_CONF_DIR", "/ws"),
+        ] {
+            assert_ne!(hash(&set(name, value)), plain, "{name}");
+        }
+        assert_ne!(hash(&|plan| plan.args.push(b"--cfg=other".to_vec())), plain);
+        // A clippy-driver goes by its lints and by whether it lints at all.
+        let lints = |flags: &'static str, primary: bool| {
+            hash(&|plan| {
+                plan.is_clippy = true;
+                set("CLIPPY_ARGS", flags)(plan);
+                if primary {
+                    set("CARGO_PRIMARY_PACKAGE", "1")(plan);
+                }
+            })
+        };
+        let deny = "-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__";
+        let own = "--no-deps__CLIPPY_HACKERY__-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__";
+        assert_eq!(lints(deny, true), lints(deny, false));
+        assert_eq!(lints(deny, true), lints(own, true));
+        assert_ne!(lints(own, true), lints(own, false));
+        assert_ne!(lints(deny, true), lints("", true));
+        assert_ne!(lints("", true), plain);
+        // Options that aren’t lints count as they are written, and then
+        // so does the marker.
+        let other = "--cfg__CLIPPY_HACKERY__a__CLIPPY_HACKERY__";
+        assert_ne!(lints(other, true), lints(other, false));
+        assert_ne!(lints(other, true), lints("", true));
+    }
+
+    #[test]
+    fn a_note_of_sources_says_how_many_are_others_now() {
+        let of = |files: &[(&str, u8)]| {
+            let files: Vec<_> = files
+                .iter()
+                .map(|(p, d)| (Path::new(p), [*d; 32]))
+                .collect();
+            SeenSources::of(files.iter().map(|(p, d)| (*p, d)))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        assert!(SeenSources::read(dir.path()).is_none());
+        let made_of = of(&[("src/lib.rs", 1), ("src/a.rs", 2), ("src/gone.rs", 3)]);
+        made_of.write(dir.path());
+        let read = SeenSources::read(dir.path()).unwrap();
+        assert_eq!(read.0, made_of.0);
+        assert_eq!(read.apart(&made_of), 0);
+        let now = of(&[("src/lib.rs", 1), ("src/a.rs", 9), ("src/new.rs", 3)]);
+        assert_eq!(read.apart(&now), 2);
+        // A shorter note leaves nothing of the longer one.
+        now.write(dir.path());
+        assert_eq!(SeenSources::read(dir.path()).unwrap().0, now.0);
+        of(&[("src/lib.rs", 1)]).write(dir.path());
+        assert_eq!(SeenSources::read(dir.path()).unwrap().0.len(), 1);
+        // One that was cut short says nothing.
+        let path = dir.path().join(DIAG_INC_SEEN_FILE);
+        fs::write(&path, &fs::read(&path).unwrap()[..9]).unwrap();
+        assert!(SeenSources::read(dir.path()).is_none());
+        fs::write(&path, b"").unwrap();
+        assert!(SeenSources::read(dir.path()).is_none());
     }
 
     #[test]
@@ -15176,6 +16099,7 @@ name = "unrelated"
                     guard_failure: None,
                     live_rmeta_matches: false,
                     sources_match: true,
+                    also: Vec::new(),
                 },
                 LoadedPlan {
                     plan: dep.clone(),
@@ -15183,6 +16107,7 @@ name = "unrelated"
                     guard_failure: Some(GuardFailure::OutsideSelection),
                     live_rmeta_matches: false,
                     sources_match: false,
+                    also: Vec::new(),
                 },
             ];
             extend_upstream_plans(
@@ -15234,6 +16159,7 @@ name = "unrelated"
                 guard_failure: None,
                 live_rmeta_matches: false,
                 sources_match: true,
+                also: Vec::new(),
             }
         };
         let mut earlier = producer.clone();
@@ -15503,6 +16429,90 @@ name = "unrelated"
                 .fallback,
             RustcFallback::None
         );
+    }
+
+    #[test]
+    fn a_selection_recorded_by_an_earlier_jato_is_known() {
+        use serde_json::Value;
+        let tmp = tempfile::tempdir().unwrap();
+        let work = fs::canonicalize(tmp.path()).unwrap().join("ws");
+        for name in ["app", "low", "util"] {
+            fs::create_dir_all(work.join(name)).unwrap();
+            fs::write(
+                work.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\n"),
+            )
+            .unwrap();
+        }
+        let dependency = |name: &str, path: Option<PathBuf>, kind: Option<&str>| {
+            json!({"name": name, "path": path, "kind": kind, "target": null,
+                   "optional": false, "uses_default_features": true})
+        };
+        let member = |name: &str, features: Value, dependencies: Vec<Value>| {
+            json!({"name": name, "id": name, "features": features, "dependencies": dependencies,
+                   "manifest_path": work.join(name).join("Cargo.toml"), "targets": []})
+        };
+        let inventory: CargoInventory = serde_json::from_value(json!({
+            "workspace_default_members": null,
+            "packages": [
+                member("app", json!({}), vec![
+                    dependency("low", Some(work.join("low")), None),
+                    dependency("serde", None, None),
+                ]),
+                member("low", json!({"default": [], "extra": []}), vec![
+                    dependency("util", Some(work.join("util")), Some("dev")),
+                ]),
+                member("util", json!({}), vec![]),
+            ],
+        }))
+        .unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let before = Selection::recorded_before(&inventory, &work, &store);
+        let of = |package: Option<&str>, dev| {
+            let selection = Selection {
+                all: package.is_none(),
+                packages: package.into_iter().map(str::to_owned).collect(),
+                dev,
+            };
+            selection
+                .identity(&inventory, &work, &work, &store, None)
+                .unwrap()
+        };
+        // As 0.22.333 made them.
+        for (package, dev, recorded) in [
+            (
+                None,
+                false,
+                "884e0e2ca5466dc13d4966d8b9e7bf611731ceb87980ca2dd6b97001fdb78e18",
+            ),
+            (
+                None,
+                true,
+                "b313f779d3f246181b791573f241c677e64828ffab1a9a3d2b9334c0a2f85d4c",
+            ),
+            (
+                Some("app"),
+                true,
+                "884e0e2ca5466dc13d4966d8b9e7bf611731ceb87980ca2dd6b97001fdb78e18",
+            ),
+            (
+                Some("low"),
+                true,
+                "c6090345a863479440afd1aadb30a93470908dcf1dc9f6f051c186ef60323773",
+            ),
+            (
+                Some("util"),
+                false,
+                "6adef682a86067885440b18e45c419bc34827c326676d11c954449e6d7863492",
+            ),
+        ] {
+            let recorded = *blake3::Hash::from_hex(recorded).unwrap().as_bytes();
+            assert_eq!(before[&recorded], of(package, dev), "{package:?} {dev}");
+        }
+        assert!(under_same_manifests(
+            &of(None, true),
+            &of(Some("util"), false)
+        ));
     }
 
     #[test]
@@ -15942,6 +16952,7 @@ name = "unrelated"
                 &unit,
                 &store,
                 Some(guards),
+                None,
             )?;
             Ok::<_, &'static str>(files)
         };
@@ -16253,6 +17264,7 @@ name = "unrelated"
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            by_finds: false,
             selection: [0; 32],
             recorded_at_secs: now_secs(),
             is_clippy: false,
@@ -16375,6 +17387,101 @@ name = "unrelated"
             .unwrap();
         assert_eq!(crash_report_dir(&overlay, |_| false), Some(dir));
         assert!(recent.exists() && !old.exists());
+    }
+
+    #[test]
+    fn a_plan_follows_a_search_path_that_finds_the_same_programs() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let work = fs::canonicalize(tmp.path()).unwrap().join("ws");
+        let target = work.join("target");
+        let deps = target.join("debug/deps");
+        fs::create_dir_all(&deps).unwrap();
+        let mut here = SearchPaths::here();
+        let Some(by_finds) = here.by_finds else {
+            // This process has a search path that rustup adds to.
+            return;
+        };
+        let old = work.join("old");
+        fs::create_dir_all(&old).unwrap();
+        let recorded = env::join_paths(
+            std::iter::once(old.clone()).chain(env::split_paths(here.text.as_ref().unwrap())),
+        )
+        .unwrap();
+        let usr = here.dirs.last().unwrap().clone();
+        let absent = |path: PathBuf| GuardFile {
+            check: GuardCheck::Observed,
+            rel_path: path,
+            digest: None,
+        };
+        let plan = CheckPlan {
+            env: vec![
+                (b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec()),
+                (b"PATH".to_vec(), recorded.as_bytes().to_vec()),
+            ],
+            cargo_env: cargo_build_env_along(Some(&recorded)),
+            guard_files: vec![
+                absent(old.join("jato-gnm")),
+                absent(usr.join("jato-gnm")),
+                absent("/nonexistent/settings".into()),
+            ],
+            ..example_plan(&work)
+        };
+        assert!(!here.admits(&plan));
+        let depfile = deps.join("demo-abc123.d");
+        let follow = |here: &mut SearchPaths, live: bool| {
+            let mut plan = plan.clone();
+            here.follow(&mut plan, &work, &target, live);
+            plan
+        };
+        // Whether its source asked for the text, only the list that the
+        // compiler wrote beside the library says.
+        assert!(follow(&mut here, true).eq_fields(&plan, false));
+        fs::write(&depfile, "low.rs:\n\n# env-dep:PATH=/usr/bin\n").unwrap();
+        assert!(follow(&mut here, true).eq_fields(&plan, false));
+        fs::write(&depfile, "low.rs:\n\n# env-dep:PATHS=1\n").unwrap();
+        assert!(follow(&mut here, false).eq_fields(&plan, false));
+        let followed = follow(&mut here, true);
+        assert!(here.admits(&followed));
+        assert_eq!(followed.cargo_env, by_finds);
+        assert_eq!(
+            followed.env[1].1,
+            here.text.as_ref().unwrap().as_bytes(),
+            "the compiler is given the path of its caller"
+        );
+        let guards: Vec<_> = followed
+            .guard_files
+            .iter()
+            .map(|guard| (guard.check, guard.rel_path.to_str().unwrap(), guard.digest))
+            .collect();
+        assert_eq!(
+            guards,
+            [
+                (GuardCheck::Observed, "/nonexistent/settings", None),
+                (GuardCheck::Found, "jato-gnm", None),
+            ]
+        );
+        // Two of the new form are one where only the path's text differs.
+        let mut other = followed.clone();
+        other.env[1].1 = b"/elsewhere".to_vec();
+        assert!(other.eq_fields(&followed, false));
+        assert_eq!(other.guard_hash(), followed.guard_hash());
+        other.env[0].1 = b"high".to_vec();
+        assert!(!other.eq_fields(&followed, false));
+        // A program that only one of the paths finds.
+        let tool = old.join("jato-gnm");
+        fs::write(&tool, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(follow(&mut here, true).eq_fields(&plan, false));
+        fs::remove_file(&tool).unwrap();
+        let again = follow(&mut here, true);
+        assert!(here.admits(&again));
+        // Another setting of Cargo's.
+        let mut otherwise = plan.clone();
+        otherwise.cargo_env[0] ^= 1;
+        let before = otherwise.clone();
+        here.follow(&mut otherwise, &work, &target, true);
+        assert!(otherwise.eq_fields(&before, false));
     }
 
     #[test]
@@ -16543,6 +17650,7 @@ name = "unrelated"
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            by_finds: false,
             selection: [0; 32],
             recorded_at_secs: now_secs(),
             is_clippy: false,
@@ -16620,6 +17728,28 @@ name = "unrelated"
             }
             assert!(CheckPlan::decode(&zstd::bulk::compress(&raw, 1).unwrap()).is_none());
         }
+
+        // A plan that goes by what a search path finds has a form of its
+        // own, which an earlier Jato doesn't read.
+        let mut found = plan.clone();
+        found.by_finds = true;
+        found.guard_files.push(GuardFile {
+            check: GuardCheck::Found,
+            rel_path: "cc".into(),
+            digest: None,
+        });
+        let stored = found.encode().unwrap();
+        let raw = zstd::bulk::decompress(&stored, 16 << 20).unwrap();
+        assert!(raw.starts_with(b"JCP4"));
+        let read = CheckPlan::decode(&stored).unwrap();
+        assert!(read.by_finds && read.eq_fields(&found, false));
+        assert!(!read.eq_fields(&plan, false));
+        assert_eq!(plan_made_at(&stored), Some(plan.recorded_at_secs));
+        // What a later Jato writes behind it is passed over.
+        let mut later = raw.clone();
+        later.extend_from_slice(b"and more");
+        let read = CheckPlan::decode(&zstd::bulk::compress(&later, 1).unwrap()).unwrap();
+        assert!(read.eq_fields(&found, false));
 
         // Verify the `pinned` flag bit round-trips cleanly in JCP3 binary format.
         let mut pinned_plan = plan.clone();
@@ -17075,6 +18205,10 @@ exclude = ["crates/skipped"]
             "#[cfg(all(target_os = \"]\", test))]",
             "#[tokio::test(flavor = \"current_thread\")]",
             "#[cfg(any(/*x*/unix, all(test, not(miri))))]",
+            "#[then(regex = r#\"^\"([^\"]+)\" is left$\"#)] fn a() {} #[test] fn b() {}",
+            "const QUOTE: char = '\"'; #[test] fn b() {}",
+            // Without the end of a literal nothing is known for certain.
+            "#[doc = \"] mod test;",
         ] {
             assert!(mentions_test_attribute(src), "{src}");
         }
@@ -17083,6 +18217,10 @@ exclude = ["crates/skipped"]
             "#[derive(Clone)] struct Latest;",
             "#[cfg(feature = \"test_data\")] fn test() {}",
             "#[allow(unused)] pub fn name(){println!(\"test\");}",
+            "#[then(regex = r#\"^\"([^\"]+)\" is (left|found)$\"#)] fn a() {} // a test",
+            "#[given(regex = r\"^a test \\[[^\\]]+$\")] fn test() {}",
+            "// Not #[test]\nfn test() {}",
+            "#[path = \"test.rs\"] mod other; fn a<'a>(x: &'a [u8]) { test(x) }",
         ] {
             assert!(!mentions_test_attribute(src), "{src}");
         }
@@ -17174,6 +18312,7 @@ exclude = ["crates/skipped"]
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            by_finds: false,
             selection: [0; 32],
             recorded_at_secs: 0,
             is_clippy: true,
@@ -17486,6 +18625,7 @@ exclude = ["crates/skipped"]
         let vdep_plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            by_finds: false,
             selection: [0; 32],
             recorded_at_secs: now_secs(),
             is_clippy: false,
@@ -17532,6 +18672,7 @@ exclude = ["crates/skipped"]
         let app_plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            by_finds: false,
             selection: [0; 32],
             recorded_at_secs: now_secs(),
             is_clippy: false,
@@ -17588,13 +18729,15 @@ exclude = ["crates/skipped"]
             DiagnosticFiles {
                 present: &[ws.join("app/src/lib.rs")],
                 check_owners: false,
+                named: false,
             },
             &[],
             false,
             false,
             false,
             false,
-            &[],
+            None,
+            &mut None,
             2,
             &budget,
             &BTreeMap::new(),

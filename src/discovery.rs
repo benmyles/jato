@@ -59,7 +59,16 @@ impl WorkspaceDiscovery {
         }
         crate::command::field(&mut hash, toolchain.unwrap_or("").as_bytes());
         hash.update(&config.digest);
-        crate::command::hash_cargo_build_env(&mut hash);
+        // Cargo starts nothing but a toolchain's programs for this.
+        let search = env::var_os("PATH");
+        let mut by_finds = hash.clone();
+        by_finds.update(b"by finds");
+        if crate::command::hash_cargo_build_env_by_finds(&mut by_finds, search.as_deref()).is_some()
+        {
+            hash = by_finds;
+        } else {
+            crate::command::hash_cargo_build_env(&mut hash);
+        }
         Some(*hash.finalize().as_bytes())
     }
 

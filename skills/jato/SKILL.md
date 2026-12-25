@@ -13,7 +13,7 @@ Start where the project runs Cargo. Check `jato --version` on first use. Preserv
 | --- | --- |
 | Check types in a cold target | `jato check -p PKG` |
 | Check an edit in a warm target | `jato diag --no-fallback --errors-only FILE...` |
-| Check Clippy lints while editing | `jato diag --clippy --no-deps FILE...` |
+| Check Clippy lints while editing | `jato diag --clippy --no-deps FILE...` (from 0.22.334 with the lint options of the last `jato clippy`) |
 | Run one unit test | `jato test -p PKG --lib FILTER` |
 | Run an integration test | `jato test -p PKG --test TARGET FILTER -- --nocapture` |
 | Run a program | `jato run -p PKG --bin NAME -- PROGRAM_ARGS...` |
@@ -43,6 +43,8 @@ If a direct Clippy check disagrees with the full run, record whether a local dep
 `jato diag` uses recorded compiler commands in an isolated overlay. Without file or package arguments, Jato checks Rust edits from Git. If Git reports a deleted Rust file, rename or changed symlink, Jato checks all targets of the affected packages. Repeat any earlier bare diagnostic you relied on after a deletion, move, symlink edit or change under a source directory named `target`. A directory argument must contain Rust files. For a symlinked module, pass the importing package’s path and recheck earlier results for that path. Pass explicit paths for file coverage. `-p PKG` and `--workspace` select libraries and binaries by default. Use `--all-targets` for tests, examples and benches. Keep workspace scope separate from a file selection.
 
 - For quick feedback use `jato diag --no-fallback --errors-only FILE...`. Exit 2 means the check is incomplete. Follow it once with `jato diag FILE...` or the corresponding Cargo-backed command. A missing CheckPlan means Jato lacks a verified compiler invocation for the requested scope.
+- From 0.22.334, `jato diag FILE...` checks files with the features the last command compiled them with, and `jato diag --clippy FILE...` lints them with the options they were last linted with. `--json` says so (`"features": "recorded"`, `"recorded_lints"`). With `-D warnings` on record a warning fails the check and stops the crates above it, as in the full run. End the command with `--` for Clippy’s own levels, or name others behind it. `-p PKG` checks a package by itself, as Cargo would.
+- A direct check needs one earlier build, check, test or Clippy run of the same crates in this target directory. From 0.22.334 it may have been started anywhere: from another shell, by another agent or as a job, as long as its `PATH` found the same programs. If `jato why` still says `Cargo fallback` after such a run, report the whole line. It names the first thing that differed.
 - For machine-readable output use `--json`. Check the exit status, `compiler_check`, `source`, `fallback_reason`, `targets_checked`, `targets_unchecked` and `targets_skipped`. A short error list alone cannot establish coverage.
 - After changing a local non-member dependency or path override, run the corresponding Cargo-backed check or Clippy command. Use it as the reference if direct diagnostics disagree. For required lint coverage run `jato clippy` with the project's flags.
 - Before 0.22.129, a direct Clippy check could use a dependency’s earlier lint settings. If you relied on one after changing `--no-deps`, `-A` or `-D`, repeat it with the intended flags. An earlier `--errors-only` check could also hide a dependency warning on a repeat.

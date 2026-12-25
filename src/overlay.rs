@@ -409,22 +409,16 @@ pub(crate) struct GeneratedFile<'a> {
 /// did not read them. An edit can introduce env! or option_env! anywhere.
 /// Pass these from the current invocation, never save a copy of the caller's
 /// environment in a shared compiler plan.
-fn inherited() -> &'static (crate::manifest::Env, Digest) {
-    static ENV: std::sync::OnceLock<(crate::manifest::Env, Digest)> = std::sync::OnceLock::new();
+fn inherited() -> &'static crate::manifest::Env {
+    static ENV: std::sync::OnceLock<crate::manifest::Env> = std::sync::OnceLock::new();
     ENV.get_or_init(|| {
-        let vars: crate::manifest::Env = crate::command::own_environment()
+        crate::command::own_environment()
             .filter(|(name, _)| {
                 // An enclosing test can have binary names of its own.
                 // Paths Cargo injects for this project override them below.
                 ordinary(name.as_bytes()) || name.as_bytes().starts_with(b"CARGO_BIN_EXE_")
             })
-            .collect();
-        let mut h = blake3::Hasher::new_derive_key("jato direct compiler inherited environment v1");
-        for (k, v) in &vars {
-            crate::command::field(&mut h, k.as_bytes());
-            crate::command::field(&mut h, v.as_bytes());
-        }
-        (vars, *h.finalize().as_bytes())
+            .collect()
     })
 }
 
@@ -622,10 +616,22 @@ impl PackageMarker {
     }
 }
 
+/// What an answer of a direct compiler goes by of its caller's environment:
+/// the variables that compilers are known to read, as every compiler result
+/// of the cache does. What else its source asks for the compiler lists
+/// beside what it makes, and the answer keeps that (`asked_env`). The rest
+/// is no condition. Some agents have a number of its own there for every
+/// command they give, and none would be answered by what the one before it
+/// had compiled.
 pub(crate) fn hash_compiler_env(h: &mut blake3::Hasher, defaults: &[Vec<u8>]) {
     h.update(crate::command::DIRECT_PACKAGE_EPOCH);
     crate::command::hash_direct_paths(h);
-    h.update(&inherited().1);
+    for (name, value) in inherited() {
+        if crate::facts::keyed(name.as_bytes()) {
+            crate::command::field(h, name.as_bytes());
+            crate::command::field(h, value.as_bytes());
+        }
+    }
     if let Some(key) = crate::command::current_declared_env() {
         h.update(&key);
     }
@@ -633,6 +639,16 @@ pub(crate) fn hash_compiler_env(h: &mut blake3::Hasher, defaults: &[Vec<u8>]) {
     for name in defaults {
         crate::command::field(h, name);
     }
+}
+
+/// What the caller gives a direct compiler for a variable that a source
+/// asks for. Only a digest is kept with an answer: it can be a secret.
+pub(crate) fn asked_env(name: &[u8]) -> Option<Digest> {
+    let value = inherited().get(OsStr::from_bytes(name))?;
+    Some(blake3::derive_key(
+        "jato variable asked for by a source v1",
+        value.as_bytes(),
+    ))
 }
 
 pub(crate) fn mentions_output_location(stderr: &[u8], roots: &[&Path]) -> bool {
@@ -738,7 +754,7 @@ pub(crate) fn workspace_env<'a>(
                     // saw the configured default. Do not save either value
                     // as a default. Guard the presence of the override
                     // when using the plan.
-                    if forced || inherited().0.get(OsStr::new(name))? != value {
+                    if forced || inherited().get(OsStr::new(name))? != value {
                         return None;
                     }
                     overrides.push(key.to_vec());
@@ -882,7 +898,7 @@ pub(crate) fn supplied_env(
 /// Validate uses that were actually observed separately in watched_env.
 pub(crate) fn has_overrides(keys: &[Vec<u8>]) -> bool {
     keys.iter()
-        .all(|k| inherited().0.contains_key(OsStr::from_bytes(k)))
+        .all(|k| inherited().contains_key(OsStr::from_bytes(k)))
 }
 
 /// Give rustc exactly the values it would see under Cargo. A crate
@@ -893,7 +909,7 @@ pub(crate) fn compiler_env(
     defaults: &[Vec<u8>],
     live: &Roots,
 ) {
-    let (caller, _) = inherited();
+    let caller = inherited();
     cmd.envs(caller);
     for (key, marked) in env {
         if defaults.contains(key) && caller.contains_key(OsStr::from_bytes(key)) {
