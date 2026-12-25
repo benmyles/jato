@@ -95,6 +95,7 @@ unsafe extern "C" {
         val_len: *mut usize,
     ) -> c_int;
     fn jato_mdbx_cursor_del(cur: *mut RawCursor) -> c_int;
+    fn jato_mdbx_ask_ahead(cur: *mut RawCursor, prefix: *const c_void, len: usize) -> c_int;
     fn jato_mdbx_dbi_entries(txn: *const RawTxn, dbi: u32, out_entries: *mut u64) -> c_int;
     fn jato_mdbx_dbi_bytes(txn: *const RawTxn, dbi: u32, out_bytes: *mut u64) -> c_int;
     fn jato_mdbx_env_info(
@@ -875,6 +876,13 @@ impl<'txn> RoCursor<'txn> {
     pub fn set_range(&mut self, key: &[u8]) -> Result<Option<(&'txn [u8], &'txn [u8])>> {
         self.step(CUR_SET_RANGE, Some(key))
     }
+
+    /// Have the kernel read every row under `prefix` that isn't in memory,
+    /// all of them at once. Reading them one after the other waits for each.
+    pub fn ask_ahead(self, prefix: &[u8]) -> Result<()> {
+        let rc = unsafe { jato_mdbx_ask_ahead(self.raw, prefix.as_ptr().cast(), prefix.len()) };
+        check(rc, "libmdbx asking for rows")
+    }
 }
 
 /// Deleting a row can invalidate references to other rows. Hold the
@@ -970,6 +978,93 @@ mod tests {
         Ok(())
     }
 
+    /// Have the kernel forget a file, and count from then on how many of its
+    /// pages are in memory. None where a filesystem in memory keeps them.
+    #[cfg(target_os = "linux")]
+    fn forgotten(path: &Path) -> Result<Option<impl Fn() -> usize>> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path)?;
+        file.sync_all()?;
+        let len = file.metadata()?.len() as usize;
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        let there = move || {
+            let mut pages = vec![0_u8; len.div_ceil(4096)];
+            unsafe {
+                let map = libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                );
+                assert_ne!(map, libc::MAP_FAILED);
+                assert_eq!(libc::mincore(map, len, pages.as_mut_ptr().cast()), 0);
+                libc::munmap(map, len);
+            }
+            pages.iter().filter(|page| *page & 1 != 0).count()
+        };
+        let small = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } == 4096;
+        Ok((small && there() <= 100).then_some(there))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn all_rows_under_a_prefix_are_asked_for_at_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index-v3.mdbx");
+        // Values of one page, of several and small ones beside their keys,
+        // under three prefixes of 600 keys each: several leaves, and values
+        // that lie one after the other in the file.
+        let row = |n: u32| vec![n as u8; [100, 3000, 5000, 40_000][n as usize % 4]];
+        let key = |prefix: u8, n: u32| [&[prefix; 40][..], &n.to_be_bytes()].concat();
+        {
+            let env = Env::open(&path, Geometry::default())?;
+            let mut writer = env.begin_rw()?;
+            let db = writer.open_or_create_db("rows")?;
+            for prefix in [1, 2, 3] {
+                for n in 0..600 {
+                    writer.put(db, &key(prefix, n), &row(n))?;
+                }
+            }
+            writer.commit()?;
+            env.sync()?;
+        }
+        let Some(there) = forgotten(&path)? else {
+            return Ok(());
+        };
+        let env = Env::open(&path, Geometry::default())?;
+        let ro = env.begin_ro()?;
+        let db = ro.open_db("rows")?;
+        let before = there();
+        ro.cursor(db)?.ask_ahead(&[2; 40])?;
+        // 150 values each of 3,000 and 5,000 bytes in one page and in two,
+        // or beside their keys, and 150 of ten or eleven pages.
+        let wanted = 150 * 10;
+        for _ in 0..200 {
+            if there() - before >= wanted {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let read = there() - before;
+        assert!((wanted..wanted + 1200).contains(&read), "{read} pages");
+        // Nothing is missing, and nothing more is read for it.
+        let mut cursor = ro.cursor(db)?;
+        let mut item = cursor.set_range(&[2; 40])?;
+        for n in 0..600 {
+            let (k, v) = item.unwrap();
+            assert_eq!((k, v), (&key(2, n)[..], &row(n)[..]));
+            item = cursor.next()?;
+        }
+        assert!(there() - before <= read + 40, "{} pages", there() - before);
+        // Prefixes with no rows, before, between and behind the others.
+        for prefix in [&[0_u8][..], &[2, 3], &[9; 40], &[]] {
+            ro.cursor(db)?.ask_ahead(prefix)?;
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn an_index_that_is_not_in_memory_is_read_by_the_page() -> Result<()> {
@@ -989,37 +1084,9 @@ mod tests {
             writer.commit()?;
             env.sync()?;
         }
-        let file = std::fs::File::open(&path)?;
-        file.sync_all()?;
-        let len = file.metadata()?.len() as usize;
-        // How many of its pages are in memory.
-        let there = || {
-            use std::os::fd::AsRawFd;
-            let mut pages = vec![0_u8; len.div_ceil(4096)];
-            unsafe {
-                let map = libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    file.as_raw_fd(),
-                    0,
-                );
-                assert_ne!(map, libc::MAP_FAILED);
-                assert_eq!(libc::mincore(map, len, pages.as_mut_ptr().cast()), 0);
-                libc::munmap(map, len);
-            }
-            pages.iter().filter(|page| *page & 1 != 0).count()
-        };
-        let forget = || {
-            use std::os::fd::AsRawFd;
-            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-            there()
-        };
-        if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 || forget() > 100 {
-            // A filesystem in memory keeps all of it there.
+        let Some(there) = forgotten(&path)? else {
             return Ok(());
-        }
+        };
         let env = Env::open(&path, Geometry::default())?;
         let ro = env.begin_ro()?;
         let db = ro.open_db("rows")?;

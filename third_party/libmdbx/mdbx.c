@@ -31948,17 +31948,22 @@ __cold static __noinline pgr_t check_page_complete(const uint16_t ILL, page_t *p
  * reason for the read-around of a mapping under MADV_NORMAL. */
 static uint32_t jato_asked_for[1u << 14];
 
-static __always_inline void jato_ask_for(const MDBX_txn *txn, const size_t pgno, const size_t npages) {
+static __always_inline bool jato_ask_first(const MDBX_txn *txn, const size_t pgno) {
   uint32_t *const slot = &jato_asked_for[pgno % ARRAY_LENGTH(jato_asked_for)];
   const uint32_t tag = (uint32_t)(((uint64_t)pgno ^ ((uint64_t)txn->txnid << 32) ^ (uintptr_t)txn->env->dxb_mmap.base) *
                                       UINT64_C(0x9E3779B97F4A7C15) >>
                                   32) |
                        1;
-  if (__atomic_load_n(slot, __ATOMIC_RELAXED) != tag) {
-    __atomic_store_n(slot, tag, __ATOMIC_RELAXED);
+  if (__atomic_load_n(slot, __ATOMIC_RELAXED) == tag)
+    return false;
+  __atomic_store_n(slot, tag, __ATOMIC_RELAXED);
+  return true;
+}
+
+static __always_inline void jato_ask_for(const MDBX_txn *txn, const size_t pgno, const size_t npages) {
+  if (jato_ask_first(txn, pgno))
     (void)posix_fadvise(txn->env->lazy_fd, pgno2bytes(txn->env, pgno), pgno2bytes(txn->env, npages),
                         POSIX_FADV_WILLNEED);
-  }
 }
 #endif /* JATO_MDBX_PAGES_COUNT_AS_USED */
 
@@ -32041,6 +32046,59 @@ __hot pgr_t page_get_three(const MDBX_cursor *const mc, const pgno_t pgno, const
 pgr_t page_get_large(const MDBX_cursor *const mc, const pgno_t pgno, const txnid_t front) {
   return page_get_inline(P_ILL_BITS | P_BRANCH | P_LEAF | P_DUPFIX, mc, pgno, front);
 }
+
+#if defined(JATO_MDBX_PAGES_COUNT_AS_USED) && (defined(__linux__) || defined(__gnu_linux__))
+/* Jato (see jato_mdbx.c, "Changes to mdbx.c"): asks for every large value
+ * under the keys that begin with `prefix`, and looks at none of them. The
+ * leaves under one branch are asked for together before the first is read. */
+int jato_mdbx_ask_ahead(MDBX_cursor *mc, const void *prefix, size_t len);
+int jato_mdbx_ask_ahead(MDBX_cursor *mc, const void *prefix, size_t len) {
+  int rc = cursor_check_ro(mc);
+  if (unlikely(rc != MDBX_SUCCESS))
+    return rc;
+  MDBX_val key;
+  key.iov_base = (void *)prefix;
+  key.iov_len = len;
+  const MDBX_txn *const txn = mc->txn;
+  const size_t end = txn->geo.first_unallocated;
+  const page_t *asked = nullptr;
+  for (rc = cursor_ops(mc, &key, nullptr, MDBX_SET_RANGE); rc == MDBX_SUCCESS; rc = cursor_sibling_right(mc)) {
+    const page_t *const above = (mc->top > 0) ? mc->pg[mc->top - 1] : nullptr;
+    if (above && above != asked) {
+      asked = above;
+      for (size_t i = mc->ki[mc->top - 1] + (size_t)1; i < page_numkeys(above); ++i) {
+        const node_t *const child = page_node(above, i);
+        if (node_ks(child) < len || memcmp(node_key(child), prefix, len) != 0)
+          break;
+        if (node_pgno(child) < end)
+          jato_ask_for(txn, node_pgno(child), 1);
+      }
+    }
+    const page_t *const leaf = mc->pg[mc->top];
+    if (unlikely(!is_leaf(leaf) || is_dupfix_leaf(leaf)))
+      return MDBX_INCOMPATIBLE;
+    for (size_t i = mc->ki[mc->top]; i < page_numkeys(leaf); ++i) {
+      const node_t *const node = page_node(leaf, i);
+      if (node_ks(node) < len || memcmp(node_key(node), prefix, len) != 0)
+        return MDBX_SUCCESS;
+      if (node_flags(node) & N_BIG) {
+        const size_t pgno = node_largedata_pgno(node);
+        const size_t npages = largechunk_npages(txn->env, node_ds(node));
+        if (likely(pgno < end && npages <= end - pgno)) {
+          /* page_get_inline() asks for the first page, and for the rest once
+           * that is there. Both are asked for here, and then not again. */
+          const bool first = jato_ask_first(txn, pgno);
+          const bool rest = npages > 1 && jato_ask_first(txn, pgno + 1);
+          if (first || rest)
+            (void)posix_fadvise(txn->env->lazy_fd, pgno2bytes(txn->env, pgno), pgno2bytes(txn->env, npages),
+                                POSIX_FADV_WILLNEED);
+        }
+      }
+    }
+  }
+  return (rc == MDBX_NOTFOUND) ? MDBX_SUCCESS : rc;
+}
+#endif /* JATO_MDBX_PAGES_COUNT_AS_USED */
 /// \copyright SPDX-License-Identifier: Apache-2.0
 /// \author Леонид Юрьев aka Leonid Yuriev <leo@yuriev.ru> \date 2015-2026
 

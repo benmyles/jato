@@ -3932,6 +3932,10 @@ impl Store {
         copy: impl Fn(&[u8], &[u8]) -> T,
     ) -> Result<Vec<T>> {
         let ro = self.env.begin_ro()?;
+        if replacement.is_none() {
+            // A repository can have a hundred megabytes of plans.
+            ro.cursor(self.tables.check_plans)?.ask_ahead(prefix)?;
+        }
         let mut cur = ro.cursor(self.tables.check_plans)?;
         let mut out = Vec::new();
         let mut variants = Vec::new();

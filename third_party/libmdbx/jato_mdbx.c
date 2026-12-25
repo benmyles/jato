@@ -102,7 +102,10 @@
  *   before it is looked at, and all of a large value at once
  *   (jato_ask_for, page_get_inline). A page that is on its way already is
  *   none the kernel reads around. Unlike mdbx's own read-ahead none of
- *   this asks for the whole file. */
+ *   this asks for the whole file. Whoever reads all rows under a prefix
+ *   says so first (jato_mdbx_ask_ahead), and the large values among them
+ *   are asked for all at once, not one after the other with a wait for
+ *   each. */
 #include "mdbx.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -332,6 +335,15 @@ int jato_mdbx_cursor_get(
 int jato_mdbx_cursor_del(MDBX_cursor *cur) {
     return mdbx_cursor_del(cur, MDBX_UPSERT);
 }
+
+#if !(defined(JATO_MDBX_PAGES_COUNT_AS_USED) && (defined(__linux__) || defined(__gnu_linux__)))
+int jato_mdbx_ask_ahead(MDBX_cursor *cur, const void *prefix, size_t len) {
+    (void)cur;
+    (void)prefix;
+    (void)len;
+    return MDBX_SUCCESS;
+}
+#endif
 
 int jato_mdbx_dbi_entries(const MDBX_txn *txn, uint32_t dbi, uint64_t *out_entries) {
     MDBX_stat st;

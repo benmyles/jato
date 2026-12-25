@@ -7498,6 +7498,11 @@ struct PlanLookup {
     expired: usize,
     absent: usize,
     read_errors: usize,
+    /// Until the rows were there, and until all of them had been checked.
+    #[serde(skip)]
+    read: Duration,
+    #[serde(skip)]
+    checked: Duration,
 }
 
 impl std::fmt::Display for PlanLookup {
@@ -7517,24 +7522,9 @@ impl std::fmt::Display for PlanLookup {
 }
 
 const PARALLEL_PLAN_MIN: usize = 96;
-
-// Unknown sizes and concatenated frames keep the streaming path.
-// The normal decoder validates the frame and record again.
-fn plan_batch_fits(entries: &[Option<crate::cas::PlanEntry>], mut available: usize) -> bool {
-    use zstd::zstd_safe::{find_frame_compressed_size, get_frame_content_size};
-    let mut count = 0;
-    for (_, blob) in entries.iter().flatten() {
-        let Ok(Some(size)) = get_frame_content_size(blob) else {
-            return false;
-        };
-        if size >= available as u64 || find_frame_compressed_size(blob) != Ok(blob.len()) {
-            return false;
-        }
-        available -= size as usize;
-        count += 1;
-    }
-    count >= PARALLEL_PLAN_MIN
-}
+/// How many rows one thread decodes at a time, some two megabytes of them.
+const PLAN_GROUP: usize = 16;
+const PLAN_READERS: usize = 8;
 
 impl PlanLookup {
     // Keep a slot for every record for the fallback report. Compare the
@@ -7546,22 +7536,24 @@ impl PlanLookup {
         prefix: &[u8],
         loaded: &HashSet<blake3::Hash>,
     ) -> Vec<Option<crate::cas::PlanEntry>> {
-        store
-            .copy_plan_records(prefix, |key, blob| {
-                (loaded.is_empty() || !loaded.contains(&blake3::hash(blob)))
-                    .then(|| (key.to_vec(), blob.to_vec()))
-            })
-            .unwrap_or_else(|err| {
-                self.read_errors += 1;
-                crate::command::log("diag", format_args!("reading CheckPlans failed: {err:#}"));
-                Vec::new()
-            })
+        let started = Instant::now();
+        let rows = store.copy_plan_records(prefix, |key, blob| {
+            (loaded.is_empty() || !loaded.contains(&blake3::hash(blob)))
+                .then(|| (key.to_vec(), blob.to_vec()))
+        });
+        self.read += started.elapsed();
+        rows.unwrap_or_else(|err| {
+            self.read_errors += 1;
+            crate::command::log("diag", format_args!("reading CheckPlans failed: {err:#}"));
+            Vec::new()
+        })
     }
 
-    // A focused request already keeps up to 16 MiB of decoded plans.
-    // When both halves fit, overlap decoding the later rows with
-    // checking the live artifacts for the earlier rows. Visit in index
-    // order, including duplicates and records rejected by the decoder.
+    // A large repository has several hundred megabytes of plans. Several
+    // threads decode a few groups of rows ahead of the live artifacts and
+    // guards, which are checked here in index order, with duplicates and
+    // with records rejected by the decoder. The budget counts what was
+    // decoded up to each row, whoever did it.
     fn visit(
         &mut self,
         entries: Vec<Option<crate::cas::PlanEntry>>,
@@ -7571,48 +7563,45 @@ impl PlanLookup {
         remaining: &mut usize,
         mut accept: impl FnMut(&mut Self, CheckPlan, &[u8], usize),
     ) {
-        let mut visit =
-            |lookup: &mut Self, rows: &[Option<crate::cas::PlanEntry>], budget: &mut usize| {
-                for (key, blob) in rows.iter().flatten() {
-                    if let Some(plan) = lookup.decode(blob, key, root, now, interest, budget) {
-                        accept(lookup, plan, blob, *budget);
-                    }
+        let started = Instant::now();
+        let threads = thread::available_parallelism().map_or(1, |n| n.get());
+        if entries.len() < PARALLEL_PLAN_MIN || threads < 4 {
+            for (key, blob) in entries.iter().flatten() {
+                if let Some(plan) = self.decode(blob, key, root, now, interest, remaining) {
+                    accept(self, plan, blob, *remaining);
                 }
-            };
-        if *remaining == 0
-            || entries.len() < PARALLEL_PLAN_MIN
-            || thread::available_parallelism().map_or(true, |n| n.get() < 4)
-            || !plan_batch_fits(&entries, *remaining)
-        {
-            return visit(self, &entries, remaining);
-        }
-        let (first, second) = entries.split_at(entries.len() / 2);
-        let task = thread::scope(|scope| {
-            let worker = thread::Builder::new().spawn_scoped(scope, || {
-                let mut extra = Self::default();
-                let mut bytes = usize::MAX;
-                let mut plans = Vec::new();
-                for (key, blob) in second.iter().flatten() {
-                    if let Some(plan) = extra.decode(blob, key, root, now, interest, &mut bytes) {
-                        plans.push((plan, blob, usize::MAX - bytes));
-                    }
-                }
-                (extra, usize::MAX - bytes, plans)
-            });
-            visit(self, first, remaining);
-            worker.ok()?.join().ok()
-        });
-        if let Some((extra, used, plans)) = task {
-            self.rejected += extra.rejected;
-            self.expired += extra.expired;
-            let start = *remaining;
-            for (plan, blob, scanned) in plans {
-                accept(self, plan, blob, start.saturating_sub(scanned));
             }
-            *remaining = start.saturating_sub(used);
-        } else {
-            visit(self, second, remaining);
+            self.checked += started.elapsed();
+            return;
         }
+        let groups: Vec<_> = entries.chunks(PLAN_GROUP).collect();
+        let threads = threads.min(PLAN_READERS);
+        crate::parallel::in_order(
+            groups.len(),
+            threads,
+            2 * threads,
+            |at| {
+                let mut lookup = Self::default();
+                let mut left = usize::MAX;
+                let mut plans = Vec::with_capacity(PLAN_GROUP);
+                for (key, blob) in groups[at].iter().flatten() {
+                    if let Some(plan) = lookup.decode(blob, key, root, now, interest, &mut left) {
+                        plans.push((plan, blob, usize::MAX - left));
+                    }
+                }
+                (lookup, plans, usize::MAX - left)
+            },
+            |(lookup, plans, decoded)| {
+                self.rejected += lookup.rejected;
+                self.expired += lookup.expired;
+                let start = *remaining;
+                for (plan, blob, before) in plans {
+                    accept(self, plan, blob, start.saturating_sub(before));
+                }
+                *remaining = start.saturating_sub(decoded);
+            },
+        );
+        self.checked += started.elapsed();
     }
 
     fn decode(
@@ -7748,6 +7737,10 @@ fn lookup_candidates<'s>(
     let mut local_records = HashSet::new();
     let mut has_obj_cache: HashMap<Digest, bool> = HashMap::new();
     let mut best: HashMap<([u8; 16], Option<Digest>), LoadedPlan> = HashMap::new();
+    // Taking thousands of large plans apart costs as much as their guards.
+    // Without the thread each goes where it lost.
+    let (lost, plans) = std::sync::mpsc::channel::<LoadedPlan>();
+    let _ = thread::Builder::new().spawn(move || plans.into_iter().for_each(drop));
     let mut shared = SharedGuards {
         // Editor buffers take precedence over every file on disk.
         cache_source_stamps: editor_buffers.is_empty(),
@@ -7845,10 +7838,11 @@ fn lookup_candidates<'s>(
                 ) >= rank =>
             {
                 prev.join(&candidate);
+                let _ = lost.send(candidate);
             }
             Some(prev) => {
                 candidate.join(prev);
-                *prev = candidate;
+                let _ = lost.send(std::mem::replace(prev, candidate));
             }
             None => {
                 best.insert(dedup_key, candidate);
@@ -7962,6 +7956,12 @@ fn lookup_candidates<'s>(
             consider(plan, relocated, matched, needed);
         }
     }
+    note(&format!(
+        "plans={} read_ms={} checked_ms={}",
+        lookup.local + lookup.repo,
+        lookup.read.as_millis(),
+        lookup.checked.as_millis()
+    ));
     (best.into_values().collect(), lookup)
 }
 
@@ -8380,8 +8380,10 @@ impl SharedGuards {
         self.search.get_or_insert_with(SearchPaths::here)
     }
 
-    const MAX_NAMES: usize = 4096;
-    const MAX_NAME_BYTES: usize = 1 << 20;
+    // The plans of a repository with forty crates name 16,000 files, each
+    // in many plans. What is not remembered is asked for with every plan.
+    const MAX_NAMES: usize = 1 << 16;
+    const MAX_NAME_BYTES: usize = 16 << 20;
 
     fn on_disk() -> Self {
         Self {
@@ -9017,7 +9019,7 @@ pub(crate) struct SourceDigests {
 }
 
 impl SourceDigests {
-    const MAX_SOURCES: usize = 16_384;
+    const MAX_SOURCES: usize = 1 << 16;
 
     fn has_room(&self, name: &OsStr) -> bool {
         self.values.len() < Self::MAX_SOURCES
@@ -15178,7 +15180,7 @@ mod tests {
     }
 
     #[test]
-    fn focused_plan_batches_preserve_order_budget_and_rejections() {
+    fn plans_decoded_ahead_preserve_order_budget_and_rejections() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         let now = now_secs();
@@ -15197,24 +15199,9 @@ mod tests {
                 Some((key.to_vec(), item.encode().unwrap()))
             })
             .collect();
-        let mut lookup = PlanLookup::default();
-        let mut budget = 16 << 20;
-        assert!(plan_batch_fits(&entries, budget));
-        let mut first = Vec::new();
-        lookup.visit(
-            entries.clone(),
-            ws,
-            now,
-            PlanInterest::All,
-            &mut budget,
-            |_, plan, _, left| {
-                assert!(left > 0);
-                first.push((plan.selection[0], left));
-            },
-        );
         let mut serial = PlanLookup::default();
         let mut left = 16 << 20;
-        let second: Vec<_> = entries
+        let in_turn: Vec<_> = entries
             .iter()
             .flatten()
             .filter_map(|(key, blob)| {
@@ -15222,18 +15209,39 @@ mod tests {
                 Some((plan.selection[0], left))
             })
             .collect();
-        assert!(first.len() > 160 && first.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 > w[1].1));
-        assert_eq!(first, second);
-        assert!(serial.rejected > 0 && serial.expired > 0);
-        assert_eq!(
-            (lookup.rejected, lookup.expired, budget),
-            (serial.rejected, serial.expired, left)
-        );
-        assert!(!plan_batch_fits(&entries, (16 << 20) - budget));
-        let mut multiple = entries;
-        let (_, blob) = multiple[1].as_mut().unwrap();
-        blob.extend_from_within(..);
-        assert!(!plan_batch_fits(&multiple, 16 << 20));
+        assert!(in_turn.len() > 160 && serial.rejected > 0 && serial.expired > 0);
+        let decoded = (16 << 20) - left;
+        // With room for all of them, for the first half, and for none.
+        for budget in [16 << 20, decoded / 2, 0] {
+            let mut lookup = PlanLookup::default();
+            let mut remaining = budget;
+            let mut seen = Vec::new();
+            lookup.visit(
+                entries.clone(),
+                ws,
+                now,
+                PlanInterest::All,
+                &mut remaining,
+                |_, plan, blob, left| {
+                    let row = entries[usize::from(plan.selection[0])].as_ref();
+                    assert_eq!(row.unwrap().1, blob);
+                    seen.push((plan.selection[0], left));
+                },
+            );
+            let expected: Vec<_> = in_turn
+                .iter()
+                .map(|&(at, left)| (at, budget.saturating_sub((16 << 20) - left)))
+                .collect();
+            assert_eq!(seen, expected);
+            assert_eq!(
+                (lookup.rejected, lookup.expired, remaining),
+                (
+                    serial.rejected,
+                    serial.expired,
+                    budget.saturating_sub(decoded)
+                )
+            );
+        }
     }
 
     fn example_plan(ws: &Path) -> CheckPlan {
