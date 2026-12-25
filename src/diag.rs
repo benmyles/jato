@@ -13710,7 +13710,7 @@ fn verified_inventory(
         .dir
         .join("diag")
         .join(overlay_dir_name(workspace, want_clippy))
-        .join("inventory");
+        .join(crate::overlay::INVENTORY);
     if let Some(meta) = ObservedInventory::load(&path, identity, workspace, store) {
         match usage {
             InventoryUse::Diagnostic => {

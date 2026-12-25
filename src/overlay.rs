@@ -1220,6 +1220,21 @@ fn last_use(dir: &Path) -> Option<SystemTime> {
     meta.modified().ok()
 }
 
+/// The file that holds the list of a workspace's targets.
+pub(crate) const INVENTORY: &str = "inventory";
+
+/// When that list was written, for a directory that holds nothing else: a
+/// recorded build writes one for a checkout in which no check ever ran.
+fn listed_alone(dir: &Path) -> Option<SystemTime> {
+    let mut entries = fs::read_dir(dir).ok()?;
+    let entry = entries.next()?.ok()?;
+    let meta = entry.metadata().ok()?;
+    if entries.next().is_some() || entry.file_name() != INVENTORY || !meta.is_file() {
+        return None;
+    }
+    meta.modified().ok()
+}
+
 pub(crate) fn hex_name(name: &str, len: usize) -> bool {
     name.len() == len && name.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -1472,10 +1487,18 @@ impl Pool {
                 }
             } else if is_put_aside(&name) {
                 let _ = remove_put_aside(&dir, beside);
-            } else if hex_name(&name, 16)
-                && let Some(used) = last_use(&dir)
-            {
-                persistent.push((used, name, dir));
+            } else if hex_name(&name, 16) {
+                if let Some(used) = last_use(&dir) {
+                    persistent.push((used, name, dir));
+                } else if let Some(listed) = listed_alone(&dir)
+                    && now.duration_since(listed).unwrap_or_default() >= self.max_age
+                    && let Ok(Some(_lock)) = self.try_lock(cache, &name)
+                    && sweep::is_real_dir(&dir)
+                    && last_use(&dir).is_none()
+                    && listed_alone(&dir) == Some(listed)
+                {
+                    remove(&dir);
+                }
             }
             // Old tmp-<pid>-<serial> overlays have no lock we can verify.
         }
@@ -2171,6 +2194,57 @@ mod tests {
             pool.prune(cache, None);
             assert!(!target.exists());
         }
+    }
+
+    #[test]
+    fn a_list_of_targets_without_an_overlay_goes_when_it_is_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let mut pool = crate::diag::OVERLAYS;
+        pool.max_age = Duration::from_secs(3600);
+        let root = cache.join(pool.folder);
+        let listed = |name: &str, more: Option<&str>, age: u64| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(INVENTORY), b"packages").unwrap();
+            if let Some(more) = more {
+                fs::write(dir.join(more), b"else").unwrap();
+            }
+            fs::File::open(dir.join(INVENTORY))
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+            dir
+        };
+        let old = listed(NAME, None, 7200);
+        let fresh = listed("1111111111111111", None, 60);
+        let more = listed("2222222222222222", Some("else"), 7200);
+        let used = listed("3333333333333333", Some(".last-used"), 7200);
+        let named_otherwise = listed("list", None, 7200);
+        let in_use = listed("4444444444444444", None, 7200);
+        let lock = pool.try_lock(cache, "4444444444444444").unwrap().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"packages").unwrap();
+        let link = root.join("5555555555555555");
+        fs::create_dir(&link).unwrap();
+        symlink(&outside, link.join(INVENTORY)).unwrap();
+        pool.prune(cache, None);
+        assert!(!old.exists());
+        for dir in [&fresh, &more, &used, &named_otherwise, &in_use, &link] {
+            assert!(dir.join(INVENTORY).exists(), "{dir:?}");
+        }
+        drop(lock);
+        pool.prune(cache, None);
+        assert!(!in_use.exists() && fresh.exists());
+        // Nothing is left under another name either.
+        assert_eq!(
+            fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .filter(|entry| is_put_aside(&entry.file_name().to_string_lossy()))
+                .count(),
+            0
+        );
     }
 
     #[test]
