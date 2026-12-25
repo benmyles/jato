@@ -185,6 +185,22 @@ From 0.22.336, the compiler state that `jato diag` keeps for each checkout under
 
 From 0.22.337, a build no longer waits for another checkout’s compiler where it could not use the result. When two checkouts compile the same crate at the same time, the second waits for the first and is answered with what it made. For a crate that runs procedural macros, the first result belongs to the checkout it was made in, and the second build then had to compile the crate after all: on one host two commands lost 98 and 206 s that way within half an hour. `jato why` now also says when a compilation waited for another one, and for how long.
 
+From 0.22.338, a workspace whose builds lint is served like any other. Cargo can have Clippy’s driver compile your own crates every time:
+
+```toml
+# .cargo/config.toml
+[build]
+rustc-workspace-wrapper = "clippy-driver"
+```
+
+Each `cargo build`, `check` and `test` then says what Clippy says, and nothing is compiled a second time for it. In a workspace of 31 crates the lints added 5% to the instructions of the builds after six commits, and the Clippy runs they replace had taken 27%. Before, Jato could not start such a build in a new target directory, and every quick check went to Cargo. Now:
+
+- `jato diag` checks by Clippy there, with or without `--clippy`, and goes on from what the last build left.
+- `jato run` starts a program that is up to date without asking Cargo.
+- With `CARGO_BUILD_WARNINGS=deny`, which Cargo 1.100 takes, a build fails on any warning, also on one of a crate that was up to date. Nothing is compiled again for it: repeat your last build that way to know whether its crates are free of lints.
+
+Clippy’s authors advise against its driver as a general replacement for rustc, because what it makes may not be optimized as expected. It is rustc with three settings changed: rustc’s own optimizations (MIR) are off, `format!` strings aren’t folded together, and debug builds don’t check raw pointers for null and alignment. That is fine for the builds of a development loop. Build what you ship, and the tests that decide whether you ship it, without the driver: `RUSTC_WORKSPACE_WRAPPER= cargo build --release`.
+
 From 0.22.278, a whole build rechecks the names a compiler or procedural macro listed in a dependency’s output directory or in `OUT_DIR`. Jato can restore a missing directory when the recorded outputs supply the entire listing. If you relied on a macro that lists compiler outputs and files there changed, repeat the command in a fresh target. Earlier whole builds are retired automatically. You can keep the cache.
 
 When a build script runs Cargo inside its target, the nested Cargo can clear an output directory and fill it again. Jato checks which compiler supplied the files and whether it finished before the next one listed them. If the nested Cargo replaces a warning file without reading it, Jato can keep the rest of the build and run that script again.

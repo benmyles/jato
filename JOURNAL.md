@@ -1,5 +1,25 @@
 # Work journal
 
+## 2026-12-25 · Jato 0.22.338
+
+A workspace whose builds lint: Clippy’s driver compiles its crates every time, and no Clippy run of its own is needed.
+
+Findings (the shared host of the entries below, one workspace with 31 crates, Rust and Cargo 1.100):
+
+- Its agents waited 35,854 of 204,530 s for `clippy --workspace` within seven hours, 18%. Up to the lints such a run does what a build does as well, into files of its own.
+- Cargo’s setting `rustc-workspace-wrapper = "clippy-driver"` has the driver compile the workspace’s crates in every command. It makes what rustc makes. One crate from nothing took 631 instead of 617 G instructions, another 524 instead of 511; checking them separately takes 225 and 113.
+- Six landings of that workspace one after another, its test program built after each, plain Cargo: 22,895 G instructions with the lints and 21,824 without, 5% more. The Clippy runs beside them take another 5,873 G and had been waited for 1,737 s, against 3,345 s for the builds. Builds that lint do both with 17% fewer instructions.
+- The programs are as fast: 348 scenarios of that workspace’s behaviour suite take 268 G instructions with either, and 123 or 132 s on a processor.
+- With this version, two checkouts of that workspace, a cache of their own, load 90 to 120. Its test program from nothing: 484 s. The same command again with `CARGO_BUILD_WARNINGS=deny`: 2.0 s, nothing compiled. An up-to-date program: started after 1.4 and 0.3 s. A quick check after an edit in the largest crate (386,000 lines): 136 s the first time, from nothing, then 26 s, and 25 s for the first one in the second checkout, which took the state of the first. The build after the edit: 114 s.
+- Cargo 1.100 takes `CARGO_BUILD_WARNINGS=deny`: a build in which everything is up to date shows the warnings of its crates again and fails, and compiles nothing.
+- Jato was in the way. Cargo starts a driver that its settings name without a path as `jato clippy-driver rustc -vV`, without a variable of its own, and Jato took that for an unknown command: no such build could start in a new target directory. Quick checks went to Cargo each time, because any program in front of the compiler was a stranger’s, and `CARGO_BUILD_WARNINGS` was taken for something compilers read.
+
+Changes:
+
+- `WorkspaceWrapper` (`src/overlay.rs`) tells Clippy’s driver, known by where the search path finds it beside `cargo-clippy`, from any other program. Under it a quick check is one by Clippy with or without `--clippy` (`always_lints`), goes on from the plans the last build left, and takes a missing `CLIPPY_ARGS` for what it is: nothing was said to the driver. A crate that was linted for a package above it can be checked by what that left (`CheckPlan::verifies`), also after `clippy -p`: before, only a plan of the package itself counted, and a build of the program alone left none for the libraries. A program that is up to date is started without Cargo (`launch_config`). Any other program in front of the compiler leaves all that to Cargo, as before.
+- A call of Jato as the compiler’s wrapper is known by its shape too (`src/main.rs`), on Rust 1.89 as well, whose Cargo names both the driver and rustc without a path.
+- `CARGO_BUILD_WARNINGS`, `CARGO_BUILD_RUSTC_WRAPPER` and `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` are Cargo’s own (`facts::keyed`, `hash_cargo_settings`): what a compiler made is used whatever they say. A whole build still goes by the first, because it decides whether the build fails.
+
 ## 2026-12-25 · Jato 0.22.337
 
 Commands that waited minutes for another checkout’s compiler and could do nothing with what it made.

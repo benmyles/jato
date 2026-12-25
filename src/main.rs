@@ -2592,12 +2592,21 @@ fn run() -> Result<i32> {
             }
         }
         None => return say(HELP),
-        // Cargo runs its compiler wrapper as `jato <compiler> <arguments>`.
+        // Cargo runs its compiler wrapper as `jato <compiler> <arguments>`,
+        // and with a wrapper for the workspace's crates that one comes
+        // first: `jato <wrapper> <compiler> <arguments>`. Cargo's settings
+        // can give either by its name alone, and then nothing but the
+        // call says what it is: Cargo asks for the compiler's version and
+        // its targets without a variable of its own.
         _ if first.is_some_and(|driver| {
             Path::new(driver).components().count() > 1
                 || driver == "rustc"
                 || env::var_os("RUSTC_WORKSPACE_WRAPPER").as_deref() == Some(driver)
                 || env::var_os("RUSTC").as_deref() == Some(driver)
+                || args[1..].iter().any(|a| a == "--crate-name")
+                || (args.len() > 2
+                    && (args[2] == "-vV"
+                        || Path::new(&args[1]).file_name() == Some(OsStr::new("rustc"))))
                 || (env::var_os("CARGO").is_some()
                     && args[1..].iter().any(|a| {
                         a == "-vV"

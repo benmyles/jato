@@ -103,7 +103,7 @@ pub struct ReadyExec {
 }
 
 fn cargo_settings() -> Option<Digest> {
-    Some(crate::overlay::direct_config(&env::current_dir().ok()?)?.digest)
+    Some(crate::overlay::launch_config(&env::current_dir().ok()?)?.digest)
 }
 
 impl ReadyExec {
@@ -1173,7 +1173,7 @@ fn cargo_sets_runtime_bin_exe(cargo_exe: Option<&OsStr>) -> bool {
 }
 
 pub(crate) fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<Env> {
-    crate::overlay::direct_config(&env::current_dir().ok()?)?;
+    crate::overlay::launch_config(&env::current_dir().ok()?)?;
     let mut env_map: Env = own_environment().collect();
     if !target
         .required_overrides

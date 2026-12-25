@@ -455,6 +455,9 @@ pub fn keyed(name: &[u8]) -> bool {
         b"CARGO_BUILD_TARGET_DIR",
         b"CARGO_BUILD_BUILD_DIR",
         b"CARGO_BUILD_JOBS",
+        b"CARGO_BUILD_WARNINGS",
+        b"CARGO_BUILD_RUSTC_WRAPPER",
+        b"CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
         b"CARGO_INCREMENTAL",
         b"CARGO_LOG",
         b"RUSTC_WRAPPER",
@@ -588,6 +591,8 @@ mod tests {
             "PWD",
             "RUSTDOC",
             "CARGO_BUILD_RUSTDOC",
+            "CARGO_BUILD_WARNINGS",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
         ] {
             assert!(!keyed(name.as_bytes()), "{name}");
         }

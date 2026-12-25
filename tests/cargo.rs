@@ -29691,6 +29691,203 @@ fn another_wrapper_named_for_the_workspace_still_runs() {
     }
 }
 
+/// Cargo's settings can have Clippy's driver compile the crates of a
+/// workspace, and then every build lints. The driver has a name there and
+/// no path, and a new target directory's compiler is asked for its targets
+/// without a word about who asks.
+#[test]
+fn a_build_that_lints_is_answered_checked_and_run_like_any_other() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::whole();
+    let [one, two, three, four] =
+        ["one", "two", "three", "four"].map(|name| p.temp.path().join(name));
+    let low = |value: &str| format!("pub fn low(n: u32) -> u32 {{\n    {value}\n}}\n");
+    for root in [&one, &two, &three, &four] {
+        write(
+            root.join(".cargo/config.toml"),
+            "[build]\nrustc-workspace-wrapper='clippy-driver'\n",
+        );
+        write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['low','app']\nexclude=['zones']\nresolver='2'\n[workspace.lints.clippy]\nneedless_return='warn'\n",
+        );
+        for (name, more) in [
+            ("low", "[dependencies]\nzones={path='../zones'}\n"),
+            ("app", "[dependencies]\nlow={path='../low'}\n"),
+        ] {
+            write(
+                root.join(name).join("Cargo.toml"),
+                &format!(
+                    "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[lints]\nworkspace=true\n{more}"
+                ),
+            );
+        }
+        // Compiled before all others, and by the compiler itself: it is no
+        // member of the workspace.
+        write(
+            root.join("zones/Cargo.toml"),
+            "[package]\nname='zones'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(root.join("zones/src/lib.rs"), "pub const EAST: u32 = 1;\n");
+        write(root.join("low/src/lib.rs"), &low("return n + 1;"));
+        write(
+            root.join("app/src/main.rs"),
+            "fn main() { println!(\"{}\", low::low(1)); }\n",
+        );
+    }
+    let mut path = vec![Path::new(env!("CARGO")).parent().unwrap().to_owned()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(path).unwrap();
+    let log = p.temp.path().join("log");
+    let command = |program: &Path, root: &Path, args: &[&str]| {
+        let mut cmd = p.command_with(program, root);
+        cmd.env_remove("CARGO")
+            .env_remove("CARGO_BUILD_WARNINGS")
+            .env("PATH", &path)
+            .env("JATO_LOG", &log)
+            .args(args);
+        cmd
+    };
+    let jato =
+        |root: &Path, args: &[&str]| command(env!("CARGO_BIN_EXE_jato").as_ref(), root, args);
+    let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    // The first is compiled, and at the latest the third is answered whole,
+    // with what the lints said.
+    for root in [&one, &two, &three] {
+        fs::write(&log, "").unwrap();
+        let out = success(&mut jato(root, &["build"]));
+        assert!(
+            said(&out).contains("unneeded `return` statement"),
+            "{out:?}"
+        );
+    }
+    let trace = fs::read_to_string(&log).unwrap();
+    assert!(trace.contains("[cargo] hit"), "{trace}");
+    // Whether Cargo takes warnings for errors is nothing to a compiler. The
+    // exit status is the one of Cargo alone.
+    let strict = |program: &Path, target: &str| {
+        command(program, &three, &["build"])
+            .env("CARGO_BUILD_WARNINGS", "deny")
+            .env("CARGO_TARGET_DIR", p.temp.path().join(target))
+            .output()
+            .unwrap()
+    };
+    let expected = strict(env!("CARGO").as_ref(), "alone");
+    let (_, misses) = p.during(|| {
+        let out = strict(env!("CARGO_BIN_EXE_jato").as_ref(), "strict");
+        assert_eq!(
+            out.status.code(),
+            expected.status.code(),
+            "{out:?}\n{expected:?}"
+        );
+        assert!(
+            said(&out).contains("unneeded `return` statement"),
+            "{out:?}"
+        );
+    });
+    assert_eq!(misses, 0, "{}", fs::read_to_string(&log).unwrap());
+    // A quick check here is one by Clippy, asked for or not, and starts
+    // from what the last build left.
+    write(one.join("low/src/lib.rs"), &low("n + 2"));
+    success(&mut jato(&one, &["build"]));
+    for (value, args) in [
+        ("return n + 3;", &["diag", "--json", "--no-fallback"][..]),
+        (
+            "return n + 4;",
+            &["diag", "--clippy", "--json", "--no-fallback"],
+        ),
+    ] {
+        write(one.join("low/src/lib.rs"), &low(value));
+        let out = success(jato(&one, args).arg("low/src/lib.rs"));
+        let found: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(found["source"], "clippy-direct", "{found}");
+        assert_eq!(found["warnings"], 1, "{found}");
+        assert_eq!(
+            found["diagnostics"][0]["code"], "clippy::needless_return",
+            "{found}"
+        );
+    }
+    // The program is started without asking Cargo a second time, and once it
+    // is up to date without asking Cargo at all.
+    for said in ["direct exec", "verified live binary"] {
+        fs::write(&log, "").unwrap();
+        let out = success(&mut jato(&one, &["run", "-q", "-p", "app"]));
+        assert_eq!(out.stdout, b"5\n");
+        let trace = fs::read_to_string(&log).unwrap();
+        assert!(trace.contains(said), "{said}: {trace}");
+    }
+    // Where only the program was ever asked for, the library was linted for
+    // it, and that says how to check it: by a build that lints, and by
+    // Clippy where builds don't.
+    for (at, way) in ["build", "clippy"].into_iter().enumerate() {
+        let run = |args: &[&str]| {
+            let mut cmd = jato(&four, args);
+            cmd.env("JATO_CACHE_DIR", p.temp.path().join(format!("own-{way}")));
+            if way == "clippy" {
+                cmd.env("RUSTC_WORKSPACE_WRAPPER", "");
+            }
+            success(&mut cmd)
+        };
+        run(&[way, "-p", "app"]);
+        let value = format!("return n + {};", 5 + at);
+        write(four.join("low/src/lib.rs"), &low(&value));
+        let mut args = vec!["diag", "--json", "--no-fallback", "low/src/lib.rs"];
+        if way == "clippy" {
+            args.push("--clippy");
+        }
+        let found: serde_json::Value = serde_json::from_slice(&run(&args).stdout).unwrap();
+        assert_eq!(found["source"], "clippy-direct", "{way}: {found}");
+        assert_eq!(found["warnings"], 1, "{way}: {found}");
+    }
+}
+
+/// Another program in front of the compiler can do anything, and only Cargo
+/// can start it. A check by Clippy has nothing to do with it: Cargo puts
+/// Clippy's driver in its place.
+#[test]
+fn a_check_by_clippy_is_direct_whatever_else_compiles_the_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::whole();
+    let driver = p.temp.path().join("driver");
+    write(&driver, "#!/bin/sh\nexec \"$@\"\n");
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = p.root.join("Cargo.toml");
+    write(
+        p.root.join(".cargo/config.toml"),
+        &format!("[build]\nrustc-workspace-wrapper={driver:?}\n"),
+    );
+    let text = fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("leaf"), "{text}");
+    let edit = |value: &str| {
+        write(
+            p.root.join("src/main.rs"),
+            &format!(
+                "fn main() {{\n    println!(\"{{}}\", up({value}));\n}}\nfn up(n: u32) -> u32 {{\n    return n;\n}}\n"
+            ),
+        );
+    };
+    let found = |args: &[&str]| -> serde_json::Value {
+        let out = success(p.command().args(args).arg("src/main.rs"));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    edit("1");
+    success(p.command().args(["clippy"]));
+    edit("2");
+    let linted = found(&["diag", "--clippy", "--json", "--no-fallback"]);
+    assert_eq!(linted["source"], "clippy-direct", "{linted}");
+    assert_eq!(linted["warnings"], 1, "{linted}");
+    // Without Clippy the program has its say.
+    success(p.command().args(["check"]));
+    edit("3");
+    let checked = found(&["diag", "--json"]);
+    assert_eq!(checked["source"], "cargo-check", "{checked}");
+}
+
 #[test]
 fn a_program_found_earlier_on_path_is_noticed() {
     use std::os::unix::fs::PermissionsExt;

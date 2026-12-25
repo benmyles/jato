@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Serve a workspace whose builds lint (`rustc-workspace-wrapper = "clippy-driver"`): start it in a new target directory, check its files directly, launch its programs and answer `CARGO_BUILD_WARNINGS=deny` without compiling (0.22.338).
+- [ ] Run a single test directly where Clippy’s driver compiles the workspace: it goes to Cargo today (`src/direct_test.rs`).
+- [ ] Leave the code of a build’s libraries in its place when a check or Clippy goes on from that build. They are taken away today, because the new command tells those packages otherwise whether they are primary, and the next build puts them back: 96 files with 9 GB and 20 s in one trial, 306 commands with such removals in four days on one host.
+- [ ] Start a quick check from the state that a build saved, where no check has any near enough. Its option bytes are another command’s for a good reason: it holds what the code needed as well, and a compiler that writes metadata alone looks for the code of the crates below and doesn’t find it (“missing optimized MIR”). The check would have to run the build’s own command as far as the metadata and leave no state behind. rustc divides the crate into units before that, 6 to 9 s for a crate of 386,000 lines. After a build that lints, the state of the last check or of another checkout’s serves for now.
 - [x] Don’t wait for another checkout’s compiler where its result is that checkout’s alone: two commands stood 98 and 206 s behind one, 7% of what a host’s agents waited for in that half hour (0.22.337).
 - [x] Say in `jato why` that a compilation waited for another one, and for how long (0.22.337).
 - [x] Remove the list of a workspace’s targets where no quick check ever ran (0.22.337).
@@ -16,7 +20,7 @@
 - [x] Have a page of the index that is read count as used, without reading more than is asked for (0.22.335).
 - [ ] Keep a large index in memory on a host whose builds need nearly all of it: of 13 GB, 0.3 to 0.6 GB were left after three minutes, with the advice of 0.22.335.
 - [x] Name the file that sends a quick check to Cargo (0.22.335).
-- [ ] Take the state that Cargo’s compilers saved in other checkouts for a direct check too: a crate that was never checked here starts from nothing, about an eighth of what direct checks compiled in three hours on one host.
+- [x] Take the state that Cargo’s compilers saved in other checkouts for a direct check too, where a crate that was never checked here started from nothing, about an eighth of what direct checks compiled in three hours on one host. Measured again with 0.22.335 and 0.22.336: of 873 compilations in seven hours one started from nothing, 1 of 23,252 s. Nothing more to do.
 - [ ] Give a compiler the cache’s saved state where its own was saved under other options and no checkout has any.
 - [x] Check edits directly after a build that was started from another shell or as a job, or with the workspace’s features: `jato diag` went to Cargo in 6,432 of 8,224 cases on one host, for minutes each time (0.22.334).
 - [x] Lint files as they were last linted, `-D warnings` included, instead of compiling everything they use again under other lint options (0.22.334).

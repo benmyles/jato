@@ -615,9 +615,44 @@ pub(crate) fn ordinary(k: &[u8]) -> bool {
 
 pub(crate) const PRIMARY: &[u8] = b"CARGO_PRIMARY_PACKAGE";
 
+/// What Cargo starts in front of the compiler for the crates of the
+/// workspace, by its settings or the environment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WorkspaceWrapper {
+    #[default]
+    None,
+    /// Clippy's own driver, so that every build lints.
+    Clippy,
+    Other,
+}
+
+impl WorkspaceWrapper {
+    /// Clippy's driver is known by its name where the search path finds it
+    /// beside the `cargo-clippy` that a check by Clippy would start.
+    fn of(driver: &OsStr) -> Self {
+        if driver.is_empty() {
+            return Self::None;
+        }
+        let found = |name: &str| crate::tools::find(name, &std::env::var_os("PATH")?);
+        let named = Path::new(driver);
+        let driver = if named == Path::new("clippy-driver") {
+            found("clippy-driver")
+        } else {
+            named.is_absolute().then(|| named.to_owned())
+        };
+        let beside = found("cargo-clippy").map(|path| path.with_file_name("clippy-driver"));
+        if driver.is_some() && driver == beside {
+            Self::Clippy
+        } else {
+            Self::Other
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CargoConfig {
     pub target_dir: bool,
+    pub workspace_wrapper: WorkspaceWrapper,
     pub digest: Digest,
     // Configured replacements need the same source checks as path
     // dependencies declared by the workspace itself.
@@ -636,22 +671,41 @@ pub(crate) fn patch_paths(base: &Path, config: &toml::Table, paths: &mut Vec<Pat
     }
 }
 
+/// The settings under which Jato can do what Cargo would.
+///
+/// Cargo passes rustc as argv[1] of a workspace wrapper. Its
+/// options, environment and other effects belong to Cargo's
+/// invocation. Prepending an overlay search path can even turn
+/// the first argument into a flag for a different program.
+pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
+    cargo_config(cwd).filter(|config| config.workspace_wrapper == WorkspaceWrapper::None)
+}
+
+/// The same for a check by Clippy or without it. `cargo clippy` puts its
+/// own driver where a workspace wrapper would be, whatever the settings
+/// and the environment say.
+pub(crate) fn check_config(cwd: &Path, clippy: bool) -> Option<CargoConfig> {
+    cargo_config(cwd).filter(|config| clippy || config.workspace_wrapper == WorkspaceWrapper::None)
+}
+
+/// The same for starting a program that a recorded build has made. Clippy's
+/// driver does nothing that a build which is up to date would do again.
+pub(crate) fn launch_config(cwd: &Path) -> Option<CargoConfig> {
+    cargo_config(cwd).filter(|config| config.workspace_wrapper != WorkspaceWrapper::Other)
+}
+
+/// Whether every check of the workspace is one by Clippy, because Cargo's
+/// settings have its driver compile the workspace's crates.
+pub(crate) fn always_lints(cwd: &Path) -> bool {
+    cargo_config(cwd).is_some_and(|config| config.workspace_wrapper == WorkspaceWrapper::Clippy)
+}
+
 /// A configured primary marker can reach a dependency even when the
 /// caller has no such variable. Leave precedence, includes and relative
 /// values to Cargo, including for plans captured before this check.
-pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
-    // Cargo passes rustc as argv[1] of a workspace wrapper. Its
-    // options, environment and other effects belong to Cargo's
-    // invocation. Prepending an overlay search path can even turn
-    // the first argument into a flag for a different program.
-    let workspace_wrapper = std::env::var_os("RUSTC_WORKSPACE_WRAPPER")
+pub(crate) fn cargo_config(cwd: &Path) -> Option<CargoConfig> {
+    let mut workspace_wrapper = std::env::var_os("RUSTC_WORKSPACE_WRAPPER")
         .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"));
-    if workspace_wrapper
-        .as_ref()
-        .is_some_and(|path| !path.is_empty())
-    {
-        return None;
-    }
     let mut wrapper = crate::wrapper_override(&[], cwd);
     if wrapper == Some(true) {
         return None;
@@ -665,15 +719,15 @@ pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
         };
         let config = text.parse::<toml::Table>().ok()?;
         wrapper = wrapper.or_else(|| crate::config_wrapper(&config, dir.parent().unwrap_or(cwd)));
-        if config.contains_key("include")
-            || wrapper == Some(true)
-            || (workspace_wrapper.is_none()
-                && config
-                    .get("build")
-                    .and_then(|build| build.get("rustc-workspace-wrapper"))
-                    .is_some_and(|driver| driver.as_str() != Some("")))
-        {
+        if config.contains_key("include") || wrapper == Some(true) {
             return None;
+        }
+        if workspace_wrapper.is_none()
+            && let Some(driver) = config
+                .get("build")
+                .and_then(|build| build.get("rustc-workspace-wrapper"))
+        {
+            workspace_wrapper = Some(driver.as_str()?.into());
         }
         // Cargo resolves relative values from the configuration
         // location. A parent or Cargo home can change independently
@@ -706,6 +760,9 @@ pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
         flags.target_dir |= text.contains("target-dir") || text.contains("include");
     }
     flags.digest = *hash.finalize().as_bytes();
+    flags.workspace_wrapper = workspace_wrapper
+        .as_deref()
+        .map_or(WorkspaceWrapper::None, WorkspaceWrapper::of);
     Some(flags)
 }
 

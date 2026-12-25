@@ -504,7 +504,8 @@ fn hash_cargo_settings(h: &mut blake3::Hasher) {
                     | b"RUSTC"
                     | b"RUSTC_WORKSPACE_WRAPPER"
             ) || (kb.starts_with(b"CARGO_BUILD_")
-                && kb != b"CARGO_BUILD_TARGET_DIR")
+                && kb != b"CARGO_BUILD_TARGET_DIR"
+                && kb != b"CARGO_BUILD_WARNINGS")
                 || kb.starts_with(b"CARGO_PROFILE_")
                 || kb.starts_with(b"CARGO_UNSTABLE_")
                 || (kb.starts_with(b"CARGO_TARGET_")
@@ -2107,7 +2108,7 @@ impl Job {
             })
     }
 
-    fn is_direct_rustc(&self) -> bool {
+    pub(crate) fn is_direct_rustc(&self) -> bool {
         let name = Path::new(&self.request.program).file_name();
         let rustc = name == Some(OsStr::new("rustc"));
         let clippy = name == Some(OsStr::new("clippy-driver"));

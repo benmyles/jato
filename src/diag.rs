@@ -25,7 +25,7 @@ use crate::discovery::WorkspaceDiscovery;
 use crate::manifest::{Manifest, State};
 use crate::observe::{Kind, Report, Stamp};
 use crate::ofd_lock::{OfdLock, key_offset};
-use crate::overlay::{DirectRecord, IncIdentity};
+use crate::overlay::{DirectRecord, IncIdentity, WorkspaceWrapper};
 use crate::roots::{self, PlanLocation, Root, Roots};
 use crate::scan::{self, Digest};
 use anyhow::{Context, Result, anyhow, bail};
@@ -167,7 +167,7 @@ fn cargo_build_env_along(search: Option<&OsStr>) -> Digest {
     let mut h = blake3::Hasher::new_derive_key(crate::command::DIAG_ENV_EPOCH);
     if let Some(config) = std::env::current_dir()
         .ok()
-        .and_then(|cwd| crate::overlay::direct_config(&cwd))
+        .and_then(|cwd| crate::overlay::cargo_config(&cwd))
     {
         h.update(&config.digest);
     }
@@ -181,7 +181,7 @@ fn cargo_build_env_by_finds(search: Option<&OsStr>) -> Option<Digest> {
     let mut h = blake3::Hasher::new_derive_key(crate::command::DIAG_FINDS_EPOCH);
     if let Some(config) = std::env::current_dir()
         .ok()
-        .and_then(|cwd| crate::overlay::direct_config(&cwd))
+        .and_then(|cwd| crate::overlay::cargo_config(&cwd))
     {
         h.update(&config.digest);
     }
@@ -478,6 +478,15 @@ impl CheckPlan {
         !self.is_clippy || self.env.iter().any(|(k, _)| k == b"CARGO_PRIMARY_PACKAGE")
     }
 
+    /// Whether this plan can stand for a crate somebody asks about: the
+    /// lints were in force. Clippy lints what a package needs as it lints
+    /// the package, unless told `--no-deps`, and so does a build that
+    /// lints. Whether the package is the one asked for, `restate` tells
+    /// the next compiler.
+    fn verifies(&self) -> bool {
+        self.supports_primary() || matches!(self.lints_in_force(), Some(Some(_)))
+    }
+
     /// Whether a macro may have run in this compilation, and with it code
     /// that reads what it likes without the compiler saying so.
     fn may_run_macros(&self) -> bool {
@@ -537,8 +546,13 @@ impl CheckPlan {
     /// What cargo-clippy handed to its driver: whether `--no-deps` was
     /// said, and the lint options. None where it was anything else, which
     /// only Cargo can repeat.
+    ///
+    /// A build whose settings have Clippy's driver compile the workspace
+    /// hands it nothing, and the driver does as it does when told nothing.
     fn clippy_arguments(&self) -> Option<(bool, Vec<OsString>)> {
-        let (_, flags) = self.env.iter().find(|(k, _)| k == b"CLIPPY_ARGS")?;
+        let Some((_, flags)) = self.env.iter().find(|(k, _)| k == b"CLIPPY_ARGS") else {
+            return Some((false, Vec::new()));
+        };
         let flags = std::str::from_utf8(flags).ok()?;
         if !flags.is_empty() && !flags.ends_with(CLIPPY_ARGS_END) {
             return None;
@@ -580,7 +594,12 @@ impl CheckPlan {
             current.extend_from_slice(arg.as_bytes());
             current.extend_from_slice(CLIPPY_ARGS_END.as_bytes());
         }
-        let (_, flags) = self.env.iter_mut().find(|(k, _)| k == b"CLIPPY_ARGS")?;
+        let Some((_, flags)) = self.env.iter_mut().find(|(k, _)| k == b"CLIPPY_ARGS") else {
+            let changed = !current.is_empty();
+            self.env.push((b"CLIPPY_ARGS".to_vec(), current));
+            self.env.sort_unstable();
+            return Some(changed);
+        };
         let changed = *flags != current;
         *flags = current;
         Some(changed)
@@ -3738,9 +3757,14 @@ pub fn prepare_unit_plan(
 
     let linked_library =
         (!is_metadata_only && target_kind == "lib").then_some(package_name.as_str());
-    let Some(selection) =
-        selection.identity(store, &canon_work, is_clippy, linked_library, &guard_files)
-    else {
+    let Some(selection) = selection.identity(
+        store,
+        &canon_work,
+        is_clippy,
+        job.is_direct_rustc(),
+        linked_library,
+        &guard_files,
+    ) else {
         return selection.skip(&crate_name, "cargo_selection");
     };
     let mut plan = CheckPlan {
@@ -7063,7 +7087,7 @@ pub(crate) fn guard_local_dependencies(
     static CONFIGURED: std::sync::OnceLock<Option<Vec<PathBuf>>> = std::sync::OnceLock::new();
     let configured = CONFIGURED
         .get_or_init(|| {
-            Some(crate::overlay::direct_config(&std::env::current_dir().ok()?)?.local_paths)
+            Some(crate::overlay::cargo_config(&std::env::current_dir().ok()?)?.local_paths)
         })
         .as_ref()?;
     let mut paths: BTreeSet<_> = configured.iter().cloned().collect();
@@ -8002,9 +8026,9 @@ fn lookup_candidates<'s>(
         // Wait for the concurrent inventory only on such a collision.
         let previous = best.get(&dedup_key);
         let selection = if guards_valid
-            && plan.supports_primary()
             && previous
                 .is_some_and(|p| p.guard_failure.is_none() && p.plan.selection != plan.selection)
+            && plan.verifies()
         {
             requested().0
         } else {
@@ -10216,7 +10240,7 @@ fn try_direct_diag(
         ));
     }
     let mut trace = DirectTrace::start("plans");
-    let config = crate::overlay::direct_config(canon_cwd);
+    let config = crate::overlay::check_config(canon_cwd, want_clippy);
     let Some(cfg) = &config else {
         return Ok(DirectOutcome::fallback(
             "Cargo must resolve the configured package environment",
@@ -10241,8 +10265,8 @@ fn try_direct_diag(
     let inventory = || {
         // Cargo metadata runs from the workspace root. A member may have
         // its own configuration, which applies to the diagnostic caller.
-        let root_config =
-            (canon_cwd != workspace_root).then(|| crate::overlay::direct_config(workspace_root));
+        let root_config = (canon_cwd != workspace_root)
+            .then(|| crate::overlay::check_config(workspace_root, want_clippy));
         let cfg = root_config.as_ref().unwrap_or(&config).as_ref();
         verified_inventory(
             store,
@@ -10496,7 +10520,7 @@ fn try_direct_diag(
     // other options. Cargo is told the same if it has to take over.
     let last_linted = |plans: &mut dyn Iterator<Item = &CheckPlan>| {
         plans
-            .filter(|plan| plan.is_clippy && plan.supports_primary())
+            .filter(|plan| plan.is_clippy && plan.verifies())
             .max_by_key(|plan| plan.recorded_at_secs)
             .and_then(CheckPlan::clippy_arguments)
             .map(|(_, lints)| lints)
@@ -10577,7 +10601,7 @@ fn try_direct_diag(
     struct PrimaryPlanRank {
         selection_matches: bool,
         guards_valid: bool,
-        supports_primary: bool,
+        verifies: bool,
         live_rmeta_matches: bool,
         all_externs_backed: bool,
         self_present: bool,
@@ -10623,7 +10647,7 @@ fn try_direct_diag(
         PrimaryPlanRank {
             selection_matches: item.recorded_under(selection),
             guards_valid: item.guard_failure.is_none(),
-            supports_primary: plan.supports_primary(),
+            verifies: plan.verifies(),
             live_rmeta_matches: item.live_rmeta_matches,
             all_externs_backed,
             self_present,
@@ -10674,7 +10698,7 @@ fn try_direct_diag(
         let mut found: HashMap<Digest, HashMap<&str, (PrimaryPlanRank, usize)>> = HashMap::new();
         for (idx, item) in loaded[..primaries].iter().enumerate() {
             let plan = &item.plan;
-            if !plan.supports_primary() || !wanted.contains(plan.package_name.as_str()) {
+            if !wanted.contains(plan.package_name.as_str()) || !plan.verifies() {
                 continue;
             }
             let Some(label) = meta
@@ -10801,14 +10825,14 @@ fn try_direct_diag(
         })
     };
 
-    if selected.iter().any(|&idx| !plans[idx].supports_primary()) {
+    if selected.iter().any(|&idx| !plans[idx].verifies()) {
         return Ok(DirectOutcome::missing_plans(
             "missing primary package Clippy plan",
             None,
             selected
                 .iter()
                 .map(|&idx| plans[idx])
-                .filter(|p| !p.supports_primary())
+                .filter(|p| !p.verifies())
                 .map(|p| p.package_name.clone()),
             declared().missing_libraries(&plans, &meta),
         ));
@@ -13359,6 +13383,9 @@ impl LinkedTargets {
 struct PlanContext {
     selection: Digest,
     linked_targets: LinkedTargets,
+    // Cargo starts a program that Jato doesn't know in front of the
+    // compiler, for the crates of the workspace.
+    wrapped: bool,
 }
 
 // As for external path dependencies, keep the exact artifact as upstream
@@ -13430,6 +13457,8 @@ impl PlanSelection {
         store: &Store,
         work: &Path,
         clippy: bool,
+        // The compiler or Clippy's driver itself, with nothing in front.
+        plain: bool,
         linked_library: Option<&str>,
         guards: &[GuardFile],
     ) -> Option<Digest> {
@@ -13442,10 +13471,14 @@ impl PlanSelection {
                 &[],
             ));
         }
+        // The first crate that gets here asks for all of them. It need not
+        // be one of the workspace: which compiler it had says nothing of
+        // the others'.
         let context = self
             .observed
             .get_or_init(|| {
-                let cfg = crate::overlay::direct_config(work)?;
+                let cfg = crate::overlay::cargo_config(work)?;
+                let clippy = clippy || cfg.workspace_wrapper == WorkspaceWrapper::Clippy;
                 let budget = DiagBudget::new(
                     Instant::now(),
                     Some(15),
@@ -13474,9 +13507,13 @@ impl PlanSelection {
                 Some(PlanContext {
                     selection,
                     linked_targets,
+                    wrapped: cfg.workspace_wrapper == WorkspaceWrapper::Other,
                 })
             })
             .as_ref()?;
+        if context.wrapped && !plain {
+            return None;
+        }
         if linked_library.is_some_and(|name| !context.linked_targets.admits(name, work, guards)) {
             return Some(host_library_proof());
         }
@@ -14370,7 +14407,7 @@ fn run_cargo_once(
     }
     if !fresh_artifacts.is_empty()
         && editor_overlay.is_none()
-        && let Some(config) = crate::overlay::direct_config(canon_cwd)
+        && let Some(config) = crate::overlay::check_config(canon_cwd, want_clippy)
         && let Some(effective_target) =
             diagnostic_target(workspace_root, canon_cwd, &config, manifest_path, budget)
     {
@@ -14477,7 +14514,7 @@ fn run_cargo_diag(
     // after a Cargo fallback. Revalidate the observation before using
     // it for file ownership, including after a failed direct attempt.
     let file_inventory = || {
-        let config = crate::overlay::direct_config(workspace_root);
+        let config = crate::overlay::check_config(workspace_root, want_clippy);
         verified_inventory(
             store,
             workspace_root,
@@ -14896,9 +14933,10 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     }
 
     crate::why::begin("diag");
-    let budget = DiagBudget::from_cli(started, timeout_secs, want_clippy);
     let cwd = env::current_dir()?;
     let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+    want_clippy = want_clippy || crate::overlay::always_lints(&canon_cwd);
+    let budget = DiagBudget::from_cli(started, timeout_secs, want_clippy);
     let manifest_path = raw_manifest
         .as_deref()
         .map(|mp| resolve_manifest_path(&cwd, mp))
@@ -15031,7 +15069,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         if !owner_paths.is_empty() {
             // Ask Cargo about ownership, including the other modified
             // files. A missing module can belong to a test-only target.
-            let config = crate::overlay::direct_config(&workspace_root);
+            let config = crate::overlay::check_config(&workspace_root, want_clippy);
             let inventory = verified_inventory(
                 &store,
                 &workspace_root,
