@@ -2576,6 +2576,15 @@ impl Job {
         (self.shown.is_some() || self.prove_target) && self.hidden()
     }
 
+    /// Whether what the compiler makes that is started next is for this
+    /// workspace and target directory alone, because it may run code that
+    /// is not its own and is told where they are. `measured` says that
+    /// another checkout's result is there to compare with.
+    fn stays_here(&self, measured: bool) -> bool {
+        let kept = self.hidden() && (measured || self.shown.is_some() && hides_unproven());
+        (self.shown.is_some() || self.prove_target) && !kept
+    }
+
     /// After the cache was asked and before the compiler runs: a compiler
     /// is shown its workspace elsewhere only to find out whether what a
     /// compiler made of the same sources in another checkout, where it
@@ -24406,6 +24415,17 @@ fn coalesce_key(
         *recipe
     };
     h.update(&coalesce_recipe);
+    // Nobody elsewhere has anything of a result that stays here, and a
+    // large crate's compiler takes minutes: another checkout's goes ahead.
+    // Two that are measured by a third one's result still wait for each
+    // other, because what the first makes is then everybody's.
+    if job.stays_here(checked.proof.is_some()) {
+        for id in [roots::WORK, roots::TARGET] {
+            if let Some(path) = job.roots.path(id) {
+                field(&mut h, path.as_os_str().as_bytes());
+            }
+        }
+    }
     if let Some(source_path) = job.facts.source.as_deref() {
         h.update(&[1]);
         if let Ok(meta) = fs::metadata(source_path)

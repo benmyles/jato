@@ -4906,6 +4906,126 @@ fn an_edit_taken_back_is_answered_where_each_object_keeps_its_debugging_informat
     }
 }
 
+/// The first compiler of a crate that may run code of others is told where
+/// its workspace is, and its result stays there: a second checkout that
+/// waits for it has waited for nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn nobody_waits_for_a_compilation_whose_result_stays_in_another_checkout() {
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let kept = kept_crates(&p);
+    let roots: Vec<PathBuf> = ["a", "one", "ccc", "dddd"]
+        .iter()
+        .map(|name| p.temp.path().join(name).join("checkout"))
+        .collect();
+    for root in &roots {
+        checkout_of_a_library_above_another(root, &kept, "low", "high");
+    }
+    let log = p.temp.path().join("decisions.log");
+    let command = |root: &Path| {
+        let _ = fs::remove_file(&log);
+        let mut cmd = p.command_in(root);
+        cmd.env("JATO_COALESCE", "1")
+            .env("JATO_LOG", &log)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .arg("check");
+        cmd
+    };
+    let read = || fs::read_to_string(&log).unwrap_or_default();
+    // Where the compiler of a crate stood in line.
+    let place = |log: &str, name: &str| -> u64 {
+        logged(log, name)
+            .iter()
+            .find_map(|line| line.strip_prefix("recipes.lock byte="))
+            .unwrap_or_else(|| panic!("{name}: {log}"))
+            .parse()
+            .unwrap()
+    };
+    // Another compiler that stands there, for as long as this is kept.
+    let hold = |byte: u64| {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(p.temp.path().join("cache/locks/recipes.lock"))
+            .unwrap();
+        // SAFETY: all of a flock may be zero.
+        let mut range: libc::flock = unsafe { std::mem::zeroed() };
+        range.l_type = libc::F_WRLCK as _;
+        range.l_whence = libc::SEEK_SET as _;
+        range.l_start = byte as _;
+        range.l_len = 1;
+        // The lock is the open file's: closing another one of the same
+        // name leaves it alone.
+        // SAFETY: file is open for writing and range is a flock.
+        assert_eq!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &range) },
+            0
+        );
+        file
+    };
+    // Whether a check waits behind somebody for `name` before it ends.
+    let waits = |child: &mut std::process::Child, name: &str| {
+        let until = Instant::now() + Duration::from_secs(90);
+        loop {
+            let ended = child.try_wait().unwrap().is_some();
+            if logged(&read(), name)
+                .iter()
+                .any(|line| line.starts_with("waiting for another compilation"))
+            {
+                return true;
+            }
+            if ended {
+                return false;
+            }
+            assert!(Instant::now() < until, "{}", read());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    success(&mut command(&roots[0]));
+    let first = read();
+    if !first.contains("[high] its compiler is told where its workspace is") {
+        assert!(std::env::var_os("JATO_TEST_HIDE").is_none(), "{first}");
+        return;
+    }
+    // Nothing is known of the crates, as when two checkouts begin at the
+    // same time. The first one's compiler is still at work on both: the
+    // one of the crate without a macro makes everybody's result.
+    success(p.command_in(&roots[0]).args(["gc", "0"]));
+    let upper = hold(place(&first, "high"));
+    let lower = hold(place(&first, "low"));
+    let mut child = spawn_retry_etxtbsy(&mut command(&roots[1]));
+    assert!(waits(&mut child, "low"), "{}", read());
+    drop(lower);
+    assert!(!waits(&mut child, "high"), "{}", read());
+    assert!(child.wait().unwrap().success(), "{}", read());
+    let second = read();
+    assert_ne!(place(&second, "high"), place(&first, "high"), "{second}");
+    drop(upper);
+    // Two that are measured by it make everybody's: the later one waits.
+    let kept_so_far = p.temp.path().join("kept");
+    success(
+        Command::new("cp")
+            .arg("-a")
+            .arg(p.temp.path().join("cache"))
+            .arg(&kept_so_far),
+    );
+    success(command(&roots[2]).env("JATO_CACHE_DIR", &kept_so_far));
+    let third = read();
+    assert!(hid_the_workspace(&third), "{third}");
+    let ahead = hold(place(&third, "high"));
+    let mut child = spawn_retry_etxtbsy(&mut command(&roots[3]));
+    assert!(waits(&mut child, "high"), "{}", read());
+    drop(ahead);
+    assert!(child.wait().unwrap().success(), "{}", read());
+}
+
 #[test]
 fn a_result_measures_another_checkout_whatever_became_of_its_own() {
     if !observes() {
