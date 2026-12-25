@@ -6,7 +6,8 @@
 - [x] Read the plans of a direct check ahead and decode them on several threads, and look at the libraries it needs on several (0.22.336).
 - [ ] Do the same for a single test, which prepares and compiles its crates one step after the other (`src/direct_test.rs`).
 - [x] Start a compiler from another checkout’s state where its own was saved under other options or is far from the sources: 31 of 219 crates in 28 target directories had such state (0.22.335).
-- [x] Keep the index in memory on a host whose builds need most of it, without reading more than is asked for (0.22.335).
+- [x] Have a page of the index that is read count as used, without reading more than is asked for (0.22.335).
+- [ ] Keep a large index in memory on a host whose builds need nearly all of it: of 13 GB, 0.3 to 0.6 GB were left after three minutes, with the advice of 0.22.335.
 - [x] Name the file that sends a quick check to Cargo (0.22.335).
 - [ ] Take the state that Cargo’s compilers saved in other checkouts for a direct check too: a crate that was never checked here starts from nothing, about an eighth of what direct checks compiled in three hours on one host.
 - [ ] Give a compiler the cache’s saved state where its own was saved under other options and no checkout has any.
