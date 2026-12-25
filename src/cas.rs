@@ -3989,6 +3989,17 @@ impl Store {
         })
     }
 
+    /// Whether an object's contents are known to be at `dest` already, by
+    /// the stamp of the file there. Nothing is read.
+    pub fn raw_object_stands(&self, digest: &Digest, size: u64, mode: u32, dest: &Path) -> bool {
+        fs::symlink_metadata(dest).is_ok_and(|meta| {
+            meta.is_file()
+                && meta.len() == size
+                && meta.permissions().mode() & 0o777 == mode & 0o777
+                && self.stamps.get(&Stamp::of(&meta)) == Some(*digest)
+        })
+    }
+
     /// Materialize a single raw CAS object (`digest`, `size`, `mode`) to `dest`
     /// using extent cloning (`FICLONE`) or streaming zstd decompression,
     /// verifying BLAKE3 when required. Returns `Ok(true)` if placed or already
@@ -4000,15 +4011,8 @@ impl Store {
         mode: u32,
         dest: &Path,
     ) -> Result<bool> {
-        if let Ok(meta) = fs::symlink_metadata(dest)
-            && meta.is_file()
-            && meta.len() == size
-            && meta.permissions().mode() & 0o777 == mode & 0o777
-        {
-            let stamp = Stamp::of(&meta);
-            if self.stamps.get(&stamp) == Some(*digest) {
-                return Ok(true);
-            }
+        if self.raw_object_stands(digest, size, mode, dest) {
+            return Ok(true);
         }
         let indexed = self.object_row(digest)?;
         let encodings: &[bool] = match &indexed {

@@ -207,7 +207,13 @@ mod tests {
         assert_eq!(taken, (0..40).collect::<Vec<_>>());
         // Helpers that wait for the caller are let go when it panics.
         let ended = std::panic::catch_unwind(|| {
-            in_order(1000, 4, 2, |at| at, |at| assert!(at < 5, "the caller gave up"));
+            in_order(
+                1000,
+                4,
+                2,
+                |at| at,
+                |at| assert!(at < 5, "the caller gave up"),
+            );
         });
         assert!(ended.is_err());
     }

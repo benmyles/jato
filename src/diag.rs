@@ -7402,6 +7402,198 @@ fn live_dependency_matches(
     false
 }
 
+/// A file from below that the compilers of a check read, as one of their
+/// plans knew it.
+struct NeededFile<'a> {
+    rel: PathBuf,
+    digest: Digest,
+    size: u64,
+    mode: u32,
+    /// What the target directory holds there is another compilation’s.
+    replace: bool,
+    /// A library of the workspace that no plan of its own vouches for. It
+    /// is good where it stands and never copied from what another knew.
+    unverified: bool,
+    crate_name: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NeededFailure {
+    /// Two compilers want different files under one name.
+    Conflict,
+    /// Not in its place, and nothing vouches for a copy.
+    Unverified,
+    Missing,
+}
+
+/// What may be done for a library while others wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Placing {
+    /// Compare stamps. Nothing is read or written.
+    Known,
+    /// Read what stands in the target directory.
+    Read,
+    /// Copy out of the cache.
+    Copy,
+}
+
+impl Placing {
+    /// Reading 140 libraries took 58 ms with one thread, 17 with eight and
+    /// 19 with sixteen. Cloning them took 57, 81 and 85, and 44 with two:
+    /// on Btrfs whoever changes a directory waits for the others.
+    fn threads(self) -> usize {
+        match self {
+            Placing::Known => 1,
+            Placing::Read => 8,
+            Placing::Copy => 2,
+        }
+    }
+}
+
+/// Which file was put into the overlay for one name, if one had to be, or
+/// the file that nothing can be done for.
+type Placed = std::result::Result<Option<usize>, (usize, NeededFailure)>;
+
+/// One name's files, `wanted`, in the order of the plans that want them.
+/// `None` where it takes more than `placing` allows to tell.
+fn place_needed(
+    store: &Store,
+    needed: &[NeededFile<'_>],
+    wanted: &[usize],
+    live: &Path,
+    overlay: &Path,
+    placing: Placing,
+) -> Result<Option<Placed>> {
+    let mut copied: Option<usize> = None;
+    for &index in wanted {
+        let file = &needed[index];
+        if let Some(other) = copied {
+            if needed[other].digest != file.digest {
+                return Ok(Some(Err((index, NeededFailure::Conflict))));
+            }
+            continue;
+        }
+        let at = live.join(&file.rel);
+        let stands =
+            |read| live_dependency_matches(&at, file.size, file.digest, store.stamps(), read);
+        if !file.replace && stands(placing != Placing::Known && !file.unverified) {
+            continue;
+        }
+        if file.unverified {
+            return Ok(Some(Err((index, NeededFailure::Unverified))));
+        }
+        // Without its bytes nobody can say that the target's own won't do.
+        if placing == Placing::Known && !file.replace && fs::symlink_metadata(&at).is_ok() {
+            return Ok(None);
+        }
+        let dest = overlay.join(&file.rel);
+        if placing != Placing::Copy {
+            if !store.raw_object_stands(&file.digest, file.size, file.mode, &dest) {
+                return Ok(None);
+            }
+        } else if !store.materialize_raw_object(&file.digest, file.size, file.mode, &dest)? {
+            return Ok(Some(Err((index, NeededFailure::Missing))));
+        }
+        copied = Some(index);
+    }
+    Ok(Some(Ok(copied)))
+}
+
+/// See that every file stands in the target directory as it is wanted, or
+/// put it into the overlay. Tells the digests of those put there, or the
+/// first file for which neither can be done. A build leaves libraries that
+/// nobody has read since, and a new worktree has none: one after the other
+/// that took 20 to 39 s on a busy host.
+#[allow(clippy::type_complexity)]
+fn place_needed_files<'n, 'a>(
+    store: &Store,
+    needed: &'n [NeededFile<'a>],
+    live: &Path,
+    overlay: &Path,
+) -> Result<std::result::Result<HashMap<PathBuf, Digest>, (&'n NeededFile<'a>, NeededFailure)>> {
+    let mut at: HashMap<&Path, usize> = HashMap::new();
+    let mut places: Vec<Vec<usize>> = Vec::new();
+    for (index, file) in needed.iter().enumerate() {
+        let place = *at.entry(&file.rel).or_insert_with(|| {
+            places.push(Vec::new());
+            places.len() - 1
+        });
+        let wanted = &mut places[place];
+        let same = |&other: &usize| {
+            let other = &needed[other];
+            (other.digest, other.size, other.mode) == (file.digest, file.size, file.mode)
+                && (other.replace, other.unverified) == (file.replace, file.unverified)
+        };
+        if !wanted.iter().any(same) {
+            wanted.push(index);
+        }
+    }
+    let mut placed: Vec<Placed> = Vec::with_capacity(places.len());
+    let mut left: Vec<&[usize]> = places.iter().map(Vec::as_slice).collect();
+    let mut waited = [Duration::ZERO; 3];
+    let mut counts = [0; 3];
+    for (step, placing) in [Placing::Known, Placing::Read, Placing::Copy]
+        .into_iter()
+        .enumerate()
+    {
+        let started = Instant::now();
+        counts[step] = left.len();
+        let next = AtomicUsize::new(0);
+        // Nothing a thread that panicked made is believed.
+        let place = std::panic::AssertUnwindSafe(|wanted: &[usize]| {
+            place_needed(store, needed, wanted, live, overlay, placing)
+        });
+        let threads = placing.threads().min(left.len());
+        let lanes = crate::parallel::share(threads, || {
+            let mut done = Vec::new();
+            while let Some(&wanted) = left.get(next.fetch_add(1, Ordering::Relaxed)) {
+                done.push((wanted, place(wanted)));
+            }
+            done
+        })
+        .context("a thread that puts libraries in place gave up")?;
+        let mut more = Vec::new();
+        for (wanted, outcome) in lanes.into_iter().flatten() {
+            match outcome? {
+                Some(outcome) => placed.push(outcome),
+                None => more.push(wanted),
+            }
+        }
+        left = more;
+        waited[step] = started.elapsed();
+    }
+    anyhow::ensure!(left.is_empty(), "a library was neither found nor missing");
+    crate::command::log(
+        "diag",
+        format_args!(
+            "libraries={} read={} read_ms={} copied={} copied_ms={}",
+            counts[0],
+            counts[1].saturating_sub(counts[2]),
+            waited[1].as_millis(),
+            counts[2],
+            waited[2].as_millis()
+        ),
+    );
+    let mut copied = HashMap::new();
+    let mut failed: Option<(usize, NeededFailure)> = None;
+    for placed in placed {
+        match placed {
+            Ok(None) => (),
+            Ok(Some(index)) => {
+                copied.insert(needed[index].rel.clone(), needed[index].digest);
+            }
+            Err(failure) if failed.is_none_or(|(first, _)| failure.0 < first) => {
+                failed = Some(failure);
+            }
+            Err(_) => (),
+        }
+    }
+    Ok(match failed {
+        Some((index, failure)) => Err((&needed[index], failure)),
+        None => Ok(copied),
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GuardFailure {
     // The name still identifies a workspace artifact. Never let a plan
@@ -10942,9 +11134,7 @@ fn try_direct_diag(
         .map(|&idx| plans[idx].produced_stem.as_str())
         .collect();
 
-    let mut materialized_rel: HashSet<PathBuf> = HashSet::new();
-    let mut materialized_digests: HashMap<PathBuf, Digest> = HashMap::new();
-    let mut materialized_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut needed: Vec<NeededFile<'_>> = Vec::new();
     for &idx in &to_run {
         let plan = plans[idx];
         for dep in &plan.target_deps {
@@ -10972,94 +11162,83 @@ fn try_direct_diag(
             {
                 continue;
             }
-            let (mat_rel, want_digest, want_size, want_mode, force_materialize, unverified_ws_dep) =
-                if let Some(&(d, sz, md)) = expected_ws_rmeta.get(&dep.rel_path) {
-                    (dep.rel_path.clone(), d, sz, md, true, false)
-                } else if dep.rel_path.extension() == Some(OsStr::new("rlib"))
-                    && let Some((alt_rel, &(d, sz, md))) = {
-                        let alt = dep.rel_path.with_extension("rmeta");
-                        expected_ws_rmeta.get(&alt).map(|v| (alt, v))
-                    }
-                {
-                    (alt_rel, d, sz, md, true, false)
-                } else if let Some((stem, _)) = artifact_crate_name(&dep.rel_path)
-                    && by_stem.contains_key(stem)
-                {
+            let from_its_plan = expected_ws_rmeta
+                .get(&dep.rel_path)
+                .map(|&v| (dep.rel_path.clone(), v))
+                .or_else(|| {
+                    let alt = (dep.rel_path.extension() == Some(OsStr::new("rlib")))
+                        .then(|| dep.rel_path.with_extension("rmeta"))?;
+                    let &v = expected_ws_rmeta.get(&alt)?;
+                    Some((alt, v))
+                });
+            needed.push(if let Some((rel, (digest, size, mode))) = from_its_plan {
+                NeededFile {
+                    rel,
+                    digest,
+                    size,
+                    mode,
+                    replace: true,
+                    unverified: false,
+                    crate_name: &plan.crate_name,
+                }
+            } else {
+                let library = artifact_crate_name(&dep.rel_path);
+                if library.is_some_and(|(stem, _)| by_stem.contains_key(stem)) {
                     // Ironclad soundness invariant: a tracked workspace crate
                     // stem NOT in `rebuilt_stems`, `verified_live_ws_deps`, or
                     // `expected_ws_rmeta` must NEVER be materialized from a
                     // downstream plan's `dep.digest`.
                     store.count("unverified_ws_dep_fallback", 1);
                     return Ok(DirectOutcome::unverified_upstream(
-                        artifact_crate_name(&dep.rel_path).map(|(_, name)| name),
+                        library.map(|(_, name)| name),
                         "unverified_artifact",
                     ));
-                } else {
-                    let is_ws = artifact_crate_name(&dep.rel_path)
-                        .is_some_and(|(_, cname)| is_workspace_crate(cname, &plans));
-                    (
-                        dep.rel_path.clone(),
-                        dep.digest,
-                        dep.size,
-                        dep.mode,
-                        false,
-                        is_ws,
-                    )
-                };
-            if materialized_rel.contains(&mat_rel) {
-                if materialized_digests
-                    .get(&mat_rel)
-                    .is_some_and(|&prev| prev != want_digest)
-                {
-                    store.count("unverified_ws_dep_fallback", 1);
-                    return Ok(DirectOutcome::unverified_upstream(
-                        artifact_crate_name(&mat_rel).map(|(_, name)| name),
-                        "conflicting_digests",
-                    ));
                 }
-                continue;
-            }
-            if !force_materialize
-                && live_dependency_matches(
-                    &effective_target.join(&mat_rel),
-                    want_size,
-                    want_digest,
-                    stamps,
-                    !unverified_ws_dep,
-                )
-            {
-                continue;
-            }
-            if unverified_ws_dep {
-                store.count("unverified_ws_dep_fallback", 1);
-                return Ok(DirectOutcome::unverified_upstream(
-                    artifact_crate_name(&dep.rel_path).map(|(_, name)| name),
-                    "missing_live_artifact",
-                ));
-            }
-            // Cold worktree or missing dep: materialize directly from CAS via reflink!
-            let dest = overlay_target.join(&mat_rel);
-            if !store.materialize_raw_object(&want_digest, want_size, want_mode, &dest)? {
+                NeededFile {
+                    rel: dep.rel_path.clone(),
+                    digest: dep.digest,
+                    size: dep.size,
+                    mode: dep.mode,
+                    replace: false,
+                    unverified: library.is_some_and(|(_, name)| is_workspace_crate(name, &plans)),
+                    crate_name: &plan.crate_name,
+                }
+            });
+        }
+    }
+    let mut materialized_digests =
+        match place_needed_files(store, &needed, &effective_target, &overlay_target)? {
+            Ok(copied) => copied,
+            Err((file, NeededFailure::Missing)) => {
                 crate::command::log(
                     "diag",
                     format_args!(
                         "missing dependency for {}: {}",
-                        plan.crate_name,
-                        mat_rel.display()
+                        file.crate_name,
+                        file.rel.display()
                     ),
                 );
                 return Ok(DirectOutcome::Fallback(DiagFallback {
-                    missing_dependency: Some(mat_rel),
+                    missing_dependency: Some(file.rel.clone()),
                     ..DiagFallback::new("missing dependency object in CAS")
                 }));
             }
-            if let Some(parent) = mat_rel.parent() {
-                materialized_dirs.insert(parent.to_path_buf());
+            Err((file, failure)) => {
+                store.count("unverified_ws_dep_fallback", 1);
+                return Ok(DirectOutcome::unverified_upstream(
+                    artifact_crate_name(&file.rel).map(|(_, name)| name),
+                    match failure {
+                        NeededFailure::Conflict => "conflicting_digests",
+                        _ => "missing_live_artifact",
+                    },
+                ));
             }
-            materialized_digests.insert(mat_rel.clone(), want_digest);
-            materialized_rel.insert(mat_rel);
-        }
-    }
+        };
+    let materialized_rel: HashSet<PathBuf> = materialized_digests.keys().cloned().collect();
+    let materialized_dirs: BTreeSet<PathBuf> = materialized_rel
+        .iter()
+        .filter_map(|rel| rel.parent().map(Path::to_owned))
+        .collect();
 
     let mut generated = HashMap::<&Path, Vec<usize>>::new();
     for &idx in &to_run {
@@ -18589,6 +18768,106 @@ exclude = ["crates/skipped"]
             store.stamps(),
             true
         ));
+    }
+
+    #[test]
+    fn needed_libraries_count_where_they_stand_or_are_copied_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let store = Store::at(cache.clone()).unwrap();
+        let (live, overlay) = (dir.path().join("live"), dir.path().join("overlay"));
+        fs::create_dir_all(&live).unwrap();
+        let object = |bytes: &[u8]| {
+            let digest = *blake3::hash(bytes).as_bytes();
+            let at = crate::cas::object_path(&cache, &digest, false);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, bytes).unwrap();
+            digest
+        };
+        fn wanted(rel: &str, digest: Digest) -> NeededFile<'static> {
+            NeededFile {
+                rel: rel.into(),
+                digest,
+                size: 4,
+                mode: 0o644,
+                replace: false,
+                unverified: false,
+                crate_name: "app",
+            }
+        }
+        let place = |needed: &[NeededFile<'_>]| {
+            place_needed_files(&store, needed, &live, &overlay)
+                .unwrap()
+                .map_err(|(file, failure)| (file.rel.clone(), file.digest, failure))
+        };
+
+        // More of them than there are threads, each wanted by two crates.
+        let mut needed = Vec::new();
+        let mut copies = BTreeMap::new();
+        for _ in 0..2 {
+            for n in 0..60 {
+                let (rel, bytes) = (format!("deps/lib{n}.rmeta"), format!("{n:04}"));
+                let digest = object(bytes.as_bytes());
+                if n % 3 == 0 {
+                    copies.insert(PathBuf::from(&rel), digest);
+                } else {
+                    fs::create_dir_all(live.join("deps")).unwrap();
+                    fs::write(live.join(&rel), &bytes).unwrap();
+                }
+                needed.push(wanted(&rel, digest));
+            }
+        }
+        crate::stamps::wait_for_stable_stamp(&live.join("deps/lib59.rmeta"));
+        let copied: BTreeMap<_, _> = place(&needed).unwrap().into_iter().collect();
+        assert_eq!(copied, copies);
+        for n in 0..60 {
+            let at = overlay.join(format!("deps/lib{n}.rmeta"));
+            let bytes = fs::read_to_string(&at).ok();
+            assert_eq!(bytes, (n % 3 == 0).then(|| format!("{n:04}")), "{at:?}");
+        }
+
+        // What another compilation left in the place doesn't count.
+        let standing = needed[1].digest;
+        let mut other = wanted("deps/lib1.rmeta", standing);
+        other.replace = true;
+        assert_eq!(place(&[other]).unwrap().len(), 1);
+
+        // A library of the workspace counts where it stands and is never copied.
+        let unverified = |rel: &str, digest| NeededFile {
+            unverified: true,
+            ..wanted(rel, digest)
+        };
+        assert!(
+            place(&[unverified("deps/lib2.rmeta", needed[2].digest)])
+                .unwrap()
+                .is_empty()
+        );
+        let absent = PathBuf::from("deps/lib3.rmeta");
+        assert_eq!(
+            place(&[unverified("deps/lib3.rmeta", needed[3].digest)]),
+            Err((absent, needed[3].digest, NeededFailure::Unverified))
+        );
+
+        // The first that fails is the one that is named.
+        let gone = |n: u8| wanted(&format!("deps/gone{n}.rmeta"), [n; 32]);
+        let several: Vec<_> = (1..40).map(gone).collect();
+        assert_eq!(
+            place(&several),
+            Err(("deps/gone1.rmeta".into(), [1; 32], NeededFailure::Missing))
+        );
+        let two = [
+            wanted("deps/new.rmeta", needed[0].digest),
+            wanted("deps/new.rmeta", needed[4].digest),
+        ];
+        assert_eq!(
+            place(&two),
+            Err((
+                "deps/new.rmeta".into(),
+                needed[4].digest,
+                NeededFailure::Conflict
+            ))
+        );
+        assert!(place(&[]).unwrap().is_empty());
     }
 
     #[test]
