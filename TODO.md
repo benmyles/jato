@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Don’t wait for another checkout’s compiler where its result is that checkout’s alone: two commands stood 98 and 206 s behind one, 7% of what a host’s agents waited for in that half hour (0.22.337).
+- [x] Say in `jato why` that a compilation waited for another one, and for how long (0.22.337).
+- [x] Remove the list of a workspace’s targets where no quick check ever ran (0.22.337).
+- [ ] Answer a crate that runs macros in a second checkout without compiling it again: expand it twice, once told where it is and once not, and compare the text. That takes seconds, where the largest crate of one workspace takes minutes.
 - [x] Compile a crate of a direct check as soon as those below have written their metadata, not when their compilers have also saved their state, which was about 8% of the time that 110 checks spent compiling (0.22.336). Going by each crate’s own dependencies would bring nothing on top: with every compiler waited for to its end it was 19,953 s level by level and 19,908 s crate by crate.
 - [x] Read the plans of a direct check ahead and decode them on several threads, and look at the libraries it needs on several (0.22.336).
 - [x] Sweep the state of direct checks: a note of Jato’s own beside it had kept all of it since 0.22.9, 200 GB on one host (0.22.336).

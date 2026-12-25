@@ -1,5 +1,35 @@
 # Work journal
 
+## 2026-12-25 · Jato 0.22.337
+
+Commands that waited minutes for another checkout’s compiler and could do nothing with what it made.
+
+Findings (the shared host of the entry below, 17 worktrees of one workspace, load 60 to 150):
+
+- In half an hour the agents waited 4,298 s for the commands that were looked at. For 304 s of that, two commands of one worktree did nothing but stand behind a compiler of another, 206 and 98 s. The crate, its sources and everything below it were the same in both worktrees, as they are after both have merged `main`.
+- What that compiler made could not be used. The crate runs procedural macros and nobody had compiled the same sources elsewhere, so its compiler was told where its workspace is and the result is that checkout’s alone. Whoever waited compiled the crate after all.
+- `jato why` said nothing of the wait. The time looked like the compiler’s.
+
+Changes:
+
+- `Job::stays_here` (`src/command.rs`): whether what the compiler makes that is started next is for this workspace and target directory alone. Where it is, both are part of the key by which compilations wait for one another (`coalesce_key`), and another checkout goes ahead. Two that are measured by a third one’s result still wait for each other, because what the first of them makes is everybody’s.
+- A compilation that waited says so in the decision log, and for how long.
+- A build records the list of a workspace’s targets in the directory a quick check would use. Where no check followed, the directory had no mark of its last use and stayed for good, a Btrfs subvolume each: 271 on that host. One that holds nothing but the list goes after 48 hours (`listed_alone`, `src/overlay.rs`).
+
+What 0.22.336 brought in its first hour, against the five hours before (quick checks of the same agents, load 50 to 150):
+
+| step | 198 checks before | 36 checks after |
+|---|---|---|
+| reading the plans, median | 1.82 s | 0.84 s |
+| the same, on average and at most | 3.83 and 138 s | 1.26 and 8.1 s |
+| placing the libraries, on average and at most | 2.49 and 37.1 s | 0.71 and 6.0 s |
+
+Measured and left alone, on the same host at a load of 80 to 160 (one crate’s compiler, metadata only, 91 G instructions, in turn):
+
+- A higher priority (nice -10) for a compiler: 32.5, 36.3 and 38.8 s against 30.3, 32.0 and 36.8 s without. A compiler that computes for half a minute had a processor 97 to 99% of the time anyway.
+- A processor core of its own, with nobody on the other thread (core scheduling, nice -19): 0.88 instead of 0.80 instructions a cycle, and 40.0 to 42.6 s instead of 30.3 to 36.8, because it then waits for a core to be free.
+- Pages of 2 MB for a compiler’s memory (`MALLOC_CONF=thp:always`): a tenth fewer cycles in the compiler, up to a fifth where such pages were free, and more than that spent by the kernel on moving memory about to make them. 42.4 s on a processor instead of 38.4 at the median of five.
+
 ## 2026-12-25 · Jato 0.22.336
 
 Quick checks that spent seconds on their preparation and waited for compilers that had already made what the next one needs.
