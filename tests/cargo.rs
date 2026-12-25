@@ -38450,6 +38450,95 @@ fn automatic_incremental_sweep_bounds_target_dirs_and_reports_in_stats() {
     assert!(text.contains("Swept      "), "{text}");
 }
 
+/// All that a check writes beside the state it saves has to be known to the
+/// sweep. One note it did not know kept the state of every checkout for good.
+#[cfg(target_os = "linux")]
+#[test]
+fn state_that_checks_left_goes_when_it_is_old() {
+    use std::time::{Duration, SystemTime};
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let diag = p.temp.path().join("cache/diag");
+    let check = |said: &str| {
+        write(
+            p.root.join("src/main.rs"),
+            &format!("fn main() {{ println!(\"{said} {{}}\", leaf::value()); }}\n"),
+        );
+        success(p.command().args(["diag", "--no-fallback", "-p", "app"]));
+    };
+    success(p.command().args(["check", "-q"]));
+    check("one");
+    // The second goes on from what the first has left.
+    check("two");
+    let dirs = |of: &Path| -> Vec<PathBuf> {
+        fs::read_dir(of)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().unwrap().is_dir())
+            .map(|e| e.path())
+            .collect()
+    };
+    let overlay = dirs(&diag)
+        .into_iter()
+        .find(|dir| dir.join("inc").is_dir())
+        .expect("a check has an overlay");
+    let saved = || -> Vec<PathBuf> {
+        dirs(&overlay.join("inc"))
+            .into_iter()
+            .filter(|dir| !dirs(dir).is_empty())
+            .collect()
+    };
+    let state = saved();
+    assert!(!state.is_empty(), "a check saves state");
+    let beside: Vec<_> = fs::read_dir(&state[0])
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().into_string().unwrap())
+        .filter(|name| !name.starts_with("s-"))
+        .collect();
+    assert!(!beside.is_empty(), "a check leaves notes beside the state");
+
+    let sweep = || {
+        success(
+            p.command()
+                .env("JATO_INCREMENTAL_GRACE", "3600")
+                .arg("sweep"),
+        )
+    };
+    sweep();
+    assert_eq!(saved(), state, "state just saved stays");
+    let ago = |path: &Path, hours: u64| {
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(hours * 3600))
+            .unwrap();
+    };
+    fn all(dir: &Path, each: &dyn Fn(&Path)) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                all(&entry.path(), each);
+            } else {
+                each(&entry.path());
+            }
+        }
+        each(dir);
+    }
+    for dir in &state {
+        all(dir, &|path| ago(path, 30));
+    }
+    // Idle for two hours, which is no reason for the whole overlay to go.
+    ago(&overlay.join(".last-used"), 2);
+    ago(&overlay.join(".last-swept"), 2);
+    sweep();
+    assert_eq!(saved(), Vec::<PathBuf>::new(), "beside it: {beside:?}");
+    assert!(overlay.join(".last-used").exists());
+    check("three");
+    assert!(!saved().is_empty());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn diag_explicit_files_scope_targets_and_chain_workspace_crates() {

@@ -1008,6 +1008,29 @@ mod tests {
         Ok((small && there() <= 100).then_some(there))
     }
 
+    /// Look at an index that is not in memory until `as_expected`. Where
+    /// memory is short, a page that was asked for can be gone again before
+    /// anybody looks at it. It is then read with all that lies around it,
+    /// 1,024 pages on Btrfs: seen once in some 200 runs, on a busy host. A
+    /// Jato that asks for no page by itself never does as expected.
+    #[cfg(target_os = "linux")]
+    fn forgotten_until(
+        path: &Path,
+        mut as_expected: impl FnMut(&dyn Fn() -> usize) -> Result<std::result::Result<(), String>>,
+    ) -> Result<()> {
+        let mut said = Vec::new();
+        for _ in 0..5 {
+            let Some(there) = forgotten(path)? else {
+                return Ok(());
+            };
+            match as_expected(&there)? {
+                Ok(()) => return Ok(()),
+                Err(why) => said.push(why),
+            }
+        }
+        panic!("{said:?}");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn all_rows_under_a_prefix_are_asked_for_at_once() -> Result<()> {
@@ -1030,39 +1053,44 @@ mod tests {
             writer.commit()?;
             env.sync()?;
         }
-        let Some(there) = forgotten(&path)? else {
-            return Ok(());
-        };
-        let env = Env::open(&path, Geometry::default())?;
-        let ro = env.begin_ro()?;
-        let db = ro.open_db("rows")?;
-        let before = there();
-        ro.cursor(db)?.ask_ahead(&[2; 40])?;
-        // 150 values each of 3,000 and 5,000 bytes in one page and in two,
-        // or beside their keys, and 150 of ten or eleven pages.
-        let wanted = 150 * 10;
-        for _ in 0..200 {
-            if there() - before >= wanted {
-                break;
+        forgotten_until(&path, |there| {
+            let env = Env::open(&path, Geometry::default())?;
+            let ro = env.begin_ro()?;
+            let db = ro.open_db("rows")?;
+            let before = there();
+            ro.cursor(db)?.ask_ahead(&[2; 40])?;
+            // 150 values each of 3,000 and 5,000 bytes in one page and in
+            // two, or beside their keys, and 150 of ten or eleven pages.
+            let wanted = 150 * 10;
+            let more = || there().saturating_sub(before);
+            for _ in 0..200 {
+                if more() >= wanted {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let read = there() - before;
-        assert!((wanted..wanted + 1200).contains(&read), "{read} pages");
-        // Nothing is missing, and nothing more is read for it.
-        let mut cursor = ro.cursor(db)?;
-        let mut item = cursor.set_range(&[2; 40])?;
-        for n in 0..600 {
-            let (k, v) = item.unwrap();
-            assert_eq!((k, v), (&key(2, n)[..], &row(n)[..]));
-            item = cursor.next()?;
-        }
-        assert!(there() - before <= read + 40, "{} pages", there() - before);
-        // Prefixes with no rows, before, between and behind the others.
-        for prefix in [&[0_u8][..], &[2, 3], &[9; 40], &[]] {
-            ro.cursor(db)?.ask_ahead(prefix)?;
-        }
-        Ok(())
+            let read = more();
+            // Nothing is missing, and nothing more is read for it.
+            let mut cursor = ro.cursor(db)?;
+            let mut item = cursor.set_range(&[2; 40])?;
+            for n in 0..600 {
+                let (k, v) = item.unwrap();
+                assert_eq!((k, v), (&key(2, n)[..], &row(n)[..]));
+                item = cursor.next()?;
+            }
+            let then = more();
+            // Prefixes with no rows, before, between and behind the others.
+            for prefix in [&[0_u8][..], &[2, 3], &[9; 40], &[]] {
+                ro.cursor(db)?.ask_ahead(prefix)?;
+            }
+            Ok(
+                if (wanted..wanted + 1200).contains(&read) && then <= read + 40 {
+                    Ok(())
+                } else {
+                    Err(format!("{read} pages, then {then}"))
+                },
+            )
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -1084,26 +1112,30 @@ mod tests {
             writer.commit()?;
             env.sync()?;
         }
-        let Some(there) = forgotten(&path)? else {
-            return Ok(());
-        };
-        let env = Env::open(&path, Geometry::default())?;
-        let ro = env.begin_ro()?;
-        let db = ro.open_db("rows")?;
-        let before = there();
-        for n in 0..16 {
-            assert_eq!(ro.get(db, &key(n * 12_345))?, Some(&[7; 400][..]));
-        }
-        // A leaf for each, and the few branches above them. With what lies
-        // around them it would be 32 pages a time on ext4 and 1,024 on Btrfs.
-        let read = there() - before;
-        assert!((16..100).contains(&read), "{read} pages for 16 rows");
-        // A large value comes whole, and with nothing around it.
-        let before = there();
-        assert_eq!(ro.get(db, b"large")?, Some(&large[..]));
-        let read = there() - before;
-        assert!((256..356).contains(&read), "{read} pages for 1 MB");
-        Ok(())
+        forgotten_until(&path, |there| {
+            let env = Env::open(&path, Geometry::default())?;
+            let ro = env.begin_ro()?;
+            let db = ro.open_db("rows")?;
+            let before = there();
+            for n in 0..16 {
+                assert_eq!(ro.get(db, &key(n * 12_345))?, Some(&[7; 400][..]));
+            }
+            // A leaf for each, and the few branches above them. With what
+            // lies around them it would be 32 pages a time on ext4 and
+            // 1,024 on Btrfs.
+            let rows = there().saturating_sub(before);
+            // A large value comes whole, and with nothing around it.
+            let before = there();
+            assert_eq!(ro.get(db, b"large")?, Some(&large[..]));
+            let value = there().saturating_sub(before);
+            Ok(
+                if (16..100).contains(&rows) && (256..356).contains(&value) {
+                    Ok(())
+                } else {
+                    Err(format!("{rows} pages for 16 rows, {value} for 1 MB"))
+                },
+            )
+        })
     }
 
     #[cfg(target_os = "linux")]
