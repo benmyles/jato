@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Start a compiler from another checkout’s state where its own was saved under other options or is far from the sources: 31 of 219 crates in 28 target directories had such state (0.22.335).
+- [x] Keep the index in memory on a host whose builds need most of it, without reading more than is asked for (0.22.335).
+- [x] Name the file that sends a quick check to Cargo (0.22.335).
+- [ ] Take the state that Cargo’s compilers saved in other checkouts for a direct check too: a crate that was never checked here starts from nothing, about an eighth of what direct checks compiled in three hours on one host.
+- [ ] Give a compiler the cache’s saved state where its own was saved under other options and no checkout has any.
 - [x] Check edits directly after a build that was started from another shell or as a job, or with the workspace’s features: `jato diag` went to Cargo in 6,432 of 8,224 cases on one host, for minutes each time (0.22.334).
 - [x] Lint files as they were last linted, `-D warnings` included, instead of compiling everything they use again under other lint options (0.22.334).
 - [x] Go on from the state of an earlier check, here or in another worktree, whatever a build script has told the source meanwhile: a digest in a variable had a crate of one workspace compiled from nothing, 165 s instead of 20 (0.22.334).
@@ -9,7 +14,7 @@
 - [ ] Leave a crate that was asked about uncompiled where nothing changed since a build compiled it, and show what the compiler said then: a check of the files of a whole task compiles them all today, and every crate between them.
 - [ ] Start a crate of a direct check as soon as the crates it uses are there, not when all of the crates before it are.
 - [ ] Go on with a direct check where a build script read a source that has changed and Cargo ran the script since: the newer plan of another command says what it printed.
-- [ ] Find out why a large crate takes 20 s and more in a direct check with its saved state although nothing in it changed.
+- [x] Find out why a large crate takes 20 s and more in a direct check with its saved state although nothing in it changed: what goes by the size of the crate (reading, expanding and lowering it, its metadata, the saved graph) is done each time, and a new type in a crate below has nearly all of it checked again (journal, 0.22.335).
 - [x] Compress large programs in their place where Btrfs could not: mold reserves their room first, and 436 of them took 130 GB on one host (0.22.333).
 - [x] Record a build while somebody commits in another worktree of the repository: git gives a pack the time of now, and nine builds of 1.5 to 8.5 minutes were not recorded for it in a day (0.22.333).
 - [x] Record a build whose script’s Cargo makes a program again that had lost its second name (0.22.333).

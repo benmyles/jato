@@ -1,5 +1,30 @@
 # Work journal
 
+## 2026-12-25 · Jato 0.22.335
+
+Compilers that started from state of little use although a better one lay in the next worktree, and an index that didn’t stay in memory.
+
+Findings (27 worktrees of two large workspaces, one host with 251 GB of memory, load 60 to 200):
+
+- Of 219 crates with saved state in 28 target directories, 31 had been compiled from sources of which most had changed since, while another checkout had state less than half as far away. That is what a worktree looks like after it has taken over what others changed.
+- Up to five commands with different compiler options save their state in the same directory. rustc throws state away that was saved under other options, and says so only under `-Zincremental-info`. Clippy with `-D warnings` and without are two of them.
+- Preparing a quick check took 7.6 s on the busy host and 1.1 s with the index in memory. 12.7 GB of the index, just read, were down to 0.7 GB half a minute later, with 30 GB of memory free. libmdbx turns read-ahead off with `MADV_RANDOM`, and Linux doesn’t count a page that is read through such a mapping as used. A million lookups in an index of 200 MB, read into memory just before, took 10.9 to 31.9 s and read 114 to 415 MB of it again.
+- Without that advice every page that isn’t in memory brings what lies around it, 4 MB on Btrfs: 50 lookups in a file of 3.7 GB that was not in memory read 333 to 365 MB instead of 0.7 and took five times as long.
+- After a changed input of a build script a quick check goes to Cargo. `jato why` said so without naming the file. All five fallbacks in the first two hours after 0.22.334 was installed were of that kind.
+
+Changes:
+
+- `src/elsewhere.rs`: a compiler that has state of its own takes another checkout’s where its own was saved under other options, or where at least four more of its files changed since and at least twice as many (`NEARER_BY`). rustc goes by the time in a session’s name, so what is put beside its own is named for now (`named_now`).
+- `JATO_MDBX_PAGES_COUNT_AS_USED`: the index is mapped with `MADV_NORMAL`, and each page is asked for by itself before it is read (`jato_ask_for`), once for each snapshot of a process. The million lookups took 1.7 to 5.0 s and read 0 to 72 MB, and the 50 as long and as much as before.
+- `structural guard file changed` is followed by the file.
+- The test harness gives each test a stamp cache of 4 MiB. The 256 MiB and more that this host would give it filled the memory with nearly all of it for every test, because of the large pages.
+
+Why near state helps less than one would think (rustc 1.100, a chain of crates of which the largest has 386,000 lines):
+
+- A new plain function in a crate below costs the large one 28 s of processor time. 17 of its functions are checked again. The rest is work that goes by the size of the crate: lowering 4.7 s, expanding macros 4.2 s, its archive 3.9 s, its metadata 3.3 s, the graph 2.9 s, saved results 2.6 s, late name resolution 1.7 s, dividing the code into units 1.9 s.
+- A new type with derives in the same place costs it 149 s: 15,489 functions are checked again. `trait_impls_of` holds all impls of a trait under one fingerprint, and every question whether a type has a trait reads it whole. One more impl of `Debug` anywhere below, and nearly every function above is checked again.
+- `#[async_trait]` writes bounds between lifetimes. rustc keeps the answer to “is this future `Send`” for everybody only where nothing depends on lifetimes, so below such a method it walks the whole future again for every one that asks: 611 G instructions for one crate of that workspace from nothing, and 366 G with the same boxing written without the bounds.
+
 ## 2026-12-25 · Jato 0.22.334
 
 Quick checks that went to Cargo or compiled from nothing, and five faults that showed on the shared host while 0.22.333 was tested there, each in a run in twenty or fewer.

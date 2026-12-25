@@ -35,6 +35,8 @@ fn main() {
         .define("JATO_MDBX_DATA_LOCK_GOES_FIRST", "1")
         // Nobody's mounts are gone through to learn that a filesystem is local.
         .define("JATO_MDBX_KNOWS_LOCAL_FILESYSTEMS", "1")
+        // What is read of the index counts as used when memory is reclaimed.
+        .define("JATO_MDBX_PAGES_COUNT_AS_USED", "1")
         .opt_level(2)
         .warnings(false)
         .compile("jato_mdbx");

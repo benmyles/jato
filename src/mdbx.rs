@@ -919,6 +919,128 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn what_is_read_of_the_index_counts_as_used() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index-v3.mdbx");
+        // How the kernel was told the index is read, for each mapping of it
+        // in this process.
+        let advice = || {
+            let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut of_index = false;
+            let mut found = Vec::new();
+            for line in maps.lines() {
+                if line.contains('-') && line.contains(" r") {
+                    of_index = line.ends_with(path.to_str().unwrap());
+                } else if let Some(flags) = line.strip_prefix("VmFlags:")
+                    && of_index
+                {
+                    found.push(flags.to_owned());
+                }
+            }
+            found
+        };
+        let check = |when: &str| {
+            let found = advice();
+            assert!(!found.is_empty(), "{when}");
+            for flags in found {
+                // "rr" is MADV_RANDOM and "sr" MADV_SEQUENTIAL: Linux takes
+                // neither kind of page for one that is used again.
+                assert!(
+                    !flags.split(' ').any(|flag| matches!(flag, "rr" | "sr")),
+                    "{when}: {flags}"
+                );
+            }
+        };
+        let env = Env::open(&path, Geometry::default())?;
+        check("new");
+        let mut writer = env.begin_rw()?;
+        let db = writer.open_or_create_db("rows")?;
+        let row = vec![7; 1 << 20];
+        for n in 0..64_u32 {
+            writer.put(db, &n.to_be_bytes(), &row)?;
+        }
+        writer.commit()?;
+        check("grown");
+        drop(env);
+        let env = Env::open(&path, Geometry::default())?;
+        let ro = env.begin_ro()?;
+        let db = ro.open_db("rows")?;
+        assert_eq!(ro.get(db, &9_u32.to_be_bytes())?, Some(&row[..]));
+        check("opened again");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_index_that_is_not_in_memory_is_read_by_the_page() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index-v3.mdbx");
+        const ROWS: u32 = 200_000;
+        let key = |n: u32| *blake3::hash(&n.to_be_bytes()).as_bytes();
+        let large = vec![7; 1 << 20];
+        {
+            let env = Env::open(&path, Geometry::default())?;
+            let mut writer = env.begin_rw()?;
+            let db = writer.open_or_create_db("rows")?;
+            for n in 0..ROWS {
+                writer.put(db, &key(n), &[7; 400])?;
+            }
+            writer.put(db, b"large", &large)?;
+            writer.commit()?;
+            env.sync()?;
+        }
+        let file = std::fs::File::open(&path)?;
+        file.sync_all()?;
+        let len = file.metadata()?.len() as usize;
+        // How many of its pages are in memory.
+        let there = || {
+            use std::os::fd::AsRawFd;
+            let mut pages = vec![0_u8; len.div_ceil(4096)];
+            unsafe {
+                let map = libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                );
+                assert_ne!(map, libc::MAP_FAILED);
+                assert_eq!(libc::mincore(map, len, pages.as_mut_ptr().cast()), 0);
+                libc::munmap(map, len);
+            }
+            pages.iter().filter(|page| *page & 1 != 0).count()
+        };
+        let forget = || {
+            use std::os::fd::AsRawFd;
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            there()
+        };
+        if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 || forget() > 100 {
+            // A filesystem in memory keeps all of it there.
+            return Ok(());
+        }
+        let env = Env::open(&path, Geometry::default())?;
+        let ro = env.begin_ro()?;
+        let db = ro.open_db("rows")?;
+        let before = there();
+        for n in 0..16 {
+            assert_eq!(ro.get(db, &key(n * 12_345))?, Some(&[7; 400][..]));
+        }
+        // A leaf for each, and the few branches above them. With what lies
+        // around them it would be 32 pages a time on ext4 and 1,024 on Btrfs.
+        let read = there() - before;
+        assert!((16..100).contains(&read), "{read} pages for 16 rows");
+        // A large value comes whole, and with nothing around it.
+        let before = there();
+        assert_eq!(ro.get(db, b"large")?, Some(&large[..]));
+        let read = there() - before;
+        assert!((256..356).contains(&read), "{read} pages for 1 MB");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn equal_pids_can_hold_independent_snapshots_across_namespaces() -> Result<()> {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::process::{Command, Stdio};

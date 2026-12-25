@@ -7284,8 +7284,11 @@ impl DiagFallback {
         }
         if let Some(guard) = &self.guard {
             text.push_str(&format!(
-                " package={} crate={} kind={}",
-                guard.package, guard.crate_name, guard.kind
+                " package={} crate={} kind={} file={}",
+                guard.package,
+                guard.crate_name,
+                guard.kind,
+                json!(guard.path.to_string_lossy())
             ));
         }
         if let Some(compiler) = &self.compiler {

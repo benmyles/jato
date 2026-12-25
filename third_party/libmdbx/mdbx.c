@@ -20181,7 +20181,11 @@ __cold int dxb_set_readahead(const MDBX_env *env, const pgno_t edge, const bool 
     }
   } else {
     mincore_clean_cache(env);
-#if defined(MADV_RANDOM)
+#if defined(JATO_MDBX_PAGES_COUNT_AS_USED) && (defined(__linux__) || defined(__gnu_linux__))
+    err = madvise(ptr, length, MADV_NORMAL) ? ignore_enosys_and_eagain(errno) : MDBX_SUCCESS;
+    if (unlikely(MDBX_IS_ERROR(err)))
+      return err;
+#elif defined(MADV_RANDOM)
     err = madvise(ptr, length, MADV_RANDOM) ? ignore_enosys_and_eagain(errno) : MDBX_SUCCESS;
     if (unlikely(MDBX_IS_ERROR(err)))
       return err;
@@ -31937,6 +31941,27 @@ __cold static __noinline pgr_t check_page_complete(const uint16_t ILL, page_t *p
   return r;
 }
 
+#if defined(JATO_MDBX_PAGES_COUNT_AS_USED) && (defined(__linux__) || defined(__gnu_linux__))
+/* Jato (see jato_mdbx.c, "Changes to mdbx.c"): asks the kernel for exactly the
+ * pages that are read next, once for each snapshot of this process. What is
+ * in memory already costs it a look, and a page that is on its way is no
+ * reason for the read-around of a mapping under MADV_NORMAL. */
+static uint32_t jato_asked_for[1u << 14];
+
+static __always_inline void jato_ask_for(const MDBX_txn *txn, const size_t pgno, const size_t npages) {
+  uint32_t *const slot = &jato_asked_for[pgno % ARRAY_LENGTH(jato_asked_for)];
+  const uint32_t tag = (uint32_t)(((uint64_t)pgno ^ ((uint64_t)txn->txnid << 32) ^ (uintptr_t)txn->env->dxb_mmap.base) *
+                                      UINT64_C(0x9E3779B97F4A7C15) >>
+                                  32) |
+                       1;
+  if (__atomic_load_n(slot, __ATOMIC_RELAXED) != tag) {
+    __atomic_store_n(slot, tag, __ATOMIC_RELAXED);
+    (void)posix_fadvise(txn->env->lazy_fd, pgno2bytes(txn->env, pgno), pgno2bytes(txn->env, npages),
+                        POSIX_FADV_WILLNEED);
+  }
+}
+#endif /* JATO_MDBX_PAGES_COUNT_AS_USED */
+
 static __always_inline pgr_t page_get_inline(const uint16_t ILL, const MDBX_cursor *const mc, const pgno_t pgno,
                                              const txnid_t front) {
   MDBX_txn *const txn = mc->txn;
@@ -31975,10 +32000,22 @@ static __always_inline pgr_t page_get_inline(const uint16_t ILL, const MDBX_curs
     } while (unlikely(spiller));
   }
 
+#if defined(JATO_MDBX_PAGES_COUNT_AS_USED) && (defined(__linux__) || defined(__gnu_linux__))
+  const bool jato_in_map = r.page == pgno2page(txn->env, pgno);
+  if (likely(jato_in_map))
+    jato_ask_for(txn, pgno, 1);
+#endif /* JATO_MDBX_PAGES_COUNT_AS_USED */
+
   if (unlikely(r.page->pgno != pgno)) {
     r.err = bad_page(r.page, "pgno mismatch (%" PRIaPGNO ") != expected (%" PRIaPGNO ")\n", r.page->pgno, pgno);
     goto bailout;
   }
+
+#if defined(JATO_MDBX_PAGES_COUNT_AS_USED) && (defined(__linux__) || defined(__gnu_linux__))
+  if (is_largepage(r.page) && jato_in_map && r.page->pages > 1 &&
+      r.page->pages <= txn->geo.first_unallocated - pgno)
+    jato_ask_for(txn, (size_t)pgno + 1, r.page->pages - 1);
+#endif /* JATO_MDBX_PAGES_COUNT_AS_USED */
 
   if (unlikely(mc->checking & z_pagecheck))
     return check_page_complete(ILL, r.page, mc, front);

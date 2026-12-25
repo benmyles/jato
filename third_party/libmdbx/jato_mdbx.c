@@ -85,7 +85,24 @@
  *   by every process that opens the index. Where a build script starts
  *   such a process, for a C compiler, they became what the build had
  *   looked at: a disk taken out or a session that ended was reason
- *   enough not to put the build back. */
+ *   enough not to put the build back.
+ *
+ * - JATO_MDBX_PAGES_COUNT_AS_USED, which build.rs defines, asks for
+ *   MADV_NORMAL where MDBX_NORDAHEAD asks for MADV_RANDOM
+ *   (dxb_set_readahead). Linux takes what is read through a mapping
+ *   under MADV_RANDOM for pages that nobody comes back to: they are not
+ *   marked as used, neither while they are mapped nor when they are
+ *   unmapped (vma_has_recency), and are the first to go. On a host whose
+ *   builds write 2 GB a second, 12.7 GB of an index just read into memory
+ *   were 0.7 GB half a minute later, while 30 GB were free, and every
+ *   lookup read its pages from the disk again, one page at a time.
+ *   Under MADV_NORMAL alone, though, a page that isn't in memory is read
+ *   with everything around it, 4 MB on Btrfs: 50 lookups in a file of
+ *   3.7 GB read 333 MB and not 0.7. So each page is asked for by itself
+ *   before it is looked at, and all of a large value at once
+ *   (jato_ask_for, page_get_inline). A page that is on its way already is
+ *   none the kernel reads around. Unlike mdbx's own read-ahead none of
+ *   this asks for the whole file. */
 #include "mdbx.h"
 #include <stddef.h>
 #include <stdint.h>

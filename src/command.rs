@@ -23887,6 +23887,21 @@ pub(crate) fn mark_now(job: &Job, store: &Store) -> Option<(Vec<u8>, [u8; 8])> {
     mark_as(job, store, job.shows_work_now())
 }
 
+/// Whether the compiler of this command line would start from state that
+/// begins like this, as it is or once Jato restated it. None where the
+/// compiler doesn't say what it writes.
+pub(crate) fn starts_from(job: &Job, store: &Store, header: &[u8], mark: &[u8; 8]) -> Option<bool> {
+    let (my_header, my_mark) = mark_now(job, store)?;
+    if my_header != header {
+        return Some(false);
+    }
+    if my_mark == *mark || job.hide_shown().is_none() {
+        return Some(my_mark == *mark);
+    }
+    let (_, other_mark) = mark_as(job, store, !job.shows_work_now())?;
+    Some(other_mark == *mark)
+}
+
 /// Says that the last compilation of a crate in a directory of saved
 /// state may have been shown its workspace elsewhere: an empty file
 /// beside the crate's state, which goes when the state does. The compiler

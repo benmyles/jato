@@ -45,6 +45,10 @@ const MOST_FILES: usize = 20_000;
 const NOTES_LAST: Duration = Duration::from_secs(7 * 86_400);
 /// Where files cannot be cloned they are copied, which has to be worth it.
 const COPIED_PER_MS: u64 = 300 << 10;
+/// State another checkout saved takes the place of a compiler's own where
+/// this many fewer of the files it was made of have changed since, and at
+/// most half as many.
+const NEARER_BY: usize = 4;
 
 /// What is known of the state rustc saved for one crate of one command.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,17 +315,61 @@ struct Found {
     session: PathBuf,
 }
 
-/// Which of these were made of files nearest to the ones here: one more for
-/// each file that is the same, one less for each that is not. Files all of
-/// them agree on say nothing.
-fn nearest(found: &[Found], roots: &Roots, store: &Store) -> Vec<i64> {
-    let mut scores = vec![0; found.len()];
+/// The note of the compilation that saved the state of a crate here last,
+/// whichever command it was.
+fn last_here(
+    secret: &Digest,
+    directory: &Path,
+    crate_name: &str,
+    crate_dir: &OsStr,
+) -> Option<Note> {
+    let prefix = format!("{PREFIX}{crate_name}.");
+    fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with(&prefix))
+        .filter_map(|name| Note::read(secret, directory, &name))
+        .filter(|note| note.crate_dir == crate_dir)
+        .max_by_key(|note| note.at)
+}
+
+/// The start of the digest of a file as it is here.
+fn here(root: u8, path: &Path, roots: &Roots, store: &Store, unread: &mut u64) -> Option<[u8; 8]> {
+    let path = roots.join(root, path)?;
+    let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
+    let stamp = Stamp::of(&meta);
+    let digest = store.stamps().get(&stamp).or_else(|| {
+        (root == roots::WORK).then(|| crate::incremental::workspace_digest(&path, stamp, unread))?
+    })?;
+    Some(*digest.first_chunk::<8>().unwrap())
+}
+
+/// Whether fewer than so many of the files state was made of are others here.
+fn few_changed(note: &Note, fewer_than: usize, roots: &Roots, store: &Store) -> bool {
+    let mut unread = MOST_READ;
+    !note.seen.is_empty()
+        && note
+            .seen
+            .iter()
+            .filter(|(root, path, digest)| {
+                here(*root, path, roots, store, &mut unread) != Some(*digest)
+            })
+            .take(fewer_than)
+            .count()
+            < fewer_than
+}
+
+/// How many of the files each of these was made of are others here. Files
+/// all of them agree on say nothing and aren't counted.
+fn changed_since(found: &[&Note], roots: &Roots, store: &Store) -> Vec<usize> {
+    let mut changed = vec![0; found.len()];
     if found.len() < 2 {
-        return scores;
+        return changed;
     }
     let mut files: BTreeMap<(u8, &Path), Vec<Option<[u8; 8]>>> = BTreeMap::new();
-    for (at, one) in found.iter().enumerate() {
-        for (root, path, digest) in &one.note.seen {
+    for (at, note) in found.iter().enumerate() {
+        for (root, path, digest) in &note.seen {
             files
                 .entry((*root, path))
                 .or_insert_with(|| vec![None; found.len()])[at] = Some(*digest);
@@ -333,26 +381,18 @@ fn nearest(found: &[Found], roots: &Roots, store: &Store) -> Vec<i64> {
         .filter(|(_, theirs)| theirs[1..].iter().any(|one| *one != theirs[0]))
         .take(MOST_SEEN)
     {
-        let here = roots.join(root, path).and_then(|path| {
-            let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
-            let stamp = Stamp::of(&meta);
-            store.stamps().get(&stamp).or_else(|| {
-                (root == roots::WORK)
-                    .then(|| crate::incremental::workspace_digest(&path, stamp, &mut unread))?
-            })
-        });
-        let here = here.map(|digest| *digest.first_chunk::<8>().unwrap());
-        for (score, theirs) in scores.iter_mut().zip(theirs) {
-            *score += if theirs == here { 1 } else { -1 };
+        let here = here(root, path, roots, store, &mut unread);
+        for (changed, theirs) in changed.iter_mut().zip(theirs) {
+            *changed += usize::from(theirs != here);
         }
     }
     // Nobody saw what these were made of.
-    for (score, one) in scores.iter_mut().zip(found) {
-        if one.note.seen.is_empty() {
-            *score = i64::MIN;
+    for (changed, note) in changed.iter_mut().zip(found) {
+        if note.seen.is_empty() {
+            *changed = usize::MAX;
         }
     }
-    scores
+    changed
 }
 
 /// Hold a session so that neither rustc nor Jato removes it meanwhile.
@@ -407,7 +447,8 @@ fn take(source: &Path, dest: &Path, copied: &mut u64) -> io::Result<()> {
 }
 
 /// Give the compiler what another checkout's saved, where it has nothing of
-/// its own. Whether it was given any.
+/// its own that it could start from or that is as near. Whether it was given
+/// any.
 pub fn give(job: &Job, store: &mut Store, kept: &Digest) -> bool {
     if !enabled() || !given_any(job, store, kept) {
         return false;
@@ -424,9 +465,21 @@ fn given_any(job: &Job, store: &Store, kept: &Digest) -> bool {
         let secret = store.secret()?;
         let name = name(job.name(), kept);
         let mine = Note::read(&secret, directory, &name);
-        let has_own = |crate_dir: &OsStr| finished_session(&directory.join(crate_dir)).is_some();
-        if mine.as_ref().is_some_and(|note| has_own(&note.crate_dir)) {
-            return None;
+        let own = |crate_dir: &OsStr| finished_session(&directory.join(crate_dir));
+        let begins_as = |note: &Note, begins: &(Vec<u8>, [u8; 8])| {
+            note.header == begins.0 && note.mark == begins.1
+        };
+        // Most compilers start from what they saved an edit ago.
+        if let Some(note) = &mine
+            && let Some(session) = own(&note.crate_dir)
+        {
+            let begins = beginning(&session)?;
+            let last = last_here(&secret, directory, job.name(), &note.crate_dir)?;
+            if begins_as(note, &begins)
+                && (!begins_as(&last, &begins) || few_changed(&last, NEARER_BY, &job.roots, store))
+            {
+                return None;
+            }
         }
         let mut found: Vec<Found> = others(store, target, directory)
             .into_iter()
@@ -441,12 +494,57 @@ fn given_any(job: &Job, store: &Store, kept: &Digest) -> bool {
             })
             .collect();
         found.sort_by_key(|one| Reverse(one.note.at));
-        if has_own(&found.first()?.note.crate_dir) {
+        let crate_dir = found.first()?.note.crate_dir.clone();
+        let own = own(&crate_dir);
+        // What the compiler has here, and whether it would start from it: it
+        // turns down state that was saved under other options, and saves its
+        // own in the place of it.
+        let last = match &own {
+            None => None,
+            Some(session) => {
+                let begins = beginning(session)?;
+                let known = mine
+                    .iter()
+                    .chain(found.iter().map(|one| &one.note))
+                    .any(|note| begins_as(note, &begins));
+                if known || crate::command::starts_from(job, store, &begins.0, &begins.1)? {
+                    let last = last_here(&secret, directory, job.name(), &crate_dir)?;
+                    if !begins_as(&last, &begins) || last.seen.is_empty() {
+                        return None;
+                    }
+                    Some(last)
+                } else {
+                    None
+                }
+            }
+        };
+        let notes: Vec<&Note> = found
+            .iter()
+            .map(|one| &one.note)
+            .chain(last.as_ref())
+            .collect();
+        let changed = changed_since(&notes, &job.roots, store);
+        let mut order: Vec<usize> = (0..found.len()).collect();
+        if last.is_some() {
+            let here = changed[found.len()];
+            order.retain(|&at| {
+                changed[at]
+                    .checked_mul(2)
+                    .is_some_and(|twice| twice <= here && here - changed[at] >= NEARER_BY)
+            });
+        }
+        order.sort_by_key(|&at| (changed[at], at));
+        if order.is_empty() {
             return None;
         }
-        let scores = nearest(&found, &job.roots, store);
-        let mut order: Vec<usize> = (0..found.len()).collect();
-        order.sort_by_key(|&at| (Reverse(scores[at]), at));
+        let instead = match (&own, &last) {
+            (None, _) => String::new(),
+            (Some(_), None) => "; what is here was saved under other options".to_owned(),
+            (Some(_), Some(_)) => format!(
+                "; of what is here, {} more files changed since",
+                changed[found.len()] - changed[order[0]]
+            ),
+        };
         let given = given(job)?;
         // The beginning of this command's own state: as the compiler wrote
         // it here before, or in another checkout for the very same options,
@@ -476,10 +574,10 @@ fn given_any(job: &Job, store: &Store, kept: &Digest) -> bool {
                 );
                 continue;
             }
-            match place(job, directory, one, mark) {
+            match place(job, directory, one, mark, own.as_deref()) {
                 Ok(()) => {
                     let said = format!(
-                        "its compiler starts from what one of {} saved ({} of {} checkouts with such state)",
+                        "its compiler starts from what one of {} saved ({} of {} checkouts with such state{instead})",
                         one.directory.display(),
                         if found.len() > 1 {
                             "the nearest"
@@ -503,7 +601,33 @@ fn given_any(job: &Job, store: &Store, kept: &Digest) -> bool {
     given().is_some()
 }
 
-fn place(job: &Job, directory: &Path, one: &Found, mark: &[u8; 8]) -> anyhow::Result<()> {
+/// The name of a session with the time of now in it: `s-`, the microseconds
+/// since 1970 to the base of 36, and what tells it from others.
+fn named_now(name: &str) -> Option<String> {
+    let (then, rest) = name.strip_prefix("s-")?.split_once('-')?;
+    let mut now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_micros();
+    let mut digits = Vec::new();
+    while now > 0 {
+        digits.push(char::from_digit((now % 36) as u32, 36)?);
+        now /= 36;
+    }
+    let now: String = digits.into_iter().rev().collect();
+    (now.len() == then.len()).then(|| format!("s-{now}-{rest}"))
+}
+
+/// Put it where the compiler looks, beside what it has there of its own. It
+/// takes the session with the latest time in its name, and removes the others
+/// once it has saved the next.
+fn place(
+    job: &Job,
+    directory: &Path,
+    one: &Found,
+    mark: &[u8; 8],
+    own: Option<&Path>,
+) -> anyhow::Result<()> {
     use anyhow::{Context, bail, ensure};
     let _held = hold_session(&one.session).context("its session is in use")?;
     let (header, theirs) = beginning(&one.session).context("it has no beginning")?;
@@ -557,7 +681,15 @@ fn place(job: &Job, directory: &Path, one: &Found, mark: &[u8; 8]) -> anyhow::Re
     }
     let crate_dir = directory.join(&one.note.crate_dir);
     fs::create_dir_all(&crate_dir)?;
-    let session = crate_dir.join(one.session.file_name().context("no name")?);
+    let name = one
+        .session
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("no name")?;
+    let session = crate_dir.join(match own {
+        Some(_) => named_now(name).context("it is named otherwise than rustc's are")?,
+        None => name.to_owned(),
+    });
     let stem = session
         .file_name()
         .and_then(OsStr::to_str)
@@ -568,7 +700,9 @@ fn place(job: &Job, directory: &Path, one: &Found, mark: &[u8; 8]) -> anyhow::Re
     let _publication =
         crate::command::session_publication_lock(&session.with_file_name(format!("{stem}.lock")))
             .context("a compiler holds the name")?;
-    if finished_session(&crate_dir).is_some() || crate::command::compiler_writing(&crate_dir) {
+    if finished_session(&crate_dir).as_deref() != own
+        || crate::command::compiler_writing(&crate_dir)
+    {
         bail!("a compiler saved its own meanwhile");
     }
     ensure!(
@@ -752,6 +886,128 @@ mod tests {
         drop_old_notes(dir.path(), now + NOTES_LAST + Duration::from_secs(60));
         assert!(!dir.path().join(&name).exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_session_is_named_later_than_the_one_it_was_taken_from() {
+        // Midnight of December 1, 2026, as rustc writes it.
+        let then = "s-hlv6ihvk1s-1a2b3c4-9svhsvhsvh";
+        let now = named_now(then).unwrap();
+        assert!(now.ends_with("-1a2b3c4-9svhsvhsvh"), "{now}");
+        assert_eq!(now.len(), then.len());
+        assert!(now.as_str() > then, "{now}");
+        let time = |name: &str| {
+            let digits = name.strip_prefix("s-").unwrap().split_once('-').unwrap().0;
+            u128::from_str_radix(digits, 36).unwrap()
+        };
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        assert!(since.as_micros() - time(&now) < 60_000_000, "{now}");
+        // A name rustc would read otherwise is left alone.
+        for other in [
+            "",
+            "s",
+            "s-",
+            "hlv6ihvk1s-1a2b3c4",
+            "s-hlv6ihvk1s",
+            "s-hlv6-1a2b3c4-9svh",
+        ] {
+            assert_eq!(named_now(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn state_is_as_far_as_files_it_was_made_of_changed_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let [cache, work, target] = ["cache", "work", "target"].map(|name| {
+            let path = dir.path().join(name);
+            fs::create_dir(&path).unwrap();
+            path
+        });
+        let store = Store::open_at(cache).unwrap();
+        let roots = Roots {
+            work: roots::Root::new(&work),
+            target: roots::Root::new(&target),
+        };
+        let start = |text: &str| {
+            *blake3::hash(text.as_bytes())
+                .as_bytes()
+                .first_chunk()
+                .unwrap()
+        };
+        for n in 0..8 {
+            fs::write(work.join(format!("m{n}.rs")), format!("now {n}")).unwrap();
+        }
+        // Made of these files as they are, but for the first few.
+        let made = |others: usize| Note {
+            seen: (0..8)
+                .map(|n| {
+                    let text = if n < others {
+                        "before".to_owned()
+                    } else {
+                        format!("now {n}")
+                    };
+                    (roots::WORK, PathBuf::from(format!("m{n}.rs")), start(&text))
+                })
+                .collect(),
+            ..note("one-1kofbmie1o30d")
+        };
+        let unseen = Note {
+            seen: Vec::new(),
+            ..made(0)
+        };
+        assert!(few_changed(&made(0), 1, &roots, &store));
+        assert!(few_changed(&made(3), 4, &roots, &store));
+        assert!(!few_changed(&made(4), 4, &roots, &store));
+        assert!(
+            !few_changed(&unseen, 4, &roots, &store),
+            "nobody saw its files"
+        );
+
+        let changed = |notes: &[&Note]| changed_since(notes, &roots, &store);
+        assert_eq!(changed(&[&made(3)]), [0], "nothing to choose from");
+        // Two files differ from both of them, and say nothing.
+        assert_eq!(changed(&[&made(2), &made(5)]), [0, 3]);
+        assert_eq!(changed(&[&made(0), &unseen, &made(8)]), [0, usize::MAX, 8]);
+        // A file that only one of them was made of, and one that is gone.
+        let mut fewer = made(1);
+        fewer.seen.pop();
+        assert_eq!(changed(&[&fewer, &made(1)]), [1, 0]);
+        fs::remove_file(work.join("m7.rs")).unwrap();
+        assert_eq!(changed(&[&fewer, &made(1)]), [0, 1]);
+        // What lies in the target directory is only read where its digest is known.
+        let mut built = made(1);
+        built.seen[7] = (roots::TARGET, "out/made.rs".into(), start("made"));
+        fs::create_dir(target.join("out")).unwrap();
+        fs::write(target.join("out/made.rs"), "made").unwrap();
+        assert!(!few_changed(&built, 2, &roots, &store));
+        assert!(few_changed(&built, 3, &roots, &store));
+    }
+
+    #[test]
+    fn the_last_compilation_that_saved_state_for_a_crate_is_known_by_its_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = [1; 32];
+        let crate_dir = OsStr::new("one-1kofbmie1o30d");
+        let last = || last_here(&secret, dir.path(), "one", crate_dir).map(|note| note.kept);
+        assert_eq!(last(), None);
+        let write = |crate_name: &str, kept: u8, at: u64, crate_dir: &str| {
+            let note = Note {
+                kept: [kept; 32],
+                at,
+                ..note(crate_dir)
+            };
+            let name = name(crate_name, &note.kept);
+            note.write(&secret, dir.path(), &name).unwrap();
+        };
+        write("one", 1, 1_797_951_000, "one-1kofbmie1o30d");
+        write("one", 2, 1_797_951_900, "one-1kofbmie1o30d");
+        write("one", 3, 1_797_951_500, "one-1kofbmie1o30d");
+        assert_eq!(last(), Some([2; 32]));
+        // The crate's other directories, other crates and other caches say nothing of it.
+        write("one", 4, 1_797_952_000, "one-3another");
+        write("one_more", 5, 1_797_952_000, "one-1kofbmie1o30d");
+        assert_eq!(last(), Some([2; 32]));
+        assert!(last_here(&[2; 32], dir.path(), "one", crate_dir).is_none());
     }
 
     #[test]

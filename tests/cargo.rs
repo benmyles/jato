@@ -142,7 +142,6 @@ impl Project {
             .env_remove("JATO_MIN_FREE")
             .env_remove("JATO_MAX_STAMPS")
             .env_remove("JATO_MAINTAIN_SECS")
-            .env_remove("JATO_STAMPS_MB")
             .env_remove("JATO_STRAY_GRACE_SECS")
             .env_remove("JATO_KEEP_INCREMENTAL")
             .env_remove("JATO_STATE_FROM_CHECKOUTS")
@@ -195,6 +194,10 @@ impl Project {
             // Every build is given to the cache, as most tests look for it
             // there. The test of what stays in its target says otherwise.
             .env("JATO_PUBLISH_EDITS", "0")
+            // Of the 256 MiB and more that a host with much memory gives this
+            // file, large pages make every test fill the memory with nearly
+            // all, and other programs' files go for it.
+            .env("JATO_STAMPS_MB", "4")
             // What is recorded must not depend on what else this machine
             // is doing. The test of a busy machine says otherwise.
             .env("JATO_BUSY", "0")
@@ -26374,6 +26377,190 @@ fn a_compiler_without_state_starts_from_what_the_nearest_checkout_s_target_holds
     }
 }
 
+/// A worktree that took over what others have changed, and one that lints
+/// under other options than the time before: what its own compiler saved is of
+/// little use or none, and another checkout has made nearly the same.
+#[test]
+fn nearer_state_of_another_checkout_takes_the_place_of_one_s_own() {
+    if !observes() {
+        return;
+    }
+    let nightly = std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from);
+    for mode in ["units", "whole", "wrapper"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let slow = p.temp.path().join("slow/rustc");
+        if let Some(rustc) = &nightly {
+            write(
+                &slow,
+                &format!("#!/bin/sh\nsleep 0.2\nexec '{}' \"$@\"\n", rustc.display()),
+            );
+            fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        let log = p.temp.path().join("decisions.log");
+        let run_as = |mode: &str, root: &Path, args: &[&str]| {
+            let _ = fs::remove_file(&log);
+            // Clippy is the one of the toolchain that runs the tests, which
+            // knows none of these options.
+            let nightly = nightly.as_deref().filter(|_| args[0] != "clippy");
+            let cargo = nightly
+                .map(|rustc| rustc.with_file_name("cargo"))
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO")));
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(&cargo, root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                let mut cmd = p.command_in(root);
+                cmd.env("CARGO", &cargo);
+                cmd
+            };
+            if nightly.is_some() {
+                cmd.env("RUSTC", &slow)
+                    .env("RUSTFLAGS", "-Zincremental-info -Zincremental-verify-ich")
+                    .env_remove("RUSTUP_TOOLCHAIN");
+            }
+            let built = success(cmd.args(args).env("JATO_LOG", &log));
+            // The compiler says so when it turns state down.
+            let said = String::from_utf8_lossy(&built.stderr).contains("ignoring cache");
+            (fs::read_to_string(&log).unwrap_or_default(), said)
+        };
+        let run = |root: &Path, args: &[&str]| {
+            let (decided, turned_down) = run_as(mode, root, args);
+            assert!(!turned_down, "{mode}: {args:?}: {decided}");
+            // Cargo alone tells nobody that it is done here.
+            if mode == "wrapper" {
+                run_as("units", root, args);
+            }
+            decided
+        };
+        let started = |log: &str, name: &str| {
+            logged(log, name)
+                .into_iter()
+                .find(|line| line.contains("its compiler starts from what one of"))
+        };
+        let modules = |root: &Path, words: &str| {
+            for (at, word) in words.chars().enumerate() {
+                leaf_module(root, &format!("m{at}"), &word.to_string());
+            }
+        };
+        let checkout = |name: &str, words: &str| {
+            let root = p.temp.path().join(name);
+            populate(&root);
+            // The debugging information of each object in a file of its own,
+            // named for the run of the compiler that made the object.
+            let split = match mode {
+                "wrapper" => "",
+                _ => "[profile.dev]\ndebug=1\nsplit-debuginfo='unpacked'\n",
+            };
+            write(
+                root.join("Cargo.toml"),
+                &format!(
+                    "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={{path='leaf'}}\n{split}"
+                ),
+            );
+            let all: Vec<String> = (0..words.len()).map(|at| format!("m{at}")).collect();
+            write(
+                root.join("leaf/src/lib.rs"),
+                &format!(
+                    "mod {};\npub fn value() -> String {{ [{}].concat() }}\n",
+                    all.join("; mod "),
+                    all.iter()
+                        .map(|name| format!("{name}::value()"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+            modules(&root, words);
+            root
+        };
+        let printed = |root: &Path| {
+            if mode != "wrapper" {
+                let made = made_for_one_run(&root.join("target"), "leaf");
+                assert!(archive_and_what_it_names(&made, mode).len() > 1, "{mode}");
+            }
+            let out = success(&mut Command::new(root.join("target/debug/app")));
+            String::from_utf8(out.stdout).unwrap().replace(' ', "")
+        };
+
+        let lane = checkout("lane", "aaaaaaaa");
+        run(&lane, &["build"]);
+        let main = checkout("the/main", "bbbbbbbb");
+        run(&main, &["build"]);
+
+        // Two modules are others than when its compiler saved its state, or
+        // three. That is near enough, whatever anybody else has.
+        for words in ["bbaaaaaa", "bbbabbaa"] {
+            modules(&lane, words);
+            let decided = run(&lane, &["build"]);
+            assert_eq!(started(&decided, "leaf"), None, "{mode}: {words}");
+            assert_eq!(printed(&lane), format!("{words}\n"), "{mode}");
+        }
+        // Seven, and only one of them is another in the other checkout.
+        modules(&lane, "cccccccc");
+        run(&lane, &["build"]);
+        modules(&lane, "bbbbbbbd");
+        let decided = run(&lane, &["build"]);
+        let from = started(&decided, "leaf").unwrap_or_else(|| panic!("{mode}: {decided}"));
+        assert!(
+            from.contains(&*main.to_string_lossy())
+                && from.contains("of what is here, 7 more files changed since"),
+            "{mode}: {from}"
+        );
+        assert_eq!(started(&decided, "app"), None, "{mode}: {decided}");
+        assert_eq!(printed(&lane), "bbbbbbbd\n", "{mode}");
+        let incremental = lane.join("target/debug/incremental");
+        if nightly.is_some() {
+            let (kept, compiled) = object_files(&incremental, "leaf-");
+            assert!(
+                kept > compiled && compiled > 0,
+                "{mode}: {kept} kept, {compiled} compiled"
+            );
+        }
+        // The compiler took it for the newest and has cleared the rest away.
+        let sessions = || {
+            fs::read_dir(&incremental)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("leaf-"))
+                .flat_map(|entry| fs::read_dir(entry.path()).unwrap().flatten())
+                .filter(|entry| entry.path().is_dir())
+                .count()
+        };
+        assert_eq!(sessions(), 1, "{mode}");
+        // The next edit starts from what that one left.
+        modules(&lane, "bbbbbbed");
+        let decided = run(&lane, &["build"]);
+        assert_eq!(started(&decided, "leaf"), None, "{mode}: {decided}");
+        assert_eq!(printed(&lane), "bbbbbbed\n", "{mode}");
+
+        // Clippy counts lint options among those its state depends on, and
+        // keeps its state in the same place under any of them.
+        run(&main, &["clippy", "--", "-D", "warnings"]);
+        run(&lane, &["clippy"]);
+        modules(&lane, "bbbbbbbd");
+        let decided = run(&lane, &["clippy", "--", "-D", "warnings"]);
+        let from = started(&decided, "leaf").unwrap_or_else(|| panic!("{mode}: {decided}"));
+        assert!(
+            from.contains(&*main.to_string_lossy())
+                && from.contains("what is here was saved under other options"),
+            "{mode}: {from}"
+        );
+        // It has its own under these now.
+        modules(&lane, "bbbbbbbe");
+        let decided = run(&lane, &["clippy", "--", "-D", "warnings"]);
+        assert_eq!(started(&decided, "leaf"), None, "{mode}: {decided}");
+        // Nobody has any for the ones before.
+        modules(&lane, "bbbbbbbf");
+        let (decided, _) = run_as(mode, &lane, &["clippy"]);
+        assert_eq!(started(&decided, "leaf"), None, "{mode}: {decided}");
+    }
+}
+
 #[test]
 fn state_another_command_saved_since_or_a_compiler_is_using_is_left_where_it_is() {
     if !observes() {
@@ -41626,8 +41813,9 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
     let report = success(cmd_in(&repo).arg("why"));
     let report = String::from_utf8(report.stdout).unwrap();
     assert!(
-        report
-            .contains("Cargo fallback: structural guard file changed package=db crate=db kind=lib"),
+        report.contains(
+            "Cargo fallback: structural guard file changed package=db crate=db kind=lib file=\"crates/db/build.rs\""
+        ),
         "{report}"
     );
     assert!(!report.contains("users posts items"), "{report}");
