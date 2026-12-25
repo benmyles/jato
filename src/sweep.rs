@@ -423,6 +423,12 @@ fn lock_finalized_crate_dir(
         let entry = entry.ok()?;
         let name = entry.file_name();
         let bytes = name.as_bytes();
+        // What a quick check notes about the state goes with the state.
+        if crate::diag::INC_NOTES.iter().any(|note| name == **note)
+            && entry.file_type().ok()?.is_file()
+        {
+            continue;
+        }
         if !bytes.starts_with(b"s-") {
             return None;
         }
@@ -656,6 +662,7 @@ fn reclaim_crate_dir(
     summary: &mut SweepSummary,
     seen: SystemTime,
     measured: Option<u64>,
+    remove: fn(&Path) -> std::io::Result<()>,
 ) -> Option<u64> {
     let session_locks = lock_finalized_crate_dir(path, stale_working_cutoff)?;
     // A later pass can reacquire the Cargo profile lock after a different
@@ -667,7 +674,7 @@ fn reclaim_crate_dir(
         // The byte-limit pass just counted every file. Use that same
         // snapshot for both sides of the accounting on a full removal.
         let bytes = measured.unwrap_or_else(|| disk_bytes(path));
-        if fs::remove_dir_all(path).is_ok() {
+        if remove(path).is_ok() {
             summary.removed_dirs += 1;
             summary.reclaimed_bytes += bytes;
             return Some(bytes);
@@ -758,7 +765,9 @@ fn measured_target_sweep(
             return None;
         }
         let started = Instant::now();
-        let removed = reclaim_crate_dir(path, busy, cutoff, summary, seen, bytes);
+        let removed = reclaim_crate_dir(path, busy, cutoff, summary, seen, bytes, |path| {
+            fs::remove_dir_all(path)
+        });
         reclaim_time += started.elapsed();
         removed
     };
@@ -875,7 +884,7 @@ fn measured_target_sweep(
 /// Sweep a single `incremental` directory directly (used for isolated
 /// `diag/<overlay>/inc` and `direct-test/<overlay>/inc` directories where the
 /// caller already holds the overlay OFD lock, so there is no Cargo
-/// `.cargo-lock` profile wrapper).
+/// `.cargo-lock` profile wrapper). `remove` takes a crate's directory away.
 pub(crate) fn sweep_incremental_dir_at(
     inc_dir: &Path,
     keep: usize,
@@ -883,6 +892,7 @@ pub(crate) fn sweep_incremental_dir_at(
     max_age: Option<Duration>,
     max_bytes: Option<u64>,
     now: SystemTime,
+    remove: fn(&Path) -> std::io::Result<()>,
 ) -> SweepSummary {
     let mut summary = SweepSummary::default();
     if !is_real_dir(inc_dir) {
@@ -905,6 +915,9 @@ pub(crate) fn sweep_incremental_dir_at(
         let Some(crate_name) = split_crate_hash(name_str) else {
             continue;
         };
+        if crate::overlay::is_put_aside(name_str) {
+            continue;
+        }
         let mtime = dir_latest_mtime(&path).unwrap_or(now);
         groups
             .entry(crate_name.to_owned())
@@ -928,6 +941,7 @@ pub(crate) fn sweep_incremental_dir_at(
                     &mut summary,
                     mtime,
                     None,
+                    remove,
                 )
                 .is_some()
             {
@@ -957,6 +971,7 @@ pub(crate) fn sweep_incremental_dir_at(
                 &mut summary,
                 mtime,
                 Some(prev_bytes),
+                remove,
             ) {
                 summary.remaining_dirs = summary.remaining_dirs.saturating_sub(1);
                 summary.remaining_bytes = summary
@@ -2433,7 +2448,9 @@ mod tests {
         assert!(!protected_by_held_lock(&known, &held));
         let seen = dir_latest_mtime(&dir).unwrap();
         let mut summary = SweepSummary::default();
-        reclaim_crate_dir(&dir, true, None, &mut summary, seen, None);
+        reclaim_crate_dir(&dir, true, None, &mut summary, seen, None, |path| {
+            fs::remove_dir_all(path)
+        });
         assert!(new.is_dir());
         assert!(!known.exists());
         assert_eq!(summary.removed_dirs, 1);
@@ -2903,7 +2920,15 @@ mod tests {
         fs::create_dir(path.join("s-refreshed")).unwrap();
         let mut summary = SweepSummary::default();
         assert_eq!(
-            reclaim_crate_dir(&path, false, None, &mut summary, seen, Some(measured)),
+            reclaim_crate_dir(
+                &path,
+                false,
+                None,
+                &mut summary,
+                seen,
+                Some(measured),
+                |path| fs::remove_dir_all(path)
+            ),
             None
         );
         assert!(path.join("s-refreshed").exists());
@@ -3027,6 +3052,18 @@ mod tests {
         let keep_inc = make_inc_session(&inc, "crate_a-00000001a", 600, false, now);
         let old_inc = make_inc_session(&inc, "crate_a-00000002b", 7200, false, now);
         let aged_inc = make_inc_session(&inc, "crate_b-00000001a", 20 * 3600, false, now);
+        // What a quick check notes about its state is no reason to keep it.
+        let put = |dir: &Path, name: &str, age: u64| {
+            fs::write(dir.join(name), b"what it was made under").unwrap();
+            set_mtime(&dir.join(name), age, now);
+            set_mtime(dir, age, now);
+        };
+        for note in crate::diag::INC_NOTES {
+            put(&old_inc, note, 7200);
+            put(&aged_inc, note, 20 * 3600);
+        }
+        let unknown = make_inc_session(&inc, "crate_c-00000001a", 20 * 3600, false, now);
+        put(&unknown, "somebody-elses", 20 * 3600);
         let s_inc = sweep_incremental_dir_at(
             &inc,
             1,
@@ -3034,7 +3071,9 @@ mod tests {
             Some(Duration::from_secs(18 * 3600)),
             Some(1 << 30),
             now,
+            |path| fs::remove_dir_all(path),
         );
+        assert!(unknown.exists());
         assert_eq!(s_inc.removed_dirs, 2);
         assert!(keep_inc.exists());
         assert!(!old_inc.exists());

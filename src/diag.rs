@@ -193,7 +193,9 @@ const MAX_TIMEOUT_SECS: u64 = 86_400;
 const PLAN_MAX_AGE_SECS: u64 = crate::plans::KEPT_FOR;
 const DIAG_OVERLAY_MAX_AGE_SECS: u64 = 48 * 3600;
 const DIAG_OVERLAY_MAX_DIRS: usize = 64;
-const DIAG_OVERLAY_INC_MAX_BYTES: u64 = 2 << 30;
+/// Two large crates have 2 GiB of state between them, and one check in three
+/// goes on from state that is more than an hour old.
+const DIAG_OVERLAY_INC_MAX_BYTES: u64 = 8 << 30;
 const DIAG_OVERLAY_CACHE_MAX_BYTES: u64 = 512 << 20;
 const DIAG_SHARED_MAX_ENTRIES: usize = 256;
 const DIAG_SHARED_MAX_BYTES: u64 = 2 << 30;
@@ -206,6 +208,9 @@ const DIAG_INC_OPTS_FILE: &str = ".jato-opts";
 const SAVED_WITH_ITS_PLAN: u64 = 600;
 /// Beside a crate's saved state: which sources it was made of.
 const DIAG_INC_SEEN_FILE: &str = ".jato-seen";
+/// Everything a check writes into a crate's directory of compiler state.
+/// A sweep that finds a file it doesn't know there leaves the state alone.
+pub(crate) const INC_NOTES: [&str; 2] = [DIAG_INC_OPTS_FILE, DIAG_INC_SEEN_FILE];
 // Cannot match a 32-byte options digest. Until a local compilation
 // succeeds, leave this overlay cold instead of importing the same donor.
 const REJECTED_SESSION: &[u8] = b"rejected";

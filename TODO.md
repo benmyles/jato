@@ -4,6 +4,9 @@
 
 - [x] Compile a crate of a direct check as soon as those below have written their metadata, not when their compilers have also saved their state, which was about 8% of the time that 110 checks spent compiling (0.22.336). Going by each crate’s own dependencies would bring nothing on top: with every compiler waited for to its end it was 19,953 s level by level and 19,908 s crate by crate.
 - [x] Read the plans of a direct check ahead and decode them on several threads, and look at the libraries it needs on several (0.22.336).
+- [x] Sweep the state of direct checks: a note of Jato’s own beside it had kept all of it since 0.22.9, 200 GB on one host (0.22.336).
+- [x] Tidy the overlays beside a check instead of before it (0.22.336).
+- [ ] Compress rustc’s dependency graphs. Btrfs judges them by samples and never compresses them, though they shrink to half: 2,156 of them took 330 GB on one host.
 - [ ] Do the same for a single test, which prepares and compiles its crates one step after the other (`src/direct_test.rs`).
 - [x] Start a compiler from another checkout’s state where its own was saved under other options or is far from the sources: 31 of 219 crates in 28 target directories had such state (0.22.335).
 - [x] Have a page of the index that is read count as used, without reading more than is asked for (0.22.335).

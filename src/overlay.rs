@@ -14,7 +14,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) fn tracks_unused_externs(args: &[Vec<u8>]) -> bool {
     // The force-warn flag survives in older plans even though the
@@ -298,6 +301,7 @@ impl IncIdentity {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Pool {
     pub folder: &'static str,
     pub locks: &'static str,
@@ -314,6 +318,39 @@ pub(crate) struct Overlay {
     _lock: OfdLock,
     ephemeral: bool,
     pub previous_deps: Option<PathBuf>,
+    _tidying: Option<Tidying>,
+}
+
+/// What a pool tidies while whoever took an overlay from it goes on.
+struct Tidying {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Tidying {
+    /// None where the system has no thread to give. What is left to do
+    /// waits for the next one then.
+    fn start(tidy: impl FnOnce(&AtomicBool) + Send + 'static) -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("jato-tidy".to_owned())
+            .spawn(move || tidy(&told))
+            .ok()?;
+        Some(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Tidying {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Drop for Overlay {
@@ -349,6 +386,116 @@ pub(crate) fn reset_dir(path: &Path) -> io::Result<()> {
     ensure_dir(path)?;
     if fs::read_dir(path)?.next().transpose()?.is_some() {
         fs::remove_dir_all(path)?;
+        fs::create_dir(path)?;
+    }
+    Ok(())
+}
+
+/// What a directory is called once nobody goes by it. Its files go when
+/// there is time, and whoever finds the name may take them away.
+const PUT_ASIDE: &str = "gone-";
+
+pub(crate) fn is_put_aside(name: &str) -> bool {
+    name.strip_prefix(PUT_ASIDE)
+        .is_some_and(|rest| hex_name(rest, 32))
+}
+
+/// Take a directory out of the way with one change to the filesystem. An
+/// overlay is a tree of its own, and nothing can be moved out of one: the
+/// new name is beside the old one.
+fn put_aside(dir: &Path) -> io::Result<PathBuf> {
+    let first = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for i in 0..32 {
+        let to = dir.with_file_name(format!("{PUT_ASIDE}{:032x}", first + i));
+        match fs::symlink_metadata(&to) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            _ => continue,
+        }
+        fs::rename(dir, &to)?;
+        return Ok(to);
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+/// Whoever tidies beside a command stops with it, and gives the filesystem
+/// a rest after each large file. Btrfs gives the space of files back while
+/// everybody else who changes one waits: at four times this pace a command
+/// started meanwhile stood still for four seconds. None: tidying is all
+/// there is to do.
+#[derive(Clone, Copy)]
+struct Beside<'a>(Option<&'a AtomicBool>);
+
+impl Beside<'_> {
+    const BYTES_A_MILLISECOND: u64 = 512 << 10;
+
+    fn is_over(self) -> bool {
+        self.0.is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
+
+    fn rest_after(self, bytes: u64) {
+        if self.0.is_none() {
+            return;
+        }
+        let until = Instant::now() + Duration::from_millis(bytes / Self::BYTES_A_MILLISECOND);
+        while !self.is_over() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            thread::sleep(left.min(Duration::from_millis(20)));
+        }
+    }
+}
+
+/// Remove a directory that was put aside, one file at a time, as long as
+/// there is time. Whoever comes next goes on with what is left, and two may
+/// do so at once.
+fn remove_put_aside(dir: &Path, beside: Beside<'_>) -> io::Result<()> {
+    let gone = |result: io::Result<()>| match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        if beside.is_over() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_put_aside(&entry.path(), beside)?;
+        } else {
+            let bytes = entry.metadata().map_or(0, |meta| meta.len());
+            gone(fs::remove_file(entry.path()))?;
+            beside.rest_after(bytes);
+        }
+    }
+    gone(fs::remove_dir(dir))
+}
+
+/// What was put aside in an overlay and is still there.
+fn put_aside_in(overlay: &Path) -> Vec<PathBuf> {
+    [overlay.to_owned(), overlay.join("inc")]
+        .iter()
+        .filter(|dir| sweep::is_real_dir(dir))
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_put_aside))
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// `reset_dir`, with what the directory held put aside.
+fn empty_dir(path: &Path) -> io::Result<()> {
+    ensure_dir(path)?;
+    if fs::read_dir(path)?.next().transpose()?.is_some() {
+        put_aside(path)?;
         fs::create_dir(path)?;
     }
     Ok(())
@@ -1077,6 +1224,10 @@ pub(crate) fn hex_name(name: &str, len: usize) -> bool {
     name.len() == len && name.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+/// How many times as long as between two looks at all overlays one that was
+/// swept is left alone.
+const SELDOM: u32 = 12;
+
 impl Pool {
     fn try_lock(&self, cache: &Path, name: &str) -> Result<Option<OfdLock>> {
         OfdLock::try_lock(cache, self.locks, key_offset(self.domain, name.as_bytes()))
@@ -1101,6 +1252,7 @@ impl Pool {
 
     fn prepare(&self, cache: &Path, name: &str, deps_mode: Dependencies<'_>) -> Result<Overlay> {
         ensure!(hex_name(name, 16), "invalid overlay key");
+        let begun = Instant::now();
         let root = cache.join(self.folder);
         ensure_dir(&root)?;
         let mut overlay = if let Some(lock) = self.try_lock(cache, name)? {
@@ -1111,6 +1263,7 @@ impl Pool {
                 _lock: lock,
                 ephemeral: false,
                 previous_deps: None,
+                _tidying: None,
             }
         } else {
             self.temporary(cache, &root)?
@@ -1124,7 +1277,7 @@ impl Pool {
             // whole verified units can return to the new search directory.
             let previous = overlay.dir.join("previous-deps");
             match fs::symlink_metadata(&previous) {
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&previous)?,
+                Ok(meta) if meta.is_dir() => drop(put_aside(&previous)?),
                 Ok(_) => bail!("invalid previous dependency directory"),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e.into()),
@@ -1136,11 +1289,11 @@ impl Pool {
         }
         match deps_mode {
             Dependencies::Run(libraries) => run_libraries(&deps, libraries)?,
-            _ => reset_dir(&deps)?,
+            _ => empty_dir(&deps)?,
         }
         let target = overlay.dir.join("target");
         match fs::symlink_metadata(&target) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(target)?,
+            Ok(meta) if meta.is_dir() => drop(put_aside(&target)?),
             Ok(_) => bail!("invalid overlay target at {}", target.display()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -1151,9 +1304,34 @@ impl Pool {
         if !overlay.ephemeral {
             let now = SystemTime::now();
             self.sweep_one(&overlay.dir, now);
-            self.prune(cache, Some(name));
+            // Nobody has to wait until what the last command left is
+            // gone and the other checkouts' overlays are looked at.
+            let gone = put_aside_in(&overlay.dir);
+            let due = self.prune_due(&root, now);
+            if due || !gone.is_empty() {
+                let (pool, cache, name) = (*self, cache.to_owned(), name.to_owned());
+                overlay._tidying = Tidying::start(move |stop| {
+                    for dir in gone {
+                        let _ = remove_put_aside(&dir, Beside(Some(stop)));
+                    }
+                    if due {
+                        pool.tidy(&cache, Some(&name), Beside(Some(stop)));
+                    }
+                });
+            }
+        }
+        let taken = begun.elapsed();
+        if taken >= Duration::from_millis(100) {
+            crate::command::log(
+                "overlay",
+                format_args!("taken folder={} ms={}", self.folder, taken.as_millis()),
+            );
         }
         Ok(overlay)
+    }
+
+    fn prune_due(&self, root: &Path, now: SystemTime) -> bool {
+        sweep::overlay_sweep_due(root, sweep::sweep_interval().min(self.max_age), now)
     }
 
     fn temporary(&self, cache: &Path, root: &Path) -> Result<Overlay> {
@@ -1175,6 +1353,7 @@ impl Pool {
                         _lock: lock,
                         ephemeral: true,
                         previous_deps: None,
+                        _tidying: None,
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1184,13 +1363,16 @@ impl Pool {
         bail!("could not reserve a temporary {} overlay", self.folder)
     }
 
+    /// Put aside what an overlay holds too much of. Little of it changes
+    /// from one command to the next, and all of its directories are read.
     fn sweep_one(&self, dir: &Path, now: SystemTime) {
-        if !sweep::overlay_sweep_due(dir, sweep::sweep_interval(), now) {
+        if !sweep::overlay_sweep_due(dir, sweep::sweep_interval() * SELDOM, now) {
             return;
         }
         let grace = sweep::incremental_grace();
         let max_age = sweep::incremental_max_age();
-        let keep = usize::from(sweep::keep_incremental() > 0);
+        // A library and its tests have state of their own.
+        let keep = 2 * usize::from(sweep::keep_incremental() > 0);
         if keep > 0 || max_age.is_some() {
             sweep::sweep_incremental_dir_at(
                 &dir.join("inc"),
@@ -1199,6 +1381,7 @@ impl Pool {
                 max_age,
                 Some(self.inc_bytes),
                 now,
+                |dir| put_aside(dir).map(drop),
             );
             sweep::sweep_overlay_cache_at(
                 &dir.join("cache"),
@@ -1225,7 +1408,7 @@ impl Pool {
             if sweep::is_real_dir(&path)
                 && fs::read_dir(&path)
                     .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
-                && fs::remove_dir_all(path).is_ok()
+                && put_aside(&path).is_ok()
             {
                 reclaimed = true;
             }
@@ -1236,10 +1419,13 @@ impl Pool {
     /// Explicit maintenance passes None and can run before the next interval.
     /// Automatic callers skip scanning the shared shards on every request.
     pub fn prune(&self, cache: &Path, current: Option<&str>) {
+        self.tidy(cache, current, Beside(None));
+    }
+
+    fn tidy(&self, cache: &Path, current: Option<&str>, beside: Beside<'_>) {
         let root = cache.join(self.folder);
         let now = SystemTime::now();
-        let interval = sweep::sweep_interval().min(self.max_age);
-        let due = || current.is_none() || sweep::overlay_sweep_due(&root, interval, now);
+        let due = || current.is_none() || self.prune_due(&root, now);
         if !sweep::is_real_dir(&root) || !due() {
             return;
         }
@@ -1252,8 +1438,21 @@ impl Pool {
         let Ok(entries) = fs::read_dir(&root) else {
             return;
         };
+        // The others need not look as well, and whoever has to stop in the
+        // middle of it leaves the rest to the next.
+        let _ = mark(&root.join(".last-swept"));
+        let remove = |dir: &Path| {
+            // Without its mark an overlay is nobody's and would stay.
+            // Nothing is left of the name before any of its files goes.
+            if let Ok(gone) = put_aside(dir) {
+                let _ = remove_put_aside(&gone, beside);
+            }
+        };
         let mut persistent = Vec::new();
         for entry in entries.flatten() {
+            if beside.is_over() {
+                return;
+            }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
@@ -1269,8 +1468,10 @@ impl Pool {
                     && sweep::is_real_dir(&dir)
                     && last_use(&dir).is_some()
                 {
-                    let _ = fs::remove_dir_all(&dir);
+                    remove(&dir);
                 }
+            } else if is_put_aside(&name) {
+                let _ = remove_put_aside(&dir, beside);
             } else if hex_name(&name, 16)
                 && let Some(used) = last_use(&dir)
             {
@@ -1284,13 +1485,18 @@ impl Pool {
         // only takes on one additional tree of scratch files.
         let mut reclaimed = false;
         let grace = sweep::incremental_grace();
+        let interval = sweep::sweep_interval() * SELDOM;
         for (idx, (used, name, dir)) in persistent.into_iter().enumerate().rev() {
-            let expired =
-                idx >= budget || now.duration_since(used).unwrap_or_default() >= self.max_age;
-            if !expired && !sweep::overlay_sweep_due(&dir, sweep::sweep_interval(), now) {
+            if beside.is_over() {
+                return;
+            }
+            let idle = now.duration_since(used).unwrap_or_default();
+            let expired = idx >= budget || idle >= self.max_age;
+            // Whoever uses an overlay sweeps it.
+            if !expired && (idle < grace || !sweep::overlay_sweep_due(&dir, interval, now)) {
                 continue;
             }
-            let Ok(Some(_lock)) = self.try_lock(cache, &name) else {
+            let Ok(Some(lock)) = self.try_lock(cache, &name) else {
                 continue;
             };
             // It could have been selected or replaced after the directory scan.
@@ -1298,21 +1504,23 @@ impl Pool {
                 continue;
             }
             if expired {
-                let _ = fs::remove_dir_all(&dir);
-            } else {
-                if (current.is_none() || !reclaimed)
-                    && now.duration_since(used).unwrap_or_default() >= grace
-                {
-                    reclaimed |= self.release_search_dirs(&dir);
-                }
-                self.sweep_one(&dir, now);
+                remove(&dir);
+                continue;
+            }
+            if current.is_none() || !reclaimed {
+                reclaimed |= self.release_search_dirs(&dir);
+            }
+            self.sweep_one(&dir, now);
+            // Without the overlay its owner would compile from nothing.
+            drop(lock);
+            for gone in put_aside_in(&dir) {
+                let _ = remove_put_aside(&gone, beside);
             }
         }
         let shared = root.join("shared");
         if sweep::is_real_dir(&shared) {
             (self.prune_shared)(&shared, now, self.max_age);
         }
-        let _ = mark(&root.join(".last-swept"));
     }
 }
 
@@ -1776,6 +1984,132 @@ mod tests {
             pool.prune(cache, None);
             assert!(!owned.exists());
             assert!(legacy.is_dir() && unmarked.is_dir() && foreign.is_dir());
+        }
+    }
+
+    fn long_ago(path: &Path) {
+        fs::File::create(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let begun = Instant::now();
+        while !done() {
+            assert!(begun.elapsed() < Duration::from_secs(60), "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_command_gets_empty_search_dirs_and_the_old_files_go_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        for pool in [crate::diag::OVERLAYS, crate::direct_test::overlays()] {
+            let first = pool.acquire(cache, NAME).unwrap();
+            let dir = first.dir.clone();
+            fs::write(dir.join("deps/dep.rmeta"), b"old").unwrap();
+            fs::create_dir_all(dir.join("target/debug/deps")).unwrap();
+            fs::write(dir.join("target/debug/deps/lib.rlib"), b"old").unwrap();
+            // As if a command had been killed in the middle of it.
+            let left = dir.join(format!("{PUT_ASIDE}{:032x}", 7));
+            let state = dir.join(format!("inc/{PUT_ASIDE}{:032x}", 8));
+            for gone in [&left, &state] {
+                fs::create_dir_all(gone.join("s-1")).unwrap();
+                fs::write(gone.join("s-1/dep-graph.bin"), b"old").unwrap();
+            }
+            drop(first);
+            let next = pool.acquire(cache, NAME).unwrap();
+            assert_eq!(next.dir, dir);
+            assert_eq!(fs::read_dir(dir.join("deps")).unwrap().count(), 0);
+            assert!(!dir.join("target").exists());
+            wait_until("what was put aside stays", || put_aside_in(&dir).is_empty());
+            assert!(!left.exists() && !state.exists());
+        }
+    }
+
+    #[test]
+    fn what_there_was_no_time_for_is_left_to_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("overlay");
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::write(dir.join("a/b/file"), b"old").unwrap();
+        let gone = put_aside(&dir).unwrap();
+        assert!(!dir.exists() && is_put_aside(gone.file_name().unwrap().to_str().unwrap()));
+        let over = AtomicBool::new(true);
+        let error = remove_put_aside(&gone, Beside(Some(&over))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(gone.join("a/b/file").is_file());
+        over.store(false, Ordering::Relaxed);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| remove_put_aside(&gone, Beside(Some(&over))).unwrap());
+            }
+        });
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn only_idle_overlays_are_looked_through_and_seldom() {
+        if sweep::sweep_interval().is_zero() || sweep::incremental_grace().is_zero() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let mut pool = crate::diag::OVERLAYS;
+        pool.max_age = Duration::MAX;
+        let root = cache.join(pool.folder);
+        let (busy, idle) = (root.join(NAME), root.join("1111111111111111"));
+        let state = |dir: &Path| dir.join("inc/crate_a-0000000000001");
+        for dir in [&busy, &idle] {
+            let session = state(dir).join("s-1-2-hash");
+            fs::create_dir_all(&session).unwrap();
+            long_ago(&session.join("dep-graph.bin"));
+            long_ago(&state(dir).join("s-1-2.lock"));
+            for note in crate::diag::INC_NOTES {
+                long_ago(&state(dir).join(note));
+            }
+            for dir in [&session, &state(dir)] {
+                fs::File::open(dir)
+                    .unwrap()
+                    .set_modified(SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
+        }
+        mark(&busy.join(".last-used")).unwrap();
+        long_ago(&idle.join(".last-used"));
+        pool.prune(cache, None);
+        assert!(state(&busy).exists());
+        assert!(!state(&idle).exists() && put_aside_in(&idle).is_empty());
+        assert!(!busy.join(".last-swept").exists());
+        // The state that comes now stays for a while, however old it is.
+        fs::rename(state(&busy), state(&idle)).unwrap();
+        pool.prune(cache, None);
+        assert!(state(&idle).exists());
+        long_ago(&idle.join(".last-swept"));
+        pool.prune(cache, None);
+        assert!(!state(&idle).exists());
+    }
+
+    #[test]
+    fn whoever_takes_an_overlay_has_the_others_tidied_beside_the_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        for mut pool in [crate::diag::OVERLAYS, crate::direct_test::overlays()] {
+            pool.max_age = Duration::from_secs(3600);
+            let root = cache.join(pool.folder);
+            let other = root.join("1111111111111111");
+            fs::create_dir_all(other.join("inc")).unwrap();
+            long_ago(&other.join(".last-used"));
+            // An overlay whose removal was broken off has no mark.
+            let begun = root.join(format!("{PUT_ASIDE}{:032x}", 9));
+            fs::create_dir_all(begun.join("inc")).unwrap();
+            let held = pool.acquire(cache, NAME).unwrap();
+            wait_until("an expired overlay stays", || {
+                !other.exists() && !begun.exists()
+            });
+            assert!(held.dir.is_dir());
         }
     }
 
