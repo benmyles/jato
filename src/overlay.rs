@@ -1975,7 +1975,9 @@ mod tests {
         let cache = tmp.path();
         for mut pool in [crate::diag::OVERLAYS, crate::direct_test::overlays()] {
             let root = cache.join(pool.folder);
-            let normal = pool.acquire(cache, NAME).unwrap();
+            let mut normal = pool.acquire(cache, NAME).unwrap();
+            // While its thread looks at the others, nobody else does.
+            normal._tidying = None;
             let mut other = pool.acquire(cache, NAME).unwrap();
             let third = pool.acquire(cache, NAME).unwrap();
             assert_ne!(other.dir, normal.dir);

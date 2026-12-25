@@ -734,8 +734,10 @@ mod tests {
 
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
-        for freed in [2, 3] {
-            std::thread::scope(|scope| -> Result<()> {
+        // Whether the batch had to wait: on a busy host it can enter the
+        // queue and first look at the slots when one is free already.
+        let round = |freed| {
+            std::thread::scope(|scope| -> Result<bool> {
                 let a = IndexLock::lock(dir)?.0;
                 assert!(a.defer(&[[2; 33]; 16], &[]));
                 let b = IndexLock::lock(dir)?.0;
@@ -758,15 +760,23 @@ mod tests {
                 // on 4 may have hundreds of slow file removals left.
                 drop(first);
                 let (resumed, waited) = rx.recv_timeout(Duration::from_secs(5))??;
-                assert!(waited && resumed.retirement_wait().is_some());
+                let said = resumed.retirement_wait().is_some();
+                assert!(waited || !said);
                 assert!(vacant(freed)?.is_none());
                 assert!(vacant(5)?.is_some());
                 assert!(resumed.defer(&[[7; 33]; 16], &[]));
                 assert!(vacant(1)?.is_some());
                 drop((resumed, other, dedicated));
                 assert!(IndexLock::try_lock(dir)?.is_some());
-                Ok(())
-            })?;
+                Ok(said)
+            })
+        };
+        for freed in [2, 3] {
+            let mut left = 50;
+            while !round(freed)? {
+                left -= 1;
+                assert!(left > 0, "a batch that waited for its slot never said so");
+            }
         }
         Ok(())
     }
@@ -779,49 +789,60 @@ mod tests {
         use std::time::Instant;
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
-        std::thread::scope(|scope| -> Result<()> {
-            let a = IndexLock::lock(dir)?.0;
-            assert!(a.defer(&[[2; 33]; 16], &[]));
-            let b = IndexLock::lock(dir)?.0;
-            assert!(b.defer(&[[3; 33]; 16], &[]));
-            let dedicated = IndexLock::for_retirement(dir, 16)?.0;
-            assert!(dedicated.retirement_wait().is_none());
-            assert!(dedicated.defer(&[[4; 33]; 16], &[]));
-            let head = scope.spawn(|| -> Result<()> {
-                let (lock, waited) = IndexLock::for_retirement(dir, 16)?;
-                assert!(waited && lock.retirement_wait().is_some());
-                assert!(lock.defer(&[[7; 33]; 16], &[]));
-                Ok(())
-            });
-            let vacant = |byte| OfdLock::try_lock(dir, "index-writer", byte);
-            let until = Instant::now() + Duration::from_secs(10);
-            while vacant(5)?.is_some() {
-                assert!(Instant::now() < until, "no batch entered the queue");
-                std::thread::yield_now();
-            }
-            let writer = vacant(1)?.expect("a batch waiting for a slot must not block the writer");
-            let next = IndexLock::open(dir)?;
-            assert!(!next.try_retirement_slot()?);
-            let (tx, rx) = mpsc::channel();
-            scope.spawn(move || {
-                let result = next.queue_retirement().map(|_| next);
-                let _ = tx.send(result);
-            });
-            drop(a);
-            drop(dedicated);
-            // The first batch is waiting for our writer. Its successor
-            // can already take 2, without waiting for 4 a second time.
-            let next = rx.recv_timeout(Duration::from_secs(10))??;
-            assert!(vacant(2)?.is_none());
-            assert!(vacant(4)?.is_none());
-            assert!(vacant(5)?.is_some());
-            drop(writer);
-            head.join().unwrap()?;
-            drop(next);
-            drop(b);
-            assert!(IndexLock::try_lock(dir)?.is_some());
-            Ok(())
-        })
+        // Whether the first batch had to wait for its slot, as above. For
+        // the writer it always has to.
+        let round = || {
+            std::thread::scope(|scope| -> Result<bool> {
+                let a = IndexLock::lock(dir)?.0;
+                assert!(a.defer(&[[2; 33]; 16], &[]));
+                let b = IndexLock::lock(dir)?.0;
+                assert!(b.defer(&[[3; 33]; 16], &[]));
+                let dedicated = IndexLock::for_retirement(dir, 16)?.0;
+                assert!(dedicated.retirement_wait().is_none());
+                assert!(dedicated.defer(&[[4; 33]; 16], &[]));
+                let head = scope.spawn(|| -> Result<bool> {
+                    let (lock, waited) = IndexLock::for_retirement(dir, 16)?;
+                    assert!(waited);
+                    assert!(lock.defer(&[[7; 33]; 16], &[]));
+                    Ok(lock.retirement_wait().is_some())
+                });
+                let vacant = |byte| OfdLock::try_lock(dir, "index-writer", byte);
+                let until = Instant::now() + Duration::from_secs(10);
+                while vacant(5)?.is_some() {
+                    assert!(Instant::now() < until, "no batch entered the queue");
+                    std::thread::yield_now();
+                }
+                let writer =
+                    vacant(1)?.expect("a batch waiting for a slot must not block the writer");
+                let next = IndexLock::open(dir)?;
+                assert!(!next.try_retirement_slot()?);
+                let (tx, rx) = mpsc::channel();
+                scope.spawn(move || {
+                    let result = next.queue_retirement().map(|_| next);
+                    let _ = tx.send(result);
+                });
+                drop(a);
+                drop(dedicated);
+                // The first batch is waiting for our writer. Its successor
+                // can already take 2, without waiting for 4 a second time.
+                let next = rx.recv_timeout(Duration::from_secs(10))??;
+                assert!(vacant(2)?.is_none());
+                assert!(vacant(4)?.is_none());
+                assert!(vacant(5)?.is_some());
+                drop(writer);
+                let said = head.join().unwrap()?;
+                drop(next);
+                drop(b);
+                assert!(IndexLock::try_lock(dir)?.is_some());
+                Ok(said)
+            })
+        };
+        let mut left = 50;
+        while !round()? {
+            left -= 1;
+            assert!(left > 0, "a batch that waited for its slot never said so");
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

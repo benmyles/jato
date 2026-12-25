@@ -407,6 +407,22 @@ pub fn last(cache: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Until nobody has the report open any more. A child that another
+    /// test starts holds a copy of every open file until it runs its
+    /// program, and on a busy host that takes a while.
+    #[cfg(target_os = "linux")]
+    fn let_go(path: &Path) {
+        use crate::ofd_lock::fcntl_ofd_type;
+        let file = report_file(path, true).unwrap();
+        let lock = |kind| fcntl_ofd_type(&file, libc::F_OFD_SETLK, kind, 0);
+        let begun = std::time::Instant::now();
+        while lock(libc::F_WRLCK as _).is_err() {
+            assert!(begun.elapsed().as_secs() < 60, "a closed report stays open");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        lock(libc::F_UNLCK as _).unwrap();
+    }
+
     #[test]
     fn a_writer_a_child_and_a_reader_each_keep_the_open_report() {
         use std::io::Seek;
@@ -453,6 +469,10 @@ mod tests {
         #[cfg(target_os = "linux")]
         let supported = reuse::marked(&first, &id) && old.mode() & 0o7777 == 0o600;
         drop(first);
+        #[cfg(target_os = "linux")]
+        if supported {
+            let_go(&path);
+        }
         let latest = format!("{id}.2\nJato diag\n");
         let second = publish(&path, &id, &latest).unwrap();
         let same = old.ino() == second.metadata().unwrap().ino();
