@@ -5007,6 +5007,19 @@ fn nobody_waits_for_a_compilation_whose_result_stays_in_another_checkout() {
     assert!(child.wait().unwrap().success(), "{}", read());
     let second = read();
     assert_ne!(place(&second, "high"), place(&first, "high"), "{second}");
+    // Whoever asks later why the build took so long is told.
+    let said = explained(&p, &roots[1], "low");
+    let waited = |line: &String| {
+        line.strip_prefix("waited ")
+            .and_then(|line| line.split_once(" ms for another compilation of this command"))
+            .is_some_and(|(ms, _)| ms.parse::<u64>().is_ok())
+    };
+    assert_eq!(
+        said.iter().filter(|line| waited(line)).count(),
+        1,
+        "{said:?}"
+    );
+    assert!(!explained(&p, &roots[1], "high").iter().any(waited));
     drop(upper);
     // Two that are measured by it make everybody's: the later one waits.
     let kept_so_far = p.temp.path().join("kept");

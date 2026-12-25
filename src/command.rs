@@ -24599,14 +24599,21 @@ fn queue(
     let offset = crate::ofd_lock::key_offset("jato recipe coalesce v2", &key);
     log(job.name(), format_args!("recipes.lock byte={offset}"));
     let dir = store.dir.clone();
-    crate::ofd_lock::RecipeLock::take(&dir, offset, || {
-        log(
-            job.name(),
-            "waiting for another compilation of this command",
-        );
+    let start = Instant::now();
+    let ticket = crate::ofd_lock::RecipeLock::take(&dir, offset, || {
+        let line = "waiting for another compilation of this command";
+        job.explain(line);
+        log(job.name(), line);
         store.flush();
     })
-    .ok()
+    .ok()?;
+    if ticket.waited {
+        let ms = start.elapsed().as_millis();
+        job.explain(&format!(
+            "waited {ms} ms for another compilation of this command"
+        ));
+    }
+    Some(ticket)
 }
 
 /// The steps between finding no result and running the command: take this
