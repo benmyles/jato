@@ -4793,6 +4793,8 @@ impl Store {
         let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted.entries > 0);
         let force = evicted.force_sync;
         wg.record_removals(trimmed, evicted);
+        #[cfg(target_os = "linux")]
+        wg.offer_removals(&self.tables, &self.dir)?;
         wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
         self.stamps.note_publication("remote fetch", false);
         self.remember_build_location(key, record);
@@ -8593,6 +8595,8 @@ impl Store {
         };
         let result = self.insert_submission(&mut wg, &mut guard, item)?;
         if !matches!(result, Publication::Declined(_)) {
+            #[cfg(target_os = "linux")]
+            wg.offer_removals(&self.tables, &self.dir)?;
             wg.finish_with_policy(&self.env, &self.stamps, result.force(), policy, move || {
                 guard.commit();
                 drop(queue.take());
@@ -8699,6 +8703,8 @@ impl Store {
             force = evicted.force_sync;
             wg.record_group_eviction(evicted);
         }
+        #[cfg(target_os = "linux")]
+        wg.offer_removals(&self.tables, &self.dir)?;
         wg.finish_unit(&self.env, &self.stamps, force, sync, || {
             guard.commit();
             drop(queue.take());
@@ -9970,9 +9976,11 @@ fn evict_with_headroom(
     let used = index::usage_rw(rw, tables)?;
     let mut effective_limit = limit;
     let mut effective_target = target;
+    let mut headroom = None;
     if enforce_headroom && used > HEADROOM_MIN_KEEP {
-        let deficit = filesystem_deficit(dir).unwrap_or_default();
-        if deficit > 0 {
+        let deficit = filesystem_deficit(dir);
+        headroom = Some(deficit == Some(0));
+        if let Some(deficit) = deficit.filter(|d| *d > 0) {
             let headroom_limit = used.saturating_sub(deficit).max(HEADROOM_MIN_KEEP);
             if headroom_limit < effective_limit {
                 effective_limit = headroom_limit;
@@ -9980,7 +9988,7 @@ fn evict_with_headroom(
             }
         }
     }
-    index::evict_entries(
+    let mut evicted = index::evict_entries(
         rw,
         tables,
         dir,
@@ -9988,7 +9996,9 @@ fn evict_with_headroom(
         effective_target,
         now_us,
         contended,
-    )
+    )?;
+    evicted.headroom = headroom;
+    Ok(evicted)
 }
 
 fn entry_older_than(entry: &fs::DirEntry, age_secs: u64, now: SystemTime) -> bool {
@@ -12232,8 +12242,31 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_published_replacement_finishes_its_unlinks_and_preserves_shared_objects() -> Result<()> {
+        replace_twice(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sweep_spares_files_adopted_after_a_publisher_handed_them_on() -> Result<()> {
+        replace_twice(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn replace_twice(queued: bool) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::at(dir.path().join("cache"))?;
+        let _worker = if queued {
+            Some(crate::ofd_lock::IndexLock::try_worker(&store.dir)?.unwrap())
+        } else {
+            None
+        };
+        let sweep = || InlineSweep {
+            start: 0,
+            count: 256,
+            grace: 0,
+            legacy_pending: false,
+        };
+        let mut strays = Vec::new();
         let detail = crate::command::encode_detail(0, b"", b"");
         let recipe = [13; 32];
         let mut prior = Vec::new();
@@ -12267,13 +12300,34 @@ mod tests {
             assert_eq!(*key.get_or_insert(published), published);
             assert!(paths.iter().all(|p| p.exists()));
             for (i, path) in std::mem::replace(&mut prior, paths).iter().enumerate() {
-                assert_eq!(path.exists(), i == 0);
+                assert_eq!(path.exists(), queued || i == 0);
+            }
+            if queued && generation == 2 {
+                strays = sweep().candidates(&store)?;
+                assert_eq!(strays.len(), 8);
             }
         }
         let counts = store.stats(false)?.counters;
-        assert_eq!(counts["index_unlinks"], 16);
-        assert_eq!(counts["index_deferred_unlinks"], 16);
+        let direct = if queued { 0 } else { 16 };
+        assert_eq!(counts["index_unlinks"], direct);
+        assert_eq!(counts["index_deferred_unlinks"], direct);
         assert_eq!(counts.get("index_unlink_us").copied().unwrap_or(0), 0);
+        if queued {
+            assert_eq!(counts["index_room_queued"], 2);
+            assert_eq!(counts["index_room_names"], 16);
+            // An older Jato knows nothing about queued names. A sweep
+            // that saw the first generation go must spare it now it is
+            // back. The next pass finds the second generation instead.
+            let writer = WriteGuard::begin(&store.env, &store.dir, "strays")?;
+            for file in strays {
+                file.remove_if_still_stray(&writer.tx, &store.tables, 0)?;
+            }
+            drop(writer);
+            assert_eq!(sweep().candidates(&store)?.len(), 8);
+            sweep().run(&store)?;
+            assert!(sweep().candidates(&store)?.is_empty());
+            assert!(prior.iter().all(|p| p.exists()));
+        }
         let rows = store.stamps.churn();
         let old = &rows["unknown"];
         assert_eq!(old.superseded, 2);
@@ -12287,7 +12341,10 @@ mod tests {
         assert_eq!((last.retired, last.evicted), (1, 0));
         assert_eq!(last.retired_bytes, charge);
         assert!(prior.iter().all(|p| !p.exists()));
-        assert_eq!(store.stats(false)?.counters["index_deferred_unlinks"], 16);
+        assert_eq!(
+            store.stats(false)?.counters["index_deferred_unlinks"],
+            direct
+        );
         Ok(())
     }
 

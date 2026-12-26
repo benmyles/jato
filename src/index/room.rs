@@ -1,17 +1,149 @@
 //! Make room while Cargo runs. A publisher still enforces the limit.
-//! The worker can disappear at any point. Keep one list of names in
+//! The worker can disappear at any point. Keep batches of names in
 //! the transaction that drops their last references, and check them
-//! again before unlinking. Only the worker ever consumes that list.
+//! again before unlinking. Only the worker ever consumes the queue.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::park_timeout;
 
-const FILES: &[u8] = b"room_files";
-const DONE: &[u8] = b"room_done";
+const QUEUE: &[u8] = b"room_queue";
+const SLOTS: u8 = 64;
 const ROWS: usize = 8;
 const RESERVE: usize = 8;
 const CHECKPOINT: usize = 128;
+
+// One immutable value per batch. A publisher reads only the six-byte
+// header and writes its own names. Count even a partly drained batch in
+// full so a stalled queue can never hold more than UNLINK_BATCH names.
+#[derive(Default)]
+struct Queue {
+    head: u8,
+    batches: u8,
+    names: u16,
+    done: u16,
+}
+
+fn slot(at: u8) -> [u8; 11] {
+    let mut key = *b"room_batch\0";
+    key[10] = at;
+    key
+}
+
+impl Queue {
+    fn read(view: &impl crate::retain::Reads, tables: &Tables) -> Result<Option<Self>> {
+        let Some(raw) = view.read(tables.settings, QUEUE)? else {
+            return Ok(Some(Self::default()));
+        };
+        let &[head, batches, n, m, d, e] = raw else {
+            return Ok(None);
+        };
+        let names = u16::from_le_bytes([n, m]);
+        let done = u16::from_le_bytes([d, e]);
+        Ok((head < SLOTS
+            && (1..=SLOTS).contains(&batches)
+            && (usize::from(batches)..=UNLINK_BATCH).contains(&usize::from(names))
+            && done < names)
+            .then_some(Self {
+                head,
+                batches,
+                names,
+                done,
+            }))
+    }
+
+    fn save(&self, rw: &mut RwTxn<'_>, tables: &Tables) -> Result<()> {
+        if self.batches == 0 {
+            rw.del(tables.settings, QUEUE)?;
+        } else {
+            let [n, m] = self.names.to_le_bytes();
+            let [d, e] = self.done.to_le_bytes();
+            rw.put(
+                tables.settings,
+                QUEUE,
+                &[self.head, self.batches, n, m, d, e],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn push(mut self, rw: &mut RwTxn<'_>, tables: &Tables, names: &[[u8; 33]]) -> Result<bool> {
+        if self.batches == SLOTS
+            || names.is_empty()
+            || usize::from(self.names) + names.len() > UNLINK_BATCH
+        {
+            return Ok(false);
+        }
+        let tail = slot((self.head + self.batches) % SLOTS);
+        if !rw.put_if_absent(tables.settings, &tail, names.as_flattened())? {
+            return Ok(false);
+        }
+        self.batches += 1;
+        self.names += names.len() as u16;
+        self.save(rw, tables)?;
+        Ok(true)
+    }
+}
+
+impl WriteGuard<'_> {
+    /// The last step of a publication. Do this only after the last
+    /// group member has checked the names that earlier members gave up.
+    pub(crate) fn offer_removals(&mut self, tables: &Tables, dir: &Path) -> Result<()> {
+        let Some((variants, capacity)) = &mut self.timing.removals else {
+            return Ok(());
+        };
+        let variant_names = variants.unlinks;
+        let count = variant_names + capacity.unlinks;
+        if count == 0 {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let outcome = if std::env::var_os("JATO_TRIM_AHEAD").is_some_and(|v| v == "0") {
+            "index_room_disabled"
+        } else if !self.ofd.worker_present() {
+            "index_room_no_worker"
+        } else if count > UNLINK_BATCH as u64 {
+            "index_room_oversize"
+        } else if !capacity
+            .headroom
+            .unwrap_or_else(|| crate::cas::filesystem_deficit(dir) == Some(0))
+        {
+            "index_room_pressure"
+        } else if let Some(queue) = Queue::read(&self.tx, tables)? {
+            // A spill always contains at least one full batch plus a
+            // tail, so the size check above excluded it.
+            let both;
+            let names = match (variants.in_memory_names(), capacity.in_memory_names()) {
+                (Some(a), Some(b)) => {
+                    both = [a, b].concat();
+                    &both[..]
+                }
+                (Some(a), None) | (None, Some(a)) => a,
+                _ => &[],
+            };
+            if names.len() as u64 == count && queue.push(&mut self.tx, tables, names)? {
+                variants.files = None;
+                capacity.files = None;
+                variants.unlinks = 0;
+                capacity.unlinks = 0;
+                add_counter(&mut self.tx, tables, b"index_room_names", count as i64)?;
+                "index_room_queued"
+            } else {
+                "index_room_full"
+            }
+        } else {
+            "index_room_invalid"
+        };
+        add_counter(&mut self.tx, tables, outcome.as_bytes(), 1)?;
+        self.timing.room = Some((outcome, count));
+        if variant_names > 0 {
+            variants.elapsed += started.elapsed();
+        } else {
+            capacity.elapsed += started.elapsed();
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct Cache<'a> {
     pub env: &'a Env,
@@ -55,7 +187,7 @@ impl Cache<'_> {
         while !stop.load(Ordering::Acquire) {
             match self.step(&mut cycle, stop) {
                 Ok(Step::Idle) => {
-                    cycle = Cycle::default();
+                    cycle.limit = None;
                     park_timeout(Duration::from_secs(1));
                 }
                 Ok(Step::Busy) => park_timeout(Duration::from_millis(50)),
@@ -69,30 +201,25 @@ impl Cache<'_> {
     }
 
     fn step(&self, cycle: &mut Cycle, stop: &AtomicBool) -> Result<Step> {
-        let ro = self.env.begin_ro()?;
-        let limit = get_u64_setting(&ro, self.tables, b"limit")?.unwrap_or(self.limit);
-        let target = crate::cas::trim_target(limit);
-
-        let pending = ro.exists(self.tables.settings, FILES)?;
-        if !pending {
-            let used = get_counter_ro(&ro, self.tables, b"bytes")?.max(0) as u64;
-            if used <= target
-                || (cycle.limit != Some(limit) && used < target + (limit - target) / 2)
-            {
-                return Ok(Step::Idle);
-            }
-        }
+        // Hold the byte even when below the limit. A publisher replacing
+        // an older result may have files for us at any time.
         if cycle.owner.is_none() {
-            cycle.owner = OfdLock::try_lock(self.dir, "room", 0)?;
-            // Take a new snapshot after acquiring ownership.
+            cycle.owner = IndexLock::try_worker(self.dir)?;
             return Ok(if cycle.owner.is_some() {
                 Step::More
             } else {
                 Step::Idle
             });
         }
-        if pending {
+        let ro = self.env.begin_ro()?;
+        if ro.exists(self.tables.settings, QUEUE)? {
             return self.drain(ro, stop);
+        }
+        let limit = get_u64_setting(&ro, self.tables, b"limit")?.unwrap_or(self.limit);
+        let target = crate::cas::trim_target(limit);
+        let used = get_counter_ro(&ro, self.tables, b"bytes")?.max(0) as u64;
+        if used <= target || (cycle.limit != Some(limit) && used < target + (limit - target) / 2) {
+            return Ok(Step::Idle);
         }
         cycle.limit = Some(limit);
         self.trim(ro, limit, target, stop)
@@ -154,7 +281,7 @@ impl Cache<'_> {
         let before = usage_rw(rw, tables)?;
         if before <= target
             || get_u64_setting_rw(rw, tables, b"limit")?.unwrap_or(self.limit) != limit
-            || rw.exists(tables.settings, FILES)?
+            || rw.exists(tables.settings, QUEUE)?
         {
             return Ok(Step::Idle);
         }
@@ -195,13 +322,11 @@ impl Cache<'_> {
             b"evicted_bytes",
             before.saturating_sub(used) as i64,
         )?;
-        if let Some(mut files) = removed.files.take() {
+        if let Some(files) = removed.files.take() {
             anyhow::ensure!(
-                files.spill.is_none(),
+                files.spill.is_none() && Queue::default().push(rw, tables, &files.records)?,
                 "too many files for a background trim"
             );
-            files.records.sort_unstable_by_key(|name| name[0]);
-            rw.put(tables.settings, FILES, files.records.as_flattened())?;
             removed.unlinks = 0;
         }
         removed.elapsed = start.elapsed();
@@ -211,19 +336,22 @@ impl Cache<'_> {
     }
 
     fn drain(&self, ro: RoTxn<'_>, stop: &AtomicBool) -> Result<Step> {
+        let queue = Queue::read(&ro, self.tables)?.context("invalid room queue")?;
+        let key = slot(queue.head);
         let bytes = ro
-            .get(self.tables.settings, FILES)?
+            .get(self.tables.settings, &key)?
             .context("missing room files")?;
         let (names, tail) = bytes.as_chunks::<33>();
-        let done = get_u64_setting(&ro, self.tables, DONE)?.unwrap_or(0);
+        let count = names.len();
+        let done = usize::from(queue.done);
         anyhow::ensure!(
-            tail.is_empty() && names.len() <= UNLINK_BATCH && done <= names.len() as u64,
+            tail.is_empty() && count <= usize::from(queue.names) && done < count,
             "invalid room files"
         );
-        let end = names.len().min(done as usize + CHECKPOINT);
-        let finished = end == names.len();
-        let next = names[done as usize..end].to_vec();
+        let end = count.min(done + CHECKPOINT);
+        let mut next = names[done..end].to_vec();
         drop(ro);
+        next.sort_unstable_by_key(|name| name[0]);
         for group in next.chunks(RESERVE) {
             if retry(stop, || self.unlink(group, || stop.load(Ordering::Acquire)))?.is_none() {
                 return Ok(Step::Idle);
@@ -234,12 +362,25 @@ impl Cache<'_> {
         else {
             return Ok(Step::Idle);
         };
-        if finished {
-            writer.tx.del(self.tables.settings, FILES)?;
-            writer.tx.del(self.tables.settings, DONE)?;
+        // Publishers can append while we have no lease. Only this
+        // worker advances the head. Preserve the new tail.
+        let mut latest = Queue::read(&writer.tx, self.tables)?.context("invalid room queue")?;
+        anyhow::ensure!(
+            (latest.head, latest.done) == (queue.head, queue.done)
+                && latest.batches >= queue.batches
+                && latest.names >= queue.names,
+            "room queue changed while draining"
+        );
+        if end == count {
+            writer.tx.del(self.tables.settings, &key)?;
+            latest.batches -= 1;
+            latest.names -= count as u16;
+            latest.head = (latest.head + 1) % SLOTS;
+            latest.done = 0;
         } else {
-            set_u64_setting(&mut writer.tx, self.tables, DONE, end as u64)?;
+            latest.done = end as u16;
         }
+        latest.save(&mut writer.tx, self.tables)?;
         writer.commit_deferred(self.env, self.stamps)?;
         Ok(Step::More)
     }
@@ -339,6 +480,230 @@ mod tests {
         Ok(path)
     }
 
+    fn offer<'a>(cache: &Cache<'a>, variant: u64, evict: Option<u64>) -> Result<WriteGuard<'a>> {
+        let Cache {
+            env, tables, dir, ..
+        } = *cache;
+        let mut writer = WriteGuard::begin(env, dir, "publish")?;
+        let variants = Removals::retire(&mut writer.tx, tables, dir, &trim_key(variant))?;
+        let mut capacity = match evict {
+            Some(n) => Removals::retire(&mut writer.tx, tables, dir, &trim_key(n))?,
+            None => Removals::default(),
+        };
+        capacity.headroom = Some(true);
+        writer.record_removals(variants, capacity);
+        writer.offer_removals(tables, dir)?;
+        Ok(writer)
+    }
+
+    #[test]
+    fn a_publisher_can_outlive_the_worker_it_saw_before_commit() -> Result<()> {
+        exercise(|cache| {
+            let Cache {
+                env,
+                tables,
+                dir,
+                stamps,
+                ..
+            } = *cache;
+            let mut rw = env.begin_rw()?;
+            charge_entries(&mut rw, tables, dir, 0..3, 1, 10)?;
+            rw.commit()?;
+            let variant = file(cache, 0, false)?;
+            let evicted = file(cache, 1, false)?;
+            let alone = file(cache, 2, false)?;
+            let worker = IndexLock::try_worker(dir)?.unwrap();
+            drop(offer(cache, 0, Some(1))?);
+            let ro = env.begin_ro()?;
+            assert!(!ro.exists(tables.settings, QUEUE)?);
+            assert!(ro.exists(tables.objects, &trim_key(0))?);
+            assert_eq!(get_counter_ro(&ro, tables, b"index_room_queued")?, 0);
+            drop(ro);
+
+            let writer = offer(cache, 0, Some(1))?;
+            drop(worker);
+            writer.commit_synced(env, stamps)?;
+            offer(cache, 2, None)?.commit_synced(env, stamps)?;
+            assert!(variant.exists() && evicted.exists() && !alone.exists());
+            let ro = env.begin_ro()?;
+            assert!(!ro.exists(tables.objects, &trim_key(0))?);
+            assert!(!ro.exists(tables.objects, &trim_key(1))?);
+            assert_eq!(get_counter_ro(&ro, tables, b"index_room_queued")?, 1);
+            assert_eq!(get_counter_ro(&ro, tables, b"index_room_names")?, 2);
+            assert_eq!(get_counter_ro(&ro, tables, b"index_room_no_worker")?, 1);
+            drop(ro);
+            let mut next = Cycle::default();
+            let stop = AtomicBool::new(false);
+            cache.step(&mut next, &stop)?;
+            cache.step(&mut next, &stop)?;
+            assert!(!variant.exists() && !evicted.exists());
+            assert!(!env.begin_ro()?.exists(tables.settings, QUEUE)?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_a_batch_appended_since_its_snapshot() -> Result<()> {
+        exercise(|cache| {
+            let Cache {
+                env,
+                tables,
+                dir,
+                stamps,
+                ..
+            } = *cache;
+            let mut rw = env.begin_rw()?;
+            charge_entries(&mut rw, tables, dir, 0..2, 1, 10)?;
+            rw.commit()?;
+            let first = file(cache, 0, false)?;
+            let second = file(cache, 1, false)?;
+            let _worker = IndexLock::try_worker(dir)?.unwrap();
+            offer(cache, 0, None)?.commit_synced(env, stamps)?;
+            let before = env.begin_ro()?;
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| offer(cache, 1, None)?.commit_synced(env, stamps))
+                    .join()
+                    .unwrap()
+            })?;
+            let stop = AtomicBool::new(false);
+            cache.drain(before, &stop)?;
+            assert!(!first.exists() && second.exists());
+            let pending = Queue::read(&env.begin_ro()?, tables)?.unwrap();
+            assert_eq!((pending.head, pending.batches, pending.names), (1, 1, 1));
+            cache.drain(env.begin_ro()?, &stop)?;
+            assert!(!second.exists());
+            assert!(!env.begin_ro()?.exists(tables.settings, QUEUE)?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_publisher_keeps_spills_and_removals_needed_for_disk_space() -> Result<()> {
+        exercise(|cache| {
+            let Cache {
+                env,
+                tables,
+                dir,
+                stamps,
+                ..
+            } = *cache;
+            let _worker = IndexLock::try_worker(dir)?.unwrap();
+            let offer = |count: usize, headroom| -> Result<WriteGuard<'_>> {
+                let mut files = PendingUnlinks {
+                    dir: dir.into(),
+                    ..Default::default()
+                };
+                for i in 0..count {
+                    files.push(&trim_key(i as u64), false)?;
+                }
+                let mut writer = WriteGuard::begin(env, dir, "remote_publish")?;
+                writer.record_removals(
+                    Removals::default(),
+                    Removals {
+                        entries: 1,
+                        files: Some(Box::new(files)),
+                        unlinks: count as u64,
+                        headroom: Some(headroom),
+                        ..Default::default()
+                    },
+                );
+                writer.offer_removals(tables, dir)?;
+                Ok(writer)
+            };
+            let path = file(cache, 0, false)?;
+            offer(1, false)?.commit_synced(env, stamps)?;
+            assert!(!path.exists());
+            let spill = offer(UNLINK_BATCH + 1, true)?;
+            assert_eq!(spill.timing.room.unwrap().0, "index_room_oversize");
+            assert!(!spill.tx.exists(tables.settings, QUEUE)?);
+            drop(spill);
+            offer(UNLINK_BATCH, true)?.commit_synced(env, stamps)?;
+            let more = offer(1, true)?;
+            assert_eq!(more.timing.room.unwrap().0, "index_room_full");
+            drop(more);
+            let ro = env.begin_ro()?;
+            assert_eq!(get_counter_ro(&ro, tables, b"index_room_pressure")?, 1);
+            assert_eq!(
+                get_counter_ro(&ro, tables, b"index_room_names")?,
+                UNLINK_BATCH as i64
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_full_queue_survives_a_killed_worker_and_publishers_fall_back() -> Result<()> {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "JATO_TEST_ROOM_OWNER";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let _worker = IndexLock::try_worker(Path::new(&dir))?.unwrap();
+            println!("ready");
+            std::io::stdout().flush()?;
+            // EOF if the parent exits early.
+            std::io::stdin().read_exact(&mut [0])?;
+            return Ok(());
+        }
+        exercise(|cache| {
+            let Cache {
+                env,
+                tables,
+                dir,
+                stamps,
+                ..
+            } = *cache;
+            let mut child = Command::new(std::env::current_exe()?)
+                .args([
+                    "--nocapture",
+                    "a_full_queue_survives_a_killed_worker_and_publishers_fall_back",
+                ])
+                .env(CHILD, dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            assert!(
+                BufReader::new(child.stdout.take().unwrap())
+                    .lines()
+                    .any(|s| s.unwrap().ends_with("ready"))
+            );
+            let mut rw = env.begin_rw()?;
+            charge_entries(&mut rw, tables, dir, 0..4, 1, 10)?;
+            rw.commit()?;
+            let first = file(cache, 0, false)?;
+            let alone = file(cache, 1, false)?;
+            let full = file(cache, 2, false)?;
+            let accepted = file(cache, 3, false)?;
+            offer(cache, 0, None)?.commit_synced(env, stamps)?;
+            let mut rw = env.begin_rw()?;
+            for _ in 1..SLOTS {
+                let queue = Queue::read(&rw, tables)?.unwrap();
+                assert!(queue.push(&mut rw, tables, &[[0; 33]])?);
+            }
+            rw.commit()?;
+            child.kill()?;
+            child.wait()?;
+            offer(cache, 1, None)?.commit_synced(env, stamps)?;
+            let _next = IndexLock::try_worker(dir)?.unwrap();
+            offer(cache, 2, None)?.commit_synced(env, stamps)?;
+            assert!(first.exists() && !alone.exists() && !full.exists());
+            cache.drain(env.begin_ro()?, &AtomicBool::new(false))?;
+            offer(cache, 3, None)?.commit_synced(env, stamps)?;
+            assert!(!first.exists() && accepted.exists());
+            let ro = env.begin_ro()?;
+            let queue = Queue::read(&ro, tables)?.unwrap();
+            assert_eq!((queue.head, queue.batches), (1, SLOTS));
+            assert_eq!(
+                &ro.get(tables.settings, &slot(0))?.unwrap()[..32],
+                &trim_key(3)
+            );
+            assert_eq!(get_counter_ro(&ro, tables, b"index_room_queued")?, 2);
+            assert_eq!(get_counter_ro(&ro, tables, b"index_room_no_worker")?, 1);
+            assert_eq!(get_counter_ro(&ro, tables, b"index_room_full")?, 1);
+            Ok(())
+        })
+    }
+
     #[test]
     fn halfway_into_the_cushion_one_supervisor_starts_and_another_can_finish() -> Result<()> {
         exercise(|cache| {
@@ -351,20 +716,20 @@ mod tests {
             let mut rw = env.begin_rw()?;
             charge_entries(&mut rw, tables, dir, 0..18, 1, 1 << 20)?;
             rw.commit()?;
+            assert!(matches!(cache.step(&mut first, &stop)?, Step::More));
             assert!(matches!(cache.step(&mut first, &stop)?, Step::Idle));
             let mut rw = env.begin_rw()?;
             charge_entries(&mut rw, tables, dir, 18..19, 1, 1 << 20)?;
             rw.commit()?;
             assert!(matches!(cache.step(&mut first, &stop)?, Step::More));
             assert!(matches!(cache.step(&mut other, &stop)?, Step::Idle));
-            assert!(matches!(cache.step(&mut first, &stop)?, Step::More));
-            assert!(env.begin_ro()?.exists(tables.settings, FILES)?);
+            assert!(env.begin_ro()?.exists(tables.settings, QUEUE)?);
             drop(first);
             assert!(matches!(cache.step(&mut other, &stop)?, Step::More));
             assert!(matches!(cache.step(&mut other, &stop)?, Step::More));
             assert!(matches!(cache.step(&mut other, &stop)?, Step::Idle));
             let ro = env.begin_ro()?;
-            assert!(!ro.exists(tables.settings, FILES)?);
+            assert!(!ro.exists(tables.settings, QUEUE)?);
             assert_eq!(get_counter_ro(&ro, tables, b"evicted")?, 1);
             Ok(())
         })
@@ -407,7 +772,7 @@ mod tests {
             ));
             let ro = env.begin_ro()?;
             assert_eq!(get_counter_ro(&ro, tables, b"bytes")? as u64, limit);
-            assert!(!ro.exists(tables.settings, FILES)?);
+            assert!(!ro.exists(tables.settings, QUEUE)?);
             Ok(())
         })
     }
@@ -443,7 +808,7 @@ mod tests {
             ));
             let ro = env.begin_ro()?;
             let names = ro
-                .get(tables.settings, FILES)?
+                .get(tables.settings, &slot(0))?
                 .unwrap()
                 .as_chunks::<33>()
                 .0
@@ -481,7 +846,7 @@ mod tests {
             cache.drain(env.begin_ro()?, &stop)?;
             assert_eq!(fs::read(first)?, b"new");
             assert!(!second.exists());
-            assert!(!env.begin_ro()?.exists(tables.settings, FILES)?);
+            assert!(!env.begin_ro()?.exists(tables.settings, QUEUE)?);
             let counts = cache
                 .stamps
                 .read_counters()
@@ -509,11 +874,11 @@ mod tests {
             let mut files = PendingUnlinks::default();
             files.push(&trim_key(0), false)?;
             let mut rw = env.begin_rw()?;
-            rw.put(tables.settings, FILES, files.records.as_flattened())?;
+            assert!(Queue::default().push(&mut rw, tables, &files.records)?);
             rw.commit()?;
             assert!(cache.drain(env.begin_ro()?, &stop).is_err());
             assert_eq!(fs::read(&path)?, b"original");
-            assert!(env.begin_ro()?.exists(tables.settings, FILES)?);
+            assert!(env.begin_ro()?.exists(tables.settings, QUEUE)?);
             fs::remove_file(shard)?;
             fs::rename(elsewhere, shard)?;
             cache.drain(env.begin_ro()?, &stop)?;
@@ -537,15 +902,15 @@ mod tests {
             let last = file(cache, CHECKPOINT as u64, true)?;
             let mut rw = env.begin_rw()?;
             charge_entries(&mut rw, tables, dir, 1..2, 1, 1 << 20)?;
-            rw.put(tables.settings, FILES, files.records.as_flattened())?;
+            assert!(Queue::default().push(&mut rw, tables, &files.records)?);
             rw.commit()?;
             let stop = AtomicBool::new(false);
             cache.drain(env.begin_ro()?, &stop)?;
             assert!(!first.exists());
             assert!(adopted.exists(), "an owner protects both storage encodings");
             assert_eq!(
-                get_u64_setting(&env.begin_ro()?, tables, DONE)?,
-                Some(CHECKPOINT as u64)
+                Queue::read(&env.begin_ro()?, tables)?.unwrap().done,
+                CHECKPOINT as u16
             );
             stop.store(true, Ordering::Release);
             cache.drain(env.begin_ro()?, &stop)?;
@@ -554,8 +919,8 @@ mod tests {
             cache.drain(env.begin_ro()?, &stop)?;
             assert!(!last.exists());
             let ro = env.begin_ro()?;
-            assert!(!ro.exists(tables.settings, FILES)?);
-            assert!(!ro.exists(tables.settings, DONE)?);
+            assert!(!ro.exists(tables.settings, QUEUE)?);
+            assert!(!ro.exists(tables.settings, &slot(0))?);
             Ok(())
         })
     }

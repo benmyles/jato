@@ -327,6 +327,7 @@ struct WriterPeaks {
     deferred_unlinks: u64,
     deferred_unlink_us: u128,
     close_us: u128,
+    room: BTreeMap<&'static str, u64>,
     wait: Duration,
     waiter: &'static str,
     held: Duration,
@@ -355,6 +356,14 @@ impl WriterPeaks {
         self.deferred_unlinks += sample.deferred_unlinks;
         self.deferred_unlink_us += sample.deferred_time.as_micros();
         self.close_us += sample.close_time.as_micros();
+        if sample.committed
+            && let Some((outcome, names)) = sample.room
+        {
+            *self.room.entry(outcome).or_default() += 1;
+            if outcome == "index_room_queued" {
+                *self.room.entry("index_room_names").or_default() += names;
+            }
+        }
         if self.leases == 1 || wait > self.wait {
             self.wait = wait;
             self.waiter = sample.operation;
@@ -394,10 +403,15 @@ impl Drop for TargetWriters {
             return;
         };
         if peaks.leases != 0 {
+            let mut room = String::new();
+            for (name, count) in peaks.room {
+                use std::fmt::Write;
+                let _ = write!(room, " {name}={count}");
+            }
             crate::why::build_event(
                 "cargo",
                 &format!(
-                    "index leases={} max_wait_us={} waiter={} max_held_us={} holder={} {} commit_us={} sync_us={} unlink_us={} total_wait_us={} total_held_us={} retire_leases={} retire_wait_us={} retire_held_us={} deferred_unlinks={} deferred_unlink_us={} close_us={} retire_slot_wait_us={}",
+                    "index leases={} max_wait_us={} waiter={} max_held_us={} holder={} {} commit_us={} sync_us={} unlink_us={} total_wait_us={} total_held_us={} retire_leases={} retire_wait_us={} retire_held_us={} deferred_unlinks={} deferred_unlink_us={} close_us={} retire_slot_wait_us={}{room}",
                     peaks.leases,
                     peaks.wait.as_micros(),
                     peaks.waiter,
@@ -444,6 +458,7 @@ struct WriterTiming {
     deferred_closes: usize,
     close_time: Duration,
     removals: Option<(Removals, Removals)>,
+    room: Option<(&'static str, u64)>,
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -484,6 +499,7 @@ impl WriterTiming {
             deferred_closes: 0,
             close_time: Duration::ZERO,
             removals: None,
+            room: None,
         }
     }
 
@@ -583,7 +599,7 @@ impl Drop for WriterTiming {
             }
         }
         if let Some((variants, capacity)) = &self.removals {
-            let detail = format!(
+            let mut detail = format!(
                 "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} contended={} unlinks={} unlink_us={} deferred_closes={} close_us={} max_entry_unlinks={} evict_rows={} evict_extra_rows={} evict_extended={} evict_extra_entries={} evict_resumed={} deferred_unlinks={} deferred_unlink_us={} evict_deferred={}",
                 self.operation,
                 variants.elapsed.as_micros(),
@@ -618,6 +634,12 @@ impl Drop for WriterTiming {
                 self.deferred_time.as_micros(),
                 capacity.evict_deferred,
             );
+            if self.committed
+                && let Some((outcome, names)) = self.room
+            {
+                use std::fmt::Write;
+                let _ = write!(detail, " {outcome}=1 room_candidates={names}");
+            }
             crate::command::log("index-trim", &detail);
             if slow {
                 crate::why::event("index-trim", &detail);
@@ -2234,6 +2256,7 @@ pub struct Removals {
     pub entries: u64,
     pub pending: bool,
     pub force_sync: bool,
+    pub(crate) headroom: Option<bool>,
     elapsed: Duration,
     unlinks: u64,
     max_entry_unlinks: u64,

@@ -259,8 +259,8 @@ impl RecipeLock {
 /// including while a committed batch unlinks files under a shared lock.
 /// Bytes 2 and 3 bound outstanding publications. Only a short batch
 /// returning after commit can take byte 4. Byte 5 queues returning batches
-/// before any writer lock. No batch acquires a lock after it starts
-/// unlinking.
+/// before any writer lock. The cleanup worker owns byte 6 while it
+/// accepts files. No batch acquires a lock after it starts unlinking.
 pub(crate) struct IndexLock {
     #[cfg(target_os = "linux")]
     file: File,
@@ -413,6 +413,42 @@ impl IndexLock {
         gate.try_exclusive()
     }
 
+    #[cfg(target_os = "linux")]
+    const WORKER: i64 = 6;
+
+    #[cfg(target_os = "linux")]
+    pub fn try_worker(dir: &Path) -> Result<Option<OfdLock>> {
+        // Don't accept work if this process cannot reserve names.
+        if !Self::room_for_pools() {
+            return Ok(None);
+        }
+        OfdLock::try_lock(dir, "index-writer", Self::WORKER)
+    }
+
+    /// Ask on the writer's existing descriptor. If the worker exits
+    /// after this, the next supervisor will find the committed batch.
+    #[cfg(target_os = "linux")]
+    pub fn worker_present(&self) -> bool {
+        Self::locked(&self.file, Self::WORKER).unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn locked(file: &File, offset: i64) -> io::Result<bool> {
+        let mut query = libc::flock {
+            l_type: libc::F_WRLCK as _,
+            l_whence: libc::SEEK_SET as _,
+            l_start: offset,
+            l_len: 1,
+            l_pid: 0,
+        };
+        // SAFETY: query is writable and the descriptor stays open.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut query) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(query.l_type != libc::F_UNLCK as libc::c_short)
+    }
+
     /// Linux scans existing byte locks on an inode when adding another.
     /// Limit the size of each list even for a batch of thousands of files.
     /// Use fixed pools only during handoff and keep descriptor use bounded.
@@ -425,14 +461,20 @@ impl IndexLock {
     }
 
     #[cfg(target_os = "linux")]
+    fn room_for_pools() -> bool {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: getrlimit initializes both fields on success.
+        unsafe {
+            libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) == 0
+                && limit.assume_init().rlim_cur >= 128
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn objects(&self) -> Option<&[File]> {
         self.objects
             .get_or_init(|| {
-                let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-                // SAFETY: getrlimit initializes both fields on success.
-                if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0
-                    || unsafe { limit.assume_init() }.rlim_cur < 128
-                {
+                if !Self::room_for_pools() {
                     return None;
                 }
                 (0..Self::POOLS)
@@ -504,27 +546,17 @@ impl IndexLock {
     pub fn protect(&mut self, digest: &[u8; 32]) -> Result<()> {
         #[cfg(target_os = "linux")]
         if self.overlapping {
-            let mut query = libc::flock {
-                l_type: libc::F_WRLCK as _,
-                l_whence: libc::SEEK_SET as _,
-                l_start: Self::offset(digest),
-                l_len: 1,
-                l_pid: 0,
-            };
             let available = self.objects().is_some_and(|pools| {
                 let pool = &pools[Self::pool(digest)];
-                // SAFETY: query is writable and the descriptor stays open.
-                let rc = unsafe { libc::fcntl(pool.as_raw_fd(), libc::F_OFD_GETLK, &mut query) };
-                if rc != 0 {
-                    return false;
-                }
-                if query.l_type == libc::F_UNLCK as libc::c_short {
-                    return true;
+                let at = Self::offset(digest);
+                match Self::locked(pool, at) {
+                    Ok(false) => return true,
+                    Err(_) => return false,
+                    Ok(true) => {}
                 }
                 // A committed remover needs no further locks. Its range
                 // can include adjacent offsets, so wait on our byte only.
                 // No one can reserve it again while we still hold byte 1.
-                let at = Self::offset(digest);
                 fcntl_ofd(pool, F_OFD_SETLKW, at).is_ok()
                     && fcntl_ofd_type(pool, F_OFD_SETLK, libc::F_UNLCK as _, at).is_ok()
             });

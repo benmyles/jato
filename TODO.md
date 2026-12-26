@@ -3,9 +3,9 @@
 ## Unreleased
 
 - [x] Make room for new results while Cargo runs. Finish interrupted removals during another build and spare files a new record holds (0.22.341).
-- [ ] Measure how much time publishers still spend removing older results of the same command line. A full cache is only one reason to remove files.
 - [x] Share library compilations when Cargo’s `-L dependency` search moves with the host profile beside a named target. Check files read there under both names and keep results that name the profile in place (0.22.341).
 
+- [x] Measure how much time publishers spend removing older results of the same command line. Let them give the files to a running worker and count the reasons they keep a batch (0.22.341).
 - [x] Leave a build script alone in the target directory its build was made in while the files it replaced are as it left them, for the same command and for another (0.22.340).
 - [x] Go on from the last recorded build after one that failed or was not recorded, without running every script again (0.22.340).
 - [x] Record the first build of a workspace whose script’s own Cargo has its compilers search a directory that a build script made (0.22.340).

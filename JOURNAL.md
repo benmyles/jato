@@ -11,6 +11,13 @@ Keep the private names through the last publication attempt. Outside the index w
 On a busy Btrfs filesystem, a build script left 2,048 different 1 KiB files. In a plain cache directory, cleanup took 3.99 and 7.25 seconds with one worker, 3.62 and 6.42 with four. Four workers won 11 of 16 adjacent pairs of 128 unlinks in isolation. A filesystem commit overlapped one parallel batch for over seven seconds. On a cache in its own subvolume, cleanup of 4,112 private names took a median 102 and 118 ms respectively. Neither trial showed a gain in total recording time.
 
 Moving each file with `RENAME_NOREPLACE` would save one name change per new object. In the plain directory the two recordings then took 69 and 48 seconds against 18 and 14 with hard links. A hard link also leaves the private copy available if an eviction forces a retry.
+
+## 2026-12-26 · Jato 0.22.341 · Files of superseded results
+
+In two alternating pairs against e14b754, four edits of a library with unpacked debug information displaced four of its 24 results while another Cargo ran. Across both pairs publishers removed 210 files in 458 ms before the change. After it the workers removed all 210 in 7.44 s, including one slow batch of 66 after the last publisher had finished. The publishers held the writer for 509 ms before and 166 ms after. Time from Cargo’s exit to the reply totalled 3.08 s and 1.22 s. Disk load varied. With one short build at a time all seven publishers found the worker gone and removed their files themselves.
+
+In a private cache 0.22.340 adopted 66 of 105 queued files and its garbage collector swept the remaining 39 with zero grace. After the new worker had a turn, 0.22.340 restored the library in an empty target.
+
 ## 2026-12-26 · Jato 0.22.341 · Making room while Cargo runs
 
 In two generated projects with 128 codegen units, keeping compiler state in the checkout cut the number of files removed when emptying the private cache from 822 to 36. With `split-debuginfo="unpacked"` it fell from 1,590 to 804. Four whole builds held the last references to those 804 files. With whole builds off, four compiler results accounted for 522 files and two test harnesses for 260.
@@ -30,6 +37,7 @@ Two generated libraries sharing one private cache each linked a 603 MB test prog
 ## 2026-12-26 · Jato 0.22.341 · Removing idle state during another build
 
 An automatic sweep can move an idle crate aside in the target directory. The next build can remove the files without a compiler place or a lock on that target. On a trial with 384 objects, Cargo ended in a sibling checkout with 1,843,200 bytes removed and 1,302,528 bytes still there. The next build removed the rest. The build in the first checkout hit before and after. The 0.22.339 sweep left the directory alone. A profile on a Btrfs subvolume of its own still had its files removed at once.
+
 ## 2026-12-26 · Jato 0.22.341 · The host profile beside a named target
 
 With `--target`, Cargo marks the machine’s directory as a target directory of its own. Even a leaf library gets a search path for the host profile one level up. Jato now names that path relative to the machine’s directory in the compiler’s recipe. It keeps both names of every input there. A source can include a file by its workspace name even when the search moves elsewhere. A dependency file that names a host archive ties the result to that target.
