@@ -3296,39 +3296,40 @@ fn an_empty_target_takes_no_build_made_under_another_umask() {
     }
 }
 
+fn run_under_mask(mut cmd: Command, mask: libc::mode_t, args: &[&str]) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: only the child changes its mask, before exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::umask(mask);
+            Ok(())
+        });
+    }
+    success(cmd.args(args));
+}
+
 /// A build can rest on a test build made under a different mask in the
 /// same target. Its own record must not carry those modes to a new one.
 #[test]
 fn an_empty_target_gets_its_own_umask_after_a_mixed_build() {
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::CommandExt;
     if !observes() {
         return;
     }
-    let run = |mut cmd: Command, mask: libc::mode_t, args: &[&str]| {
-        // SAFETY: only the child changes its mask, before exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                libc::umask(mask);
-                Ok(())
-            });
-        }
-        success(cmd.args(args));
-    };
     for (first, second) in [(0o022, 0o077), (0o077, 0o022)] {
         for here in [true, false] {
             // Start each restore with only the mixed build on record.
             let p = Project::whole();
             add_side(&p.root);
-            run(p.command(), first, &["test", "--no-run"]);
-            run(p.command(), second, &["build"]);
+            run_under_mask(p.command(), first, &["test", "--no-run"]);
+            run_under_mask(p.command(), second, &["build"]);
             let root = if here {
                 fs::remove_dir_all(p.root.join("target")).unwrap();
                 p.root.clone()
             } else {
                 checkout(&p, "copy")
             };
-            run(p.command_in(&root), second, &["build"]);
+            run_under_mask(p.command_in(&root), second, &["build"]);
             let target = root.join("target");
             let mut libraries = 0;
             for rel in files_of(&target) {
@@ -3346,6 +3347,28 @@ fn an_empty_target_gets_its_own_umask_after_a_mixed_build() {
             }
             assert_eq!(libraries, 2);
         }
+    }
+}
+
+/// These masks give every library and depfile the same mode. Only the
+/// program tells them apart.
+#[test]
+fn a_restored_program_gets_the_callers_execute_bits_after_a_mixed_build() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    for (first, second) in [(0o022, 0o033), (0o033, 0o022)] {
+        let p = Project::whole();
+        add_side(&p.root);
+        run_under_mask(p.command(), first, &["build", "-p", "app", "--offline"]);
+        let build = ["build", "-p", "app"];
+        run_under_mask(p.command(), second, &build);
+        let copy = checkout(&p, "copy");
+        run_under_mask(p.command_in(&copy), second, &build);
+        let exe = copy.join("target/debug/app");
+        let mode = fs::metadata(exe).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o777 & !second, "{first:o} then {second:o}");
     }
 }
 
