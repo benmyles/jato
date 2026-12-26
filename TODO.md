@@ -27,6 +27,8 @@ records measurements and reproducible seeds.
 
 ## Cargo targets
 
+- [ ] Measure the cost of observing file operations in live tests and benchmarks. Investigate how to keep the pre-launch freshness checks without observing the program itself.
+- [ ] Capture a trace of a large package's repeated `jato cargo test --lib` builds. Check why Cargo asks for each compiler again, separately from workspace doctests.
 - [ ] Measure the cost of revalidating an existing target when switching Cargo actions.
 - [ ] Profile compiler state reuse and split debug files across different target layouts.
 - [ ] Compare first builds after a compiler upgrade with clean Cargo builds on a large project.

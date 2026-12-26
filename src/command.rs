@@ -19621,6 +19621,20 @@ fn record(
     // time by it or by what it started.
     let mut ours: HashSet<Place> = HashSet::new();
     let mut made_now: HashSet<Place> = HashSet::new();
+    // A live test command can run rustdoc after Cargo has cleared and
+    // rebuilt a unit. Its readlink calls see the new names. Only consider
+    // outputs of this run's compilers and their immediate directories.
+    let mut live_outputs = HashSet::new();
+    if ran.is_none()
+        && let Some(parts) = parts
+    {
+        for (root, path) in parts.units.iter().flat_map(|unit| &unit.wrote) {
+            if *root == roots::TARGET {
+                live_outputs.insert(path.as_path());
+                live_outputs.extend(path.parent());
+            }
+        }
+    }
     // Only a tool's own completed writes discharge a script's probes.
     // Build the index once rather than searching all tools for every
     // temporary object in a native library.
@@ -20030,6 +20044,16 @@ fn record(
                     && access.by.iter().all(|id| {
                         report.programs.get(usize::from(*id).wrapping_sub(1)) == Some(path)
                     })));
+        let own_metadata = own_metadata
+            || (root == roots::TARGET
+                && access.links_after_cleanup
+                && access.link.is_none()
+                && live_outputs.contains(rel)
+                && now.as_ref().is_ok_and(|m| match access.kind {
+                    Kind::Dir => access.replaced_alone && access.own_wrote && m.is_dir(),
+                    Kind::File => access.removed && !access.read && m.is_file(),
+                    _ => false,
+                }));
         let temporary = access.wrote != 0
             && root == roots::TARGET
             && access.temporary_output(&now)

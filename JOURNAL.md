@@ -1,5 +1,26 @@
 # Work journal
 
+## 2026-12-26 · Workspace tests after an edit
+
+With 0.23.1, a two-library workspace recompiled both libraries for each
+`jato cargo test --workspace` after an edit to one of them. The trace on
+stable showed Cargo removing the previous archive. The pinned nightly
+also cleared its output directory. In both cases rustdoc then called
+`readlink` on the new paths. Jato counted those calls against the old
+files and declined to keep the new Cargo fingerprints.
+
+Live verification now distinguishes those calls when the compiler
+supplied the replacement. An earlier lookup, another kind of access or a
+merged observation leaves the old restriction in place. This evidence
+stays with the live supervisor. It authorizes no build or test replay.
+On stable a backdated edit changed which test ran, and neither of the
+next two runs recompiled a crate. On nightly three repeats with
+`--no-fail-fast -- -Z unstable-options --report-time` also compiled nothing.
+
+In a separate test, 20,000 metadata calls took 324–332 ms while observed
+and 27 ms under ordinary Cargo after a compile-only build. The latter
+compiled no crates. The README covers latency and process-sensitive checks.
+
 ## 2026-12-26 · 0.23.1 checks
 
 The optimized binary at 5bfa8db matched Cargo for 51 commands with seed

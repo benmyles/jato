@@ -109,6 +109,25 @@ jato cargo bench -p parser
 Supply `--workspace` for all members. Cargo still honors filters,
 `--no-run`, ignored tests and the project's runner settings.
 
+### Timing and process-sensitive checks
+
+Jato can observe Cargo and its children to check a warm target before
+Cargo launches a program. On Linux this adds overhead to file operations
+and sets `NoNewPrivs` on the observed process tree. For latency measurements,
+tests of inherited process settings, or a test that needs its own seccomp
+listener, use ordinary Cargo for execution. You can still accelerate the
+compilation in the same checkout and target directory.
+
+```sh
+jato cargo test --workspace --locked --no-run
+cargo test --workspace --locked
+```
+
+Keep the package, profile, feature and target options the same and pass
+test harness arguments to the second command. Cargo may still compile
+doctests. Tools that must invoke Jato can use `JATO_DISABLE=1` with
+`jato cargo` to pass that command through to Cargo without acceleration.
+
 ## Install and upgrade
 
 The [Linux releases](https://github.com/benmyles/jato/releases) include

@@ -25,6 +25,11 @@ Consumers that expect a stable artifact under Cargo's configured target
 should build with `jato cargo build`. Use `--message-format=json` to read
 the actual artifacts Cargo reports when needed.
 
+For tests that measure system call latency or check inherited process
+settings, see [timing and process-sensitive checks](../README.md#timing-and-process-sensitive-checks).
+Cargo mode always executes selected tests, and the observer can affect
+the environment and timing of those executions.
+
 Both modes require file cloning on the filesystems used for the workspace,
 cache and active target. If the check fails, expect a warning followed by
 ordinary Cargo behavior, including a live run of every selected test.

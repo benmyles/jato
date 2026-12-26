@@ -293,6 +293,9 @@ pub struct Access {
     replacement: Option<Box<Replacement>>,
     // Live attribution before the first replacement, never a reuse condition.
     mixed_owner: bool,
+    /// The only other uses were readlink calls after the command itself
+    /// removed or replaced this name. Local evidence for a live run only.
+    pub(crate) links_after_cleanup: bool,
     /// How many names the file had then.
     pub links: u64,
     /// Permission bits of the referent on first observation.
@@ -1031,6 +1034,7 @@ impl Access {
             }
         }
         whole.stray |= later.stray;
+        whole.links_after_cleanup = false;
         whole.own_read |= later.own_read;
         whole.own_wrote |= later.own_wrote;
         whole.last = whole.last.max(later.last);
@@ -1050,6 +1054,7 @@ impl Report {
         for (path, mut access) in part.paths {
             // A replacement in a child is never the parent's own.
             access.replaced_alone = false;
+            access.links_after_cleanup = false;
             if under == 0 {
                 access.stray = true;
             } else {
@@ -1448,6 +1453,7 @@ impl Report {
                     kind,
                     replacement: None,
                     mixed_owner: false,
+                    links_after_cleanup: false,
                     stamp,
                     links,
                     mode,
@@ -3361,6 +3367,7 @@ mod imp {
                 kind,
                 replacement: None,
                 mixed_owner: false,
+                links_after_cleanup: false,
                 stamp,
                 links,
                 mode,
@@ -3437,6 +3444,16 @@ mod imp {
             access.last = now;
             access.opened_for_read |= matches!(how, Use::Read);
             access.link_only &= matches!(how, Use::ReadLink);
+            if others {
+                access.links_after_cleanup = matches!(how, Use::ReadLink)
+                    && under == 0
+                    && (access.links_after_cleanup || (!access.others && !access.stray))
+                    && access.by.is_empty()
+                    && access.tried_removal
+                    && (access.removed || access.replaced_alone);
+            } else if matches!(how, Use::Write { .. } | Use::Remove { .. }) {
+                access.links_after_cleanup = false;
+            }
             access.others |= others;
             access.listed_by_others |= others && matches!(how, Use::List);
             // A script's Cargo can ask about a workspace file without
@@ -4419,6 +4436,51 @@ mod imp {
                 .and_then(|value| value.trim().parse::<u32>().ok())
         };
         Some((field(b"Tgid:")?, field(b"PPid:")?))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_link_lookups_after_cleanup_leave_the_old_name_to_cargo() {
+        let path = Path::new("target/debug/build/leaf/abcd/out/libleaf.rlib");
+        let call = |a: &mut Access, how, others| {
+            Tracker::apply_use(
+                a,
+                path,
+                how,
+                None,
+                std::process::id(),
+                a.last + 1,
+                others,
+                0,
+            );
+        };
+        let remove = Use::Remove { by_cargo: true };
+        let mut a = super::tests::seen(1, true);
+        call(&mut a, Use::ReadLink, true);
+        call(&mut a, remove, false);
+        call(&mut a, Use::ReadLink, true);
+        assert!(!a.links_after_cleanup);
+
+        let mut a = super::tests::seen(1, true);
+        call(&mut a, Use::Remove { by_cargo: true }, false);
+        let mut stray = a.clone();
+        stray.stray = true;
+        call(&mut stray, Use::ReadLink, true);
+        assert!(!stray.links_after_cleanup);
+        call(&mut a, Use::ReadLink, true);
+        call(&mut a, Use::ReadLink, true);
+        assert!(a.links_after_cleanup && a.others && a.stray);
+        for how in [Use::Probe, Use::Read, Use::Execute, Use::List] {
+            let mut b = a.clone();
+            call(&mut b, how, true);
+            call(&mut b, Use::ReadLink, true);
+            assert!(!b.links_after_cleanup);
+        }
+        let mut b = a.clone();
+        call(&mut b, Use::Remove { by_cargo: true }, false);
+        assert!(!b.links_after_cleanup);
+        a.absorb(super::tests::seen(1, true));
+        assert!(!a.links_after_cleanup);
     }
 
     #[cfg(test)]
@@ -6165,6 +6227,7 @@ mod tests {
             kind: if there { Kind::File } else { Kind::Absent },
             replacement: None,
             mixed_owner: false,
+            links_after_cleanup: false,
             stamp: None,
             links: 1,
             mode: 0o644,
@@ -7008,6 +7071,7 @@ mod tests {
                 kind: Kind::File,
                 replacement: None,
                 mixed_owner: false,
+                links_after_cleanup: false,
                 stamp: Some(Stamp {
                     dev: 1,
                     ino: 2,

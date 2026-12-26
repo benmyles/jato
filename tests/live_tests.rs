@@ -68,6 +68,55 @@ impl Project {
 }
 
 #[test]
+fn a_workspace_test_after_an_edit_keeps_the_rebuilt_libraries_fresh() {
+    let p = Project::new("cargo", "#[test] fn unchanged() {}\n");
+    let root = p.dir.path().join("project");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='live'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['two']\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("two/src")).unwrap();
+    fs::write(
+        root.join("two/Cargo.toml"),
+        "[package]\nname='two'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    let source = root.join("two/src/lib.rs");
+    fs::write(&source, "#[test] fn before() {}\n").unwrap();
+    let time = source.metadata().unwrap().modified().unwrap();
+    let test = |name: &str| {
+        // Include doctests. rustdoc resolves the names of the newly built
+        // libraries after Cargo has cleared their old output directories.
+        let output = p
+            .command()
+            .env_remove("JATO_WHOLE_BUILDS")
+            .env("JATO_LOG", "debug")
+            .args(["test", "--workspace"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains("unchanged ... ok") && stdout.contains(name),
+            "{stdout}"
+        );
+        String::from_utf8(output.stderr).unwrap()
+    };
+    test("before ... ok");
+    fs::write(&source, "#[test] fn edited() {}\n").unwrap();
+    fs::File::open(&source).unwrap().set_modified(time).unwrap();
+    test("edited ... ok");
+    for _ in 0..2 {
+        let log = test("edited ... ok");
+        assert!(
+            !log.contains("Compiling live ") && !log.contains("Compiling two "),
+            "{log}"
+        );
+    }
+}
+
+#[test]
 fn a_test_rechecks_a_lock_that_did_not_change_the_file() {
     for mode in ["cargo", "dev"] {
         let p = Project::new(
