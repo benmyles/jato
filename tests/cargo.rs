@@ -1521,6 +1521,41 @@ fn a_cache_named_by_a_way_that_goes_up_again_keeps_results() {
 }
 
 #[test]
+fn why_keeps_eight_commands_of_this_checkout_in_start_order() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let mut reports = Vec::new();
+    for cmd in [
+        "check", "build", "build", "check", "build", "check", "check", "build", "check", "build",
+    ] {
+        p.run(&[cmd, "-q"]);
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        let (_, report) = why.split_once('\n').unwrap();
+        let (report, _) = report.split_once("\nCache-wide build history").unwrap();
+        assert!(report.starts_with(&format!("Cargo {cmd}\n")), "{report}");
+        reports.push(report.to_owned());
+    }
+    for (ago, report) in reports.iter().rev().take(8).enumerate() {
+        let earlier = p.run(&["why", "--ago", &ago.to_string()]);
+        assert_eq!(String::from_utf8(earlier.stdout).unwrap(), *report);
+    }
+    assert!(
+        !p.command()
+            .args(["why", "--ago", "8"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let other = p.temp.path().join("another");
+    populate(&other);
+    let missing = success(p.command_in(&other).args(["why", "--ago", "1"]));
+    assert!(String::from_utf8_lossy(&missing.stdout).contains("No retained"));
+}
+
+#[test]
 fn why_reads_build_history_without_waiting_for_a_place() {
     if !observes() {
         return;

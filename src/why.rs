@@ -1,4 +1,4 @@
-//! Reports for the last Cargo or diagnostic command in a workspace and the
+//! Reports for the last eight Cargo or diagnostic commands in a workspace and the
 //! last supervised build in a target. Each writer keeps its own open inode.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -120,7 +120,12 @@ mod reuse {
         }
     }
 
-    pub(super) fn replace(path: &Path, id: &str, header: &str) -> Option<File> {
+    pub(super) fn replace(
+        path: &Path,
+        id: &str,
+        header: &str,
+        save: Option<&Path>,
+    ) -> Option<File> {
         let mut file = report_file(path, true).ok()?;
         crate::ofd_lock::fcntl_ofd_type(&file, libc::F_OFD_SETLK, libc::F_WRLCK as _, 0).ok()?;
         let meta = file.metadata().ok()?;
@@ -137,6 +142,16 @@ mod reuse {
         file.read_exact_at(&mut prefix, 0).ok()?;
         if header.as_bytes().get(..65)? != prefix {
             return None;
+        }
+        if let Some(save) = save {
+            // Avoid a rename for each warm hit. The exclusive lock holds
+            // this report still until its successor has a complete header.
+            if meta.len() > 64 << 10 {
+                return None;
+            }
+            let mut old = String::new();
+            (&file).take(meta.len()).read_to_string(&mut old).ok()?;
+            publish(save, id, &old)?;
         }
         file.set_len(0).ok()?;
         file.write_all(header.as_bytes()).ok()?;
@@ -165,7 +180,7 @@ fn reader(path: &Path, append: bool) -> io::Result<File> {
 
 fn publish(path: &Path, id: &str, header: &str) -> Option<File> {
     #[cfg(target_os = "linux")]
-    if let Some(file) = reuse::replace(path, id, header) {
+    if let Some(file) = reuse::replace(path, id, header, None) {
         return Some(file);
     }
     let dir = path.parent()?;
@@ -205,13 +220,90 @@ fn workspace_id(token: &str) -> Option<&str> {
     Some(workspace)
 }
 
+/// The current report remains at why/KEY. Its nonce starts with the slot
+/// it will take among the seven older reports when the next command starts.
+/// No clock comparison or directory scan is needed, even for overlapping runs.
+pub const OLDER: usize = 7;
+
+fn slot(digit: u8) -> usize {
+    usize::from(digit.wrapping_sub(b'0')) % OLDER
+}
+
+fn history_path(directory: &Path, id: &str, slot: usize) -> PathBuf {
+    directory
+        .with_file_name("why-history")
+        .join(format!("{id}.{slot}"))
+}
+
+fn current_slot(path: &Path, id: &str) -> Option<usize> {
+    let mut prefix = [0; 66];
+    reader(path, false)
+        .ok()?
+        .read_exact_at(&mut prefix, 0)
+        .ok()?;
+    (workspace_id(std::str::from_utf8(&prefix).ok()?)? == id).then(|| slot(prefix[65]))
+}
+
+fn history_lock(directory: &Path, id: &str) -> Option<crate::ofd_lock::OfdLock> {
+    use crate::ofd_lock::{OfdLock, key_offset};
+    OfdLock::lock(
+        directory.parent()?,
+        "why",
+        key_offset("jato why", id.as_bytes()),
+    )
+    .ok()
+}
+
+fn workspace_report(
+    directory: &Path,
+    id: &str,
+    nonce: &str,
+    title: &str,
+) -> Option<(String, File)> {
+    let guard = history_lock(directory, id);
+    let path = directory.join(id);
+    let previous = guard.as_ref().and_then(|_| current_slot(&path, id));
+    let next = previous.map_or(0, |n| (n + 1) % OLDER);
+    let token = format!("{id}.{next}{nonce}");
+    let header = format!("{token}\n{title}");
+    if let Some(n) = previous {
+        let saved = history_path(directory, id, n);
+        #[cfg(target_os = "linux")]
+        if let Some(file) = reuse::replace(&path, id, &header, Some(&saved)) {
+            return Some((token, file));
+        }
+        // A writer still holds the report, or it is large. Keep its inode,
+        // and let publish replace the current name with a fresh file.
+        if fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(saved.parent()?)
+            .is_ok()
+        {
+            let _ = fs::remove_file(&saved);
+            let _ = fs::hard_link(&path, &saved);
+        }
+    }
+    Some((token, publish(&path, id, &header)?))
+}
+
 fn join(directory: &Path, token: String) -> Option<(String, File)> {
     let workspace = workspace_id(&token)?;
-    let file = reader(&directory.join(workspace), true).ok()?;
     let header = format!("{token}\n");
     let mut read = vec![0; header.len()];
-    file.read_exact_at(&mut read, 0).ok()?;
-    (read == header.as_bytes()).then_some((token, file))
+    let mut find = |path: &Path| {
+        let file = reader(path, true).ok()?;
+        file.read_exact_at(&mut read, 0).ok()?;
+        (read == header.as_bytes()).then_some(file)
+    };
+    let file = find(&directory.join(workspace)).or_else(|| {
+        find(&history_path(
+            directory,
+            workspace,
+            slot(token.as_bytes()[65]),
+        ))
+    })?;
+    Some((token, file))
 }
 
 pub fn begin(subcommand: &str) {
@@ -221,9 +313,8 @@ pub fn begin(subcommand: &str) {
         }
         let root = workspace().ok()?;
         let workspace = key(&root);
-        let token = format!(
-            "{}.{:x}{:x}",
-            workspace,
+        let nonce = format!(
+            "{:x}{:x}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -236,11 +327,10 @@ pub fn begin(subcommand: &str) {
             "Cargo"
         };
         let header = format!(
-            "{token}\n{driver} {subcommand}\nWorkspace {}\n",
+            "{driver} {subcommand}\nWorkspace {}\n",
             serde_json::to_string(&root.to_string_lossy()).ok()?
         );
-        let writer = publish(&dir()?.join(&workspace), &workspace, &header)?;
-        Some((token, writer))
+        workspace_report(&dir()?, &workspace, &nonce, &header)
     });
 }
 
@@ -390,14 +480,25 @@ pub fn for_target(cache: &Path, path: &Path) -> io::Result<Option<String>> {
         .and_then(|(header, rest)| (header == id).then(|| rest.to_owned())))
 }
 
-pub fn last(cache: &Path) -> Option<String> {
+pub fn last(cache: &Path, ago: usize) -> Option<String> {
+    read_report(&cache.join("why"), &key(&workspace().ok()?), ago)
+}
+
+fn read_report(directory: &Path, id: &str, ago: usize) -> Option<String> {
     let mut bytes = Vec::new();
-    let id = key(&workspace().ok()?);
-    reader(&cache.join("why").join(&id), false)
-        .ok()?
-        .take(MAX + 2049)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let mut path = directory.join(id);
+    let file = if ago == 0 {
+        reader(&path, false).ok()?
+    } else {
+        if ago > OLDER || !path.exists() {
+            return None;
+        }
+        let _lock = history_lock(directory, id)?;
+        let current = current_slot(&path, id)?;
+        path = history_path(directory, id, (current + OLDER - ago) % OLDER);
+        reader(&path, false).ok()?
+    };
+    file.take(MAX + 2049).read_to_end(&mut bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     let (token, report) = text.split_once('\n')?;
     (workspace_id(token)? == id).then(|| report.to_owned())
@@ -421,6 +522,36 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         lock(libc::F_UNLCK as _).unwrap();
+    }
+
+    #[test]
+    fn an_earlier_command_can_finish_in_its_own_report() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("why");
+        let id = key(scratch.path());
+        let start = |n| {
+            workspace_report(&dir, &id, &format!("{n:x}"), &format!("Cargo build {n}\n")).unwrap()
+        };
+        let (token, writer) = start(1);
+        drop(start(2));
+        let child = join(&dir, token.clone()).unwrap().1;
+        append(&writer, MAX, "first", "finished");
+        append(&child, MAX, "child", "late");
+        let saved = || read_report(&dir, &id, 1).unwrap();
+        assert_eq!(saved(), "Cargo build 1\n[first] finished\n[child] late\n");
+        for n in 3..=10 {
+            drop(start(n));
+        }
+        append(&child, MAX, "child", "too late");
+        assert!(join(&dir, token).is_none());
+        assert_eq!(saved(), "Cargo build 9\n");
+        assert_eq!(read_report(&dir, &id, 7).unwrap(), "Cargo build 3\n");
+        assert_eq!(
+            fs::read_dir(scratch.path().join("why-history"))
+                .unwrap()
+                .count(),
+            7
+        );
     }
 
     #[test]

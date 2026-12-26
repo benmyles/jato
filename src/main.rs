@@ -211,6 +211,7 @@ Usage
   jato stats --target-dir DIR      Measure just DIR and show cache-wide counters and admissions
   jato stats --disk [-- COMMAND]   Update the object disk sample (Btrfs uses compsize)
   jato why                         Explain compiler, diagnostic and test decisions here
+  jato why --ago N                 Show the report from N commands ago in this workspace (0 to 7)
   jato why --target-dir DIR        Read the last supervised build decisions and timings for DIR
   jato limit [SIZE|--unset]         Read or set this cache directory's budget
   jato memory [SIZE|--unset]       Set RAM budget for hot uncompressed tier & index cache
@@ -2329,6 +2330,22 @@ fn run() -> Result<i32> {
         Some("stats") => return stats_command(&args[1..]),
         Some("why") if args.len() > 1 => {
             use std::os::unix::ffi::OsStrExt;
+            let ago = match &args[1..] {
+                [flag, n] if flag == "--ago" => n.to_str(),
+                [flag] => flag.to_str().and_then(|s| s.strip_prefix("--ago=")),
+                _ => None,
+            };
+            if let Some(n) = ago {
+                let ago = n
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n <= why::OLDER)
+                    .context("jato why --ago takes a number from 0 to 7")?;
+                return match why::last(&cache_dir()?, ago) {
+                    Some(report) => say(&report),
+                    None => say("No retained Jato report for that command here.\n"),
+                };
+            }
             let target = match &args[1..] {
                 [flag, dir] if flag == "--target-dir" => Some(dir.as_os_str()),
                 [flag] => flag
@@ -2340,7 +2357,7 @@ fn run() -> Result<i32> {
             let target = Path::new(
                 target
                     .filter(|s| !s.is_empty())
-                    .context("usage: jato why [--target-dir DIR]")?,
+                    .context("usage: jato why [--ago N | --target-dir DIR]")?,
             );
             return match why::for_target(&cache_dir()?, target)? {
                 Some(report) => say(&report),
@@ -2356,7 +2373,7 @@ fn run() -> Result<i32> {
             let mut out = String::new();
             use std::fmt::Write;
             let _ = writeln!(out, "Cache: {}", store.dir.display());
-            if let Some(last) = why::last(&store.dir) {
+            if let Some(last) = why::last(&store.dir, 0) {
                 out.push_str(&last);
                 out.push_str("\nCache-wide build history\n");
             }
