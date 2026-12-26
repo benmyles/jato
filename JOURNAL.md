@@ -55,11 +55,15 @@ That workspace on a copy of its sources, with a cache of its own, 16 compilers a
 | the test program after an edit in the library below it (13 compilations) | not measured | 177 s |
 | the test program after a mistake was taken back | 155 s | 7 s |
 
+A second workspace, 28 crates of its own over some 700 others with 73 build scripts and none of that kind, showed what stays as it was. Nine commands by turns (test program, server, both after an edit, Clippy, both again, both after a new file) from the same snapshots of its target and of a cache: the first command after the upgrade took 54 s instead of 18 because each script’s record is made again, the other eight 345 s and 1,172 G instructions instead of 368 s and 1,313 G, 14 compilers at once, load 200 to 290.
+
 ## 2026-12-26 · Files with the names of Cargo’s locks and caches
 
 A build script read `.global-cache-list`. We changed the word in it from `first` to `other`, cleaned the target and built again. Jato put back a program that printed `first`. The same happened with a script reading `target/generated/incremental/word` and with a compiler reading `.package-cache-data` through `include_str!` with whole builds off.
 
 Jato now passes over the nine names that Cargo 1.89 to 1.102 and SQLite give their locks and caches, and only where a Cargo wrote the file, nobody else touched it and no Cargo opened it just to read. A directory named `incremental` in the first three levels of the target counts as a compiler’s own only for that compiler. Any other file a script or compiler reads under one of these names is an input.
+
+The first form of that rule wanted each of the nine names written by this Cargo. In a trial on ShiftUp one build in nine was then not recorded, because `.global-cache-journal appeared while it ran`: Cargo had opened its database only to look, SQLite had asked whether a journal lies beside it, and at the end another Cargo of the account was writing. SQLite’s three files now go with the database beside them.
 
 A script’s Cargo can also look for settings under such a name. With `cargo --config .cargo-my-lock` or an alias that says so, the file was missing at first, then there with an error in it, and Jato gave the script’s old answer. The name a script gives its Cargo is now the script’s to look for. The same rule covers a file of the workspace that a script’s Cargo looked for and did not find: `cargo metadata` in a script had listed one target of a package, and after the package got a `build.rs` Jato’s build still said one. Both happened in 0.22.339 as well, with `JATO_CACHE_SCRIPTS=0`; a script with a record of its own ran again as it should.
 
