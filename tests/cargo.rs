@@ -10850,6 +10850,131 @@ fn the_git_config_a_script_reads_with_its_cargo_is_still_an_input() {
 }
 
 #[test]
+fn a_shell_that_launched_cargo_can_read_git_for_a_script() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() || !has_git() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        nested_git_project(
+            &p,
+            r#"String::from_utf8(std::process::Command::new("/bin/sh")
+                .args(["-c", "read branch < .git/HEAD && echo \"$branch\""])
+                .output().unwrap().stdout).unwrap().contains("topic")"#,
+        );
+        let launcher = p.temp.path().join("launcher/cargo");
+        write(&launcher, "#!/bin/sh\nexec \"$REAL_CARGO\" \"$@\"\n");
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let run = || {
+            success(
+                p.command()
+                    .env("CARGO", &launcher)
+                    .env("REAL_CARGO", env!("CARGO"))
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .args(["build", "-q", "-p", "app"]),
+            );
+            app_says(&p.root)
+        };
+        assert_eq!(run(), b"false");
+        git(&p.root, &["checkout", "-q", "-b", "topic"]);
+        p.clean();
+        assert_eq!(run(), b"true", "scripts={scripts}");
+    }
+}
+
+#[test]
+fn a_scripts_package_list_depends_on_git_before_the_first_commit() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    nested_project(
+        &p,
+        &p.root,
+        r#"fn main() {
+    let list = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["package", "--list", "--offline", "--allow-dirty", "--no-verify",
+               "--manifest-path", "inner/Cargo.toml", "--target-dir", "target/nested"])
+        .output().unwrap();
+    assert!(list.status.success());
+    let listed = String::from_utf8(list.stdout).unwrap().lines().any(|line| line == "extra");
+    println!("cargo:rustc-env=CARRIED={listed}");
+    println!("cargo:rerun-if-changed=inner/src");
+}"#,
+        &[("src/main.rs", "fn main() {}")],
+    );
+    write(p.root.join(".gitignore"), "/target\n");
+    p.run(&["cargo", "generate-lockfile"]);
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "-A"]);
+    let exclude = p.root.join(".git/info/exclude");
+    write(&exclude, "extra\n");
+    write(p.root.join("inner/extra"), "contents");
+    let run = || {
+        success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .args(["build", "-q", "-p", "app"]),
+        );
+        app_says(&p.root)
+    };
+    assert_eq!(run(), b"false");
+    write(&exclude, "other\n");
+    p.clean();
+    assert_eq!(run(), b"true");
+}
+
+#[test]
+fn a_scripts_cargo_can_take_build_settings_from_a_git_file() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    nested_project(
+        &p,
+        &p.root,
+        r#"use std::process::Command;
+fn main() {
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["--config", ".git/config", "build", "-q", "--offline", "--locked",
+               "-p", "inner", "--target-dir", "target/nested"])
+        .status().unwrap();
+    assert!(status.success());
+    let out = Command::new("target/nested/debug/inner").output().unwrap();
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(out.stdout).unwrap());
+    println!("cargo:rerun-if-changed=inner/src");
+}"#,
+        &[
+            (
+                "src/main.rs",
+                r#"fn main(){print!("{}", env!("JATOTESTDAY"));}"#,
+            ),
+            ("build.rs", "fn main() {}"),
+        ],
+    );
+    commit_sources(&p);
+    let config = p.root.join(".git/config");
+    let initial = fs::read_to_string(&config).unwrap();
+    let run = |day: &str| {
+        write(
+            &config,
+            &format!("{initial}\n[env]\nJATOTESTDAY = \"{day}\"\n"),
+        );
+        success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .args(["build", "-q", "-p", "app"]),
+        );
+        app_says(&p.root)
+    };
+    assert_eq!(run("Monday"), b"Monday");
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    p.clean();
+    assert_eq!(run("Friday"), b"Friday");
+}
+
+#[test]
 fn a_script_that_packages_a_crate_keeps_the_commit_of_its_own_checkout() {
     if !observes() || !has_git() {
         return;

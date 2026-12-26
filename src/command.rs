@@ -18725,6 +18725,10 @@ fn git_discovery<'a>(
                 index = true;
                 true
             }
+            // Looking for settings at a name before opening it is
+            // different from the Git reader's direct open. The same
+            // file can be valid as Git settings and Cargo settings.
+            Some(b"config" | b"info/exclude") if a.probed => return HashSet::new(),
             Some(b"config" | b"commondir" | b"gitdir" | b"info/exclude") => true,
             Some(b"") => path.file_name() == Some(OsStr::new(".git")),
             // Cargo opens this even in an ordinary build. Keep it as an
@@ -18745,7 +18749,7 @@ fn git_discovery<'a>(
                     .is_ok_and(|m| prefix == BRANCH && a.still_holds(path, &m, false))
             }
             Some(_) => return HashSet::new(),
-            None => settings.contains(path),
+            None => !a.probed && settings.contains(path),
         };
         if metadata && !a.written && !a.removed && !a.executed && a.link.is_none() {
             skip.insert(path.as_path());
@@ -20178,7 +20182,8 @@ fn record(
                 || binary_dependency
                 || (access.can_check_both(root, path, roots)
                     && (job.scope == Scope::Build || access.kind != Kind::File)));
-        let archive = job.scope == Scope::Build && access.others && access.reads_archive(root, path);
+        let archive =
+            job.scope == Scope::Build && access.others && access.reads_archive(root, path);
         let both = both || archive;
         if (archive || (anchored && !both))
             && let Some(base) = roots.path(root)

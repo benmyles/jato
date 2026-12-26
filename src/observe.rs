@@ -345,9 +345,8 @@ pub struct Access {
     /// Only Cargo running below a script saw this name before replacing
     /// it. A script can read the result after its child has finished.
     pub nested_cargo: bool,
-    /// Only the building Cargo or a Cargo a script started examined this
-    /// path. Unlike nested_cargo this survives two such programs looking
-    /// at the same file. Only a live observer can vouch for their identity.
+    /// Every reader was the building Cargo or another Cargo seen to be
+    /// building under a script. Only a live observer can vouch for that.
     pub(crate) cargo_only: bool,
     /// This output was linked into the compiler's private state.
     pub linked_to_state: bool,
@@ -2372,6 +2371,8 @@ mod imp {
         others: bool,
         /// A Cargo executable reached inside a build script's scope.
         script_cargo: bool,
+        /// That Cargo can consult Git just to find a package's files.
+        git_search: bool,
         /// The program, of those told apart, in whose doing that thread
         /// runs: its number, or none.
         under: u16,
@@ -2405,6 +2406,73 @@ mod imp {
         String::from_utf8_lossy(line)
             .trim_end_matches('\0')
             .replace('\0', " ")
+    }
+
+    /// Of the Cargos a script can start, only a build may have its
+    /// observed Git reads considered for package discovery. Refuse a
+    /// command we cannot place, including options that take another word.
+    fn build_command(line: &[u8], env: &[u8]) -> bool {
+        let git = memchr::memmem::Finder::new(b".git");
+        if git.find(line).is_some()
+            || env
+                .split(|&b| b == 0)
+                .any(|v| v.starts_with(b"CARGO_") && git.find(v).is_some())
+        {
+            return false;
+        }
+        for word in line.split(|&b| b == 0).skip(1) {
+            match word {
+                b"-q" | b"--quiet" | b"-v" | b"-vv" | b"--verbose" | b"--offline" | b"--frozen"
+                | b"--locked" => continue,
+                b"build" | b"b" | b"check" | b"c" | b"rustc" | b"test" | b"t" | b"run" | b"r"
+                | b"bench" | b"doc" | b"d" => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn only_plain_build_commands_can_disregard_git_inputs() {
+        for command in [
+            "build", "b", "check", "c", "rustc", "test", "t", "run", "r", "bench", "doc", "d",
+        ] {
+            let line = format!("cargo\0--offline\0{command}\0-p\0inner\0");
+            assert!(build_command(line.as_bytes(), b"OTHER=.git\0"));
+            assert!(!build_command(line.as_bytes(), b"CARGO_HOME=.git/cache\0"));
+        }
+        for command in [
+            "package", "publish", "vendor", "metadata", "alias", "clippy", "plugin", "--config",
+        ] {
+            let line = format!("cargo\0{command}\0build\0package\0");
+            assert!(!build_command(line.as_bytes(), b""));
+        }
+        assert!(!build_command(
+            b"cargo\0build\0--config\0.git/config\0",
+            b""
+        ));
+    }
+
+    fn building_cargo(tid: u32) -> bool {
+        use std::io::Read;
+        let proc = PathBuf::from(format!("/proc/{tid}"));
+        let read = |name: &str| -> Option<Vec<u8>> {
+            let mut bytes = Vec::new();
+            fs::File::open(proc.join(name))
+                .ok()?
+                .take(1 << 20)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            (bytes.len() < 1 << 20 && (bytes.is_empty() || bytes.ends_with(&[0]))).then_some(bytes)
+        };
+        if fs::read_link(proc.join("exe")).is_ok_and(|p| p.file_name() == Some(OsStr::new("cargo")))
+            && let Some(line) = read("cmdline")
+            && let Some(env) = read("environ")
+        {
+            build_command(&line, &env)
+        } else {
+            false
+        }
     }
 
     /// Whether a thread has ended or is ending. A program that exits takes
@@ -3018,8 +3086,7 @@ mod imp {
                 && !(self.script_cargo
                     && matches!(how, Use::Probe | Use::ReadLink)
                     && self.config.roots.split(path).0 == crate::roots::WORK);
-            let cargo_only =
-                self.script_cargo || (!self.others && self.config.programs_in.is_some());
+            let cargo_only = self.git_search || (!self.others && self.config.programs_in.is_some());
             // Look at the name only after mapping the target and skipping
             // ignored paths. A failed conditional write is a probe. Reuse
             // this lstat for the first observation instead of looking twice.
@@ -4052,6 +4119,12 @@ mod imp {
         Script(u16),
     }
 
+    struct ObservedProgram {
+        caller: Option<(u64, u64)>,
+        git_search: Option<bool>,
+        at: u64,
+    }
+
     #[derive(Default)]
     struct Rechecks {
         reads: u64,
@@ -4124,9 +4197,11 @@ mod imp {
         /// The target directory, and where it is shown to the command:
         /// nobody has to have its files back after a power failure.
         made_again: Vec<PathBuf>,
-        /// Whether each thread runs one of the leader's programs, and when
-        /// that was last worked out.
-        program: HashMap<u32, (bool, u64)>,
+        /// Which of the leader's programs a thread runs, if any.
+        program: HashMap<u32, ObservedProgram>,
+        /// Those seen starting a build script. A launcher, for example a
+        /// shell on the way to Cargo, may also run under the script.
+        starters: HashSet<(u64, u64)>,
         /// The processes in which the command itself started a program
         /// from the directory it tells programs apart in, each with the
         /// program's number and the program's file, by which the process
@@ -4338,6 +4413,7 @@ mod imp {
                     now: 0,
                     others: false,
                     script_cargo: false,
+                    git_search: false,
                     under: 0,
                     starting: None,
                     marker_read: None,
@@ -4356,6 +4432,7 @@ mod imp {
                 been: Vec::new(),
                 became: 0,
                 program: HashMap::new(),
+                starters: HashSet::new(),
                 started: HashMap::new(),
                 under: HashMap::new(),
             }
@@ -4428,8 +4505,6 @@ mod imp {
             let script = scope.is_some_and(|root| {
                 matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
             });
-            let own = (scope.is_none() || check_cargo || script) && self.own_program(tid);
-            let cargo = check_cargo && own;
             // Cargo can run again beneath a build script even without
             // a separate script cache. Keep that ancestry when classifying
             // reads and writes. A generated path may also be an input to
@@ -4438,6 +4513,11 @@ mod imp {
                 None if self.leader != Some(tid) => self.under_program(tid),
                 _ => 0,
             };
+            let own = (scope.is_none() || check_cargo || script)
+                && self.own_program(tid, script || under != 0);
+            let cargo = check_cargo && own;
+            let script_cargo = (script || under != 0) && own;
+            let git_search = script_cargo && self.git_search(tid);
             let others = scope.is_some() || !own || under != 0;
             let tracker = match scope {
                 Some(scope) => &mut self.scopes.get_mut(&scope).unwrap().1,
@@ -4445,7 +4525,8 @@ mod imp {
             };
             tracker.now = now;
             tracker.others = others;
-            tracker.script_cargo = (script || under != 0) && own;
+            tracker.script_cargo = script_cargo;
+            tracker.git_search = git_search;
             tracker.under = under;
             tracker.starting = None;
             // Recording must never keep the command from continuing.
@@ -4707,15 +4788,18 @@ mod imp {
                 Some(None) if self.leader != Some(process) => self.under_program(process),
                 _ => 0,
             };
-            let others = !matches!(scope, Some(None)) || under != 0 || !self.own_program(process);
+            let others =
+                !matches!(scope, Some(None)) || under != 0 || !self.own_program(process, false);
             let script_cargo = (under != 0
                 || scope.flatten().is_some_and(|root| {
                     matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
                 }))
-                && self.own_program(process);
+                && self.own_program(process, true);
+            let git_search = script_cargo && self.git_search(process);
             let record = |tracker: &mut Tracker| {
                 tracker.caller = process;
                 tracker.script_cargo = script_cargo;
+                tracker.git_search = git_search;
                 tracker.now = now;
                 tracker.others = others;
                 tracker.under = under;
@@ -4742,7 +4826,7 @@ mod imp {
         /// in the process a toolchain manager started it in, and again
         /// where a subcommand such as clippy's, which Cargo turned into,
         /// starts Cargo for the build.
-        fn own_program(&mut self, tid: u32) -> bool {
+        fn own_program(&mut self, tid: u32, in_script: bool) -> bool {
             let Some(leader) = self.leader else {
                 return false;
             };
@@ -4750,16 +4834,33 @@ mod imp {
                 return true;
             }
             // As long as an answer about whose scope a thread is in.
-            if let Some((own, at)) = self.program.get(&tid)
-                && self.events - at < 200_000
+            let caller = if let Some(program) = self.program.get(&tid)
+                && self.events - program.at < 200_000
             {
-                return *own;
-            }
-            let own = running(tid).is_some_and(|theirs| {
-                running(leader) == Some(theirs) || self.been.contains(&theirs)
-            });
-            self.program.insert(tid, (own, self.events));
-            own
+                program.caller
+            } else {
+                let caller = running(tid).filter(|theirs| {
+                    running(leader).as_ref() == Some(theirs) || self.been.contains(theirs)
+                });
+                self.program.insert(
+                    tid,
+                    ObservedProgram {
+                        caller,
+                        git_search: None,
+                        at: self.events,
+                    },
+                );
+                caller
+            };
+            caller.is_some_and(|p| !in_script || self.starters.contains(&p))
+        }
+
+        /// On the first call after exec, while the new program is stopped.
+        /// becomes_another forgets the answer on every exec attempt.
+        fn git_search(&mut self, tid: u32) -> bool {
+            self.program
+                .get_mut(&tid)
+                .is_some_and(|p| *p.git_search.get_or_insert_with(|| building_cargo(tid)))
         }
 
         /// The command's own program is starting `program` in the process
@@ -4777,6 +4878,9 @@ mod imp {
                 return;
             };
             let process = ids(tid).map_or(tid, |(process, _)| process);
+            if let Some(caller) = self.program.get(&tid).and_then(|p| p.caller) {
+                self.starters.insert(caller);
+            }
             self.whole.report.programs.push(program);
             let number = self.whole.report.programs.len() as u16;
             self.started
@@ -4998,6 +5102,7 @@ mod imp {
                         now: 0,
                         others: true,
                         script_cargo: false,
+                        git_search: false,
                         under: 0,
                         starting: None,
                         marker_read: None,
@@ -5032,6 +5137,7 @@ mod imp {
                         now: 0,
                         others: true,
                         script_cargo: false,
+                        git_search: false,
                         under: 0,
                         starting: None,
                         marker_read: None,
@@ -5049,7 +5155,7 @@ mod imp {
         /// been.
         pub fn own_program(&self, process: u32) -> bool {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            state.own_program(process)
+            state.own_program(process, false)
         }
 
         /// Whether `process` is the root of a compiler scope or runs inside one.
