@@ -62945,6 +62945,53 @@ fn another_command_cannot_vouch_for_a_replaced_script_transcript() {
     assert_eq!(app_says(&p.root), b"one");
 }
 
+/// A script can put a file with the name of Cargo's own data in OUT_DIR.
+/// The next compiler can read it even if Cargo never looks at it.
+#[test]
+fn a_scripts_file_named_like_cargos_metadata_can_be_replaced() {
+    if !observes() {
+        return;
+    }
+    for file in ["fingerprint/word", ".rustc_info.json"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("build.rs"),
+            &format!(
+                r#"fn main() {{
+                    println!("cargo:rerun-if-changed=word");
+                    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                    let file = out.join("{file}");
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::copy("word", file).unwrap();
+                }}"#
+            ),
+        );
+        write(p.root.join("src/bin/warm.rs"), "fn main() {}");
+        write(
+            p.root.join("src/main.rs"),
+            &format!(
+                r#"fn main() {{ print!("{{}}", include_str!(concat!(env!("OUT_DIR"), "/{file}"))); }}"#
+            ),
+        );
+        let word = p.root.join("word");
+        write(&word, "one");
+        success(p.command().args(["check", "-p", "app", "--offline"]));
+        write(&word, "two");
+        success(
+            p.command_with(env!("CARGO").as_ref(), &p.root)
+                .args(["build", "-p", "app", "--bin", "warm"]),
+        );
+        write(&word, "one");
+        make_old(&word);
+        success(p.command().args(["build", "-p", "app"]));
+        assert_eq!(app_says(&p.root), b"one", "{file}");
+    }
+}
+
 #[test]
 fn a_build_goes_on_in_place_where_another_command_replaced_a_library() {
     if !observes() {
