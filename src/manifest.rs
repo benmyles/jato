@@ -89,7 +89,7 @@ pub enum State {
 }
 
 impl State {
-    /// Why a name that is taken now had to be free, for `jato why`.
+    /// Why a name that is taken now had to be free, for the build trace.
     fn free_name(&self) -> &'static str {
         match self {
             Self::RequiresAbsence => "a build script found the name free and went by that",
@@ -1840,8 +1840,7 @@ impl Manifest {
         Ok(m)
     }
 
-    /// Scripts and test runs have their own recipes. Like a compiler
-    /// lookup, skip earlier records whose absolute names are unknown
+    /// Skip earlier script records whose absolute names are unknown
     /// without treating them as corrupt or taking the index writer.
     pub fn decode_candidate(
         stored: &[u8],
@@ -2431,7 +2430,7 @@ fn is_target_metadata(input: &Input, roots: &Roots) -> bool {
 /// archive), and a dependent compiler starts at either moment and reads
 /// only the file's bytes. Outside the workspace and the target directory
 /// the count says what others keep (`State::take_names_of`). Any other
-/// file, and everything a build script, test or recorded build examined
+/// file, and everything a build script or recorded build examined
 /// there, is still compared by exact link count.
 fn same_links(recorded: u64, seen: &Seen, input: &Input, roots: &Roots, compiler: bool) -> bool {
     recorded == seen.links
@@ -2444,8 +2443,8 @@ fn same_links(recorded: u64, seen: &Seen, input: &Input, roots: &Roots, compiler
 /// A compiler acts on a file as its owner and passes no mode on, so a
 /// checkout or a target directory made under another mask is the same to
 /// it: inside the workspace and the target directory, which the one who
-/// builds there made, for a file that is the caller's own. A test or a
-/// build script can read a mode and copy it, and anything recorded for
+/// builds there made, for a file that is the caller's own. A build
+/// script can read a mode and copy it, and anything recorded for
 /// one is compared bit for bit. Managed commands require all the
 /// bits for compilers too, including code a macro runs inside rustc.
 fn same_mode(recorded: u16, seen: &Seen, root: u8, compiler: bool) -> bool {
@@ -3212,17 +3211,7 @@ impl Manifest {
     /// Every input that is not as it was recorded, where everything else
     /// the manifest records holds, but for where it was made. An error
     /// says what else does not, or that more than `most` inputs differ.
-    pub fn differences(
-        &self,
-        here: &mut Here<'_>,
-        store: &mut Store,
-        most: usize,
-    ) -> Result<Vec<Difference>, String> {
-        self.differences_with_seen(here, store, most, true)
-            .map_err(|e| e.why)
-    }
-
-    /// Like `differences`, with `save_seen` controlling whether observed path
+    /// The `save_seen` flag controls whether observed path
     /// metadata/digests are merged back into `here.seen` for subsequent
     /// candidates. Set `save_seen = false` on the last candidate to avoid
     /// allocating and inserting tens of thousands of `PathBuf` entries.
@@ -4088,28 +4077,6 @@ impl Manifest {
     ) -> Result<Stale, (u32, &'static str)> {
         self.stale_for_selection(differences, elsewhere, false)
             .map_err(|(at, e)| (at, e.why))
-    }
-
-    /// Cargo can also have probed a file that no compiler actually read.
-    /// Require every change to be a content edit owned by the same unit.
-    pub(crate) fn sole_edited_part(&self, differences: &[Difference]) -> Option<usize> {
-        let stale = self.stale_for_selection(differences, false, false).ok()?;
-        let part = stale.again.iter().position(|&d| d)?;
-        if !stale.replanned.is_empty()
-            || stale.again[part + 1..].contains(&true)
-            || stale.scripts.contains(&true)
-            || differences.iter().any(|d| {
-                let input = &self.inputs[d.input as usize];
-                d.contents.is_none()
-                    || input.root != WORK
-                    || input.link.is_some()
-                    || !matches!(input.state, State::File(_, _, 1))
-                    || self.parts[part].inputs.binary_search(&d.input).is_err()
-            })
-        {
-            return None;
-        }
-        Some(part)
     }
 
     /// What the part at `part` was told of the package selection.
@@ -7112,7 +7079,9 @@ mod tests {
             if changed {
                 fs::write(dir.join("generated/sibling"), "").unwrap();
             }
-            let serial = manifest.differences(&mut here(), &mut store, 2).unwrap();
+            let serial = manifest
+                .differences_with_seen(&mut here(), &mut store, 2, true)
+                .unwrap();
             let parallel = manifest
                 .differences_parallel(&mut here(), &mut store, 2, true)
                 .unwrap();
@@ -7442,7 +7411,7 @@ mod tests {
                     "{recorded:o} {now:o}"
                 );
                 // Somebody else's file is to the caller what its other
-                // bits say, and a test or a script can read any of them.
+                // bits say, and a script can read any of them.
                 assert!(
                     !same_mode(recorded, &seen(now, false), root, true),
                     "{recorded:o} {now:o}"
@@ -8205,12 +8174,6 @@ mod tests {
         // A file only Cargo asked about holds something else: nobody
         // read it.
         assert_eq!(again(&[other(4)]), Ok(vec![false, false]));
-        assert_eq!(m.sole_edited_part(&[]), None);
-        assert_eq!(m.sole_edited_part(&[other(1)]), Some(0));
-        assert_eq!(m.sole_edited_part(&[other(2)]), Some(1));
-        assert_eq!(m.sole_edited_part(&[other(1), other(4)]), None);
-        assert_eq!(m.sole_edited_part(&[other(3)]), None);
-        assert_eq!(m.sole_edited_part(&[gone(2)]), None);
         // What the build itself read, and a file Cargo asked about that
         // is gone.
         assert_eq!(again(&[other(2), other(0)]), Err(0));

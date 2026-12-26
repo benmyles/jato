@@ -1,9 +1,11 @@
-"""Exercise concurrent builds with both distinct and identical compiler flags."""
+"""Check simultaneous launches, argument forwarding and verification of each build."""
+
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+
 
 repo = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as work:
@@ -11,85 +13,93 @@ with tempfile.TemporaryDirectory() as work:
     project = root / "project"
     project.mkdir()
     fake = root / "jato"
-    fake.write_text("""#!/usr/bin/env python3
+    fake.write_text(r"""#!/usr/bin/env python3
+import json
 import os
 from pathlib import Path
 import sys
 import time
 
+if sys.argv[1:] == ["--version"]:
+    print("jato fixture")
+    sys.exit(0)
+
+mode, action, *args = sys.argv[1:]
+assert mode in ("dev", "cargo")
+assert action == ("check" if Path("checking").exists() else "build")
+assert os.environ["JATO_MAX_SIZE"] == "8MiB"
+assert ("CARGO_TARGET_DIR" in os.environ) == (mode == "cargo")
+assert (os.environ.get("JATO_JOBS") == "0") == Path("unlimited").exists()
+verify = Path("verify").exists()
+if verify and mode == "dev":
+    args.remove("--message-format=json")
+if Path("same-flags").exists():
+    assert args == ["--locked", "-p", "demo"]
+else:
+    assert "--config" in args
+    assert args[-1].endswith('jato_bench_build_0_' + Path.cwd().name[-1] + '"]')
+
+# A reader that waits for the first child before draining the second hangs.
 ready = Path("../ready")
-if sys.argv[1] in ("build", "check"):
-    assert (sys.argv[1] == "check") == Path("checking").exists()
-    assert os.environ["JATO_MAX_SIZE"] == "8MiB"
-    if Path("same-flags").exists():
-        assert sys.argv[2:] == ["--locked", "-p", "demo"]
+if Path.cwd().name == "checkout-0":
+    for _ in range(500):
+        if ready.exists():
+            break
+        time.sleep(.01)
     else:
-        assert "--config" in sys.argv
-        assert sys.argv[-1].endswith('jato_bench_build_0_' + Path.cwd().name[-1] + '"]')
-    if Path.cwd().name == "checkout-0":
-        for _ in range(500):
-            if ready.exists():
-                break
-            time.sleep(.01)
-        else:
-            sys.exit("blocked by sibling stderr")
+        sys.exit("blocked by sibling stderr")
+else:
+    sys.stderr.buffer.write(b"x" * (2**21))
+    sys.stderr.buffer.flush()
+    ready.touch()
+    if Path("fail").exists():
+        sys.exit("deliberate build failure")
+
+if verify:
+    if mode == "dev":
+        binary = Path.cwd().parent / "private" / Path.cwd().name / "demo"
+        print(json.dumps({"reason": "compiler-artifact", "executable": str(binary)}))
     else:
-        sys.stderr.buffer.write(b"x" * (2**21))
-        sys.stderr.buffer.flush()
-        ready.touch()
-elif sys.argv[1] == "stats":
-    import json
-    counters = dict(evicted=7, hit=5, miss=2, coalesce_waits=3, coalesce_wait_ms=124, coalesced=2)
-    stats = dict(counters=counters)
-    if Path("checking").exists():
-        stats["index_writers"] = {"publish": {"writes": 2, "wait_us": 651}, "retire": {"writes": 0}}
-    print(json.dumps(stats))
-elif sys.argv[1] == "why":
-    assert Path(sys.argv[3]) == Path.cwd() / "target"
-    print("[cargo] Cargo ran cargo_ms=10 exit=0")
-    print("[cargo] whole-build recording record_ms=5 inputs_ms=2 stage_ms=1 publish_ms=2")
-    print("[script:app] whole-build recording record_ms=800")
-    print("[cargo] unit recording record_ms=200")
-    print("[cargo] not stored: ignored_ms=40")
-    print("[cargo] after Cargo post_cargo_ms=9 join_recorders_ms=3 flush_plans_ms=1 join_sync_ms=4")
-    if Path.cwd().name == "checkout-1":
-        print("[cargo] whole-build recording record_ms=0 inputs_ms=0")
-        print("[cargo] after Cargo post_cargo_ms=1")
-        print("[cargo] index leases=6 max_wait_us=904 waiter=publish max_held_us=540 holder=retire sync_us=434")
-        print("[cargo] miss: /another/dir/wrong_us=700")
+        binary = Path(os.environ["CARGO_TARGET_DIR"]) / "debug/demo"
+    binary.parent.mkdir(parents=True)
+    value = Path.cwd().name if Path("different").exists() else "answer"
+    binary.write_text('#!/bin/sh\ntest "$1" = probe || exit 1\necho ' + value + '\n')
+    binary.chmod(0o700)
 """)
     fake.chmod(0o700)
     command = [sys.executable, repo / "bench/concurrent.py", "--project", project,
-               "--tools", "jato", "--jato", fake, "--offline", "--scratch", root,
-               "--builds", "2", "--post-cargo", "--jato-max-size", "8MiB"]
-    result = json.loads(subprocess.check_output(command, timeout=30))
-    assert result["command"] == "build"
-    assert not result["same_flags"]
-    sample, = result["samples"]["jato"]
-    assert sample["evicted"] == 7
-    assert sample["index_writers"] == {}
-    first, second = sample["targets"]
-    assert first["passes"] == [{"post_cargo_ms": 9, "join_recorders_ms": 3,
-                                  "flush_plans_ms": 1, "join_sync_ms": 4}]
-    assert second["passes"] == first["passes"] + [{"post_cargo_ms": 1}]
-    assert first["recordings"] == [{"record_ms": 5, "inputs_ms": 2, "stage_ms": 1, "publish_ms": 2}]
-    assert second["recordings"] == first["recordings"] + [{"record_ms": 0, "inputs_ms": 0}]
-    assert first["index_leases"] == []
-    assert second["index_leases"] == [{"max_wait_us": 904, "max_held_us": 540, "sync_us": 434}]
-    assert max(sample["each"]) == sample["seconds"]
-    (project / "same-flags").touch()
-    result = json.loads(subprocess.check_output([*command, "--same-flags", "--package", "demo"], timeout=30))
-    assert result["same_flags"]
-    sample, = result["samples"]["jato"]
-    assert (sample["hit"], sample["miss"]) == (5, 2)
-    assert (sample["coalesce_waits"], sample["coalesce_wait_ms"], sample["coalesced"]) == (3, 124, 2)
+               "--jato", fake, "--offline", "--scratch", root, "--builds", "2",
+               "--jato-max-size", "8MiB", "--tools", "jato", "jato-dev"]
 
+    def measure(args, tools=("jato", "jato-dev")):
+        result = json.loads(subprocess.check_output(args, timeout=30))
+        assert set(result["samples"]) == set(tools)
+        for samples in result["samples"].values():
+            sample, = samples
+            assert sample["jato_max_size"] == "8MiB"
+            assert len(sample["each"]) == 2 and max(sample["each"]) == sample["seconds"]
+        return result
+
+    result = measure(command)
+    assert result["command"] == "build" and not result["same_flags"]
+    (project / "same-flags").touch()
+    same = [*command, "--same-flags", "--package", "demo"]
+    (project / "verify").touch()
+    verify = [*same, "--verify", "demo probe"]
+    assert measure(verify)["same_flags"]
+    (project / "different").touch()
+    rejected = subprocess.run(verify, capture_output=True, timeout=30)
+    assert rejected.returncode and b"different output" in rejected.stderr
+    (project / "verify").unlink()
     (project / "checking").touch()
-    check = [*command, "--command", "check", "--same-flags", "--package", "demo"]
-    result = json.loads(subprocess.check_output(check, timeout=30))
-    assert result["command"] == "check"
-    sample, = result["samples"]["jato"]
-    assert sample["targets"][-1]["passes"][-1] == {"post_cargo_ms": 1}
-    assert sample["index_writers"] == {"publish": {"writes": 2, "wait_us": 651}}
+    check = [*same, "--command", "check"]
+    assert measure(check)["command"] == "check"
     rejected = subprocess.run([*check, "--verify", "demo"], capture_output=True, timeout=30)
     assert rejected.returncode == 2 and b"--verify requires --command build" in rejected.stderr
+
+    (project / "unlimited").touch()
+    unlimited = [*check, "--tools", "jato-unlimited"]
+    measure(unlimited, ("jato-unlimited",))
+    (project / "fail").touch()
+    failed = subprocess.run(unlimited, capture_output=True, timeout=30)
+    assert failed.returncode and b"deliberate build failure" in failed.stderr

@@ -1,0 +1,280 @@
+//! A previous pass belongs to one test executable and the tests Cargo selected.
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const ALL: &[&str] = &["north_files", "north_mode", "south_files", "south_mode"];
+
+fn command(base: &Path, program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("CARGO_")
+            || name.starts_with("RUSTC")
+            || name.starts_with("RUST_TEST_")
+            || name.starts_with("GIT_")
+            || name.starts_with("JATO_") && !matches!(&*name, "JATO_STORAGE" | "JATO_NOTES")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.current_dir(base.join("work"))
+        .env("PWD", base.join("work"))
+        .env("TMPDIR", base)
+        .env("CARGO", env!("CARGO"))
+        .env("CARGO_HOME", base.join("cargo"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TERM_COLOR", "never")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("JATO_CACHE_DIR", base.join("cache"))
+        .env("JATO_BUSY", "0")
+        .env("JATO_EDIT_WINDOW", "0")
+        .env("JATO_STAMPS_MB", "4")
+        .env("APP_MODE", "green")
+        .env_remove("RUSTFLAGS");
+    cmd
+}
+
+fn success(cmd: &mut Command) -> Output {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{cmd:?}: {out:?}");
+    out
+}
+
+fn workspace() -> tempfile::TempDir {
+    let base = std::env::var_os("JATO_TEST_DIR").map_or_else(std::env::temp_dir, Into::into);
+    fs::create_dir_all(&base).unwrap();
+    let temp = tempfile::tempdir_in(base).unwrap();
+    let root = temp.path().join("work");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['north','south']\nresolver='2'\n",
+    )
+    .unwrap();
+    for (name, color, tree) in [("north", "blue", "spruce"), ("south", "gold", "acacia")] {
+        let package = root.join(name);
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::write(
+            package.join("Cargo.toml"),
+            format!(
+                "[package]\nname='{name}'\nversion='1.0.0'\nedition='2021'\n[lib]\ndoctest=false\n"
+            ),
+        )
+        .unwrap();
+        fs::write(package.join("color"), color).unwrap();
+        fs::write(package.join("tree"), tree).unwrap();
+        fs::write(
+            package.join("src/lib.rs"),
+            format!(
+                r#"#[test]
+fn {name}_files() {{
+    assert_eq!(std::fs::read_to_string("color").unwrap(), "{color}");
+    assert_eq!(std::fs::read_to_string("tree").unwrap(), "{tree}");
+}}
+#[test]
+fn {name}_mode() {{
+    assert_eq!(std::env::var("APP_MODE").unwrap(), "green");
+}}"#
+            ),
+        )
+        .unwrap();
+    }
+    success(
+        command(temp.path(), env!("CARGO"))
+            .env("CARGO_TARGET_DIR", temp.path().join("target"))
+            .arg("generate-lockfile"),
+    );
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-qm", "first"],
+    ] {
+        success(
+            command(temp.path(), "git")
+                .args([
+                    "-c",
+                    "user.name=Jato",
+                    "-c",
+                    "user.email=jato@example.invalid",
+                ])
+                .args(args),
+        );
+    }
+    temp
+}
+
+fn test(base: &Path, mode: &str) -> Command {
+    let mut cmd = command(base, env!("CARGO_BIN_EXE_jato"));
+    if mode == "cargo" {
+        cmd.env("CARGO_TARGET_DIR", base.join("target"));
+    }
+    cmd.args([mode, "test"]);
+    cmd
+}
+
+// Use Cargo's actual filenames, including its disambiguating suffix.
+fn executable<'a>(log: &'a str, package: &str) -> &'a str {
+    let prefix = format!("{package}-");
+    log.lines()
+        .filter(|line| line.trim_start().starts_with("Running unittests "))
+        .filter_map(|line| line.strip_suffix(')')?.rsplit('/').next())
+        .find(|file| *file == package || file.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no executable for {package} in {log}"))
+}
+
+fn check(cmd: &mut Command, passed: &[&str], skipped: &[&str]) -> String {
+    let out = success(cmd);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let mut tests: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... ok"))
+        .collect();
+    tests.sort_unstable();
+    assert_eq!(tests, passed, "{stdout}\n{stderr}");
+    let mut messages: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("jato: skipped "))
+        .collect();
+    messages.sort_unstable();
+    let expected: Vec<_> = skipped
+        .iter()
+        .map(|file| format!("jato: skipped {file} (previously passed)"))
+        .collect();
+    assert_eq!(messages, expected, "{stdout}\n{stderr}");
+    stderr
+}
+
+fn repeat(base: &Path) -> String {
+    let first = check(&mut test(base, "dev"), ALL, &[]);
+    let both = [executable(&first, "north"), executable(&first, "south")];
+    check(&mut test(base, "dev"), &[], &both);
+    first
+}
+
+fn edit(path: &Path, text: &str) {
+    let before = fs::metadata(path).unwrap();
+    assert_eq!(before.len(), text.len() as u64);
+    fs::write(path, text).unwrap();
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+}
+
+#[test]
+fn dev_remembers_each_crate_separately_and_cargo_always_runs_both() {
+    let temp = workspace();
+    let base = temp.path();
+    let first = repeat(base);
+    let north = executable(&first, "north");
+    let south = executable(&first, "south");
+    for _ in 0..2 {
+        check(&mut test(base, "cargo"), ALL, &[]);
+    }
+
+    // The executable's name and the source's size and date stay the same.
+    let source = base.join("work/north/src/lib.rs");
+    let edited = fs::read_to_string(&source)
+        .unwrap()
+        .replace("north_mode", "north_edit");
+    edit(&source, &edited);
+    check(
+        &mut test(base, "dev"),
+        &["north_edit", "north_files"],
+        &[south],
+    );
+    check(&mut test(base, "dev"), &[], &[north, south]);
+}
+
+#[test]
+fn neither_no_run_nor_a_filtered_pass_counts_as_a_full_pass() {
+    let temp = workspace();
+    let base = temp.path();
+    check(test(base, "dev").arg("--no-run"), &[], &[]);
+    check(
+        test(base, "dev").arg("_mode"),
+        &["north_mode", "south_mode"],
+        &[],
+    );
+    let full = check(&mut test(base, "dev"), ALL, &[]);
+    let both = [executable(&full, "north"), executable(&full, "south")];
+    check(&mut test(base, "dev"), &[], &both);
+    check(
+        test(base, "dev").args(["--", "_files"]),
+        &["north_files", "south_files"],
+        &[],
+    );
+    check(test(base, "dev").arg("--no-run"), &[], &[]);
+}
+
+#[test]
+fn either_runtime_input_can_change_without_rebuilding_the_test_binary() {
+    let temp = workspace();
+    let base = temp.path();
+    repeat(base);
+    for (file, changed) in [("color", "pink"), ("tree", "willow")] {
+        let path = base.join("work/north").join(file);
+        let original = fs::read_to_string(&path).unwrap();
+        edit(&path, changed);
+        let out = test(base, "dev").output().unwrap();
+        assert_eq!(out.status.code(), Some(101), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("north_files ... FAILED") && stdout.contains(changed),
+            "{out:?}"
+        );
+        edit(&path, &original);
+    }
+}
+
+#[test]
+fn a_changed_runtime_environment_can_turn_a_warm_pass_into_a_failure() {
+    let temp = workspace();
+    let base = temp.path();
+    repeat(base);
+    for _ in 0..2 {
+        let out = test(base, "dev").env("APP_MODE", "red").output().unwrap();
+        assert_eq!(out.status.code(), Some(101), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("_mode ... FAILED") && stdout.contains("red"),
+            "{out:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("previously passed"),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn a_custom_cargo_runner_can_reject_previously_passing_tests() {
+    let temp = workspace();
+    let base = temp.path();
+    repeat(base);
+    let config = base.join("work/.cargo");
+    fs::create_dir(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        r#"[target.'cfg(unix)']
+runner = ["sh", "-c", "echo rejected-by-runner >&2; exit 42"]
+"#,
+    )
+    .unwrap();
+    let out = test(base, "dev").output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr.lines().any(|line| line == "rejected-by-runner"),
+        "{out:?}"
+    );
+    assert!(!stderr.contains("previously passed"), "{out:?}");
+}

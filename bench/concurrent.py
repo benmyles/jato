@@ -10,16 +10,13 @@ daemon, as they would on a developer's machine.
 Reported per contender: seconds until the last build finished, processor
 seconds used by all of them, the largest number of compilers running at
 one moment, and the largest total resident memory of everything the
-builds started (shared pages are counted once per process). Jato 0.22.40+
-also reports cumulative index writer counters for each private cache.
-Concurrent waits can overlap and exceed the elapsed time.
+builds started (shared pages are counted once per process).
 """
 import argparse
 import json
 import os
 from pathlib import Path
 import platform
-import re
 import resource
 import shlex
 import shutil
@@ -29,7 +26,9 @@ import tempfile
 import threading
 import time
 
-TOOLS = ["cargo", "jato", "jato-unlimited", "kache"]
+from cargo_output import executable
+
+TOOLS = ["cargo", "jato", "jato-dev", "jato-unlimited", "kache"]
 PAGE = os.sysconf("SC_PAGE_SIZE")
 TICK = os.sysconf("SC_CLK_TCK")
 
@@ -95,12 +94,6 @@ def collect(running, start, tool):
     return [elapsed for elapsed, _, _ in results]
 
 
-def timings(report, prefix):
-    # Use only the timing lines, never workspace paths or recorded inputs.
-    return [{key: int(value) for key, value in re.findall(r"\s(\w+_[mu]s)=(\d+)(?=\s|$)", line)}
-            for line in report.splitlines() if line.startswith(prefix)]
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--project", type=Path, required=True, help="a Cargo project with a Cargo.lock; it is copied, never changed")
@@ -113,10 +106,9 @@ def main():
     parser.add_argument("--builds", type=int, default=4)
     parser.add_argument("--same-flags", action="store_true",
                         help="use the project's compiler settings in every checkout so builds can share results")
-    parser.add_argument("--tools", nargs="+", choices=TOOLS, default=["cargo", "jato", "jato-unlimited"])
+    parser.add_argument("--tools", nargs="+", choices=TOOLS, default=["cargo", "jato", "jato-dev"],
+                        help="jato and jato-unlimited use jato cargo, jato-dev uses jato dev")
     parser.add_argument("--jato", default="jato")
-    parser.add_argument("--post-cargo", action="store_true",
-                        help="include supervised pass timings from each Jato target report after timing the builds")
     parser.add_argument("--jato-max-size", help="set JATO_MAX_SIZE on each private Jato cache to exercise eviction")
     parser.add_argument("--kache", default="kache")
     parser.add_argument("--runs", type=int, default=1)
@@ -124,8 +116,8 @@ def main():
     parser.add_argument("--scratch", default=os.environ.get("TMPDIR") or "/var/tmp")
     options = parser.parse_args()
 
-    if options.builds <= 0:
-        parser.error("--builds must be positive")
+    if min(options.builds, options.runs) <= 0:
+        parser.error("--builds and --runs must be positive")
     if options.command == "check" and options.verify:
         parser.error("--verify requires --command build")
 
@@ -143,6 +135,7 @@ def main():
         if exe:
             versions[name] = subprocess.check_output([exe, "--version"], text=True).strip()
     samples = {tool: [] for tool in options.tools}
+    expected = None
 
     with tempfile.TemporaryDirectory(dir=options.scratch, prefix="jcc-") as scratch:
         root = Path(scratch).resolve()
@@ -174,7 +167,7 @@ def main():
                            KACHE_CONFIG=str(empty), KACHE_HOST_CONFIG="", KACHE_LOCAL_ONLY="1", KACHE_MAX_SIZE="40GiB")
                 front = [str(cargo)]
                 if tool.startswith("jato"):
-                    front = [str(jato)]
+                    front = [str(jato), "dev" if tool == "jato-dev" else "cargo"]
                     if options.jato_max_size:
                         env["JATO_MAX_SIZE"] = options.jato_max_size
                     if tool == "jato-unlimited":
@@ -189,6 +182,8 @@ def main():
                         subprocess.run(["cp", "-a", "--reflink=auto", source, project], check=True)
                         shutil.rmtree(project / "target", ignore_errors=True)
                         command = [*front, options.command, "--locked"]
+                        if tool == "jato-dev" and options.verify:
+                            command.append("--message-format=json")
                         if not options.same_flags:
                             setting = f"target.'cfg(all())'.rustflags=[\"--cfg=jato_bench_build_{trial}_{n}\"]"
                             command.extend(["--config", setting])
@@ -199,9 +194,14 @@ def main():
                     before = resource.getrusage(resource.RUSAGE_CHILDREN)
                     load = os.getloadavg()[0]
                     start = time.perf_counter()
-                    running = [subprocess.Popen(command, cwd=project, env=dict(env, CARGO_TARGET_DIR=str(project / "target")),
-                                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                               for project, command in builds]
+                    running = []
+                    for project, command in builds:
+                        cfg = env if tool == "jato-dev" else dict(env, CARGO_TARGET_DIR=str(project / "target"))
+                        # Keep large artifact streams out of the stderr pipes.
+                        output = private / f"{project.name}.json" if tool == "jato-dev" and options.verify else os.devnull
+                        with open(output, "wb") as stream:
+                            running.append(subprocess.Popen(command, cwd=project, env=cfg,
+                                                            stdout=stream, stderr=subprocess.PIPE))
                     peak = dict(rss=0, compilers=0, runnable=0)
                     done = threading.Event()
 
@@ -228,39 +228,20 @@ def main():
                     cpu += sum(processes([pid]).get(pid, {}).get("cpu", 0) for pid in watched) - served
                     if options.verify:
                         for project, _ in builds:
-                            subprocess.run([project / "target" / options.profile_dir / options.verify[0], *options.verify[1:]],
-                                           cwd=project, check=True, capture_output=True)
+                            binary = project / "target" / options.profile_dir / options.verify[0]
+                            if tool == "jato-dev":
+                                with (private / f"{project.name}.json").open("rb") as messages:
+                                    binary = executable(messages, options.verify[0])
+                            output = subprocess.check_output([binary, *options.verify[1:]], cwd=project, env=env)
+                            if expected is None:
+                                expected = output
+                            if output != expected:
+                                raise SystemExit(f"{tool} in {project.name} produced different output")
                     sample = dict(seconds=round(elapsed, 2), each=[round(t, 2) for t in sorted(finished)], cpu=round(cpu, 1),
                                   peak_compilers=peak["compilers"], peak_runnable=peak["runnable"],
                                   peak_rss_mib=round(peak["rss"] / 2**20), load_before=round(load, 1))
-                    if tool.startswith("jato"):
-                        if options.post_cargo:
-                            sample["targets"] = []
-                            for (project, _), seconds in zip(builds, finished):
-                                report = subprocess.check_output(
-                                    [jato, "why", "--target-dir", project / "target"], env=env, cwd=project,
-                                    text=True, errors="replace")
-                                sample["targets"].append(dict(
-                                    seconds=round(seconds, 3),
-                                    passes=timings(report, "[cargo] after Cargo post_cargo_ms="),
-                                    recordings=timings(report, "[cargo] whole-build recording record_ms="),
-                                    index_leases=timings(report, "[cargo] index leases="),
-                                ))
-                        stats = json.loads(subprocess.check_output([jato, "stats", "--json"], env=env, cwd=source))
-                        if options.post_cargo:
-                            sample["index_writers"] = {
-                                name: fields for name, fields in stats.get("index_writers", {}).items()
-                                if fields["writes"]
-                            }
-                        sample.update((key, value) for key, value in stats["counters"].items()
-                                      if key.startswith("index_"))
-                        for key in ("hit", "miss", "coalesce_waits", "coalesce_wait_ms", "coalesced"):
-                            sample[key] = stats["counters"].get(key, 0)
-                        if options.jato_max_size:
-                            sample["jato_max_size"] = options.jato_max_size
-                            sample["evicted"] = stats["counters"].get("evicted", 0)
-                        sample["queued"] = stats["counters"].get("queued", 0)
-                        sample["queued_seconds"] = round(stats["counters"].get("queued_ms", 0) / 1000, 1)
+                    if tool.startswith("jato") and options.jato_max_size:
+                        sample["jato_max_size"] = options.jato_max_size
                     samples[tool].append(sample)
                     print(trial + 1, tool, sample, file=sys.stderr, flush=True)
                 finally:

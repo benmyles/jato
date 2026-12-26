@@ -45,19 +45,21 @@ fn jato(dir: &Path) -> Command {
         .env("JATO_EDIT_WINDOW", "0")
         .env("JATO_STAMPS_MB", "4")
         .env("JATO_KEEP_FOR", "0")
+        .env("JATO_TEST_STATS", "1")
         .env("JATO_LOG", "debug");
     cmd
 }
 
 fn count(dir: &Path, name: &str) -> u64 {
-    let out = jato(dir).args(["stats", "--json"]).output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let stats: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let Ok(bytes) = fs::read(dir.join("cache/test-stats.json")) else {
+        return 0;
+    };
+    let stats: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     stats["counters"][name].as_u64().unwrap_or(0)
 }
 
 fn build(cmd: &mut Command) -> String {
-    let out = cmd.args(["build", "--offline"]).output().unwrap();
+    let out = cmd.args(["cargo", "build", "--offline"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stderr).into_owned()
 }

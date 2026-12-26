@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+from cargo_output import executable
+
 
 def positive(value):
     if int(value) < 1:
@@ -37,6 +39,7 @@ class Project:
         self.rust = rust
         self.name = "jato" if rust else "go"
         self.tool = args.jato if rust else args.go
+        self.mode = args.mode
         self.n = args.libs
         root = base / self.name
         self.workspace = root / "repo"
@@ -55,6 +58,8 @@ class Project:
             JATO_JOBS=str(args.jobs), JATO_STAMPS_MB="128", JATO_MIN_FREE="0",
         )
         if rust:
+            if self.mode == "dev":
+                self.env.pop("CARGO_TARGET_DIR")
             self.version = self.run([self.tool, "--version"]).stdout.strip()
             self.compiler = self.run(["rustc", "--version"]).stdout.strip()
             package = "[package]\nname='{}'\nversion='0.1.0'\nedition='2021'\n"
@@ -132,8 +137,11 @@ class Project:
                 "build": ["build", "-q", "-p", "loopbench"],
                 "run": ["run", "-q", "-p", "loopbench"],
                 "test": ["test", "-q", "-p", "loopbench", "--bin", "loopbench", "known", "--", "--exact"],
-                "diagnostic": ["diag", "--json", "-p", "loopbench"],
+                "check": ["check", "-q", "-p", "loopbench"],
             }[action]
+            cmd.insert(0, self.mode)
+            if action == "build" and self.mode == "dev":
+                cmd.append("--message-format=json")
         else:
             cmd = {"run": ["run", "."], "test": ["test", "-run", "^TestKnown$", "."]}.get(
                 action, ["build", "-o", self.binary, "."])
@@ -142,11 +150,9 @@ class Project:
         result = self.run([self.tool, *cmd], broken)
         ms = (time.perf_counter_ns() - start) / 1e6
         sample = dict(tool=self.name, ms=round(ms, 3), load=round(load, 2), status=result.returncode)
-        if self.rust and action == "diagnostic":
-            report = json.loads(result.stdout)
-            sample.update(source=report["source"], fallback=report.get("fallback_reason"))
-            if broken and not any(d.get("code") in ("E0277", "E0308") for d in report["diagnostics"]):
-                raise RuntimeError(report)
+        if self.rust and action == "check":
+            if broken and not any(code in result.stderr for code in ("E0277", "E0308")):
+                raise RuntimeError(result.stderr)
         elif broken:
             if "mismatched types" not in result.stderr and "cannot convert" not in result.stderr:
                 raise RuntimeError(result.stderr)
@@ -159,6 +165,8 @@ class Project:
             if not any(passed(line) for line in result.stdout.splitlines()):
                 raise RuntimeError(result.stdout)
         else:
+            if self.rust and action == "build" and self.mode == "dev":
+                self.binary = executable(result.stdout.splitlines(), "loopbench")
             output = result.stdout if action == "run" else self.run([self.binary]).stdout
             if output.strip() != self.value:
                 raise RuntimeError((self.name, output, self.value))
@@ -168,6 +176,7 @@ class Project:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jato", default="jato", type=tool)
+    parser.add_argument("--mode", choices=("cargo", "dev"), default="cargo")
     parser.add_argument("--go", default="go", type=tool)
     parser.add_argument("--libs", default=12, type=positive)
     parser.add_argument("--runs", default=5, type=positive)
@@ -193,17 +202,17 @@ def main():
                 row.setdefault(project.name, []).append(sample["ms"])
 
         for i in range(args.runs + 1):
-            for action in ("build", "run", "test", "diagnostic"):
+            for action in ("build", "run", "test", "check"):
                 pair("warm" if i else "first", action, i)
             if not i:
                 continue
             for p in projects:
                 p.program('"bad"')
-            pair("error", "diagnostic", i)
+            pair("error", "check", i)
             for p in projects:
                 p.program(str(2 * i - 1))
                 p.expect(2 * i - 1, i - 1)
-            pair("fixed", "diagnostic", i)
+            pair("fixed", "check", i)
             # Go diagnoses a file by building it. Make a separate edit
             # so neither runner starts with this compilation cached.
             for p in projects:
@@ -214,10 +223,10 @@ def main():
             for p in projects:
                 p.library(0, i)
                 p.expect(2 * i, i)
-            for action in ("build", "test", "diagnostic"):
+            for action in ("build", "test", "check"):
                 pair("library", action, i)
 
-        report = dict(jato=rust.version, rustc=rust.compiler, go=go.version, host=platform.platform(),
+        report = dict(jato=rust.version, mode=args.mode, rustc=rust.compiler, go=go.version, host=platform.platform(),
                       processors=os.cpu_count(), libs=args.libs, jobs=args.jobs, runs=args.runs,
                       go_prepare_seconds=go.prepare,
                       median_ms={k: {tool: statistics.median(values) for tool, values in row.items()}

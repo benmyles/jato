@@ -232,7 +232,7 @@ impl Cache<'_> {
         // replacement or a use since then, including by another process.
         let learning = crate::retain::enabled();
         let scored = if learning {
-            crate::retain::choose(&ro, tables, now, ROWS, false)?
+            crate::retain::choose(&ro, tables, now, ROWS)?
         } else {
             crate::retain::Batch::default()
         };

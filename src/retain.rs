@@ -1092,8 +1092,6 @@ struct Scored {
     key: Digest,
     build: bool,
     factor: f64,
-    kind: u8,
-    hits: u32,
     weight: u64,
 }
 
@@ -1143,8 +1141,8 @@ pub struct Batch {
     pub victims: Vec<(Digest, Digest)>,
     /// Recorded builds weighed for this batch, by id.
     weighed: Vec<(u64, u64)>,
-    /// The same victims for a person to read.
-    pub explained: Vec<Victim>,
+    /// Reclaimable bytes in the same order as the records above.
+    weights: Vec<u64>,
     /// These and the next worst that were scored, for the next sample.
     pool: Vec<Digest>,
     /// Next rotating position in `tables.entries_by_bytes`.
@@ -1159,24 +1157,10 @@ impl Batch {
     pub fn weights(&self) -> HashMap<Digest, u64> {
         self.victims
             .iter()
-            .zip(&self.explained)
-            .map(|((key, _), victim)| (*key, victim.bytes))
+            .zip(&self.weights)
+            .map(|((key, _), bytes)| (*key, *bytes))
             .collect()
     }
-}
-
-/// One record that would be given up next, and what decided it.
-#[derive(serde::Serialize, Debug)]
-pub struct Victim {
-    pub name: String,
-    pub kind: &'static str,
-    pub idle_secs: u64,
-    /// What its removal would give back.
-    pub bytes: u64,
-    pub cost_ms: u64,
-    pub uses: u32,
-    /// Expected use beside an ordinary record's.
-    pub keep: f64,
 }
 
 /// Incrementally populate `tables.entries_by_bytes` from `tables.entries_by_lru`
@@ -1229,43 +1213,26 @@ fn backfill_large(rw: &mut RwTxn<'_>, tables: &Tables) -> Result<()> {
 /// None where everything scored was used within the last minute.
 pub fn candidates(rw: &mut RwTxn<'_>, tables: &Tables, now: i64, want: usize) -> Result<Batch> {
     backfill_large(rw, tables)?;
-    choose(rw, tables, now, want, false)
+    choose(rw, tables, now, want)
 }
 
-/// What would be given up next, or every record in that order, for a
-/// person to read.
-pub fn preview(ro: &RoTxn<'_>, tables: &Tables, now: i64, all: bool) -> Result<Vec<Victim>> {
-    let want = if all { usize::MAX } else { 64 };
-    Ok(choose(ro, tables, now, want, all)?.explained)
-}
-
-pub(crate) fn choose(
-    rw: &impl Reads,
-    tables: &Tables,
-    now: i64,
-    want: usize,
-    all: bool,
-) -> Result<Batch> {
+pub(crate) fn choose(rw: &impl Reads, tables: &Tables, now: i64, want: usize) -> Result<Batch> {
     let count = rw
         .read(tables.counters, b"_entry_count")?
         .and_then(|raw| Some(i64::from_le_bytes(raw.try_into().ok()?)))
         .unwrap_or(0)
         .max(0) as usize;
-    let whole = all || count <= SAMPLE;
+    let whole = count <= SAMPLE;
     let mut outlook = Outlook::new(rw, tables, now)?;
     let mut heap = BinaryHeap::<Scored>::with_capacity(SAMPLE);
     let mut seen = HashSet::<u64>::with_capacity(SAMPLE);
-    let mut budget = if all { usize::MAX } else { WEIGH_BUDGET };
+    let mut budget = WEIGH_BUDGET;
     let mut weighed = Vec::new();
     let mut cursor = rw.walk(tables.entries)?;
     let mut state = (now as u64) ^ ((count as u64) << 32) ^ u64::from(std::process::id()) | 1;
     let mut item = if whole { cursor.first()? } else { None };
     // The count is kept by every writer. Allow for one that is behind.
-    let most = match (all, whole) {
-        (true, _) => usize::MAX,
-        (false, true) => 2 * SAMPLE,
-        (false, false) => RANDOM_DRAWS,
-    };
+    let most = if whole { 2 * SAMPLE } else { RANDOM_DRAWS };
     let mut held = Vec::new();
     let mut pool_live = 0usize;
     let mut large_cursor: Option<Vec<u8>> = None;
@@ -1428,8 +1395,6 @@ pub(crate) fn choose(
             key,
             build,
             factor,
-            kind,
-            hits: note.hits,
             weight: 0,
         };
         let weight = if build {
@@ -1471,7 +1436,7 @@ pub(crate) fn choose(
         (false, false) => want.min(SAMPLE / 128),
     };
     let mut victims = Vec::with_capacity(limit.min(SAMPLE));
-    let mut explained = Vec::with_capacity(limit.min(SAMPLE));
+    let mut weights = Vec::with_capacity(limit.min(SAMPLE));
     let mut top_score: Option<f64> = None;
     let mut victims_bytes = 0u64;
     while victims.len() < limit
@@ -1495,23 +1460,7 @@ pub(crate) fn choose(
             top_score.get_or_insert(score);
             victims_bytes = victims_bytes.saturating_add(worst.weight);
             victims.push((worst.key, worst.row.recipe));
-            let names = crate::stamps::producer_names();
-            explained.push(Victim {
-                name: rw
-                    .read(tables.learned, &worst.row.recipe)?
-                    .and_then(Learned::decode)
-                    .map(|row| String::from_utf8_lossy(&row.label).into_owned())
-                    .unwrap_or_default(),
-                kind: names
-                    .get(usize::from(worst.kind))
-                    .copied()
-                    .unwrap_or("unknown"),
-                idle_secs: (now.saturating_sub(worst.row.used).max(0) / 1_000_000) as u64,
-                bytes: worst.weight,
-                cost_ms: worst.row.cost_ms.max(0) as u64,
-                uses: worst.hits,
-                keep: worst.factor,
-            });
+            weights.push(worst.weight);
             continue;
         }
         let idle = now.saturating_sub(worst.row.used);
@@ -1532,7 +1481,7 @@ pub(crate) fn choose(
     Ok(Batch {
         victims,
         weighed,
-        explained,
+        weights,
         pool,
         large_cursor,
         stale_large,
@@ -1635,6 +1584,7 @@ fn sweep(rw: &mut RwTxn<'_>, tables: &Tables, now: i64) -> Result<()> {
 
 // ---- reporting ---------------------------------------------------------------
 
+#[cfg(test)]
 #[derive(serde::Serialize, Default, Debug)]
 pub struct Class {
     pub name: String,
@@ -1650,6 +1600,7 @@ pub struct Class {
     pub keep: f64,
 }
 
+#[cfg(test)]
 #[derive(serde::Serialize, Default, Debug)]
 pub struct Summary {
     pub enabled: bool,
@@ -1675,6 +1626,7 @@ pub struct Summary {
     pub kept: Vec<Class>,
 }
 
+#[cfg(test)]
 pub fn summary(ro: &RoTxn<'_>, tables: &Tables, now: i64) -> Result<Summary> {
     let counter = |name: &[u8]| -> Result<u64> {
         Ok(ro
@@ -1873,7 +1825,7 @@ mod tests {
     }
 
     fn order(rw: &RwTxn<'_>, tables: &Tables, now: i64, want: usize) -> Result<Vec<Digest>> {
-        Ok(choose(rw, tables, now, want, false)?
+        Ok(choose(rw, tables, now, want)?
             .victims
             .into_iter()
             .map(|(key, _)| key)

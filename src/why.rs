@@ -1,4 +1,4 @@
-//! Reports for the last eight Cargo or diagnostic commands in a workspace and the
+//! Reports for the last eight Cargo commands in a workspace and the
 //! last supervised build in a target. Each writer keeps its own open inode.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -11,8 +11,6 @@ use std::sync::OnceLock;
 const RUN: &str = "JATO_WHY_RUN";
 const MAX: u64 = 8 << 20;
 static REPORT: OnceLock<Option<(String, File)>> = OnceLock::new();
-#[cfg(target_os = "linux")]
-static DIAG_DECISION: OnceLock<String> = OnceLock::new();
 static TARGET_REPORT: OnceLock<Option<File>> = OnceLock::new();
 const TARGET_MAX: u64 = 32 << 10;
 
@@ -321,13 +319,8 @@ pub fn begin(subcommand: &str) {
                 .ok()?
                 .as_nanos()
         );
-        let driver = if subcommand == "diag" {
-            "Jato"
-        } else {
-            "Cargo"
-        };
         let header = format!(
-            "{driver} {subcommand}\nWorkspace {}\n",
+            "Cargo {subcommand}\nWorkspace {}\n",
             serde_json::to_string(&root.to_string_lossy()).ok()?
         );
         workspace_report(&dir()?, &workspace, &nonce, &header)
@@ -338,36 +331,6 @@ pub fn pass(cmd: &mut Command) {
     if let Some(Some((token, _))) = REPORT.get() {
         cmd.env(RUN, token);
     }
-}
-
-/// A diagnostic may start more than one Cargo check. Keep all of them
-/// in the parent's workspace report. Each supervised target also gets
-/// the reason, even if a concurrent command replaced the workspace report.
-#[cfg(target_os = "linux")]
-pub fn diagnostic_decision(message: &str) {
-    event("diag", message);
-    let _ = DIAG_DECISION.set(bounded(message, 1536).to_owned());
-}
-
-#[cfg(target_os = "linux")]
-pub fn pass_diagnostic(cmd: &mut Command) {
-    if let Some(decision) = DIAG_DECISION.get() {
-        cmd.arg("__diag-cargo").arg(decision);
-        pass(cmd);
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn is_diagnostic() -> bool {
-    DIAG_DECISION.get().is_some()
-}
-
-#[cfg(target_os = "linux")]
-pub fn join_diagnostic(decision: &str) {
-    // Never open the replacement by name alone or start a new report
-    // when the inherited token no longer matches.
-    REPORT.get_or_init(|| open(std::env::var(RUN).ok()?));
-    let _ = DIAG_DECISION.set(bounded(decision, 1536).to_owned());
 }
 
 const TARGETS_PER_SHARD: usize = 16;
@@ -419,10 +382,6 @@ pub fn begin_target(cache: &Path, target: &Path, work: &Path, subcommand: &str) 
         );
         let new_target = !path.exists();
         let published = publish(&path, &id, &header)?;
-        #[cfg(target_os = "linux")]
-        if let Some(decision) = DIAG_DECISION.get() {
-            append(&published, TARGET_MAX, "diag", decision);
-        }
         if new_target {
             trim_target_reports(dir, &path);
         }

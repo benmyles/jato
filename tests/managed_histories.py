@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare managed commands across edits with Cargo in a fresh copy each time.
+"""Compare jato dev and jato cargo with Cargo in a fresh copy after each edit.
 
     python3 tests/managed_histories.py --jato path/to/jato --seed 17
 
@@ -9,6 +9,7 @@ between commands so that a stale input can survive several changes of plan.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import random
@@ -45,8 +46,10 @@ name = "probe"
 harness = false
 """,
     "app/macro_file": "same bytes",
+    "app/checkout": "first",
     "app/src/main.rs": """fn main() {
-    println!("{} {}", env!("CARGO_MANIFEST_DIR"), leaf::value());
+    let here = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/checkout")).unwrap();
+    println!("{} {}", here, leaf::value());
     #[cfg(feature = "read_env")]
     println!("{}", read_env::value!());
     if let Some(code) = std::env::args().nth(1) {
@@ -119,7 +122,7 @@ pub fn value(_: TokenStream) -> TokenStream {
 def environment(base):
     env = {
         k: v for k, v in os.environ.items()
-        if not k.startswith(("CARGO_", "JATO_", "RUSTC", "CLIPPY_"))
+        if not k.startswith(("CARGO_", "JATO_", "RUSTC", "CLIPPY_", "GIT_"))
         and k not in ("CARGO", "RUSTFLAGS")
     }
     env.update(
@@ -127,6 +130,8 @@ def environment(base):
         CARGO_HOME=str(base / "cargo"),
         CARGO_NET_OFFLINE="true",
         CARGO_TERM_COLOR="never",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_SYSTEM=os.devnull,
         SCRIPT_INPUT="script",
         COMPILE_INPUT="rust",
         MACRO_INPUT="macro",
@@ -152,21 +157,34 @@ def replace_preserving_date(file, old, new):
     os.utime(file, ns=(before, before))
 
 
+def artifacts(result):
+    """Keep the diagnostics and read Cargo's paths before another build runs."""
+    code, out, err = result
+    messages = []
+    app = made = None
+    for line in out.splitlines():
+        event = json.loads(line)
+        if event["reason"] == "compiler-message":
+            messages.append(event["message"]["rendered"])
+        elif event["reason"] == "compiler-artifact" and event["target"]["name"] == "app":
+            app = Path(event["executable"])
+        elif event["reason"] == "build-script-executed":
+            made = Path(event["out_dir"]) / "made"
+    if not code and (not app or not made):
+        raise AssertionError(f"Cargo did not report the app and its generated input {result!r}")
+    return (code, "".join(messages), err), app, made
+
+
 class History:
     def __init__(self, base, jato):
         self.base = base
         self.jato = jato
         (base / "tmp").mkdir()
         self.env = environment(base)
-        # Both checkouts use the same private store. Leave JATO_CACHE_TESTS unset.
+        # Both checkouts use one store. Exercise each command's default policy.
         self.settings = dict(
-            JATO_MANAGED="1",
             JATO_CACHE_DIR=str(base / "cache"),
             JATO_BUSY="0",
-            JATO_EDIT_WINDOW="0",
-            JATO_KEEP_FOR="0",
-            JATO_PUBLISH_EDITS="0",
-            JATO_ATTIC="0",
             JATO_STAMPS_MB="4",
         )
         for key in ("JATO_STORAGE", "JATO_NOTES"):
@@ -183,44 +201,56 @@ class History:
         (self.work / "leaf/tool").chmod(0o755)
         (self.work / "app/macro_file").chmod(0o644)
 
-    def target(self):
-        args = [self.jato, "managed", "path"]
-        code, path, error = invoke(self.work, dict(self.env, **self.settings), args)
-        root = Path(path.strip())
-        if code or not root.is_absolute() or not root.resolve().is_relative_to(self.base.resolve()):
-            raise AssertionError(f"no managed target {path!r} {error!r}")
-        return root
+    def git(self, *args):
+        git = ["git", "-c", "user.name=Jato", "-c", "user.email=jato@example.invalid"]
+        code, _, err = invoke(self.work, self.env, [*git, *args])
+        if code:
+            raise AssertionError(f"git {args!r} failed {err}")
 
-    def compare(self, why, command="build -p app", *, fails=False, warning=None):
+    def compare(self, why, command="build -p app", *, mode="dev", fails=False, warning=None):
         self.step += 1
-        self.current = f"{self.step} ({self.work.name}) {why}, {command}"
-        args = command.split()
+        self.current = f"{self.step} ({self.work.name}) {why}, jato {mode} {command}"
+        args = (command or "build").split()
         args.insert(1, "-q")
+        if command and args[0] == "build":
+            args.append("--message-format=json")
         with tempfile.TemporaryDirectory(dir=self.base) as fresh:
             copy = Path(fresh) / "src"
-            shutil.copytree(self.work, copy, ignore=shutil.ignore_patterns("target"))
+            shutil.copytree(self.work, copy, ignore=shutil.ignore_patterns("target", ".git"))
             target = Path(fresh) / "target"
             plain = dict(
                 self.env, TMPDIR=fresh, CARGO_HOME=str(Path(fresh) / "cargo"),
                 CARGO_TARGET_DIR=str(target),
             )
-            managed = dict(self.env, **self.settings)
+            env = dict(self.env, **self.settings)
+            ordinary = self.base / "ordinary"
+            if mode == "cargo":
+                env["CARGO_TARGET_DIR"] = str(ordinary)
+            actual = [self.jato, mode, *(args if command else args[1:])]
             # Only the reference runs concurrently. Finish both commands before
             # the next edit so that the managed checkout sees one history.
             with ThreadPoolExecutor(max_workers=1) as worker:
                 cargo = worker.submit(invoke, copy, plain, ["cargo", *args])
-                result = invoke(self.work, managed, [self.jato, *args])
+                result = invoke(self.work, env, actual)
                 expected = cargo.result()
             if bool(expected[0]) != fails or (warning and warning not in expected[2]):
                 raise AssertionError(f"unexpected Cargo result {expected!r}")
+            if command and args[0] == "build":
+                expected, plain_app, _ = artifacts(expected)
+                result, app, made = artifacts(result)
             self.check(expected, result, copy, args[0] == "test")
             if (copy / "Cargo.lock").read_bytes() != (self.work / "Cargo.lock").read_bytes():
                 raise AssertionError("Cargo.lock differs")
-            if args[0] == "build" and not fails:
+            if command and args[0] == "build" and not fails:
                 # Run exactly what this command made. A later 'run' could repair it.
-                expected = invoke(copy, plain, [target / "debug/app"])
-                result = invoke(self.work, managed, [self.target() / "debug/app"])
+                if mode == "cargo" and app != ordinary / "debug/app":
+                    raise AssertionError(f"ignored Cargo's target directory {app}")
+                if mode == "dev" and (app.parent.name != "jato-dev" or app.is_relative_to(self.work)):
+                    raise AssertionError(f"expected a private development build, found {app}")
+                expected = invoke(copy, plain, [plain_app])
+                result = invoke(self.work, env, [app])
                 self.check(expected, result, copy)
+                return made
 
     def check(self, expected, result, copy, test=False):
         code, out, err = expected
@@ -244,16 +274,12 @@ class History:
         first = self.work
         self.compare("empty")
         self.compare("with Cargo.lock")
-        self.compare("unchanged")
-        second = self.base / "second copy"
-        shutil.copytree(first, second, ignore=shutil.ignore_patterns("target"))
+        made = self.compare("unchanged")
 
         # A runnable executable alone cannot show whether include_str!'s
         # prerequisite was put back. Damage it in place, then remove it.
-        files = list(self.target().glob("debug/build/**/out/made"))
-        if len(files) != 1:
-            raise AssertionError(f"expected a single generated file, found {files}")
-        made = files[0]
+        if not made.resolve().is_relative_to(self.base.resolve()):
+            raise AssertionError(f"generated file outside the fixture {made}")
         before = made.read_bytes()
         replace_preserving_date(made, "v1 ", "v0 ")
         self.compare("damaged generated input")
@@ -263,6 +289,18 @@ class History:
         self.compare("missing generated input")
         if made.read_bytes() != before:
             raise AssertionError(f"{made} restored with different contents")
+
+        self.compare("ordinary target", mode="cargo")
+        self.compare("ordinary settings", "check --workspace", mode="cargo")
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "first")
+        # No message-format override here. Dev can share the first Git build,
+        # including when the first worktree was the only one at the time.
+        self.compare("default build", "")
+        self.compare("first Git checkout", "run -p app")
+        second = self.base / "second copy"
+        self.git("worktree", "add", "-q", "--detach", second)
 
         lib = first / "leaf/src/lib.rs"
         original = lib.read_text()
@@ -281,10 +319,12 @@ class History:
         message = main.read_text()
         main.write_text(message + 'compile_error!("broken app");\n')
         self.compare("broken app", fails=True)
+        self.compare("broken app in ordinary target", mode="cargo", fails=True)
         replace_preserving_date(lib, "two ", "six ")
         self.compare("library rebuilt before failure", fails=True)
         main.write_text(message)
         self.compare("repaired app")
+        self.compare("repaired app in ordinary target", mode="cargo")
         self.compare("smaller selection", "check -p leaf")
         self.compare("enable feature", "build --workspace --features app/extra")
         self.compare("disable feature", "run -p app")
@@ -322,21 +362,27 @@ class History:
         (first / "app/macro_file").chmod(0o600)
         self.compare("procedural macro checks group and other permissions", macros)
 
-        test = "test -p app --test probe"
-        self.compare("test", test)
-        self.compare("same test", test)
-        self.env["PROBE_MODE"] = "fail"
-        self.compare("failing test", test, fails=True)
-        self.env["PROBE_MODE"] = "pass"
-        self.compare("passing test again", test)
+        # Compare the real process and its output even when the code is
+        # unchanged. tests/test_history.rs exercises incremental selection.
+        test = "test -p app --test probe -- --nocapture"
+        for mode in ("dev", "cargo"):
+            self.compare("test", test, mode=mode)
+            self.compare("same test", test, mode=mode)
+            self.env["PROBE_MODE"] = "fail"
+            self.compare("failing test", test, mode=mode, fails=True)
+            self.env["PROBE_MODE"] = "pass"
+            self.compare("passing test again", test, mode=mode)
         self.compare("program exit", "run -p app -- 37", fails=True)
+        self.compare("program exit", "run -p app -- 37", mode="cargo", fails=True)
 
         # Put every source back with its old time, leaving all managed files.
         self.env = environment(self.base)
-        shutil.copytree(second, first, dirs_exist_ok=True)
+        shutil.copytree(second, first, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
         self.compare("undo")
         self.work = second
-        self.compare("second checkout")
+        self.compare("default build in second worktree", "")
+        (second / "app/checkout").write_text("second")
+        self.compare("second checkout", "run -p app")
         replace_preserving_date(second / "leaf/input", "first", "third")
         self.compare("only second changed", "run -p app")
         self.work = first
@@ -355,7 +401,7 @@ def main():
             history = History(Path(scratch), args.jato.absolute())
             try:
                 history.play(seed)
-            except (AssertionError, OSError, subprocess.TimeoutExpired) as error:
+            except (AssertionError, OSError, ValueError, subprocess.TimeoutExpired) as error:
                 keys = ("RUSTUP_TOOLCHAIN", "JATO_NOTES", "JATO_STORAGE")
                 replay = ["env"] + [f"{k}={os.environ[k]}" for k in keys if k in os.environ]
                 replay += [sys.executable, __file__, "--jato", str(history.jato), "--seed", str(seed)]

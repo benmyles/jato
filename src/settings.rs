@@ -121,7 +121,8 @@ fn named(text: &str) -> Option<toml::Table> {
 
 /// The files beside them that the settings in `dir` name, as far as they
 /// can be followed.
-pub(crate) fn taken_in(dir: &Path) -> Vec<Taken> {
+#[cfg(test)]
+fn taken_in(dir: &Path) -> Vec<Taken> {
     for name in ["config", "config.toml"] {
         match text_of(&dir.join(name)) {
             Ok(None) => (),
@@ -143,7 +144,8 @@ pub(crate) fn taken_in(dir: &Path) -> Vec<Taken> {
 }
 
 /// Whether the settings in `dir` name a file that isn't followed.
-pub(crate) fn names_a_stranger(dir: &Path) -> bool {
+#[cfg(test)]
+fn names_a_stranger(dir: &Path) -> bool {
     matches!(read(dir), Ok(Some((_, text))) if named(&text).is_some())
 }
 
@@ -297,7 +299,7 @@ fn cargo_follows() -> bool {
     *FOLLOWS.get_or_init(|| {
         let chosen = chosen_toolchain(std::env::args_os().skip(1));
         // With `-v` it would look up the system's name and version too.
-        crate::tests_cache::cargo_says(chosen.as_deref(), "-V").is_some_and(|said| follows(&said))
+        cargo_says(chosen.as_deref(), "-V").is_some_and(|said| follows(&said))
     })
 }
 
@@ -429,6 +431,28 @@ fn follows(version: &str) -> bool {
             Some((major, parts.next()?.parse::<u32>().ok()?))
         })
         .is_some_and(|release| release >= (1, 94))
+}
+
+fn cargo_says(toolchain: Option<&OsStr>, asked: &str) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let (cargo, unset_cargo) = crate::cargo_program().ok()?;
+    let mut cmd = Command::new(cargo);
+    if unset_cargo {
+        cmd.env_remove("CARGO");
+    }
+    if let Some(tc) = toolchain {
+        cmd.arg(tc);
+    }
+    let out = cmd
+        .arg(asked)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]

@@ -41,7 +41,7 @@ const KEEP_PROBES: usize = AUX_MAX_ENTRIES as usize / 64;
 
 pub const AUX_KIND_MARK: u8 = 1;
 pub const AUX_KIND_PROBE: u8 = 2;
-pub const AUX_KIND_SCRIPT_INPUTS: u8 = 3;
+// Earlier indexes use kind 3. Leave those rows to normal auxiliary eviction.
 pub const AUX_KIND_STATE_ORIGIN: u8 = 4;
 pub const AUX_KIND_TEST_MARKERS: u8 = 5;
 pub const AUX_KIND_TEST_FILES: u8 = 6;
@@ -66,6 +66,7 @@ pub struct Tables {
     pub storage_minutes: Dbi,
     pub targets: Dbi,
     pub aux: Dbi,
+    /// Sealed script-file lists and older entries awaiting bounded cleanup.
     pub check_plans: Dbi,
     /// What each record has earned, by entry id (`retain.rs`).
     pub entry_notes: Dbi,
@@ -703,9 +704,6 @@ impl<'env> WriteGuard<'env> {
     /// Keep the last entry's trimming and bookkeeping out of the next
     /// one's object claim time.
     pub fn begin_next_publication(&mut self) {
-        // A script or plan refresh can lead a mixed batch. Once it
-        // publishes, its removals need the usual publication handoff.
-        self.timing.operation = "publish";
         self.timing.last = Instant::now();
     }
 
@@ -801,6 +799,7 @@ impl<'env> WriteGuard<'env> {
         self.finish_with_policy(env, stamps, false, SyncPolicy::DeferSteady, || {})
     }
 
+    #[cfg(test)]
     pub fn commit_and_sync_now(self, env: &Env, stamps: &crate::stamps::StampCache) -> Result<()> {
         self.finish(env, stamps, true, || {})
     }
@@ -1944,7 +1943,7 @@ fn remove_entry(
     // for older readers which also walk only complete digests.
     let (digests, tag) = outputs_blob.as_chunks::<32>();
     if tag == [crate::stamps::producer_code("whole build")] {
-        rw.del(tables.check_plans, &crate::direct_exec::exec_key(key))?;
+        rw.del(tables.check_plans, &crate::script_files::record_key(key))?;
     }
     for chunk in digests {
         if transferred(chunk) {
@@ -3417,7 +3416,7 @@ mod tests {
         let stamps = crate::stamps::StampCache::open(dir)?;
         let worker = SyncWorker::default();
         for force in [true, false] {
-            let writer = WriteGuard::begin(&env, dir, "check_plans")?;
+            let writer = WriteGuard::begin(&env, dir, "publish")?;
             if !force {
                 stamps.sync_at(true, || Duration::ZERO, |_| false);
             }
@@ -4533,7 +4532,8 @@ mod tests {
     }
 
     #[test]
-    fn script_publication_keeps_recent_compiler_probes_without_growing_the_table() -> Result<()> {
+    fn legacy_auxiliary_rows_leave_room_for_recent_compiler_probes() -> Result<()> {
+        const LEGACY_KIND: u8 = 3;
         let tmp = tempfile::tempdir()?;
         let (env, tables) = open_index(tmp.path())?;
         let mut rw = env.begin_rw()?;
@@ -4552,7 +4552,7 @@ mod tests {
             aux_put(
                 &mut rw,
                 &tables,
-                AUX_KIND_SCRIPT_INPUTS,
+                LEGACY_KIND,
                 &i.to_le_bytes(),
                 (n + i) as i64,
                 &[9; 96],

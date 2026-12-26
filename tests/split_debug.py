@@ -54,7 +54,7 @@ def build(root, label, whole=True):
     log = base / (label + ".log")
     opts = dict(env, JATO_WHOLE_BUILDS=str(int(whole)), JATO_LOG=str(log),
                 CARGO_TARGET_DIR=str(root / "target"))
-    p = subprocess.run([jato, "test", "--lib", "--no-run", "--message-format=json"],
+    p = subprocess.run([jato, "cargo", "test", "--lib", "--no-run", "--message-format=json"],
                        cwd=root, env=opts, capture_output=True, text=True, timeout=90)
     assert p.returncode == 0, p.stderr
     artifacts = [json.loads(line) for line in p.stdout.splitlines()]

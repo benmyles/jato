@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare incremental reuse across branches with different Unicode tables."""
+"""Measure Cargo and two Jato versions running a program across Unicode table changes."""
 import argparse
 from multiprocessing.pool import ThreadPool
 import io
@@ -15,7 +15,6 @@ import time
 OLD = "4226f214c56e584304520adb9080bcc4c792390e"
 NEW = "fde4946d4a3cb367338a21493ec91ec7106a12b4"
 STATES = [(OLD, 0), (NEW, 0), (OLD, 1), (NEW, 2)]
-COUNTERS = ("hit", "miss", "state_given", "state_variant_saved", "state_older_given", "state_clone_bytes", "state_warm_given")
 
 
 def git(root, *args):
@@ -55,29 +54,21 @@ def make_project(repo, source):
     return commits
 
 
-def lane(command, env, work, label):
-    def counters():
-        if label == "cargo":
-            return {}
-        data = subprocess.check_output([command, "stats", "--json"], cwd=work, env=env)
-        return json.loads(data)["counters"]
-
-    before = counters()
+def lane(command, env, work):
     load = os.getloadavg()[0]
     start = time.monotonic()
-    with tempfile.TemporaryFile() as log:
-        with subprocess.Popen([command, "build", "--offline", "--locked", "-j", "3"],
-                              cwd=work, env=env, stdout=log, stderr=log) as child:
+    with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as output:
+        with subprocess.Popen([*command, "run", "-q", "--offline", "--locked", "-j", "3"],
+                              cwd=work, env=env, stdout=output, stderr=log) as child:
             _, status, usage = os.wait4(child.pid, 0)
             child.returncode = os.waitstatus_to_exitcode(status)
             if child.returncode:
                 log.seek(0)
                 raise RuntimeError(log.read().decode(errors="replace"))
-    elapsed = time.monotonic() - start
-    output = subprocess.check_output([work / "target/debug/smoke"], cwd=work).decode().strip()
-    after = counters()
-    return dict(seconds=elapsed, cpu=usage.ru_utime + usage.ru_stime, load1=load, output=output,
-                counters={k: after.get(k, 0) - before.get(k, 0) for k in COUNTERS})
+        elapsed = time.monotonic() - start
+        output.seek(0)
+        return dict(seconds=elapsed, cpu=usage.ru_utime + usage.ru_stime, load1=load,
+                    output=output.read().decode().strip())
 
 
 def main():
@@ -87,14 +78,12 @@ def main():
     args.add_argument("--candidate", required=True, type=Path)
     args.add_argument("--runs", type=int, default=3)
     args.add_argument("--scratch", type=Path, default=Path("/var/tmp"))
-    args.add_argument("--defaults", action="store_true", help="include whole builds and normal recording policies")
+    args.add_argument("--mode", choices=("cargo", "dev"), default="cargo")
     args.add_argument("--warm-merge", action="store_true",
                       help="build each revision, then merge the edited update into the first populated target")
-    args.add_argument("--baseline-opt-in", action="store_true",
-                      help="enable JATO_ACCELERATE on the baseline binary as well")
     options = args.parse_args()
-    binaries = {"cargo": shutil.which("cargo"), "baseline": options.baseline.resolve(),
-                "candidate": options.candidate.resolve()}
+    binaries = {"cargo": ["cargo"], "baseline": [options.baseline.resolve(), options.mode],
+                "candidate": [options.candidate.resolve(), options.mode]}
     registry = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry"
     rows = []
     with tempfile.TemporaryDirectory(dir=options.scratch) as private:
@@ -102,13 +91,11 @@ def main():
         repo = root / "project"
         commits = make_project(repo, options.regex)
         base = {k: v for k, v in os.environ.items() if not k.startswith("JATO_") and k not in {
-            "CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
             "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
         }}
-        base.update(CARGO_INCREMENTAL="1", CARGO_PROFILE_DEV_OPT_LEVEL="2")
-        if not options.defaults:
-            base.update(JATO_STATE_MIN_MS="0", JATO_WHOLE_BUILDS="0", JATO_BUSY="0",
-                        JATO_EDIT_WINDOW="0", JATO_KEEP_FOR="0")
+        if options.mode == "cargo":
+            base.update(CARGO_INCREMENTAL="1", CARGO_PROFILE_DEV_OPT_LEVEL="2")
         for label in binaries:
             home = root / f"{label}-cargo"
             home.mkdir()
@@ -129,11 +116,11 @@ def main():
                     for label, command in binaries.items():
                         work = checkouts[label]
                         env = dict(base, CARGO_HOME=str(root / f"{label}-cargo"),
-                                   JATO_CACHE_DIR=str(root / f"{label}-{run}-cache"),
-                                   JATO_ACCELERATE="1" if label == "candidate" or (label == "baseline" and options.baseline_opt_in) else "0")
-                        pending.append((label, pool.apply_async(lane, (command, env, work, label))))
+                                   JATO_CACHE_DIR=str(root / f"{label}-{run}-cache"))
+                        pending.append((label, pool.apply_async(lane, (command, env, work))))
                     for label, future in pending:
-                        rows.append(dict(contender=label, run=run, step=step, **future.get()))
+                        rows.append(dict(contender=label, command="run", mode=options.mode,
+                                         run=run, step=step, **future.get()))
                 outputs = {row["output"] for row in rows[-len(binaries):]}
                 expected = f"{144667 if STATES[source][0] == OLD else 162226} {STATES[source][1]}"
                 if outputs != {expected}:

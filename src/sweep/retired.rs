@@ -48,7 +48,7 @@ impl Batch {
     }
 }
 
-/// A crate holds only notes, session locks and flat sessions. Open
+/// A crate holds only session locks and flat sessions. Open
 /// each directory without following links. A killed worker leaves the
 /// same crate under the same name with fewer files.
 fn files(
@@ -70,8 +70,7 @@ fn files(
             let bytes_of_name = file.as_encoded_bytes();
             if matches!(bytes_of_name, b"CACHEDIR.TAG" | b".cargo-lock")
                 || (!in_session
-                    && !(bytes_of_name.starts_with(b"s-") && bytes_of_name.ends_with(b".lock"))
-                    && !crate::diag::INC_NOTES.iter().any(|note| file == **note))
+                    && !(bytes_of_name.starts_with(b"s-") && bytes_of_name.ends_with(b".lock")))
             {
                 continue;
             }

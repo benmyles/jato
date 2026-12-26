@@ -1,7 +1,7 @@
 //! A whole Cargo command as one result, and the service its compiler
 //! wrappers talk to while it runs.
 //!
-//! `jato build` first asks whether this exact build has been done before:
+//! `jato cargo build` first asks whether this exact build has been done before:
 //! the same command, with every file Cargo and the compilers examined
 //! unchanged. If so the target directory is filled in directly and Cargo
 //! does not run. Otherwise Cargo runs under one observer. Each compiler
@@ -27,7 +27,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -396,7 +396,6 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             };
             let config = observe::Config {
                 roots,
-                test_event_limit: None,
                 fast: observe::fast_library(&store_dir),
                 ignore,
                 unlisted,
@@ -748,16 +747,11 @@ enum Mode {
     },
     Unwatched {
         cargo_exe: Option<(u64, u64)>,
-        fresh_incremental: Option<tempfile::TempDir>,
     },
 }
 
 struct Server {
-    // Only for a prebuild of cargo run. A direct probe failure is
-    // distinct from a crate that failed to compile or a nested Cargo.
-    run_probe: Option<AtomicI32>,
     mode: Mode,
-    record_check_plans: Option<Arc<crate::diag::PlanSelection>>,
     roots: Roots,
     /// The process Cargo was started in.
     cargo: u32,
@@ -774,9 +768,6 @@ struct Server {
     /// Nested compiler/tool manifests produced inside active build-script scopes,
     /// keyed by the build-script wrapper PID.
     script_children: Mutex<std::collections::HashMap<u32, crate::scripts_cache::ScriptChildren>>,
-    /// Environment of the supervisor process (before Cargo injects per-crate vars),
-    /// used to distinguish Cargo-injected runtime env (`cargo:rustc-env=`, `[env]`).
-    parent_env: crate::manifest::Env,
 }
 
 /// Compilers share one allowance for staged files waiting for the
@@ -1000,19 +991,6 @@ impl Server {
         }
     }
 
-    fn note_exec_target(&self, job: &Job, manifest: &crate::manifest::Manifest, cargo: bool) {
-        if !cargo || !job.selected_by_caller {
-            return;
-        }
-        if let Mode::Watched { parts, .. } = &self.mode
-            && let Some(target) =
-                crate::direct_exec::extract_target(job, manifest, &self.roots, &self.parent_env)
-        {
-            let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
-            parts.exec_targets.push(target);
-        }
-    }
-
     fn used_unit(
         &self,
         job: &Job,
@@ -1097,7 +1075,6 @@ impl Server {
             },
             observed,
         );
-        self.note_exec_target(job, manifest, cargo);
     }
 
     /// An inner Cargo may execute the same program as the outer Cargo.
@@ -1112,7 +1089,7 @@ impl Server {
         let parent = observe::parent(pid)?;
         let cargo = match &self.mode {
             Mode::Watched { scopes, .. } => parent == self.cargo || scopes.own_program(parent),
-            Mode::Unwatched { cargo_exe, .. } => {
+            Mode::Unwatched { cargo_exe } => {
                 parent == self.cargo
                     || cargo_exe.is_some_and(|exe| observe::running(parent) == Some(exe))
             }
@@ -1124,8 +1101,7 @@ impl Server {
         let server = Arc::clone(self);
         std::thread::spawn(move || {
             std::thread::scope(|scope| {
-                // While Cargo runs this process has time for the plans of
-                // every build (`plans.rs`).
+                // Retire obsolete entries while Cargo runs.
                 let tender = &server;
                 let _ = std::thread::Builder::new()
                     .name("jato-plans".into())
@@ -1223,8 +1199,7 @@ impl Server {
             let name = os(r.bytes()?);
             env.insert(name, os(r.bytes()?));
         }
-        let mut req = crate::scripts_cache::ScriptRequest {
-            bind_plan: None,
+        let req = crate::scripts_cache::ScriptRequest {
             cwd,
             binary,
             args,
@@ -1238,7 +1213,7 @@ impl Server {
         // package, but invokes rustc from the workspace. Without an
         // explicit [workspace], or with a nested one, looking upwards
         // from that package can find a different root. Use the same
-        // root for the observations, their binding and the compiler.
+        // root for the observations and the compiler.
         if let (Some(work), Some(package)) = (&self.roots.work, &script_roots.work)
             && package.resolved() != work.resolved()
             && package.resolved().starts_with(work.resolved())
@@ -1249,29 +1224,14 @@ impl Server {
         {
             script_roots.work = Some(work.clone());
         }
-        let fetched = matches!((&self.roots.work, &script_roots.work), (Some(work), Some(package))
-            if !package.resolved().starts_with(work.resolved())
-            && crate::command::in_cargo_sources(package.resolved(), &req.env));
         let Some(binary_digest) = std::fs::metadata(&req.binary).ok().and_then(|meta| {
             store
                 .digest_known(&req.binary, observe::Stamp::of(&meta))
                 .ok()
         }) else {
-            crate::scripts_cache::forget_plan_inputs(&req, &script_roots, &store);
             self.return_store(store);
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         };
-        // A fetched package's binding would be indexed under its own
-        // directory, where the project's plans cannot look it up. Cargo
-        // starts the program by its real name: where the target directory
-        // is a link, only the session knows that this name is below it.
-        let placed = [&script_roots, &self.roots].into_iter().find_map(|roots| {
-            let (root, rel) = roots.split(&req.binary);
-            (root == crate::roots::TARGET).then_some(rel)
-        });
-        if !fetched && let Some(rel) = placed {
-            req.bind_plan = Some(crate::scripts_cache::script_program(rel, &binary_digest));
-        }
         let recipe = crate::scripts_cache::script_recipe(&req, &script_roots, &binary_digest);
         let (under, before) = match &self.mode {
             Mode::Watched { scopes, .. } => (scopes.under_program(pid), scopes.events()),
@@ -1308,8 +1268,6 @@ impl Server {
             w.bytes(&outcome.stderr);
             return wire::send(&mut stream, &w.0).map_err(Into::into);
         }
-        // Invalidate before the script can run, including a lookup error.
-        crate::scripts_cache::forget_plan_inputs(&req, &script_roots, &store);
         store.count("script_miss", 1);
         let mut ignore = vec![store.dir.clone()];
         // Installing a new `jato` release atomically replaces `RUSTC_WRAPPER` on
@@ -1331,7 +1289,6 @@ impl Server {
                     .insert(pid, crate::scripts_cache::ScriptChildren::default());
                 let obs = observe::Config {
                     roots: script_roots.clone(),
-                    test_event_limit: None,
                     fast: observe::fast_library(&store.dir),
                     ignore,
                     unlisted: Vec::new(),
@@ -1523,18 +1480,6 @@ impl Server {
                 .separate_compilation
                 .get_or_insert_with(|| source.clone());
         }
-        if job.selected_by_caller {
-            // Once Cargo selects a crate, a failed compilation is
-            // always a build failure, even if rustc prints probe text.
-            if let Some(probe) = &self.run_probe {
-                if job.facts.compiles() || job.facts.has_emit {
-                    probe.store(-1, Ordering::Relaxed);
-                } else {
-                    let _ = probe.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
-                }
-            }
-            job.record_check_plan.clone_from(&self.record_check_plans);
-        }
         let mut store = self.store();
         // Cargo opens RUSTC_WRAPPER again for each compiler. An install can
         // replace it while this supervisor is still running. Only ask our
@@ -1542,32 +1487,6 @@ impl Server {
         // A different wrapper can compile using the unmounted target path.
         if observe::runs_this_jato(pid) {
             job.enable_mount(&store.dir);
-        }
-        // Cargo decides what to recompile. Give each incremental compilation
-        // in the retry an empty directory, even when an earlier result or
-        // saved session could be restored. The supervisor owns it until Cargo
-        // exits. Leave the compiler's original state and the profile alone.
-        // cargo-clippy may launch a different Cargo executable, so the
-        // original Cargo PID and executable cannot identify these calls.
-        if !tool
-            && job.facts.compiles()
-            && let Mode::Unwatched {
-                fresh_incremental: Some(root),
-                ..
-            } = &self.mode
-            && let Some(at) = job.facts.incremental_at
-        {
-            let path = tempfile::tempdir_in(root.path())?.keep();
-            let arg = &mut job.request.args[at];
-            let bytes = arg.as_bytes();
-            let prefix =
-                memchr::memmem::find(bytes, b"incremental=").context("incremental option")?;
-            let mut fresh = OsString::from_vec(bytes[..prefix + b"incremental=".len()].to_vec());
-            fresh.push(path);
-            *arg = fresh;
-            log(job.name(), "retrying with fresh incremental state");
-            self.return_store(store);
-            return continue_compiler(stream, &job, &job.argv()).map_err(Into::into);
         }
         let recipe = job.recipe();
         job.settle_hidden(&store, &recipe);
@@ -1582,19 +1501,17 @@ impl Server {
             && !job.tool
             && job.facts.compiles()
             && std::env::var_os("JATO_ASYNC_RECORD").is_none_or(|v| v != "0");
-        let mut pending = async_cargo.then(Default::default);
         let mut checked = command::UnitLookup::default();
         if !job.tool && job.facts.compiles() {
             checked.in_flight = self.in_flight.snapshot();
         }
-        let mut found =
-            match command::reuse_unit(&job, &mut store, &recipe, &mut checked, pending.as_mut()) {
-                Ok(found) => found,
-                Err(e) => {
-                    log(job.name(), format_args!("lookup failed: {e:#}"));
-                    None
-                }
-            };
+        let mut found = match command::reuse_unit(&job, &mut store, &recipe, &mut checked) {
+            Ok(found) => found,
+            Err(e) => {
+                log(job.name(), format_args!("lookup failed: {e:#}"));
+                None
+            }
+        };
         if found.is_none() && !checked.wait_rlibs.is_empty() {
             let wait_for = std::mem::take(&mut checked.wait_rlibs);
             // Release the pooled store before blocking so we hold no reader
@@ -1610,13 +1527,7 @@ impl Server {
                 before = scopes.events();
             }
             checked = command::UnitLookup::default();
-            found = match command::reuse_unit(
-                &job,
-                &mut store,
-                &recipe,
-                &mut checked,
-                pending.as_mut(),
-            ) {
+            found = match command::reuse_unit(&job, &mut store, &recipe, &mut checked) {
                 Ok(found) => {
                     if found.is_some() {
                         store.count("pipelined_rlib_hits", 1);
@@ -1638,8 +1549,7 @@ impl Server {
         }
         let mut lock = None;
         if found.is_none() {
-            (lock, found) =
-                command::before_running(&job, &mut store, &recipe, &mut checked, pending.as_mut());
+            (lock, found) = command::before_running(&job, &mut store, &recipe, &mut checked);
             if found.is_none() {
                 job.settle_proof(checked.take_proof());
                 job.settle_primary_proof(checked.take_primary_proof());
@@ -1654,19 +1564,28 @@ impl Server {
         };
         if let Some((outcome, manifest)) = found {
             self.used_unit(&job, &manifest, run, None);
-            let answer = || {
-                let result = reply(stream, &outcome);
-                drop(lock);
-                result
-            };
-            // The server joins all requests before the last plan flush,
-            // including a writer still queued when Cargo exited.
-            let result = match pending {
-                Some(plans) => self.shared.hit_plans.on_hit(&store, plans, answer),
-                None => answer(),
-            };
+            let result = reply(stream, &outcome);
+            drop(lock);
             self.return_store(store);
             return result.map_err(Into::into);
+        }
+        // Cargo distinguishes exit 143 from SIGTERM. A workspace
+        // driver's query must report its own status to Cargo even when
+        // the only observation is of individual compilations.
+        if !self.clippy
+            && job.selected_by_caller
+            && !job.facts.compiles()
+            && !job.facts.has_emit
+            && (!Path::new(&job.request.program).ends_with("rustc")
+                || job
+                    .request
+                    .args
+                    .first()
+                    .is_some_and(|a| !a.as_bytes().starts_with(b"-")))
+        {
+            job.disable_mount();
+            self.return_store(store);
+            return continue_compiler(stream, &job, &job.argv()).map_err(Into::into);
         }
         // Cargo may overwrite a metadata file as soon as its compiler
         // exits. Keep the wrapper alive until observation and staging
@@ -1699,25 +1618,6 @@ impl Server {
                 in_place_edit,
                 ..
             } => {
-                // Cargo distinguishes exit 143 from SIGTERM. When a
-                // workspace driver is in front of rustc, leave a missed
-                // query in the build's own observation and exec the driver
-                // in the wrapper process, so Cargo sees the real status.
-                if !self.clippy
-                    && job.selected_by_caller
-                    && !job.facts.compiles()
-                    && !job.facts.has_emit
-                    && (!Path::new(&job.request.program).ends_with("rustc")
-                        || job
-                            .request
-                            .args
-                            .first()
-                            .is_some_and(|a| !a.as_bytes().starts_with(b"-")))
-                {
-                    job.disable_mount();
-                    self.return_store(store);
-                    return continue_compiler(stream, &job, &job.argv()).map_err(Into::into);
-                }
                 // Inside a build that is recorded whole, every compilation is.
                 command::choose(&job, &mut store, &recipe, true, *in_place_edit);
                 let argv = job.argv();
@@ -2737,10 +2637,6 @@ fn rewrite_executable_line(
 /// lists in quiet mode. They are separate from the compiler diagnostics
 /// that even a quiet build must print. Keep the files on a hit, but ask
 /// Cargo to supply the transcript if it cannot be replayed in this mode.
-pub(crate) fn can_replay(job: &Job, stderr: &[u8]) -> bool {
-    replay_display(job, stderr).is_some()
-}
-
 fn replay_display(job: &Job, stderr: &[u8]) -> Option<CargoDisplay> {
     let display = cargo_display(job)?;
     // A pipe may have received a plain warning which the next terminal
@@ -2827,118 +2723,9 @@ fn replayed_for(
     out
 }
 
-/// An immediate launch bypasses Cargo's usual replay of fresh
-/// diagnostics. It has its own progress and executable announcements.
-pub(crate) fn launch_diagnostics(stderr: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    if stderr.is_empty() {
-        return out;
-    }
-    for line in stderr.split_inclusive(|b| *b == b'\n') {
-        let (shown, kind) = shown(line);
-        if kind != Line::Other {
-            continue;
-        }
-        let shown = shown.strip_prefix(b"\x1b[K").unwrap_or(shown);
-        let plain = unstyled(shown);
-        if plain.starts_with(b" ")
-            && plain.trim_ascii_start().starts_with(b"Executable ")
-            && plain.trim_ascii_end().ends_with(b")")
-            && memchr::memmem::find(&plain, b" (").is_some()
-        {
-            continue;
-        }
-        // Keep Cargo's rendered text until the launch destination is known.
-        out.extend_from_slice(shown);
-    }
-    out
-}
-
-/// Cargo can also report a cached query failure without asking the
-/// wrapper again. Recognize only the first error at the start of a
-/// build, from this wrapper and before any compilation or script.
-fn run_query_exit(
-    job: &Job,
-    report: &Report,
-    attempted: bool,
-    stderr: &[u8],
-) -> Option<(i32, usize)> {
-    if report.incomplete.is_some() || !report.programs.is_empty() {
-        return None;
-    }
-    if !attempted {
-        let cache = job
-            .roots
-            .path(crate::roots::TARGET)?
-            .join(".rustc_info.json");
-        let access = report.paths.get(&cache)?;
-        if !access.own_read || access.others {
-            return None;
-        }
-    }
-    let wrapper = job.request.env.get(OsStr::new("RUSTC_WRAPPER"))?;
-    // A manifest warning belongs before the blank line Cargo run
-    // puts ahead of the error. Do not search inside a different error.
-    let mut offset = 0;
-    for line in stderr.split_inclusive(|&c| c == b'\n') {
-        let text = unstyled(line);
-        if !text.trim_ascii().is_empty() && !text.starts_with(b"warning: ") {
-            break;
-        }
-        offset += line.len();
-    }
-    let raw = unstyled(&stderr[offset..]);
-    let mut lines = raw.split(|&c| c == b'\n').map(<[u8]>::trim_ascii_end);
-    let first = lines.next()?.strip_prefix(b"error: ")?;
-    let (line, info) =
-        if first == b"failed to run `rustc` to learn about target-specific information" {
-            if !lines.next()?.is_empty() || lines.next()? != b"Caused by:" {
-                return None;
-            }
-            (lines.next()?.strip_prefix(b"  ")?, true)
-        } else {
-            (first, false)
-        };
-    let line = line
-        .strip_prefix(b"process didn't exit successfully: `")?
-        .strip_prefix(wrapper.as_bytes())?
-        .strip_prefix(b" ")?;
-    let split = memchr::memmem::find(line, b"` (exit status: ")?;
-    let (query, code) = line.split_at(split);
-    if query.contains(&b'`') || query.contains(&0) {
-        return None;
-    }
-    if info {
-        if memchr::memmem::find(query, b" - --crate-name ___ --print=file-names ").is_none()
-            || memchr::memmem::find(query, b" --emit").is_some()
-        {
-            return None;
-        }
-    } else if !query.ends_with(b" -vV") {
-        return None;
-    }
-    let code = code.strip_prefix(b"` (exit status: ")?.strip_suffix(b")")?;
-    if code.is_empty() || !code.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let code = std::str::from_utf8(code).ok()?.parse::<u8>().ok()?;
-    (code != 0).then_some((i32::from(code), offset))
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct CargoDisplay {
-    pub(crate) quiet: bool,
-    pub(crate) colour: bool,
-}
-
-impl CargoDisplay {
-    pub(crate) fn render(self, text: &[u8]) -> Cow<'_, [u8]> {
-        if self.colour {
-            Cow::Borrowed(text)
-        } else {
-            unstyled(text)
-        }
-    }
+struct CargoDisplay {
+    quiet: bool,
+    colour: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2984,20 +2771,11 @@ impl Colour {
 }
 
 fn cargo_display(job: &Job) -> Option<CargoDisplay> {
-    requested_display(&job.request.cwd, &job.request.args, None, |name| {
-        job.request.env.get(OsStr::new(name)).cloned()
-    })
-}
-
-fn requested_display(
-    cwd: &Path,
-    args: &[OsString],
-    mut cli: Option<bool>,
-    env: impl Fn(&str) -> Option<OsString>,
-) -> Option<CargoDisplay> {
+    let env = |name: &str| job.request.env.get(OsStr::new(name)).cloned();
+    let mut cli = None;
     let mut colour = None;
     let mut settings = Terminal::default();
-    let mut args = args.iter();
+    let mut args = job.request.args.iter();
     while let Some(arg) = args.next() {
         let bytes = arg.as_bytes();
         if bytes == b"--" {
@@ -3042,11 +2820,11 @@ fn requested_display(
             args.next();
         }
     }
-    settings.resolve(cwd, cli, colour, env)
+    settings.resolve(&job.request.cwd, cli, colour, env)
 }
 
 /// Terminal settings have independent precedence. Leave verbose output
-/// and conflicting defaults to Cargo, which may reject a launch.
+/// and conflicting defaults to Cargo.
 #[derive(Default)]
 struct Terminal {
     quiet: Option<bool>,
@@ -3126,67 +2904,8 @@ impl Terminal {
     }
 }
 
-/// The direct parsers also recognize quiet flags in the prefix.
-pub(crate) fn direct_display(cwd: &Path, args: &[OsString], quiet: bool) -> Option<CargoDisplay> {
-    requested_display(cwd, args, quiet.then_some(true), |name| {
-        std::env::var_os(name)
-    })
-}
-
-/// During a prebuild show progress immediately. Keep everything else
-/// for a failure, since only a successful build has a second command
-/// that can print the diagnostics itself.
-struct ProgressOnly<W, D> {
-    to: W,
-    deferred: D,
-    line: Vec<u8>,
-    long_line: bool,
-}
-
-impl<W: Write, D: Write> ProgressOnly<W, D> {
-    fn finish(mut self) -> io::Result<()> {
-        // Cargo or a custom subcommand can leave the last line open.
-        self.deferred.write_all(&self.line)
-    }
-}
-
-impl<W: Write, D: Write> Write for ProgressOnly<W, D> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        for part in bytes.split_inclusive(|b| *b == b'\n') {
-            // A single diagnostic can exceed the entire cache capture
-            // limit. Bound the line we hold for recognizing progress.
-            if self.long_line || self.line.len() + part.len() > 64 << 10 {
-                self.deferred.write_all(&self.line)?;
-                self.line.clear();
-                self.deferred.write_all(part)?;
-                self.long_line = !part.ends_with(b"\n");
-                continue;
-            }
-            self.line.extend_from_slice(part);
-            if !self.line.ends_with(b"\n") {
-                break;
-            }
-            let (text, kind) = shown(&self.line);
-            if kind == Line::Progress {
-                // Without what erases a progress bar drawn before it.
-                let text = text.strip_prefix(b"\x1b[K").unwrap_or(text);
-                self.to.write_all(text)?;
-            } else {
-                self.deferred.write_all(&self.line)?;
-            }
-            self.line.clear();
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.to.flush()
-    }
-}
-
 /// A Cargo command made ready to be looked up.
 struct Prepared {
-    for_run: bool,
     verified_markers: Option<std::collections::HashSet<PathBuf>>,
     dirs: CargoDirs,
     job: Job,
@@ -3199,33 +2918,6 @@ impl Prepared {
         self.job.mixed_target = Some(self.recipe);
         self.recipe = self.job.recipe();
     }
-}
-
-// Only the supervisor of a diagnostic fallback receives this request.
-static LEARN: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
-
-#[cfg(target_os = "linux")]
-pub(crate) fn request_plan_observations(names: &str) {
-    if names.len() <= 16 * 1024
-        && let Ok(packages) = serde_json::from_str::<std::collections::HashSet<String>>(names)
-        && !packages.is_empty()
-        && std::env::var_os("JATO_EARLY_RECHECK").is_none_or(|v| v != "0")
-    {
-        let _ = LEARN.set(packages);
-    }
-}
-
-fn learn_plans(target: Option<&LockedTarget>) -> bool {
-    LEARN.get().is_some()
-        && target
-            .is_some_and(|lock| !lock.unmarked && !command::target_dir_is_empty(&lock.canonical))
-}
-
-fn prepare(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
-    if std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0") {
-        return Ok(None);
-    }
-    prepare_session(cmd, name, false)
 }
 
 fn prepare_session(
@@ -3262,7 +2954,7 @@ fn prepare_session(
         }
     };
     let roots = dirs.roots();
-    // Without whole builds the usual route is a direct exec into Cargo.
+    // Without whole builds Cargo can normally run without observation.
     // A shared target still needs freshness checks. Register the first
     // use of a new external target so it can take the usual route later.
     // Escaped targets and targets with old unverified executables need
@@ -3292,8 +2984,8 @@ fn prepare_session(
     // terminal was then.
     let mut salt = Vec::new();
     // Whether the command stops before running what it built is a property
-    // of the build, wherever the option stands. How much Cargo says about
-    // its progress is not: none of that is repeated for a restored build.
+    // of the build, wherever the option stands. Keep all verbosity flags
+    // literal. Collapsing them can hide an invalid combination from Cargo.
     let end = request
         .args
         .iter()
@@ -3303,8 +2995,6 @@ fn prepare_session(
     for (i, arg) in request.args[..end].iter().enumerate() {
         if arg == "--no-run" {
             salt.push(b'n');
-            skipped.push(i);
-        } else if arg == "-q" || arg == "--quiet" {
             skipped.push(i);
         }
     }
@@ -3320,7 +3010,6 @@ fn prepare_session(
     crate::scratch::maintain(&mut store, false, true);
     let recipe = job.recipe();
     Ok(Some(Prepared {
-        for_run: false,
         verified_markers: None,
         dirs,
         job,
@@ -3379,7 +3068,7 @@ impl LockedTarget {
 }
 
 /// Serialize concurrent whole-build operations targeting the exact same
-/// `target/` directory so simultaneous `jato build` calls never race restoring
+/// `target/` directory so simultaneous `jato cargo build` calls never race restoring
 /// or unlinking files in place, and the second immediately hits the cache
 /// entry the first just recorded.
 ///
@@ -3529,12 +3218,7 @@ fn continue_build(
 
 // The last failed candidate can still be rescued by rest_on. Report
 // only the caller's decision, independently of delegation counters.
-fn report_continuation_miss(
-    name: &str,
-    entry: &'static str,
-    miss: &command::ContinuationMiss,
-    delegate: bool,
-) {
+fn report_continuation_miss(name: &str, miss: &command::ContinuationMiss, delegate: bool) {
     let (decision, action) = if delegate {
         ("delegated the populated target to Cargo", "delegate")
     } else {
@@ -3542,12 +3226,12 @@ fn report_continuation_miss(
     };
     let reason = miss.reason;
     let detail = format!(
-        "action={action} entry={entry} stage={}{}",
+        "action={action} entry=build stage={}{}",
         miss.stage, miss.fields
     );
     let line = format!("{decision} ({reason}) {detail}");
     crate::why::build_event(name, &line);
-    if delegate && entry == "build" {
+    if delegate {
         log(
             name,
             format_args!(
@@ -3671,8 +3355,8 @@ pub(crate) fn managed(
     }
     checkout.reset()?;
     crate::why::build_event("managed", "Cargo is planning in an empty private target");
-    match supervise_once(cmd, prepared, "cargo", begun, true, None, Some(target))? {
-        Supervised::Ran(code, _) => Ok(code),
+    match supervise_once(cmd, prepared, "cargo", begun, None, Some(target))? {
+        Supervised::Ran(code) => Ok(code),
         Supervised::Unwatched(mut cmd) => {
             checkout.reset()?;
             checkout.attach(&mut cmd);
@@ -3685,8 +3369,6 @@ pub(crate) fn managed(
 /// Run a Cargo command that only builds, or fill in what it would build.
 pub fn build(cmd: Command, name: &str) -> Result<i32> {
     let begun = Instant::now();
-    // Collect script and nested compiler observations for diagnostic plans
-    // even when whole-build reuse is disabled.
     let disabled = std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
     let (units_only, only_verify) = if disabled {
         let args: Vec<_> = cmd.get_args().map(OsStr::to_owned).collect();
@@ -3702,8 +3384,6 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         return command::passthrough(cmd);
     };
     let target_lock = lock_target(&mut prepared, name, begun)?;
-    // Record compiler plans in the parent even when Cargo itself is
-    // unwatched. Cargo can change the wrapper's library search list.
     // Keep watching a first build in an external target as before:
     // the observer can reuse scripts there and track nested compilers.
     let first_external = target_lock.as_ref().is_some_and(|target| {
@@ -3723,7 +3403,6 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                 command::target_dir_is_empty(&lock.canonical)
             }))
         && !target_lock.as_ref().is_some_and(|t| t.unmarked)
-        && !learn_plans(target_lock.as_ref())
     {
         return supervise_unwatched(
             cmd,
@@ -3733,27 +3412,9 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             None,
         );
     }
-    if disabled
-        || target_lock.as_ref().is_some_and(|t| t.unmarked)
-        || learn_plans(target_lock.as_ref())
-    {
-        // Do not replay the check whose compiler observations we need.
-        // Preserve already verified dependencies on a wider selection.
-        let start = if !disabled && learn_plans(target_lock.as_ref()) {
-            command::diagnostic_start(&prepared.job, &mut prepared.store)
-        } else {
-            None
-        };
-        return match supervise(
-            cmd,
-            prepared,
-            name,
-            begun,
-            true,
-            start,
-            target_lock.as_ref(),
-        )? {
-            Supervised::Ran(code, _) => Ok(code),
+    if disabled || target_lock.as_ref().is_some_and(|t| t.unmarked) {
+        return match supervise(cmd, prepared, name, begun, None, target_lock.as_ref())? {
+            Supervised::Ran(code) => Ok(code),
             Supervised::Unwatched(cmd) => {
                 drop(target_lock);
                 command::passthrough(cmd)
@@ -3799,11 +3460,10 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                     prepared,
                     name,
                     begun,
-                    true,
                     Some(start),
                     target_lock.as_ref(),
                 )? {
-                    Supervised::Ran(code, _) => Ok(code),
+                    Supervised::Ran(code) => Ok(code),
                     Supervised::Unwatched(cmd) => {
                         drop(target_lock);
                         command::passthrough(cmd)
@@ -3813,15 +3473,11 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             }
             // The unobserved path cannot tell that Cargo is about to
             // reuse an unlinted dependency as a primary package.
-            Err(miss)
-                if job.clippy_no_deps()
-                    || crate::why::is_diagnostic()
-                    || !command::leave_to_cargo(miss.reason) =>
-            {
-                report_continuation_miss(name, "build", &miss, false);
+            Err(miss) if job.clippy_no_deps() || !command::leave_to_cargo(miss.reason) => {
+                report_continuation_miss(name, &miss, false);
             }
             Err(miss) => {
-                report_continuation_miss(name, "build", &miss, true);
+                report_continuation_miss(name, &miss, true);
                 store.count("build_left_to_cargo", 1);
                 store.count(miss.reason, 1);
                 store.settle();
@@ -3840,11 +3496,10 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         prepared,
         name,
         begun,
-        true,
         Some(&mut cache),
         target_lock.as_ref(),
     )? {
-        Supervised::Ran(code, _) => Ok(code),
+        Supervised::Ran(code) => Ok(code),
         Supervised::Unwatched(cmd) => {
             drop(target_lock);
             command::passthrough(cmd)
@@ -3863,16 +3518,9 @@ struct AfterCargo<'a> {
 }
 
 impl AfterCargo<'_> {
-    /// The recorder threads have exited. Report their wait separately
-    /// from publishing the remaining plans and joining an index sync.
+    /// The recorder threads have exited. Time the index sync separately.
     fn finish_recorders(&mut self, server: &Server) {
         self.mark("join_recorders");
-        #[cfg(target_os = "linux")]
-        server.shared.hit_plans.flush(&server.template);
-        if let Some(plans) = &server.record_check_plans {
-            plans.report(self.name);
-        }
-        self.mark("flush_plans");
         server.shared.join_sync();
         self.mark("join_sync");
     }
@@ -3957,33 +3605,35 @@ fn note_cargo_exit(
     }
 }
 
-/// Re-run a failed diagnostic selection under Cargo's normal locks, with
-/// a private incremental directory for the compilers Cargo starts again.
-pub fn retry_diagnostic(cmd: Command, parent: &std::path::Path) -> Result<i32> {
-    let begun = Instant::now();
-    let mut prepared =
-        prepare_session(&cmd, "cargo", false)?.context("cannot isolate incremental state")?;
-    let target_lock = lock_target(&mut prepared, "cargo", begun)?;
-    let scratch = tempfile::tempdir_in(parent)?;
-    supervise_unwatched(
-        cmd,
-        prepared.job,
-        prepared.store,
-        target_lock.as_ref(),
-        Some(scratch),
-    )
+/// Let Cargo execute the command once, with its original arguments and
+/// streams. Only compiler invocations can be answered from the cache.
+/// Cargo owns its profile locks. Keep no Jato target lock while running
+/// user programs, which may themselves start another build.
+pub(crate) fn cargo_execution(cmd: Command) -> Result<i32> {
+    match prepare_session(&cmd, "cargo", false) {
+        Ok(Some(prepared)) => supervise_unwatched(
+            cmd,
+            prepared.job,
+            prepared.store,
+            None,
+            prepared.dirs.target.as_deref(),
+        ),
+        Ok(None) => command::passthrough(cmd),
+        Err(e) => {
+            log("cargo", format_args!("leaving execution to Cargo: {e:#}"));
+            command::passthrough(cmd)
+        }
+    }
 }
 
-/// Run Cargo completely unwatched (for a target that is already mostly built)
-/// while serving compiler wrappers through a lightweight in-process supervisor
-/// that pools stores, deduplicates large-file hashing across concurrent crates,
-/// and runs unit recording asynchronously behind a bounded worker pool.
+/// Leave Cargo's streams intact. Its compiler wrappers use the supervisor
+/// to share file digests and record compilations on a bounded worker pool.
 fn supervise_unwatched(
     mut cmd: Command,
     job: Job,
     mut store: Store,
     target_lock: Option<&LockedTarget>,
-    fresh_incremental: Option<tempfile::TempDir>,
+    live_target: Option<&Path>,
 ) -> Result<i32> {
     let socket = format!(
         "jato-{}-{:x}",
@@ -4006,13 +3656,18 @@ fn supervise_unwatched(
             }
         };
     cmd.env("JATO_SESSION", &socket);
-    // When only compiler caching is requested, keep the stand-ins
-    // in PATH. Watching the script on its own strips them to avoid
-    // a nested observer, so the native compilers could never hit.
-    if (fresh_incremental.is_some()
-        || std::env::var_os("JATO_WHOLE_BUILDS").is_none_or(|v| v != "0"))
-        && let Some(target) = job.roots.path(crate::roots::TARGET)
-    {
+    // Never inject the build-script preload library into a test or
+    // program that Cargo will run. In compiler-only builds leave the
+    // native tool wrappers on PATH.
+    let scripts = job.roots.path(crate::roots::TARGET).filter(|_| {
+        !crate::managed::active()
+            && matches!(
+                crate::subcommand(&job.request.args),
+                Some((_, "build" | "b" | "check" | "c" | "clippy"))
+            )
+            && std::env::var_os("JATO_WHOLE_BUILDS").is_none_or(|v| v != "0")
+    });
+    if let Some(target) = scripts {
         crate::scripts_cache::offer(&mut cmd, &store.dir, target);
     }
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
@@ -4021,18 +3676,67 @@ fn supervise_unwatched(
         .path(crate::roots::TARGET)
         .and_then(NewTarget::make);
     let cargo_started = Instant::now();
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            crate::jobs::withdraw(&mut cmd, tokens);
-            crate::scripts_cache::withdraw(&mut cmd);
-            cmd.env_remove("JATO_SESSION");
-            drop(store);
-            return if crate::managed::active() {
-                live_cargo(cmd)
-            } else {
-                command::passthrough(cmd)
-            };
+    // A live invocation has exactly one chance to verify a warm target.
+    // Asking Cargo to reconsider its fingerprints *before* it starts a
+    // program keeps a backdated edit or a replaced compiler from silently
+    // selecting a stale executable. No later retry can undo its effects.
+    let (mut child, observation) = if let Some(target) = live_target {
+        let canonical = canonical_target(target);
+        crate::why::begin_target(
+            &store.dir,
+            &canonical,
+            job.roots
+                .path(crate::roots::WORK)
+                .unwrap_or(&job.request.cwd),
+            crate::subcommand(&job.request.args).map_or(job.name(), |(_, sub)| sub),
+        );
+        let unmarked = job.roots.path(crate::roots::TARGET).is_none();
+        if unmarked {
+            crate::why::build_event(
+                job.name(),
+                "checking Cargo freshness in a target whose path cannot be relocated",
+            );
+        }
+        let paths = if unmarked || command::target_dir_is_empty(target) {
+            Default::default()
+        } else {
+            command::verified_live_markers(&job, &mut store)
+        };
+        let mut ignore = vec![store.dir.clone()];
+        ignore.extend(crate::roots::own_jato_paths().iter().cloned());
+        ignore.extend(
+            crate::jobs::TOLD_IN
+                .iter()
+                .filter_map(std::env::var_os)
+                .filter_map(|said| crate::jobs::named_pipe(&said)),
+        );
+        let config = observe::Config {
+            roots: job.roots.for_observation(target, &canonical),
+            programs_in: Some(target.to_owned()),
+            recheck: Some(observe::Recheck::Units(paths)),
+            predecessors: Some(crate::cas::Predecessors::new(store.stamps())),
+            ignore,
+            ..Default::default()
+        };
+        let (child, observation) = observe::spawn_supervised(&mut cmd, config, Some(&socket))
+            .context("checking the target before Cargo launches a program")?;
+        (child, Some(observation))
+    } else {
+        match cmd.spawn() {
+            Ok(child) => (child, None),
+            Err(_) => {
+                crate::jobs::withdraw(&mut cmd, tokens);
+                if scripts.is_some() {
+                    crate::scripts_cache::withdraw(&mut cmd);
+                }
+                cmd.env_remove("JATO_SESSION");
+                drop(store);
+                return if crate::managed::active() {
+                    live_cargo(cmd)
+                } else {
+                    command::passthrough(cmd)
+                };
+            }
         }
     };
     let pid = child.id();
@@ -4040,12 +3744,14 @@ fn supervise_unwatched(
     let shared = Arc::new(SharedStamps::for_cargo());
     store.set_shared_stamps(shared.clone());
     let server = Arc::new(Server {
-        run_probe: None,
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
-        record_check_plans: crate::diag::PlanSelection::for_command(&job.request.args, &job.roots),
-        mode: Mode::Unwatched {
-            cargo_exe,
-            fresh_incremental,
+        mode: match &observation {
+            None => Mode::Unwatched { cargo_exe },
+            Some(observer) => Mode::Watched {
+                scopes: observer.scopes(),
+                parts: Box::new(Mutex::new(Parts::starting_from(None))),
+                in_place_edit: false,
+            },
         },
         roots: job.roots.clone(),
         cargo: pid,
@@ -4056,7 +3762,6 @@ fn supervise_unwatched(
         recorders: Recorders::new(),
         in_flight: InFlightRlibs::default(),
         script_children: Mutex::new(std::collections::HashMap::new()),
-        parent_env: command::own_environment().collect(),
     });
     let accept = server.accept(listener);
     let stops = pass_stops_to(pid);
@@ -4077,6 +3782,26 @@ fn supervise_unwatched(
         .join()
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     after.finish_recorders(&server);
+    if let Some(observer) = observation {
+        let report = observer.finish();
+        if status.success()
+            && let Some(target) = job.roots.path(crate::roots::TARGET)
+            && let Mode::Watched { parts, .. } = &server.mode
+        {
+            let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
+            let profiles = crate::target_lock::Profiles::new(
+                report
+                    .paths
+                    .keys()
+                    .filter_map(|p| p.strip_prefix(target).ok())
+                    .chain(parts.target_outputs()),
+            );
+            if let Ok(_locks) = profiles.lock_existing(target) {
+                parts.verify_declined_outputs(&job.roots, false);
+                command::note_live_files(&job, &mut store, &report, &parts);
+            }
+        }
+    }
     after.flush_stores(&server);
     after.finish(target_lock, &mut store);
     Ok(command::exit_code(status))
@@ -4092,7 +3817,6 @@ fn make(
     mut prepared: Prepared,
     name: &str,
     begun: Instant,
-    whole: bool,
     cache: Option<&mut LookupCache>,
     target_lock: Option<&LockedTarget>,
 ) -> Result<Supervised> {
@@ -4106,7 +3830,7 @@ fn make(
     let start = command::start_from_cached(job, store, recipe, cache)
         .or_else(|| command::rest_on(job, store, recipe))
         .or_else(|| command::seed_from(job, store, recipe));
-    if target_lock.is_some() && start.is_none() && !learn_plans(target_lock) {
+    if target_lock.is_some() && start.is_none() {
         *verified_markers = command::verified_script_markers(job, store, recipe);
     }
     if target_lock.is_some() && (job.verify_target_units() || verified_markers.is_some()) {
@@ -4118,7 +3842,7 @@ fn make(
             verified_markers.as_ref(),
         );
     }
-    supervise(cmd, prepared, name, begun, whole, start, target_lock)
+    supervise(cmd, prepared, name, begun, start, target_lock)
 }
 
 /// If Cargo relied on an unverified unit, its marker has been invalidated
@@ -4129,14 +3853,12 @@ fn supervise(
     prepared: Prepared,
     name: &str,
     begun: Instant,
-    whole: bool,
     start: Option<command::Start>,
     target_lock: Option<&LockedTarget>,
 ) -> Result<Supervised> {
-    let for_run = prepared.for_run;
     let verify_scripts = prepared.verified_markers.is_some();
     let mixed = prepared.job.mixed_target.is_some();
-    let result = supervise_once(cmd, prepared, name, begun, whole, start, target_lock)?;
+    let result = supervise_once(cmd, prepared, name, begun, start, target_lock)?;
     let Supervised::Doubted(again) = result else {
         return Ok(result);
     };
@@ -4155,12 +3877,11 @@ fn supervise(
     if mixed {
         prepared.require_shared_target_checks();
     }
-    prepared.for_run = for_run;
     if verify_scripts {
         prepared.verified_markers =
             command::verified_script_markers(&prepared.job, &mut prepared.store, &prepared.recipe);
     }
-    supervise_once(again, prepared, name, begun, whole, None, target_lock)
+    supervise_once(again, prepared, name, begun, None, target_lock)
 }
 
 /// The same command, to be started a second time.
@@ -4179,259 +3900,12 @@ fn copy_of(cmd: &Command) -> Command {
     copy
 }
 
-/// Result of preparing a build ahead of `jato run` / `jato test` / `jato bench`.
-pub enum ReadyOutcome {
-    /// Verification build failed; propagate this non-zero exit status directly.
-    Exit(i32),
-    /// Build is ready (restored or freshly built); carries optional direct-exec
-    /// metadata when the build was verified and unambiguous artifacts were found.
-    Ready(Option<crate::direct_exec::ReadyExec>),
-}
-
-/// Lock-free fast path for `jato run` / `jato r`: when a recorded successful
-/// build for this recipe (shared with `-q` and `--quiet`)
-/// still holds for every observed input right now AND the resolved executable
-/// (plus any shared libraries / non-TARGET outputs) already matches on disk,
-/// launch it immediately via `direct_exec` without acquiring `locks/targets.lock`
-/// or touching `target/`. Any miss, edit, missing/stale binary, or transient
-/// `ETXTBSY`/`ENOENT` on `exec` returns `Ok(None)` so the caller falls back
-/// cleanly to the normal locked `session::ready()` path.
-pub fn try_run_fresh(
-    args: &[OsString],
-    at: usize,
-    cmd: &Command,
-    index: &mut crate::cas::CommandIndex,
-) -> Result<Option<i32>> {
-    if std::env::var_os("JATO_RECIPES").is_some() || !crate::direct_exec::can_run_binary(args, at)?
-    {
-        return Ok(None);
-    }
-    let begun = Instant::now();
-
-    let Some(Prepared {
-        job,
-        mut store,
-        recipe,
-        ..
-    }) = prepare(cmd, "cargo")?
-    else {
-        return Ok(None);
-    };
-    if job.roots.path(crate::roots::TARGET).is_none_or(|target| {
-        WorkspaceUse::probe(
-            job.roots.path(crate::roots::WORK),
-            &canonical_target(target),
-        ) == WorkspaceUse::Mixed
-    }) {
-        return Ok(None);
-    }
-    let found = command::verify_live_run(&job, &mut store, &recipe, |ready| {
-        let resolved = crate::direct_exec::resolve_binary(args, at, ready, None).ok()??;
-        Some((resolved.target.exe_rel.clone(), resolved))
-    })?;
-    if let Some((resolved, cost_ms)) = found {
-        log(
-            "run",
-            format_args!(
-                "verified live binary {} without target lock in {} ms",
-                resolved.exe_path.display(),
-                begun.elapsed().as_millis()
-            ),
-        );
-        store.count("build_hit", 1);
-        store.count("saved_ms", cost_ms);
-        store.count("direct_exec", 1);
-        drop(store);
-        index.release();
-        if let Some(code) = crate::direct_exec::exec_resolved_binary(&resolved, true)? {
-            return Ok(Some(code));
-        }
-        // Transient ETXTBSY / ENOENT during concurrent replacement: fall
-        // back to the locked `session::ready()` path.
-        return Ok(None);
-    }
-    index.retain(&store);
-    Ok(None)
-}
-
-/// Get the build done that a command needs before it runs what was built:
-pub enum Dispatch<'a> {
-    Run {
-        args: &'a [OsString],
-        at: usize,
-        live_started: Instant,
-    },
-    Test {
-        verify_fallback: bool,
-    },
-    Bench,
-}
-
-/// `cmd` is that command cut down to its build. A recorded build is filled
-/// in without a word. One that has to be made is made here, where it can be
-/// recorded as a whole, showing only what is being compiled; the command
-/// itself then runs the verified executable directly when unambiguous, or
-/// falls back to Cargo.
-pub fn ready(
-    cmd: Command,
-    index: &mut crate::cas::CommandIndex,
-    dispatch: Dispatch<'_>,
-) -> Result<ReadyOutcome> {
-    let name = "cargo";
-    let verify_fallback = matches!(
-        dispatch,
-        Dispatch::Test {
-            verify_fallback: true
-        }
-    );
-    let begun = Instant::now();
-    let disabled = std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
-    let Some(mut prepared) = prepare_session(&cmd, name, disabled && !verify_fallback)? else {
-        if verify_fallback {
-            bail!("could not verify the selected test dependencies");
-        }
-        return Ok(ReadyOutcome::Ready(None));
-    };
-    prepared.for_run = matches!(dispatch, Dispatch::Run { .. });
-    if !disabled {
-        index.retain(&prepared.store);
-    }
-    let target_lock = lock_target(&mut prepared, name, begun)?;
-    let escaped = target_lock.as_ref().is_some_and(|t| t.unmarked);
-    if disabled || escaped {
-        let must_verify = escaped || prepared.job.verify_target_units();
-        return match supervise(
-            cmd,
-            prepared,
-            name,
-            begun,
-            false,
-            None,
-            target_lock.as_ref(),
-        )? {
-            Supervised::Ran(0, exec) => Ok(ReadyOutcome::Ready(exec)),
-            Supervised::Unwatched(_) if must_verify => {
-                bail!("could not observe Cargo to verify the prepared build")
-            }
-            Supervised::Unwatched(_) => Ok(ReadyOutcome::Ready(None)),
-            Supervised::Ran(code, _) => Ok(ReadyOutcome::Exit(code)),
-            Supervised::Doubted(_) => bail!("Cargo could not verify the prepared artifacts"),
-        };
-    }
-    let Prepared {
-        job, store, recipe, ..
-    } = &mut prepared;
-    let mut cache = LookupCache::new(&job.roots);
-    match command::reuse_cached(job, store, recipe, &mut cache) {
-        Ok(Some((outcome, manifest))) => {
-            let lookup_done = Instant::now();
-            let ready_exec = if outcome.code == 0 && can_replay(job, &outcome.stderr) {
-                crate::direct_exec::load(store, &manifest, &job.roots, &outcome.stderr)
-            } else {
-                None
-            };
-            finish_hit(job, store, target_lock.as_ref(), begun, lookup_done);
-            return Ok(ReadyOutcome::Ready(ready_exec));
-        }
-        Ok(None) => (),
-        Err(e) => log(name, format_args!("lookup failed: {e:#}")),
-    }
-    if let Dispatch::Run {
-        args,
-        at,
-        live_started,
-    } = dispatch
-        && target_lock.as_ref().is_some_and(|t| t.owner.is_none())
-        && !job.verify_target_units()
-        && crate::direct_test::run::eligible(args, at)
-    {
-        match crate::direct_test::run::edit(
-            args,
-            at,
-            job,
-            store,
-            recipe,
-            &mut cache,
-            live_started..begun,
-        ) {
-            Ok(Some((binary, _profiles))) => {
-                // Keep both the target and Cargo profile locks until exec.
-                // Their descriptors close before the program starts.
-                store.count("direct_exec", 1);
-                drop(prepared);
-                index.release();
-                crate::direct_exec::exec_resolved_binary(&binary, false)?;
-                unreachable!("exec either replaces this process or fails")
-            }
-            Ok(None) => return Ok(ReadyOutcome::Exit(101)),
-            Err(reason) => {
-                let detail = format!("deferring to Cargo: {reason:#}");
-                log("direct-run", &detail);
-                // A parse error may include lines from the person's settings.
-                if let Some(line) = detail.lines().next() {
-                    crate::why::build_event("direct-run", line);
-                }
-            }
-        }
-    }
-    let start = if !job.verify_target_units()
-        && command::mostly_built_cached(job, store, recipe, Some(&mut cache))
-    {
-        match continue_build(job, store, recipe, &mut cache) {
-            Ok(start) => Some(start),
-            Err(miss) if command::leave_to_cargo(miss.reason) => {
-                report_continuation_miss(name, "ready", &miss, true);
-                return Ok(ReadyOutcome::Ready(None));
-            }
-            Err(miss) => {
-                report_continuation_miss(name, "ready", &miss, false);
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let result = if let Some(start) = start {
-        supervise(
-            cmd,
-            prepared,
-            name,
-            begun,
-            false,
-            Some(start),
-            target_lock.as_ref(),
-        )
-    } else {
-        make(
-            cmd,
-            prepared,
-            name,
-            begun,
-            false,
-            Some(&mut cache),
-            target_lock.as_ref(),
-        )
-    }?;
-    let outcome = match result {
-        Supervised::Doubted(_) => bail!("Cargo could not verify the prepared artifacts"),
-        Supervised::Unwatched(_) => bail!("could not observe Cargo to verify the prepared build"),
-        Supervised::Ran(0, exec) => ReadyOutcome::Ready(exec),
-        Supervised::Ran(code, _) => ReadyOutcome::Exit(code),
-    };
-    // Whoever stopped the build did not mean for the command to start.
-    if STOPPED.load(Ordering::Acquire) {
-        std::process::exit(130);
-    }
-    Ok(outcome)
-}
-
 /// Set when this process was asked to stop while a build it supervises ran.
-static STOPPED: AtomicBool = AtomicBool::new(false);
+static STOPPED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// The Cargo a stop of this process is passed on to: the one it supervises
 /// now, 0 while none runs. A build can start Cargo more than once in one
-/// process (a doubted build runs it again), and `ctrlc` takes one handler a
-/// process, so the handler reads the process here each time it is called.
+/// process, so the handler reads the current process for each signal.
 static CARGO: Mutex<i32> = Mutex::new(0);
 
 /// Until dropped, a stop of this process is passed on to the Cargo named.
@@ -4444,26 +3918,33 @@ impl Drop for PassedStops {
 }
 
 /// Pass a stop of this process (SIGINT, SIGTERM, SIGHUP) on to `cargo`, which
-/// it has just started, as SIGTERM.
+/// it has just started. Preserve the original signal and its exit status.
 fn pass_stops_to(cargo: u32) -> PassedStops {
     {
         let mut now = CARGO.lock().unwrap_or_else(|e| e.into_inner());
         *now = cargo as i32;
         // A stop that came while no Cargo ran, between a doubted build's two
         // runs, was passed on to nobody.
-        if STOPPED.load(Ordering::Acquire) {
-            unsafe { libc::kill(*now, libc::SIGTERM) };
+        let signal = STOPPED.load(Ordering::Acquire);
+        if signal != 0 {
+            unsafe { libc::kill(*now, signal) };
         }
     }
     static HANDLER: std::sync::Once = std::sync::Once::new();
     HANDLER.call_once(|| {
-        let _ = ctrlc::set_handler(|| {
-            STOPPED.store(true, Ordering::Release);
-            // Held across the signal: `wait_for` takes it before Cargo's
-            // process id is given back, so the id is still Cargo's here.
-            let cargo = CARGO.lock().unwrap_or_else(|e| e.into_inner());
-            if *cargo > 0 {
-                unsafe { libc::kill(*cargo, libc::SIGTERM) };
+        let Ok(mut signals) =
+            signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP])
+        else {
+            return;
+        };
+        std::thread::spawn(move || {
+            for signal in signals.forever() {
+                // wait_for keeps the pid allocated until the lock is released.
+                let cargo = CARGO.lock().unwrap_or_else(|e| e.into_inner());
+                STOPPED.store(signal, Ordering::Release);
+                if *cargo > 0 {
+                    unsafe { libc::kill(*cargo, signal) };
+                }
             }
         });
     });
@@ -4495,8 +3976,8 @@ fn wait_for(
 
 /// How a build that was to be watched went.
 enum Supervised {
-    /// To the end, with this exit status and optional direct-exec metadata.
-    Ran(i32, Option<crate::direct_exec::ReadyExec>),
+    /// Cargo completed with this exit status.
+    Ran(i32),
     /// It could not be watched and has not been started.
     Unwatched(Command),
     /// Cargo called it done without making again what had to be. What it
@@ -4504,16 +3985,13 @@ enum Supervised {
     Doubted(Command),
 }
 
-/// Run Cargo under one observer and record the build as a whole. With
-/// `whole` unset only Cargo's progress is shown, and what it printed is
-/// kept for the record alone. `start` is an earlier build whose files have
-/// been put in place for this one to start from.
+/// Observe the whole build. A starting build has already had its
+/// verified files put in place.
 fn supervise_once(
     mut cmd: Command,
     prepared: Prepared,
     name: &str,
     begun: Instant,
-    whole: bool,
     start: Option<command::Start>,
     target_lock: Option<&LockedTarget>,
 ) -> Result<Supervised> {
@@ -4523,11 +4001,9 @@ fn supervise_once(
         recipe,
         dirs,
         verified_markers,
-        for_run,
     } = prepared;
     let terminal_out = io::stderr().is_terminal();
     let escaped = target_lock.is_some_and(|t| t.unmarked);
-    let learning = learn_plans(target_lock);
     let record_build = !escaped && !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
     if record_build {
         store.count(job.counter("miss"), 1);
@@ -4570,14 +4046,7 @@ fn supervise_once(
             .filter_map(std::env::var_os)
             .filter_map(|said| crate::jobs::named_pipe(&said)),
     );
-    // A diagnostic fallback must verify even fresh Cargo inputs.
-    // A backdated change can otherwise pass whenever the observer
-    // has no whole-build record, including with early checks disabled.
-    let verify_units = escaped
-        || learning
-        || record_build
-        || job.verify_target_units()
-        || crate::why::is_diagnostic();
+    let verify_units = escaped || record_build || job.verify_target_units();
     let verified_build = if job.test_build() {
         "test build"
     } else {
@@ -4601,7 +4070,6 @@ fn supervise_once(
             }
             _ => job.roots.clone(),
         },
-        test_event_limit: None,
         fast: observe::fast_library(&store.dir),
         ignore,
         unlisted: Vec::new(),
@@ -4613,17 +4081,7 @@ fn supervise_once(
         mount: None,
         shown: None,
         predecessors: Some(predecessors.clone()),
-        recheck: if learning && let Some(names) = LEARN.get() {
-            crate::why::build_event(
-                name,
-                &format!("learning diagnostic plans for {} package(s)", names.len()),
-            );
-            Some(observe::Recheck::Plans {
-                names,
-                clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
-                verified: command::shared_guards(start.as_ref(), job.clippy_no_deps()),
-            })
-        } else if early && let Some(paths) = &verified_markers {
+        recheck: if early && let Some(paths) = &verified_markers {
             Some(observe::Recheck::Units(paths.clone()))
         } else if can_recheck
             && (escaped
@@ -4651,19 +4109,17 @@ fn supervise_once(
             None
         },
     };
-    if let Some(target) = job.roots.path(crate::roots::TARGET) {
+    if !crate::managed::active()
+        && let Some(target) = job.roots.path(crate::roots::TARGET)
+    {
         crate::scripts_cache::offer(&mut cmd, &store.dir, target);
     }
     // And the tokens for this build's own compilers, kept in the cache
     // directory until Cargo has gone.
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
-    // Discarded passes cannot publish stale JSON. A failed prebuild
-    // must also show the complete output even when it cannot be cached.
-    // Spill only large streams to private, automatically removed files.
-    const MEMORY: u64 = 64 << 10;
-    let spool = || tempfile::spooled_tempfile_in(MEMORY as usize, &store.dir);
-    let mut pending = (!whole || verify_units).then(spool);
-    let mut diagnostics = spool();
+    // A verification retry must not publish stale JSON. Spill large
+    // streams to a private file until Cargo’s outputs are verified.
+    let mut pending = verify_units.then(|| tempfile::spooled_tempfile_in(64 << 10, &store.dir));
     // The managed generation already isolates this build. Pre-creating
     // the tag here would make a later read of it a pre-build input.
     let new_target = cargo_target
@@ -4698,13 +4154,8 @@ fn supervise_once(
     let shared = Arc::new(SharedStamps::for_cargo());
     store.set_shared_stamps(shared.clone());
     let in_place_edit = start.as_ref().is_some_and(|s| s.in_place);
-    let mut prior_exec = start
-        .as_ref()
-        .and_then(|s| s.prior_launch(&store, &job.roots));
     let server = Arc::new(Server {
-        run_probe: for_run.then(|| AtomicI32::new(0)),
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
-        record_check_plans: crate::diag::PlanSelection::for_command(&job.request.args, &job.roots),
         mode: Mode::Watched {
             scopes: session.scopes(),
             parts: Box::new(Mutex::new(Parts::starting_from(start))),
@@ -4719,7 +4170,6 @@ fn supervise_once(
         recorders: Recorders::new(),
         in_flight: InFlightRlibs::default(),
         script_children: Mutex::new(std::collections::HashMap::new()),
-        parent_env: command::own_environment().collect(),
     });
     let accept = server.accept(listener);
     // Stopping this process alone would leave the compilers waiting for
@@ -4741,18 +4191,7 @@ fn supervise_once(
             Some(file) => capture.tee(out, file),
             None => capture.tee(out, io::stdout()),
         });
-        let (stderr, streamed) = if whole {
-            capture.tee(from, io::stderr())
-        } else {
-            let mut progress = ProgressOnly {
-                to: io::stderr(),
-                deferred: &mut diagnostics,
-                line: Vec::new(),
-                long_line: false,
-            };
-            let (stderr, streamed) = capture.tee(from, &mut progress);
-            (stderr, streamed.and_then(|()| progress.finish()))
-        };
+        let (stderr, streamed) = capture.tee(from, io::stderr());
         let (stdout, streamed_out) = copy_out
             .join()
             .unwrap_or((None, Err(io::Error::other("output thread failed"))));
@@ -4905,89 +4344,15 @@ fn supervise_once(
         return Ok(Supervised::Doubted(fallback));
     }
     streamed.context("handling Cargo output")?;
-    if (whole || !ran.success)
-        && let Some(file) = &mut pending
-    {
+    if let Some(file) = &mut pending {
         file.rewind()?;
         io::copy(file, &mut io::stdout())?;
     }
-    // Cargo run propagates an early compiler query failure, unlike
-    // Cargo build. A compilation failure keeps the normal build status.
-    let run_exit = if let Some(probe) = &server.run_probe
-        && status.code() == Some(101)
-    {
-        let stage = probe.load(Ordering::Relaxed);
-        ran.stderr
-            .as_deref()
-            .filter(|_| stage >= 0)
-            .and_then(|stderr| run_query_exit(&job, &report, stage > 0, stderr))
-    } else {
-        None
-    };
-    if !whole && !ran.success {
-        diagnostics.rewind()?;
-        if let Some((_, offset)) = run_exit {
-            if !cargo_display(&job).is_some_and(|d| d.quiet) {
-                let stderr = ran.stderr.as_deref().expect("recognized query error");
-                let mut dest = io::stderr().lock();
-                dest.write_all(&stderr[..offset])?;
-                dest.write_all(b"\n")?;
-                dest.write_all(&stderr[offset..])?;
-            }
-        } else {
-            io::copy(&mut diagnostics, &mut io::stderr())?;
-        }
-    }
-    // A successful run prebuild may do its own launch. Keep exactly
-    // what ProgressOnly withheld, including warnings, the progress row
-    // before Finished and its erase sequence. If it spilled, leave the
-    // announcement to Cargo. Never put this tail in a launch record.
-    let run_tail = if for_run
-        && ran.success
-        && !whole
-        && !job.request.args.iter().any(|a| a == "-q" || a == "--quiet")
-        && cargo_display(&job).is_some_and(|display| !display.quiet)
-    {
-        let mut bytes = Vec::new();
-        if matches!(diagnostics.stream_position()?, 1..=MEMORY) {
-            diagnostics.rewind()?;
-            io::copy(&mut diagnostics, &mut bytes)?;
-        }
-        Some(bytes)
-    } else {
-        None
-    };
-    drop(diagnostics);
     drop(pending);
     after.mark("verify");
     // Flush all pooled compiler stores before recording the whole build so
     // their learned stamps and counters are committed and visible.
     after.flush_stores(&server);
-    // Compiler scopes have their own write reports. A new executable
-    // may lack a launch record, for example if its native paths became
-    // ambiguous. Its predecessor can no longer supply the runtime values.
-    if parts.unusable.is_some() {
-        prior_exec = None;
-    } else if let Some(prior) = &mut prior_exec {
-        prior.targets.retain(|t| !parts.wrote_target(&t.exe_rel));
-    }
-    // Without a complete diagnostic stream only Cargo can launch the
-    // program and report the build's warnings.
-    parts.ready_exec = if ran.success
-        && !overlapped
-        && let Some(stderr) = ran.stderr.as_deref()
-    {
-        crate::direct_exec::finalize(
-            &job.roots,
-            prior_exec,
-            std::mem::take(&mut parts.exec_targets),
-            &report,
-            stderr,
-        )
-    } else {
-        None
-    };
-    after.mark("prepare_exec");
     if overlapped {
         let reason = "another Cargo acquired the target before this build could be recorded";
         store.note_unrecorded(reason);
@@ -5016,21 +4381,13 @@ fn supervise_once(
         log(name, line);
     }
     after.mark("publish_build");
-    let mut ready_exec = parts.ready_exec.take();
-    if let (Some(exec), Some(tail)) = (&mut ready_exec, run_tail) {
-        exec.diagnostics = tail.into();
-        exec.run_tail = true;
-    }
     drop(parts);
     // Verification and publication are complete. The sweep takes its own
     // nonblocking profile locks. Holding ours would make every profile
     // look busy even when there is no other Cargo using it.
     drop(cargo_locks);
     after.finish(target_lock, &mut store);
-    Ok(Supervised::Ran(
-        run_exit.map_or(ran.code, |(code, _)| code),
-        ready_exec,
-    ))
+    Ok(Supervised::Ran(ran.code))
 }
 
 #[cfg(test)]
@@ -5131,34 +4488,6 @@ mod tests {
             file.set_len(size).unwrap();
             assert!(candidate(&path).is_none());
         }
-    }
-
-    #[test]
-    fn prebuild_progress_handles_long_split_and_unterminated_lines() {
-        let mut progress = Vec::new();
-        let mut held = Vec::new();
-        let mut output = ProgressOnly {
-            to: &mut progress,
-            deferred: &mut held,
-            line: Vec::new(),
-            long_line: false,
-        };
-        let error = vec![b'x'; 256 << 10];
-        output.write_all(b"   Compil").unwrap();
-        output.write_all(b"ing app\nerror: ").unwrap();
-        for chunk in error.chunks(1500) {
-            output.write_all(chunk).unwrap();
-            assert!(output.line.len() <= 64 << 10);
-        }
-        output
-            .write_all(b"   Checking embedded\n    Checking lib\nlast")
-            .unwrap();
-        output.finish().unwrap();
-        assert_eq!(progress, b"   Compiling app\n    Checking lib\n");
-        let mut want = b"error: ".to_vec();
-        want.extend(error);
-        want.extend_from_slice(b"   Checking embedded\nlast");
-        assert!(held == want);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crate::scan::Digest;
 use crate::wire::{Reader, Writer};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -41,9 +41,9 @@ pub struct Kept {
     /// command it belongs to, like any other.
     pub record: Vec<u8>,
     pub detail: Vec<u8>,
-    /// What `jato run` and `jato test` start, sealed with the record.
-    pub launch: Option<Vec<u8>>,
-    /// Which tests were selected, with its stamp.
+    /// Files Cargo accepted from build scripts, sealed with the record.
+    pub script_files: Option<Vec<u8>>,
+    /// Which test units Cargo selected for compilation, with their stamp.
     pub selection: Option<(u8, Vec<u8>)>,
 }
 
@@ -64,7 +64,7 @@ impl Kept {
         let mut w = Writer(Vec::with_capacity(
             HEAD + self.record.len()
                 + self.detail.len()
-                + self.launch.as_ref().map_or(0, Vec::len)
+                + self.script_files.as_ref().map_or(0, Vec::len)
                 + self
                     .selection
                     .as_ref()
@@ -76,7 +76,7 @@ impl Kept {
         w.number(self.cost_ms);
         w.bytes(&self.record);
         w.bytes(&self.detail);
-        w.optional(self.launch.as_deref());
+        w.optional(self.script_files.as_deref());
         match &self.selection {
             Some((kind, payload)) => {
                 w.0.push(*kind);
@@ -101,7 +101,7 @@ impl Kept {
             cost_ms: r.number().ok()?,
             record: r.bytes().ok()?.to_vec(),
             detail: r.bytes().ok()?.to_vec(),
-            launch: r.optional().ok()?.map(<[u8]>::to_vec),
+            script_files: r.optional().ok()?.map(<[u8]>::to_vec),
             selection: match r.byte().ok()? {
                 0 => None,
                 kind => Some((kind, r.bytes().ok()?.to_vec())),
@@ -161,9 +161,10 @@ fn secret(cache: &Path) -> Option<Digest> {
 }
 
 /// Nothing that was kept for this cache directory counts from now on.
-pub fn forget_all(cache: &Path) -> io::Result<()> {
+#[cfg(test)]
+pub(crate) fn forget_all(cache: &Path) -> std::io::Result<()> {
     match fs::remove_file(cache.join(SECRET)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
@@ -242,15 +243,15 @@ impl Shelf {
             .insert(*key, Arc::clone(kept));
     }
 
-    /// The build among those already read whose launch has this key.
-    pub fn launch(&self, exec_key: &[u8]) -> Option<Vec<u8>> {
+    /// Script files for a build already read from this target.
+    pub fn script_files(&self, exec_key: &[u8]) -> Option<Vec<u8>> {
         self.read
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|(key, _)| crate::direct_exec::exec_key(key) == exec_key)?
+            .find(|(key, _)| crate::script_files::record_key(key) == exec_key)?
             .1
-            .launch
+            .script_files
             .clone()
     }
 
@@ -301,7 +302,7 @@ mod tests {
             cost_ms: 12_345,
             record: vec![7; 3000],
             detail: b"what it printed".to_vec(),
-            launch: Some(vec![1, 2, 3]),
+            script_files: Some(vec![1, 2, 3]),
             selection: Some((6, vec![9; 40])),
         }
     }
@@ -313,7 +314,7 @@ mod tests {
         for kept in [
             kept(),
             Kept {
-                launch: None,
+                script_files: None,
                 selection: None,
                 ..kept()
             },
@@ -390,7 +391,15 @@ mod tests {
         assert!(target.join(".jato-builds-v1").exists());
 
         let before = shelf();
+        let proof = crate::script_files::record_key(&one);
+        assert!(before.script_files(&proof).is_none());
         assert!(before.get(&cache, &one, || ()).is_some());
+        assert_eq!(before.script_files(&proof), kept().script_files);
+        assert!(
+            before
+                .script_files(&crate::script_files::record_key(&two))
+                .is_none()
+        );
         forget_all(&cache).unwrap();
         forget_all(&cache).unwrap();
         assert_eq!(

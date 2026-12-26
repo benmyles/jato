@@ -3,15 +3,10 @@
 use crate::manifest::{Manifest, Output};
 use crate::mdbx::{Dbi, RoTxn, RwTxn};
 use crate::scan::Digest;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 
 const MINUTE: i64 = 60_000_000; // index timestamps are microseconds
 
@@ -299,130 +294,9 @@ pub struct DiskSample {
     pub referenced_bytes: u64,
 }
 
-fn digest_shard(entry: &fs::DirEntry) -> std::io::Result<bool> {
-    let name = entry.file_name();
-    Ok(name.as_encoded_bytes().len() == 2
-        && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
-        && entry.file_type()?.is_dir())
-}
-
-fn btrfs_bytes(objects: &Path, helper: &[OsString]) -> Result<(u64, u64)> {
-    // Scan digest shards only. Temporary staging files are still owned by a
-    // writer and may vanish during the scan. compsize can deduplicate across
-    // all of its directory arguments in a single invocation.
-    let mut shards = Vec::new();
-    for entry in fs::read_dir(objects)? {
-        let entry = entry?;
-        if !digest_shard(&entry)? {
-            continue;
-        }
-        for file in fs::read_dir(entry.path())? {
-            let file = file?;
-            match file.metadata() {
-                Ok(m) if m.is_file() && m.len() > 0 => {
-                    shards.push(entry.path());
-                    break;
-                }
-                Ok(_) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-    if shards.is_empty() {
-        return Ok((0, 0));
-    }
-    let (program, args) = helper
-        .split_first()
-        .map_or((OsStr::new("compsize"), &[][..]), |(program, args)| {
-            (program.as_os_str(), args)
-        });
-    let mut child = Command::new(program)
-        .args(args)
-        .args(["-b", "-x"])
-        .args(shards)
-        .stdout(Stdio::piped())
-        .env("LC_ALL", "C")
-        .spawn()
-        .context("starting the Btrfs data-extent reader (compsize)")?;
-    // A successful compsize report is a small table. Leave diagnostics on stderr.
-    let mut bytes = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .unwrap()
-        .take(65537)
-        .read_to_end(&mut bytes);
-    let status = child.wait()?;
-    read?;
-    ensure!(
-        status.success(),
-        "Btrfs extent measurement failed ({status}); the reader needs tree-search permission, e.g. jato stats --disk -- sudo /usr/bin/compsize"
-    );
-    ensure!(bytes.len() <= 65536, "oversize compsize report");
-    let text = std::str::from_utf8(&bytes)?;
-    for line in text.lines() {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if let ["TOTAL", _, disk, _, referenced] = fields.as_slice() {
-            return Ok((disk.parse()?, referenced.parse()?));
-        }
-    }
-    bail!("compsize did not report a TOTAL")
-}
-
-fn inode_bytes(objects: &Path) -> Result<(u64, u64)> {
-    let mut disk = 0;
-    let mut apparent = 0;
-    let mut hardlinks = HashSet::new();
-    for shard in fs::read_dir(objects)? {
-        let shard = shard?;
-        if !digest_shard(&shard)? {
-            continue;
-        }
-        for file in fs::read_dir(shard.path())? {
-            let file = file?;
-            let m = match fs::symlink_metadata(file.path()) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            if !m.is_file() || (m.nlink() > 1 && !hardlinks.insert((m.dev(), m.ino()))) {
-                continue;
-            }
-            disk += m.blocks() * 512;
-            apparent += m.len();
-        }
-    }
-    Ok((disk, apparent))
-}
-
-/// Optional live scan, outside any index transaction. A failure preserves
-/// the last successful sample. No Jato process needs to elevate privileges.
-pub fn sample(dir: &Path, btrfs: bool, helper: &[OsString]) -> Result<DiskSample> {
-    let objects = dir.join("objects");
-    let (method, (object_data_bytes, referenced_bytes)) = if btrfs {
-        ("btrfs compressed extents", btrfs_bytes(&objects, helper)?)
-    } else {
-        ensure!(
-            helper.is_empty(),
-            "a compsize launcher applies only to Btrfs"
-        );
-        ("inode blocks", inode_bytes(&objects)?)
-    };
-    Ok(DiskSample {
-        at_unix_seconds: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs(),
-        method: method.into(),
-        object_data_bytes,
-        referenced_bytes,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn long_checkout_admissions_start_on_a_character_boundary() {
@@ -435,47 +309,5 @@ mod tests {
                 Some((7, suffix.as_str(), "Cargo", "record"))
             );
         }
-    }
-
-    #[test]
-    fn btrfs_sample_reads_the_total_and_propagates_reader_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let reader = dir.path().join("extent reader");
-        fs::write(&reader, "#!/bin/sh\n[ \"$1\" = -b ] && [ \"$2\" = -x ] && [ \"$3\" = \"$0.objects/aa\" ] || exit 3\necho 'TOTAL 50% 2048 4096 8192'\n").unwrap();
-        fs::set_permissions(&reader, fs::Permissions::from_mode(0o700)).unwrap();
-        let objects = dir.path().join("extent reader.objects");
-        fs::create_dir_all(objects.join("aa")).unwrap();
-        fs::create_dir(objects.join("stage-aa")).unwrap();
-        fs::write(objects.join("stage-aa/tmp-unit-still-writing"), b"x").unwrap();
-        assert_eq!(inode_bytes(&objects).unwrap(), (0, 0));
-        let cmd = [reader.clone().into_os_string()];
-        assert_eq!(btrfs_bytes(&objects, &cmd).unwrap(), (0, 0));
-        fs::write(objects.join("aa/file"), b"").unwrap();
-        assert_eq!(btrfs_bytes(&objects, &cmd).unwrap(), (0, 0));
-        fs::write(objects.join("aa/file"), b"x").unwrap();
-        assert_eq!(btrfs_bytes(&objects, &cmd).unwrap(), (2048, 8192));
-        fs::write(&reader, "#!/bin/sh\necho 'wrong format'\n").unwrap();
-        assert!(btrfs_bytes(&objects, &cmd).is_err());
-        fs::write(
-            &reader,
-            "#!/bin/sh\necho 'TOTAL 50% 2048 4096 8192'\nexit 1\n",
-        )
-        .unwrap();
-        assert!(btrfs_bytes(&objects, &cmd).is_err());
-    }
-
-    #[test]
-    fn inode_allocation_counts_hardlinks_once_and_excludes_holes() {
-        let dir = tempfile::tempdir().unwrap();
-        let shard = dir.path().join("aa");
-        fs::create_dir(&shard).unwrap();
-        let path = shard.join("sparse");
-        fs::File::create(&path).unwrap().set_len(16 << 20).unwrap();
-        fs::hard_link(&path, shard.join("link")).unwrap();
-        let m = path.metadata().unwrap();
-        assert_eq!(
-            inode_bytes(dir.path()).unwrap(),
-            (m.blocks() * 512, m.len())
-        );
     }
 }

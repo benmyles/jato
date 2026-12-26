@@ -73,6 +73,7 @@ fn upgrade(whole: bool) {
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_KEEP_FOR", "0")
             .env("JATO_STAMPS_MB", "4")
+            .args((jato == current).then_some("cargo"))
             .args(["build", "--offline"])
             .output()
             .unwrap();

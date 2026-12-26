@@ -141,9 +141,6 @@ pub fn withdraw(cmd: &mut Command) {
 }
 
 pub struct ScriptRequest {
-    /// A compiler plan in the caller's workspace can consult a script
-    /// binding only under that workspace's name.
-    pub bind_plan: Option<Digest>,
     pub cwd: PathBuf,
     pub binary: PathBuf,
     pub args: Vec<OsString>,
@@ -344,90 +341,6 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Associate Cargo's captured stdout with the observed script that supplied
-/// it. A compiler plan needs the script's original inputs even when its only
-/// output was a rustc-env directive. Eviction simply makes Cargo run again.
-fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
-    let mut hash = command::observed_hasher("jato build script plan inputs v10");
-    field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
-    field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
-    Some(*hash.finalize().as_bytes())
-}
-
-fn script_plan_key(req: &ScriptRequest, roots: &Roots) -> Option<Digest> {
-    plan_input_key(roots.path(roots::WORK)?, &out_dir_of(req)?)
-}
-
-/// Cargo 1.89 gives the executable a second name beside the compiler
-/// output. Both layouts keep each unit in its own directory. Identical
-/// executable bytes under different feature sets can have different inputs.
-pub(crate) fn script_program(binary: &Path, digest: &Digest) -> Digest {
-    let mut key = command::observed_hasher("jato build script compilation v1");
-    field(
-        &mut key,
-        binary
-            .parent()
-            .unwrap_or(Path::new(""))
-            .as_os_str()
-            .as_bytes(),
-    );
-    key.update(digest);
-    *key.finalize().as_bytes()
-}
-
-/// Bind Cargo's stdout to the precise recipe and verified manifest. Use
-/// the same bytes for a local publication and a restored script.
-pub(crate) fn plan_input_value(
-    stdout: &Digest,
-    recipe: &Digest,
-    key: &Digest,
-    program: &Digest,
-) -> [u8; 128] {
-    let mut value = [0; 128];
-    value[..32].copy_from_slice(stdout);
-    value[32..64].copy_from_slice(recipe);
-    value[64..96].copy_from_slice(key);
-    value[96..].copy_from_slice(program);
-    value
-}
-
-fn previous_plan_inputs(
-    req: &ScriptRequest,
-    roots: &Roots,
-    store: &Store,
-) -> Option<(Digest, Vec<u8>)> {
-    let out = script_plan_key(req, roots)?;
-    let (_, value) = store.get_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &out)?;
-    (!value.is_empty()).then_some((out, value))
-}
-
-pub(crate) fn forget_plan_inputs(req: &ScriptRequest, roots: &Roots, store: &Store) {
-    if let Some((out, _)) = previous_plan_inputs(req, roots, store) {
-        store.refresh_script_inputs(out, None);
-    }
-}
-
-pub(crate) fn plan_inputs(
-    work: &Path,
-    out: &Path,
-    stdout: &Digest,
-    store: &Store,
-) -> Option<(Manifest, Digest)> {
-    let key = plan_input_key(work, out)?;
-    let (_, value) = store.get_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &key)?;
-    let (recipe, key) = value
-        .strip_prefix(stdout.as_slice())?
-        .split_at_checked(32)?;
-    // Older bindings lack the identity of the program that supplied the directives.
-    let (key, program) = key.split_at_checked(32)?;
-    let key = key.try_into().ok()?;
-    let record = store.record(&store.entry(key).ok()??)?;
-    Some((
-        Manifest::decode_verified(&record, recipe.try_into().ok()?, key).ok()?,
-        program.try_into().ok()?,
-    ))
-}
-
 /// Look up a cached passing build-script execution.
 pub fn lookup(
     req: &ScriptRequest,
@@ -438,7 +351,6 @@ pub fn lookup(
     if out_dir_of(req).is_none() || !crate::manifest::executable(&req.binary) {
         return Ok(None);
     }
-    let mut previous = previous_plan_inputs(req, roots, store);
     let path = path_dirs(&req.cwd, &req.env);
     for attempt in 0..2 {
         let mut forget = Vec::new();
@@ -475,19 +387,6 @@ pub fn lookup(
             for (candidate, mut manifest, _) in decoded {
                 if manifest.placed(roots).is_err() || manifest.holds(&mut here, store).is_err() {
                     continue;
-                }
-                // Preserve the old binding only for the exact same observed
-                // inputs. Invalidate a different one before changing OUT_DIR,
-                // even if the restore fails part way through.
-                if let Some((out, _)) = previous.take_if(|(_, old)| {
-                    old.get(32..64) != Some(recipe.as_slice())
-                        || old.get(64..96) != Some(candidate.key.as_slice())
-                        || req
-                            .bind_plan
-                            .as_ref()
-                            .is_none_or(|program| old.get(96..) != Some(program.as_slice()))
-                }) {
-                    store.refresh_script_inputs(out, None);
                 }
                 let mut damaged = false;
                 let restored = store.restore(
@@ -527,35 +426,6 @@ pub fn lookup(
         })?;
         for key in forget {
             store.forget(key);
-        }
-        // A script outside this workspace can have an earlier binding
-        // from its own build. Keep invalidation on both hits and misses
-        // even when there is no use for a new binding here.
-        if let Some((outcome, manifest)) = &matched
-            && let Some(program) = req.bind_plan
-            && let Some(out) = script_plan_key(req, roots)
-        {
-            let value = plan_input_value(
-                blake3::hash(&outcome.stdout).as_bytes(),
-                recipe,
-                &manifest.key(recipe),
-                &program,
-            );
-            // Only a fully verified restore with identical relocated
-            // stdout can leave the existing lookup in place.
-            if let Some((old_out, old)) = previous.take() {
-                if old_out == out && old == value {
-                    return Ok(matched);
-                }
-                store.refresh_script_inputs(old_out, None);
-            }
-            store.refresh_script_inputs(out, Some(value));
-        } else if matched.is_some()
-            && let Some((out, _)) = previous.take()
-        {
-            // We are not publishing a binding or the restored
-            // output directory no longer resolves.
-            store.refresh_script_inputs(out, None);
         }
         if matched.is_some() || attempt > 0 || !store.has_remote() {
             return Ok(matched);
@@ -1460,19 +1330,6 @@ pub fn record(
     manifest.supplied_in_target(roots, &made);
     manifest.normalize();
     manifest.check_repopulated_files(roots, report, &repopulated)?;
-    // Publish the script and its input lookup under one writer lease.
-    // The next compiler must see the lookup before it prepares a plan.
-    let secondary = if let Some(program) = req.bind_plan
-        && let Some(out) = script_plan_key(req, roots)
-    {
-        RecordIndex::Script {
-            out,
-            stdout: *blake3::hash(stdout).as_bytes(),
-            program,
-        }
-    } else {
-        RecordIndex::Plans(&[])
-    };
     timing.next("publish");
     let committed = store.commit_with_missing(
         "build script",
@@ -1481,7 +1338,7 @@ pub fn record(
         &detail,
         ran.millis,
         &mut staged,
-        secondary,
+        RecordIndex::Unit,
     );
     if trace {
         log(&script_label(req), timing.finish("script", begun));
@@ -1642,7 +1499,6 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
             }
             let config = observe::Config {
                 roots: Roots::read_target_alias(&mut r)?,
-                test_event_limit: None,
                 fast: observe::fast_library(&store_dir),
                 ignore,
                 unlisted: Vec::new(),
@@ -1690,16 +1546,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_program_can_have_two_names_and_two_units_can_make_the_same_program() {
-        let id = |path: &str, byte| script_program(Path::new(path), &[byte; 32]);
-        let run = id("debug/build/app-aa/build-script-build", 1);
-        assert_eq!(run, id("debug/build/app-aa/build_script_build-aa", 1));
-        assert_ne!(run, id("debug/build/app-aa/build_script_build-aa", 2));
-        assert_ne!(run, id("debug/build/app-bb/build_script_build-bb", 1));
-    }
-
-    #[test]
-    fn script_and_plan_inputs_share_one_commit_even_on_duplicate_publication() {
+    fn duplicate_script_publication_preserves_the_exact_directives() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("work");
         let target = work.join("target");
@@ -1710,7 +1557,6 @@ mod tests {
             target: Some(crate::roots::Root::at(target.clone())),
         };
         let req = ScriptRequest {
-            bind_plan: Some([9; 32]),
             cwd: work.clone(),
             binary: target.join("build-script-build"),
             args: vec![],
@@ -1723,7 +1569,7 @@ mod tests {
             code: 0,
             success: true,
             stdout: Some(stdout.to_vec()),
-            stderr: Some(vec![]),
+            stderr: Some(b"script diagnostic\n".to_vec()),
             millis: 10,
         };
         let mut store = Store::at(dir.path().join("cache")).unwrap();
@@ -1736,10 +1582,8 @@ mod tests {
                 .unwrap_or(0)
         };
         let recipe = [43; 32];
-        let hash = *blake3::hash(stdout).as_bytes();
-        // The first publication also records completion of the legacy
-        // cache sweep. Keep that separate from the per-script writes.
-        let previous = record(
+        // Keep the first writer's index maintenance out of the measurement.
+        record(
             &req,
             &roots,
             &[42; 32],
@@ -1749,25 +1593,7 @@ mod tests {
             &mut store,
         )
         .unwrap();
-        forget_plan_inputs(&req, &roots, &store);
-        // The script binding contains its own recipe and record key.
-        // Identical directives from an earlier generation cannot supply
-        // a plan with observations through that binding.
-        let mut key = blake3::Hasher::new_derive_key("jato build script plan inputs v10");
-        for path in [&work, &out] {
-            field(
-                &mut key,
-                path.canonicalize().unwrap().as_os_str().as_bytes(),
-            );
-        }
-        let old = [42; 32];
-        let value = plan_input_value(&hash, &old, &previous.key(&old), &[9; 32]);
-        store.put_aux(
-            crate::index::AUX_KIND_SCRIPT_INPUTS,
-            key.finalize().as_bytes(),
-            &value,
-        );
-        assert!(plan_inputs(&work, &out, &hash, &store).is_none());
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &req.binary).unwrap();
         for _ in 0..2 {
             let before = writes(&store);
             let manifest = record(
@@ -1781,41 +1607,16 @@ mod tests {
             )
             .unwrap();
             assert_eq!(writes(&store) - before, 1);
-            assert_eq!(
-                plan_inputs(&work, &out, &hash, &store)
-                    .unwrap()
-                    .0
-                    .key(&recipe),
-                manifest.key(&recipe)
-            );
-            assert!(plan_inputs(&work, &out, &[0; 32], &store).is_none());
-            forget_plan_inputs(&req, &roots, &store);
-            assert!(plan_inputs(&work, &out, &hash, &store).is_none());
-            let cleared = writes(&store);
-            forget_plan_inputs(&req, &roots, &store);
-            assert_eq!(writes(&store), cleared);
+            let (outcome, restored) = lookup(&req, &roots, &recipe, &mut store).unwrap().unwrap();
+            assert_eq!(restored.key(&recipe), manifest.key(&recipe));
+            assert_eq!(outcome.code, 0);
+            assert_eq!(outcome.stdout, stdout);
+            assert_eq!(outcome.stderr, b"script diagnostic\n");
         }
-
-        // The same package can be built on its own and later as an
-        // external dependency. A prior workspace binding must be retired
-        // even if this lookup will not install a new binding.
-        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &req.binary).unwrap();
-        let mut req = req;
-        assert!(lookup(&req, &roots, &recipe, &mut store).unwrap().is_some());
-        assert!(plan_inputs(&work, &out, &hash, &store).is_some());
-        req.bind_plan = None;
-        assert!(lookup(&req, &roots, &recipe, &mut store).unwrap().is_some());
-        assert!(plan_inputs(&work, &out, &hash, &store).is_none());
-        req.bind_plan = Some([9; 32]);
-        assert!(lookup(&req, &roots, &recipe, &mut store).unwrap().is_some());
-        assert!(plan_inputs(&work, &out, &hash, &store).is_some());
-        req.bind_plan = None;
         assert!(
             lookup(&req, &roots, &[44; 32], &mut store)
                 .unwrap()
                 .is_none()
         );
-        forget_plan_inputs(&req, &roots, &store);
-        assert!(plan_inputs(&work, &out, &hash, &store).is_none());
     }
 }

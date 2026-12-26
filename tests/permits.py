@@ -1,5 +1,7 @@
 """Exercise actual holder lifetimes with an overlapping Cargo build throughout."""
-import json
+import fcntl
+import struct
+import termios
 import os
 from pathlib import Path
 import signal
@@ -44,7 +46,7 @@ fn wait() {
 def start(p, args, **extra):
     stream = (p/"log").open("ab")
     try:
-        proc = subprocess.Popen([jato, *args], cwd=p, env=env | extra,
+        proc = subprocess.Popen([jato, "cargo", *args], cwd=p, env=env | extra,
                                 stdout=stream, stderr=stream, start_new_session=True)
     finally:
         stream.close()
@@ -63,12 +65,28 @@ def until(test, description, proc=None):
     tail = '\n'.join(f"{p}: {p.read_text(errors='replace')[-1000:]}" for p in root.glob("*/log"))
     raise AssertionError(f"waiting for {description}\n{tail}")
 
-def snapshot():
-    return json.loads(subprocess.check_output([jato, "stats", "--json"], env=env))["permits"]
+def occupied(path):
+    # A slot moves from a wrapper flock to the compiler's record lock.
+    try:
+        with path.open("rb") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            want = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+            answer = fcntl.fcntl(f, fcntl.F_GETLK, want)
+            return struct.unpack_from("h", answer)[0] != fcntl.F_UNLCK
+    except FileNotFoundError:
+        return False
 
 def capacity(held):
-    s = snapshot()
-    return s["minted"] == pool and s["in_pipe"] == 0 and s["held"] == held and s["available"] == pool-held
+    return sum(occupied(cache/"locks/permits"/str(i)) for i in range(pool)) == held
+
+def queued():
+    return occupied(cache/"locks/permits/queue")
+
+def pipe_bytes(fd):
+    return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))[0]
 
 def parent(pid):
     return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
@@ -98,9 +116,9 @@ try:
     legacy = cache/"locks/jobs/tokens-shared"
     os.mkfifo(legacy)
     fd = os.open(legacy, os.O_NONBLOCK | os.O_RDWR)
-    assert snapshot()["legacy_pipe_bytes"] == 0
+    assert pipe_bytes(fd) == 0
     os.write(fd, b"|"*40)
-    assert snapshot()["legacy_pipe_bytes"] == 40 and capacity(0)
+    assert pipe_bytes(fd) == 40 and capacity(0)
 
     # Park a real rustc inside the linker. Its wrapper, Cargo and Jato
     # supervisor are all live and independently killable. The linker stays
@@ -162,9 +180,9 @@ try:
     assert capacity(pool) and anchor.poll() is None
     waiter = package("waiting")
     blocked = start(waiter, ["build"])
-    until(lambda: snapshot()["waiting"] == 1, "another build waiting for a slot", blocked)
+    until(lambda: queued(), "another build waiting for a slot", blocked)
     stop(blocked)
-    until(lambda: snapshot()["waiting"] == 0, "killed waiting build removed from queue")
+    until(lambda: not queued(), "killed waiting build removed from queue")
     assert capacity(pool)
     stop(proc)
     until(lambda: capacity(0), "all slots returned with anchor still active")

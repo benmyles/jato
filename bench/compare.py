@@ -7,8 +7,8 @@ through the same steps:
 
   cold        nothing stored, nothing built
   fresh       the same build again
-  restore     the target directory removed
-  new_target  a target directory that has never been used
+  restore     the target directory removed (ordinary targets only)
+  new_target  a target directory that has never been used (ordinary targets only)
   copy        the same sources at another path, building into ./target there
   copy_edit   one source file changed in that copy, where nothing was compiled
   copy_new    the sources at a third path with one file changed already, and
@@ -17,7 +17,7 @@ through the same steps:
               the sources at a fourth path with the manifest of the edited
               file's package changed, and nothing built there yet: a new
               worktree at a commit that touched a Cargo.toml
-  edit_first  one source file changed, in the target that was restored
+  edit_first  one source file changed in the original checkout
   edit        the median of further changes to that file
   undo        the file as it was before the changes
 
@@ -43,7 +43,9 @@ import sys
 import tempfile
 import time
 
-TOOLS = ["cargo", "jato", "jato-wrapper", "kache", "kache-shim", "sccache"]
+from cargo_output import executable
+
+TOOLS = ["cargo", "jato", "jato-dev", "kache", "kache-shim", "sccache"]
 STEPS = ["cold", "fresh", "restore", "new_target", "copy", "copy_edit", "copy_new", "copy_manifest", "edit_first", "edit", "undo"]
 TICK = os.sysconf("SC_CLK_TCK")
 
@@ -129,7 +131,8 @@ def arguments():
     parser.add_argument("--verify", type=shlex.split, metavar="COMMAND",
                         help="a program under the profile directory to run after each step, with its arguments, as one word")
     parser.add_argument("--profile-dir", default="debug")
-    parser.add_argument("--tools", nargs="+", choices=TOOLS, default=["cargo", "jato", "kache"])
+    parser.add_argument("--tools", nargs="+", choices=TOOLS, default=["cargo", "jato"],
+                        help="jato uses jato cargo, jato-dev uses a private development target")
     parser.add_argument("--parallel", action="store_true", help="start each timed step together in independent processes on a shared host")
     parser.add_argument("--sccache-worktrees", action="store_true", help="enable sccache's cross-checkout paths and caching of incremental crates (0.20.1+)")
     tests = parser.add_mutually_exclusive_group()
@@ -144,15 +147,21 @@ def arguments():
     parser.add_argument("--edits", type=int, default=3)
     parser.add_argument("--jobs", type=int, help="Cargo jobs; default is Cargo's")
     parser.add_argument("--cache-gib", type=int, default=20)
+    parser.add_argument("--extents", action="store_true",
+                        help="sync the scratch filesystem and measure shared Btrfs extents")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--scratch", default=os.environ.get("TMPDIR") or "/var/tmp", help="a directory on disk, not in memory")
     options = parser.parse_args()
     if options.edit_output and not options.verify:
         parser.error("--edit-output needs --verify")
+    if options.verify and options.command != "build":
+        parser.error("--verify requires --command build")
     if options.parallel and options.no_rebuilds:
         parser.error("--parallel needs the same build steps for every contender")
     if options.runs < 1 or options.edits < 1 or len(set(options.tools)) != len(options.tools):
         parser.error("runs and edits must be positive, and each tool must appear once")
+    # Parallel workers see one tool each. Pick the same steps before forking.
+    options.change_target = "jato-dev" not in options.tools
     return options
 
 
@@ -181,6 +190,8 @@ def measure(options, rendezvous=None):
         build += ["-j", str(options.jobs)]
     test_package = options.test_package or options.test_lib
     steps = STEPS + (["test_first", "test_repeat"] if test_package else [])
+    if not options.change_target:
+        steps = [step for step in steps if step not in ("restore", "new_target")]
     samples = {tool: {step: [] for step in steps} for tool in options.tools}
     details = {tool: [] for tool in options.tools}
     expected = None
@@ -250,15 +261,15 @@ def measure(options, rendezvous=None):
                             del env[name]
                     if kind in ("kache", "sccache"):
                         env["CC_KNOWN_WRAPPER_CUSTOM"] = kind
-                command = [str(cargo), *build]
-                if tool == "jato":
-                    command = [str(exe), *build]
+                front = [str(cargo)]
+                if kind == "jato":
+                    front = [str(exe), "dev" if tool == "jato-dev" else "cargo"]
                 elif tool == "kache-shim":
                     shim = private / "cargo"
                     shim.symlink_to(exe)
                     env["KACHE_REAL_CARGO"] = str(cargo)
                     env["RUSTC_WRAPPER"] = str(exe)
-                    command = [str(shim), *build]
+                    front = [str(shim)]
                 elif exe:
                     env["RUSTC_WRAPPER"] = str(exe)
                 server = {"sccache": (["--start-server"], ["--stop-server"]),
@@ -267,15 +278,17 @@ def measure(options, rendezvous=None):
 
                 def step(name, where, target, edit=None):
                     """Time one build of the project at `where` into `target`, then run what it built."""
-                    cfg = dict(env, CARGO_TARGET_DIR=str(target))
+                    cfg = env if tool == "jato-dev" else dict(env, CARGO_TARGET_DIR=str(target))
                     testing = name.startswith("test_")
-                    invocation = command
+                    invocation = [*front, *build]
                     if testing:
-                        invocation = [command[0], "test", "--locked", "-p", test_package]
+                        invocation = [*front, "test", "--locked", "-p", test_package]
                         if options.test_lib:
                             invocation.append("--lib")
                         if options.jobs:
                             invocation += ["-j", str(options.jobs)]
+                    elif tool == "jato-dev" and options.verify:
+                        invocation.append("--message-format=json")
                     if rendezvous is not None:
                         rendezvous.wait()
                     before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -286,6 +299,7 @@ def measure(options, rendezvous=None):
                     elapsed = time.perf_counter() - start
                     after = resource.getrusage(resource.RUSAGE_CHILDREN)
                     if done.returncode:
+                        sys.stderr.buffer.write(done.stdout[-4000:])
                         sys.stderr.buffer.write(done.stderr[-4000:])
                         raise SystemExit(f"{tool} failed at {name}")
                     cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime) + daemon_cpu(private) - served
@@ -298,10 +312,11 @@ def measure(options, rendezvous=None):
                         sample["tests_passed"] = sum(map(int, totals))
                     elif options.verify:
                         nonlocal expected
-                        ran = subprocess.run([target / options.profile_dir / options.verify[0], *options.verify[1:]],
-                                             cwd=where, env=cfg, capture_output=True)
-                        if options.edit_output:
-                            ran.check_returncode()
+                        binary = target / options.profile_dir / options.verify[0]
+                        if tool == "jato-dev":
+                            binary = executable(done.stdout.splitlines(), options.verify[0])
+                        ran = subprocess.run([binary, *options.verify[1:]], cwd=where, env=cfg,
+                                             capture_output=True, check=True)
                         printed = (ran.returncode, ran.stdout)
                         if expected is None:
                             expected = printed
@@ -335,13 +350,17 @@ def measure(options, rendezvous=None):
                     record("cold", step("cold", project, one))
                     record("fresh", step("fresh", project, one))
                     detail["store_bytes"] = tree_bytes(store)
-                    detail["store_extents"] = extents(store)
-                    detail["target_bytes"] = tree_bytes(one)
-                    detail["target_extents"] = extents(one)
+                    if options.extents:
+                        detail["store_extents"] = extents(store)
+                    if tool != "jato-dev":
+                        detail["target_bytes"] = tree_bytes(one)
+                        if options.extents:
+                            detail["target_extents"] = extents(one)
                     if tool not in options.no_rebuilds:
-                        shutil.rmtree(one)
-                        record("restore", step("restore", project, one))
-                        record("new_target", step("new_target", project, two))
+                        if options.change_target:
+                            shutil.rmtree(one)
+                            record("restore", step("restore", project, one))
+                            record("new_target", step("new_target", project, two))
                         copy.parent.mkdir()
                         copy_project(copy, project)
                         record("copy", step("copy", copy, copy / "target"))
@@ -386,9 +405,6 @@ def measure(options, rendezvous=None):
                             record("test_repeat", step("test_repeat", project, one))
                     detail["daemon_rss_kib"] = daemon_rss(private)
                     detail["store_bytes_end"] = tree_bytes(store)
-                    if kind == "jato":
-                        stats = json.loads(subprocess.check_output([exe, "stats", "--json"], env=env, cwd=project))
-                        detail["counters"] = stats["counters"]
                 finally:
                     if server:
                         subprocess.run([exe, *server[1]], env=env, cwd=project, capture_output=True)

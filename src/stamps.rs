@@ -61,12 +61,15 @@ const MARKER_DEV: u64 = 1u64 << 51;
 // Keep the static slots, runtime lookup and display names in one list.
 // Writers already know their slots and need no name lookup after commit.
 macro_rules! counters {
-    ($($key:ident),+ $(,)?) => {
+    ($($key:ident $(= $slot:literal)?),+ $(,)?) => {
         #[allow(non_camel_case_types)]
         #[repr(usize)]
-        pub(crate) enum Counter { $($key),+ }
+        pub(crate) enum Counter { $($key $(= $slot)?),+ }
 
-        pub const COUNTER_NAMES: &[&str] = &[$(stringify!($key)),+];
+        const COUNTERS: &[(&str, usize)] = &[$((stringify!($key), Counter::$key as usize)),+];
+        const _: () = {
+            $(assert!(Counter::$key as usize + PRODUCERS.len() < MISSES_END);)+
+        };
 
         #[inline]
         pub fn counter_slot(name: &str) -> Option<usize> {
@@ -82,9 +85,9 @@ macro_rules! counters {
 }
 
 // APPEND ONLY. Slot numbers are persisted across upgrades in the
-// lock-free header of stamps-v3.cache.
+// lock-free header of stamps-v3.cache. Gaps are reserved for older binaries.
 counters! {
-    hit,
+    hit = 0,
     miss,
     uncacheable,
     saved_ms,
@@ -102,8 +105,7 @@ counters! {
     build_doubted,
     build_replanned,
     build_uncacheable,
-    ra_seeded,
-    tool_hit,
+    tool_hit = 19,
     tool_miss,
     tool_stored,
     tool_uncacheable,
@@ -111,25 +113,8 @@ counters! {
     script_miss,
     script_stored,
     script_uncacheable,
-    test_hit,
-    test_miss,
-    test_stored,
-    test_uncacheable,
-    test_build_rechecked,
-    test_event_limit,
-    test_failed,
-    test_forced,
-    test_incomplete,
-    test_input,
-    test_network,
-    test_output_limit,
-    test_process_table,
-    test_side_effect,
-    test_socket,
-    test_storage,
-    test_survivor,
-    test_unobserved,
-    remote_hit,
+    test_build_rechecked = 31,
+    remote_hit = 45,
     remote_push,
     incremental_swept_dirs,
     incremental_swept_bytes,
@@ -147,42 +132,17 @@ counters! {
     query_stored,
     query_uncacheable,
     unobserved,
-    diag_direct,
-    diag_cargo,
-    direct_exec,
-    diag_fb_no_plan,
-    diag_fb_missing_pkg,
-    diag_fb_unmapped,
-    diag_fb_test_harness,
-    diag_fb_upstream_plan,
-    diag_fb_proc_macro,
-    diag_fb_guard,
-    diag_fb_missing_cas,
-    diag_fb_rustc_extern,
-    diag_fb_rustc_failed,
-    diag_fb_uncovered,
-    diag_fb_forced,
-    diag_rmeta_hit,
-    diag_inc_seeded,
-    coalesce_waits,
+    coalesce_waits = 80,
     coalesce_wait_ms,
-    diag_fb_rustc_inc,
-    diag_verdict_hit,
-    load_throttled,
+    load_throttled = 84,
     load_throttled_ms,
-    direct_test_direct,
-    direct_test_clean,
-    direct_test_unit_hit,
-    direct_test_cargo,
-    evicted_reasked_1h,
+    evicted_reasked_1h = 90,
     build_evicted_reasked_1h,
-    unverified_ws_dep_fallback,
-    state_variant_saved,
+    state_variant_saved = 93,
     state_older_given,
     state_clone_bytes,
     state_warm_given,
-    direct_test_pipelined,
-    index_writes,
+    index_writes = 98,
     index_wait_us,
     index_held_us,
     index_commit_us,
@@ -205,21 +165,9 @@ counters! {
     left_to_cargo_other,
     left_to_cargo_unreadable,
     left_to_cargo_no_parts,
-    diag_slow_goal,
-    scratch_swept_entries,
+    scratch_swept_entries = 122,
     scratch_swept_bytes,
-    dt_fb_no_binding,
-    dt_fb_no_plan,
-    dt_fb_upstream_plan,
-    dt_fb_guard,
-    dt_fb_build_script,
-    dt_fb_proc_macro,
-    dt_fb_missing_cas,
-    dt_fb_rustc_extern,
-    dt_fb_rustc_inc,
-    dt_fb_rustc_failed,
-    dt_fb_other,
-    compiler_mark_busy,
+    compiler_mark_busy = 135,
     index_begin_us,
     index_claim_us,
     index_check_us,
@@ -249,26 +197,8 @@ counters! {
     index_evict_extra_entries,
     index_deferred_unlinks,
     index_deferred_unlink_us,
-    diag_fb_targets,
-    diag_fb_build_script,
-    diag_fb_plan_graph,
-    diag_fb_other,
-    metadata_link_checks,
-    metadata_link_wait_us,
-    metadata_link_rechecks,
-    metadata_link_hits,
-    diag_fb_selection,
-    diag_upstream_direct_artifact,
-    diag_upstream_transitive_artifact,
-    diag_upstream_unverified_artifact,
-    diag_upstream_external_path,
-    diag_upstream_missing_live_artifact,
-    diag_upstream_conflicting_digests,
-    diag_upstream_compiler_read,
-    index_evict_resumed,
-    index_plan_joined,
-    index_plan_retry,
-    index_elapsed_syncs,
+    index_evict_resumed = 181,
+    index_elapsed_syncs = 184,
     index_commit_syncs,
     index_sync_retries,
     index_evict_deferred,
@@ -306,71 +236,16 @@ const _: () = assert!(MORE_COUNTERS.len() <= MORE_SLOTS);
 
 /// The names of all counters that have a slot.
 pub fn counter_names() -> impl Iterator<Item = &'static str> {
-    COUNTER_NAMES.iter().chain(MORE_COUNTERS).copied()
+    COUNTERS
+        .iter()
+        .map(|&(name, _)| name)
+        .chain(MORE_COUNTERS.iter().copied())
 }
 
 // All v3 stores reserve and initially zero the full header page.
 // Extending the trailing array keeps every old offset and the first
 // digest bucket at byte 4096.
 const MAX_COUNTERS: usize = 256;
-/// Count one primary cause per Cargo pass, with the same labels as
-/// upstream_reason in a single diagnostic. Never key a counter by a path.
-pub(crate) const UPSTREAM_COUNTERS: &[(&str, &str)] = &[
-    ("direct_artifact", "diag_upstream_direct_artifact"),
-    ("transitive_artifact", "diag_upstream_transitive_artifact"),
-    ("unverified_artifact", "diag_upstream_unverified_artifact"),
-    ("external_path", "diag_upstream_external_path"),
-    (
-        "missing_live_artifact",
-        "diag_upstream_missing_live_artifact",
-    ),
-    ("conflicting_digests", "diag_upstream_conflicting_digests"),
-    ("compiler_read", "diag_upstream_compiler_read"),
-];
-
-// One detail per counted DirectTest guard or upstream failure. The slot
-// numbers are shared by all Jato versions using this v3 stamp file.
-macro_rules! test_fallbacks {
-    ($($parent:literal, $prefix:literal => { $($name:ident = $slot:literal: $label:literal),+ $(,)? })+) => {
-        #[derive(Clone, Copy)]
-        #[repr(usize)]
-        pub(crate) enum TestFallback {
-            $($($name = $slot,)+)+
-        }
-
-        impl TestFallback {
-            pub const ALL: &[Self] = &[$($(Self::$name,)+)+];
-
-            /// Existing counter, detail counter and path-free display label.
-            pub const fn names(self) -> (&'static str, &'static str, &'static str) {
-                match self {
-                    $($(Self::$name => ($parent, concat!($prefix, $label), $label),)+)+
-                }
-            }
-        }
-    };
-}
-
-test_fallbacks! {
-    "dt_fb_upstream_plan", "dt_upstream_" => {
-        BinaryBinding = 0: "binary_binding",
-        DirectExtern = 1: "direct_extern",
-        TransitiveDep = 2: "transitive_dep",
-        UnverifiedMaterialization = 3: "unverified_materialization",
-        ConflictingDigests = 4: "conflicting_digests",
-        LiveShadow = 5: "live_shadow",
-        CompilerRead = 6: "compiler_read",
-    }
-    "dt_fb_guard", "dt_guard_" => {
-        Binding = 7: "binding",
-        TargetInventory = 8: "target_inventory",
-        Discovery = 9: "discovery",
-        Closure = 10: "closure",
-        DepManifest = 11: "dep_manifest",
-        LegacyScript = 12: "legacy_script",
-    }
-}
-
 // Producer codes are persisted in the index. Append only. Each group
 // grows down from the end of the reserved stamp counters so pre-existing
 // names, offsets and the first stamp bucket stay put.
@@ -391,7 +266,6 @@ const PER_KIND: usize = 4;
 // Keep all 13 sets of original churn counters at their existing
 // offsets. Count empty lookups separately in the preceding zeroed slots.
 const MISSES_END: usize = MAX_COUNTERS - PER_KIND * 13;
-const _: () = assert!(COUNTER_NAMES.len() + PRODUCERS.len() <= MISSES_END);
 
 fn recipe_miss_slot(code: usize) -> usize {
     MISSES_END - 1 - code
@@ -836,9 +710,9 @@ const _: () = assert!(std::mem::size_of::<Slot>() == SLOT_BYTES);
 const WRITERS: &[&str] = &[
     "other",
     "publish",
-    "check_plans",
-    "script_inputs",
-    "script_invalidate",
+    "",
+    "",
+    "", // Older writer classes occupied slots 2 through 4.
     "compiler_probe",
     "compiler_mark",
     "aux",
@@ -879,11 +753,10 @@ struct WriterCounters {
 }
 
 // Keep the first 17 groups in place. The last unused writer reservations
-// in the zeroed v3 page now hold more counters and the DirectTest ones.
+// in the v3 page hold additional counters followed by reserved bytes.
 const WRITER_SLOTS: usize = 19;
-const TEST_FALLBACK_SLOTS: usize = 16;
+const RESERVED_SLOTS: usize = 16;
 const _: () = assert!(WRITERS.len() <= WRITER_SLOTS);
-const _: () = assert!(TestFallback::ALL.len() <= TEST_FALLBACK_SLOTS);
 
 #[repr(C)]
 struct Header {
@@ -897,7 +770,7 @@ struct Header {
     counters: [AtomicU64; MAX_COUNTERS],
     writers: [WriterCounters; WRITER_SLOTS],
     more: [AtomicU64; MORE_SLOTS],
-    test_fallbacks: [AtomicU64; TEST_FALLBACK_SLOTS],
+    reserved: [AtomicU64; RESERVED_SLOTS],
     removals: [RemovalCounters; 13],
     /// Keep the seconds field for older writers. Only trust the precise
     /// completion time when both fields describe the same second.
@@ -913,7 +786,7 @@ const _: () = assert!(std::mem::offset_of!(Header, counters) == 32);
 const _: () = assert!(std::mem::offset_of!(Header, writers) == 2112);
 const _: () = assert!(std::mem::size_of::<WriterCounters>() == 64);
 const _: () = assert!(std::mem::offset_of!(Header, more) == 3328);
-const _: () = assert!(std::mem::offset_of!(Header, test_fallbacks) == 3520);
+const _: () = assert!(std::mem::offset_of!(Header, reserved) == 3520);
 const _: () = assert!(std::mem::offset_of!(Header, removals) == 3648);
 const _: () = assert!(std::mem::size_of::<RemovalCounters>() == 32);
 const _: () = assert!(PRODUCERS.len() <= 13);
@@ -1309,7 +1182,7 @@ impl StampCache {
             .store(seq.wrapping_add(2) | CHECKED, Ordering::Release);
     }
 
-    /// Approximate count of populated slots (for `jato stats`).
+    /// Approximate count of populated slots (for accounting).
     pub fn approx_entries(&self) -> u64 {
         // Sample up to 4096 buckets for O(1) instant stats (~50 µs).
         let total = self.inner.num_buckets;
@@ -1396,7 +1269,7 @@ impl StampCache {
     pub(crate) fn note_writer(&self, operation: &str, sample: WriterStats) {
         let idx = WRITERS
             .iter()
-            .position(|name| *name == operation)
+            .position(|name| !name.is_empty() && *name == operation)
             .unwrap_or(0);
         let group = &self.header().writers[idx];
         let add = |counter: &AtomicU64, value| {
@@ -1419,6 +1292,7 @@ impl StampCache {
             .iter()
             .copied()
             .zip(&self.header().writers)
+            .filter(|(name, _)| !name.is_empty())
             .map(|(name, group)| {
                 let read = |field: &AtomicU64| field.load(Ordering::Relaxed);
                 (
@@ -1438,27 +1312,19 @@ impl StampCache {
             .collect()
     }
 
-    pub(crate) fn note_test_fallback(&self, reason: TestFallback) {
-        self.header().test_fallbacks[reason as usize].fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Read the lock-free counters from the shared mmap header.
     pub fn read_counters(&self) -> Vec<(&'static str, u64)> {
         let hdr = self.header();
         let mut out = Vec::new();
-        let more = MORE_COUNTERS.iter().zip(&hdr.more);
-        for (&name, counter) in COUNTER_NAMES.iter().zip(&hdr.counters).chain(more) {
+        let counters = COUNTERS
+            .iter()
+            .map(|&(name, slot)| (name, &hdr.counters[slot]));
+        let more = MORE_COUNTERS.iter().copied().zip(&hdr.more);
+        for (name, counter) in counters.chain(more) {
             let v = counter.load(Ordering::Relaxed);
             if v > 0 {
                 out.push((name, v));
             }
-        }
-        for &reason in TestFallback::ALL {
-            let (_, key, _) = reason.names();
-            out.push((
-                key,
-                hdr.test_fallbacks[reason as usize].load(Ordering::Relaxed),
-            ));
         }
         out
     }
@@ -2131,20 +1997,19 @@ mod tests {
     }
 
     #[test]
-    fn direct_test_details_share_the_old_v3_header_without_moving_live_fields() {
+    fn retired_slots_in_the_v3_header_cannot_change_live_fields() {
         use std::mem::{offset_of, size_of};
         use std::os::unix::fs::FileExt;
 
         assert_eq!(size_of::<Header>(), 4096);
         assert_eq!(offset_of!(Header, counters), 32);
         assert_eq!(offset_of!(Header, writers), 2112);
-        assert_eq!(offset_of!(Header, test_fallbacks), 3520);
-        assert_eq!(size_of::<[AtomicU64; TEST_FALLBACK_SLOTS]>(), 128);
+        assert_eq!(offset_of!(Header, reserved), 3520);
+        assert_eq!(size_of::<[AtomicU64; RESERVED_SLOTS]>(), 128);
         assert_eq!(offset_of!(Header, removals), 3648);
         assert_eq!(offset_of!(Header, last_sync_ns), 4064);
 
         // Simulate an earlier binary using its original byte offsets.
-        // Its aggregate can be older than all of the detail counts.
         let dir = tempfile::tempdir().unwrap();
         drop(StampCache::open(dir.path()).unwrap());
         let file = OpenOptions::new()
@@ -2162,32 +2027,25 @@ mod tests {
             u64::from_ne_bytes(bytes)
         };
         put(old_guard, 7);
+        put(3520 + 7 * 8, 19);
         put(old_retire, 11);
         put(old_script_removals, 13);
         put(4064, 17);
         let cache = StampCache::open(dir.path()).unwrap();
         assert_eq!(cache.index_writers()["retire"].writes, 11);
         assert_eq!(cache.churn()["build script"].superseded, 13);
-        assert!(
-            cache
-                .header()
-                .test_fallbacks
-                .iter()
-                .all(|v| v.load(Ordering::Relaxed) == 0)
-        );
-        cache.note_test_fallback(TestFallback::Binding);
-        cache.add_counter(counter_slot("dt_fb_guard").unwrap(), 1);
+        for name in counter_names() {
+            cache.add_counter(counter_slot(name).unwrap(), 1);
+        }
         drop(cache);
-        assert_eq!(get(old_guard), 8);
-        assert_eq!(get(3520 + 7 * 8), 1);
+        assert_eq!(get(old_guard), 7);
+        assert_eq!(get(3520 + 7 * 8), 19);
         assert_eq!(get(old_retire), 11);
         assert_eq!(get(old_script_removals), 13);
         assert_eq!(get(4064), 17);
-        put(old_guard, 9);
         let cache = StampCache::open(dir.path()).unwrap();
-        let counters: HashMap<_, _> = cache.read_counters().into_iter().collect();
-        assert_eq!(counters["dt_fb_guard"], 9);
-        assert_eq!(counters["dt_guard_binding"], 1);
+        assert!(cache.read_counters().iter().all(|(_, value)| *value == 1));
+        assert_eq!(cache.read_counters().len(), counter_names().count());
     }
 
     #[test]
@@ -2195,27 +2053,16 @@ mod tests {
         // Existing `stamps-v3.cache` files map counter values by slot index.
         // Never insert before or reorder any historical entry; append only.
         assert_eq!(counter_slot("hit"), Some(0));
-        assert_eq!(counter_slot("diag_direct"), Some(63));
-        assert_eq!(counter_slot("diag_rmeta_hit"), Some(78));
-        assert_eq!(counter_slot("diag_inc_seeded"), Some(79));
         assert_eq!(counter_slot("coalesce_waits"), Some(80));
         assert_eq!(counter_slot("coalesce_wait_ms"), Some(81));
-        assert_eq!(counter_slot("diag_fb_rustc_inc"), Some(82));
-        assert_eq!(counter_slot("diag_verdict_hit"), Some(83));
         assert_eq!(counter_slot("load_throttled"), Some(84));
         assert_eq!(counter_slot("load_throttled_ms"), Some(85));
-        assert_eq!(counter_slot("direct_test_direct"), Some(86));
-        assert_eq!(counter_slot("direct_test_clean"), Some(87));
-        assert_eq!(counter_slot("direct_test_unit_hit"), Some(88));
-        assert_eq!(counter_slot("direct_test_cargo"), Some(89));
         assert_eq!(counter_slot("evicted_reasked_1h"), Some(90));
         assert_eq!(counter_slot("build_evicted_reasked_1h"), Some(91));
-        assert_eq!(counter_slot("unverified_ws_dep_fallback"), Some(92));
         assert_eq!(counter_slot("state_variant_saved"), Some(93));
         assert_eq!(counter_slot("state_older_given"), Some(94));
         assert_eq!(counter_slot("state_clone_bytes"), Some(95));
         assert_eq!(counter_slot("state_warm_given"), Some(96));
-        assert_eq!(counter_slot("direct_test_pipelined"), Some(97));
         assert_eq!(counter_slot("index_writes"), Some(98));
         assert_eq!(counter_slot("index_wait_us"), Some(99));
         assert_eq!(counter_slot("index_held_us"), Some(100));
@@ -2239,20 +2086,8 @@ mod tests {
         assert_eq!(counter_slot("left_to_cargo_other"), Some(118));
         assert_eq!(counter_slot("left_to_cargo_unreadable"), Some(119));
         assert_eq!(counter_slot("left_to_cargo_no_parts"), Some(120));
-        assert_eq!(counter_slot("diag_slow_goal"), Some(121));
         assert_eq!(counter_slot("scratch_swept_entries"), Some(122));
         assert_eq!(counter_slot("scratch_swept_bytes"), Some(123));
-        assert_eq!(counter_slot("dt_fb_no_binding"), Some(124));
-        assert_eq!(counter_slot("dt_fb_no_plan"), Some(125));
-        assert_eq!(counter_slot("dt_fb_upstream_plan"), Some(126));
-        assert_eq!(counter_slot("dt_fb_guard"), Some(127));
-        assert_eq!(counter_slot("dt_fb_build_script"), Some(128));
-        assert_eq!(counter_slot("dt_fb_proc_macro"), Some(129));
-        assert_eq!(counter_slot("dt_fb_missing_cas"), Some(130));
-        assert_eq!(counter_slot("dt_fb_rustc_extern"), Some(131));
-        assert_eq!(counter_slot("dt_fb_rustc_inc"), Some(132));
-        assert_eq!(counter_slot("dt_fb_rustc_failed"), Some(133));
-        assert_eq!(counter_slot("dt_fb_other"), Some(134));
         assert_eq!(counter_slot("compiler_mark_busy"), Some(135));
         assert_eq!(counter_slot("index_begin_us"), Some(136));
         assert_eq!(counter_slot("index_claim_us"), Some(137));
@@ -2278,28 +2113,7 @@ mod tests {
         assert_eq!(counter_slot("index_evict_extra_entries"), Some(162));
         assert_eq!(counter_slot("index_deferred_unlinks"), Some(163));
         assert_eq!(counter_slot("index_deferred_unlink_us"), Some(164));
-        assert_eq!(counter_slot("diag_fb_targets"), Some(165));
-        assert_eq!(counter_slot("diag_fb_build_script"), Some(166));
-        assert_eq!(counter_slot("diag_fb_plan_graph"), Some(167));
-        assert_eq!(counter_slot("diag_fb_other"), Some(168));
-        assert_eq!(counter_slot("metadata_link_checks"), Some(169));
-        assert_eq!(counter_slot("metadata_link_wait_us"), Some(170));
-        assert_eq!(counter_slot("metadata_link_rechecks"), Some(171));
-        assert_eq!(counter_slot("metadata_link_hits"), Some(172));
-        assert_eq!(counter_slot("diag_fb_selection"), Some(173));
-        assert_eq!(counter_slot("diag_upstream_direct_artifact"), Some(174));
-        assert_eq!(counter_slot("diag_upstream_transitive_artifact"), Some(175));
-        assert_eq!(counter_slot("diag_upstream_unverified_artifact"), Some(176));
-        assert_eq!(counter_slot("diag_upstream_external_path"), Some(177));
-        assert_eq!(
-            counter_slot("diag_upstream_missing_live_artifact"),
-            Some(178)
-        );
-        assert_eq!(counter_slot("diag_upstream_conflicting_digests"), Some(179));
-        assert_eq!(counter_slot("diag_upstream_compiler_read"), Some(180));
         assert_eq!(counter_slot("index_evict_resumed"), Some(181));
-        assert_eq!(counter_slot("index_plan_joined"), Some(182));
-        assert_eq!(counter_slot("index_plan_retry"), Some(183));
         assert_eq!(counter_slot("index_elapsed_syncs"), Some(184));
         assert_eq!(counter_slot("index_commit_syncs"), Some(185));
         assert_eq!(counter_slot("index_sync_retries"), Some(186));
@@ -2314,9 +2128,9 @@ mod tests {
             &[
                 "other",
                 "publish",
-                "check_plans",
-                "script_inputs",
-                "script_invalidate",
+                "",
+                "",
+                "",
                 "compiler_probe",
                 "compiler_mark",
                 "aux",
@@ -2330,8 +2144,8 @@ mod tests {
                 "repair"
             ]
         );
-        for (index, name) in COUNTER_NAMES.iter().enumerate() {
-            assert_eq!(counter_slot(name), Some(index));
+        for &(name, slot) in COUNTERS {
+            assert_eq!(counter_slot(name), Some(slot));
         }
         for (index, name) in MORE_COUNTERS.iter().enumerate() {
             assert_eq!(counter_slot(name), Some(MAX_COUNTERS + index));
@@ -2340,12 +2154,15 @@ mod tests {
         assert_eq!(counter_slot("index_flushes"), Some(191));
         // The last one there is room for before the counts of misses.
         assert_eq!(counter_slot("hidden_again"), Some(192));
-        assert_eq!(COUNTER_NAMES.len() + PRODUCERS.len(), MISSES_END);
+        assert_eq!(
+            Counter::hidden_again as usize + 1 + PRODUCERS.len(),
+            MISSES_END
+        );
         assert_eq!(counter_slot("build_kept_here"), Some(256));
         assert_eq!(counter_slot("kept_record_used"), Some(257));
         assert_eq!(counter_slot("index_writer_typo"), None);
         let unique: std::collections::HashSet<&str> = counter_names().collect();
-        assert_eq!(unique.len(), COUNTER_NAMES.len() + MORE_COUNTERS.len());
+        assert_eq!(unique.len(), COUNTERS.len() + MORE_COUNTERS.len());
         // Each is counted by itself, and by nothing else in the page.
         let dir = tempfile::tempdir().unwrap();
         let stamps = StampCache::open(dir.path()).unwrap();

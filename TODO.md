@@ -1,8 +1,21 @@
 # Jato checklist
 
-## Unreleased
+## 0.23.0 development
 
-- [ ] Complete [managed builds and reliability qualification](docs/reliability.md).
+- [x] Reduce Jato to the dev and cargo modes with six actions each.
+- [x] Optimize cold dev compiles and share cache entries before the second worktree exists.
+- [x] Reuse previous test passes only for matching development invocations. Report each skip.
+- [x] Keep Cargo in charge of every program, benchmark and test launch.
+- [ ] Measure the edit and test loops on an entire large workspace, separating build CPU, execution and cache I/O.
+- [ ] Measure how much checkout storage accumulates when worktrees disappear.
+- [ ] Complete [qualification of the new CLI](docs/reliability.md).
+
+## Earlier work
+
+This list preserves the earlier investigations and measurements. Items for
+removed interfaces are historical.
+
+
 - [x] Run test binaries live by default and include all visible environment values when the caller enables replay.
 - [x] Retire every observation-derived lookup together, including records kept in a target and direct plans.
 

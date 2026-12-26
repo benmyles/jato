@@ -109,18 +109,30 @@ fn replace(mode: Mode, setting: &str, edit: bool) {
             .env("JATO_STAMPS_MB", "4")
             .env("JATO_LOG", "debug");
         if mode == Mode::Managed {
-            cmd.arg("managed");
+            cmd.arg("dev");
         } else {
-            cmd.env("CARGO_TARGET_DIR", root.join("target"));
+            cmd.arg("cargo")
+                .env("CARGO_TARGET_DIR", root.join("target"));
         }
         cmd
     };
-    let target = if mode == Mode::Managed {
-        let path = command().arg("path").output().unwrap();
-        assert!(path.status.success(), "{path:?}");
-        PathBuf::from(String::from_utf8(path.stdout).unwrap().trim_end())
-    } else {
-        root.join("target")
+    let target = || {
+        if mode == Mode::Managed {
+            fs::read_dir(temp.path())
+                .unwrap()
+                .flatten()
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b".jato-managed-")
+                })
+                .unwrap()
+                .path()
+                .join("current/target/jato-dev")
+        } else {
+            root.join("target/debug")
+        }
     };
     let build = |expected: &str| {
         let mut cmd = command();
@@ -152,7 +164,7 @@ fn replace(mode: Mode, setting: &str, edit: bool) {
         let run = if setting == "--config" {
             out.stdout
         } else {
-            let run = Command::new(target.join("debug/app")).output().unwrap();
+            let run = Command::new(target().join("app")).output().unwrap();
             assert!(run.status.success(), "{run:?}");
             run.stdout
         };
@@ -171,13 +183,8 @@ fn replace(mode: Mode, setting: &str, edit: bool) {
     }
     build("two");
     build("two");
-    let mut clean = command();
-    if mode != Mode::Managed {
-        clean.arg("cargo");
-    }
-    let clean = clean.arg("clean").output().unwrap();
-    assert!(clean.status.success(), "{clean:?}");
-    assert!(!target.join("debug/app").exists());
+    fs::remove_dir_all(target()).unwrap();
+    assert!(!target().join("app").exists());
     build("two");
 }
 

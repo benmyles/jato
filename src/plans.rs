@@ -1,40 +1,19 @@
-//! The room the plans in the index may take.
+//! Reclaim old compiler plans from the index in bounded batches.
 //!
-//! A plan says how one compilation was started, so that a check or a test
-//! can be made later without Cargo. Every compilation writes up to three of
-//! them, tens of kilobytes each, under the checkout, the repository and what
-//! it produced. One is turned down fourteen days after it was made, but only
-//! by whoever reads it, and the rows of a checkout that is gone are never
-//! read again: on a machine with many worktrees the table grew by two
-//! gigabytes a day and nothing ever left it.
+//! Only whole builds still add rows to `check_plans`. Their script files
+//! stay with their build. Plans from older releases expire after fourteen
+//! days, or sooner when this table is over its share of the cache.
 //!
-//! The plans get a share of the cache's limit. The ones written longest ago
-//! go first, and one written more than fourteen days ago goes whatever room
-//! there is. `plan_times`, a table an earlier Jato does not open, says for
-//! each plan when it was last written, by the plan (`k`, key) and in order
-//! (`t`, seconds, key).
-//!
-//! An earlier Jato writes plans and leaves no time. The table is looked
-//! through a stretch at a time, outside the writer's lock, and each such
-//! plan gets the time it says it was made at. Nothing is taken away before
-//! the whole table was seen once: until then the plans with a time are the
-//! newest. After that a plan found without a time was written since, and
-//! gets the time it is found at without being read. A plan an earlier Jato
-//! writes over keeps the time it had, and one it removes leaves its time
-//! behind, which goes when its turn comes.
-//!
-//! Whoever writes plans keeps what a short look found and takes a few of
-//! the oldest away, in the transaction it has open anyway. A build's
-//! supervisor does the rest while Cargo runs (`Store::tend_plans_until`):
-//! the first look through all of them reads every plan an earlier Jato
-//! left, and that is no work for a compiler Cargo is waiting for.
-//!
-//! What a recorded build starts its program with is kept under the same
-//! table and goes with the build's record. It has no time here.
+//! The supervisor scans the table outside the writer's lock, one stretch
+//! at a time. The first scan reads only enough of an undated plan to
+//! recover its age. No plan goes until the scan has covered the table.
+//! An older writer may replace a plan without updating its age, or remove
+//! the plan and leave its timestamp behind. Trimming clears both entries.
 
 use crate::index::Tables;
 use crate::mdbx::{RoTxn, RwTxn};
 use anyhow::Result;
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 /// The share of the cache's limit: a hundredth, and no less than room for
@@ -43,31 +22,14 @@ const SHARE: u64 = 100;
 const LEAST: u64 = 256 << 20;
 const MOST: u64 = 8 << 30;
 
-/// How long after it was made a plan is used (`diag.rs`, `direct_test.rs`).
-pub const KEPT_FOR: u64 = 14 * 86_400;
-
-/// How long an equivalent stored plan stays fresh before its timestamp is
-/// rewritten (one fifty-sixth of `KEPT_FOR`). Skips redundant `check_plans`
-/// writes and index syncs on repeated builds and sibling worktrees while
-/// keeping active plans ahead of idle ones in `plan_times`.
-pub const REFRESH_AFTER: u64 = 6 * 3600;
-
-/// Whether a stored plan recorded at `recorded_at_secs` is still fresh enough
-/// relative to `now_secs` to skip rewriting an equivalent plan.
-pub const fn fresh_enough(recorded_at_secs: u64, now_secs: u64) -> bool {
-    recorded_at_secs <= now_secs && now_secs - recorded_at_secs < REFRESH_AFTER
-}
+const KEPT_FOR: u64 = 14 * 86_400;
 
 /// Where the look through the table has got to, and that it went all the
 /// way through once.
 const SEEN_TO: &[u8] = b"plans_seen_to";
 const SEEN_ALL: &[u8] = b"plans_seen_all";
 
-/// Plans a writer looks at and takes away at most, and a supervisor in one
-/// step. A writer's look ends after ten milliseconds wherever it is.
-pub const WRITER_LOOK: usize = 16;
-pub const WRITER_TRIM: usize = 8;
-pub const WRITER_PATIENCE: Duration = Duration::from_millis(10);
+/// Work per step of the build supervisor.
 pub const LOOK: usize = 128;
 pub const TRIM: usize = 32;
 pub const PATIENCE: Duration = Duration::from_millis(100);
@@ -88,7 +50,7 @@ pub fn room(limit: u64) -> u64 {
 
 /// What goes with a build's record and not by its age.
 fn untimed(key: &[u8]) -> bool {
-    key.first() == Some(&crate::direct_exec::SCOPE_EXEC)
+    key.first() == Some(&crate::script_files::SCOPE_SCRIPT_FILES)
 }
 
 fn known(key: &[u8]) -> Vec<u8> {
@@ -124,14 +86,10 @@ fn forget(tx: &mut RwTxn<'_>, tables: &Tables, key: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Write a plan and when.
-pub fn put(tx: &mut RwTxn<'_>, tables: &Tables, key: &[u8], value: &[u8], now: u64) -> Result<()> {
-    tx.put(tables.check_plans, key, value)?;
-    if untimed(key) {
-        return Ok(());
-    }
-    forget(tx, tables, key)?;
-    time(tx, tables, key, now)
+/// Only a build's own script files still get written here.
+pub fn put(tx: &mut RwTxn<'_>, tables: &Tables, key: &[u8; 33], value: &[u8]) -> Result<()> {
+    debug_assert!(untimed(key));
+    tx.put(tables.check_plans, key, value)
 }
 
 pub fn del(tx: &mut RwTxn<'_>, tables: &Tables, key: &[u8]) -> Result<bool> {
@@ -148,21 +106,39 @@ pub struct Seen {
     found: Vec<(Vec<u8>, u64)>,
 }
 
-/// When a plan an earlier Jato wrote says it was made.
+/// Old records keep their time either in the first sixteen decompressed
+/// bytes or in a bounded summary after the checksum. Neither body is used.
 fn made_at(key: &[u8], value: &[u8], now: u64) -> u64 {
-    #[cfg(target_os = "linux")]
-    let said = match key.first().copied() {
-        Some(3..=5) => crate::diag::plan_made_at(value),
-        Some(7 | 8 | crate::direct_test::SCOPE_SCRIPT) => crate::direct_test::plan_made_at(value),
-        // Small records that are read whole to say anything.
-        _ => Some(now),
+    let header = || -> Option<u64> {
+        match key.first().copied()? {
+            3..=5 => {
+                let mut head = [0u8; 16];
+                let mut frame = zstd::stream::read::Decoder::with_buffer(value)
+                    .ok()?
+                    .single_frame();
+                frame.window_log_max(24).ok()?;
+                frame.read_exact(&mut head).ok()?;
+                head.starts_with(b"JCP")
+                    .then(|| u64::from_le_bytes(head[8..].try_into().unwrap()))
+            }
+            7 | 8 | 12 => {
+                #[derive(serde::Deserialize)]
+                struct Time {
+                    recorded_at_secs: u64,
+                }
+                let mut record = crate::wire::Reader(value.strip_prefix(b"JBP2")?);
+                record.digest().ok()?;
+                let summary = record.bytes().ok()?;
+                if summary.len() > 64 << 10 {
+                    return None;
+                }
+                let time: Time = serde_json::from_slice(summary).ok()?;
+                Some(time.recorded_at_secs)
+            }
+            _ => Some(now),
+        }
     };
-    #[cfg(not(target_os = "linux"))]
-    let said = {
-        let _ = (key, value);
-        Some(now)
-    };
-    match said {
+    match header() {
         Some(at) if at != 0 => at.min(now),
         _ => BEFORE_ALL,
     }
@@ -204,7 +180,7 @@ pub fn look(
     let mut looked = 0;
     while let Some((key, value)) = item {
         if untimed(key) {
-            item = cursor.set_range(&[crate::direct_exec::SCOPE_EXEC + 1])?;
+            item = cursor.set_range(&[crate::script_files::SCOPE_SCRIPT_FILES + 1])?;
             continue;
         }
         if looked == most || (looked > 0 && started.elapsed() >= patience) {
@@ -262,9 +238,12 @@ pub fn due(ro: &RoTxn<'_>, tables: &Tables, room: u64, now: u64) -> Result<bool>
     if !seen_all(ro, tables)? {
         return Ok(false);
     }
-    Ok(ro.table_bytes(tables.check_plans)? > room
-        || oldest(ro.cursor(tables.plan_times)?.set_range(b"t")?)
-            .is_some_and(|(at, _)| at.saturating_add(KEPT_FOR) < now))
+    // A large set of script records alone can exceed this budget. With
+    // no plans to trim, taking a writer would never make progress.
+    let Some((at, _)) = oldest(ro.cursor(tables.plan_times)?.set_range(b"t")?) else {
+        return Ok(false);
+    };
+    Ok(at.saturating_add(KEPT_FOR) < now || ro.table_bytes(tables.check_plans)? > room)
 }
 
 /// Take away the plans written longest ago, while they are over their room
@@ -290,7 +269,9 @@ pub fn trim(
         let key = &row[9..];
         // A time an earlier Jato left behind is of no plan any more.
         if tx.get(tables.plan_times, &known(key))?.and_then(secs) == Some(at) {
-            if let Some(len) = tx.get(tables.check_plans, key)?.map(<[u8]>::len) {
+            if !untimed(key)
+                && let Some(len) = tx.get(tables.check_plans, key)?.map(<[u8]>::len)
+            {
                 tx.del(tables.check_plans, key)?;
                 gone.0 += 1;
                 gone.1 += len as u64;
@@ -321,9 +302,12 @@ mod tests {
         tx.commit().unwrap();
     }
 
+    /// Simulate a plan written with its timestamp by a previous release.
     fn write(store: &Store, key: &[u8], value: &[u8], at: u64) {
         let mut tx = store.index().begin_rw().unwrap();
-        put(&mut tx, store.tables(), key, value, at).unwrap();
+        tx.put(store.tables().check_plans, key, value).unwrap();
+        forget(&mut tx, store.tables(), key).unwrap();
+        time(&mut tx, store.tables(), key, at).unwrap();
         tx.commit().unwrap();
     }
 
@@ -441,12 +425,18 @@ mod tests {
     }
 
     #[test]
-    fn what_a_build_starts_its_program_with_goes_with_the_build_alone() {
+    fn script_files_expire_only_with_the_build() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::at(root.path().join("cache")).unwrap();
-        let launch = crate::direct_exec::exec_key(&[9; 32]);
-        write(&store, &launch, b"launch", 100);
-        bare(&store, &crate::direct_exec::exec_key(&[8; 32]), b"earlier");
+        let proof = crate::script_files::record_key(&[9; 32]);
+        let mut tx = store.index().begin_rw().unwrap();
+        put(&mut tx, store.tables(), &proof, b"proof").unwrap();
+        tx.commit().unwrap();
+        bare(
+            &store,
+            &crate::script_files::record_key(&[8; 32]),
+            b"earlier",
+        );
         write(&store, &key(1), b"plan", 100);
         bare(&store, &[1, 1], b"before it");
         assert!(stretch(&store, 10 * KEPT_FOR));
@@ -454,10 +444,20 @@ mod tests {
         assert_eq!(times(&store).len(), 4);
         assert_eq!(take(&store, 0, 10 * KEPT_FOR, 48).0, 2);
         assert_eq!(plans(&store), 2);
-        assert_eq!(store.get_check_plan(&launch), Some(b"launch".to_vec()));
-        // The index takes it away with the build's record, as it did.
+        assert_eq!(store.get_check_plan(&proof), Some(b"proof".to_vec()));
+        // Even a stale timestamp cannot make the script files expire.
         let mut tx = store.index().begin_rw().unwrap();
-        assert!(del(&mut tx, store.tables(), &launch).unwrap());
+        time(&mut tx, store.tables(), &proof, 100).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(take(&store, 0, 10 * KEPT_FOR, 48), (0, 0));
+        assert_eq!(store.get_check_plan(&proof), Some(b"proof".to_vec()));
+        {
+            let ro = store.index().begin_ro().unwrap();
+            assert!(!due(&ro, store.tables(), 0, 10 * KEPT_FOR).unwrap());
+        }
+        // The index takes it away with the build's record.
+        let mut tx = store.index().begin_rw().unwrap();
+        assert!(del(&mut tx, store.tables(), &proof).unwrap());
         tx.commit().unwrap();
         assert_eq!(plans(&store), 1);
         assert!(times(&store).is_empty());
@@ -544,13 +544,12 @@ mod tests {
         assert_eq!(few.to, Some(key(3)));
     }
 
-    /// Every way plans are written, with room for few of them, and a
-    /// build's supervisor catching up with what an earlier Jato left.
+    /// A build's supervisor catching up with what an earlier Jato left.
     #[cfg(target_os = "linux")]
     #[test]
-    fn whoever_writes_plans_keeps_them_within_their_room() {
+    fn the_supervisor_reclaims_old_plans_under_a_small_limit() {
         const ROOM: &str = "400KiB";
-        const NAME: &str = "plans::tests::whoever_writes_plans_keeps_them_within_their_room";
+        const NAME: &str = "plans::tests::the_supervisor_reclaims_old_plans_under_a_small_limit";
         if std::env::var("JATO_PLANS_MAX").as_deref() != Ok(ROOM) {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME])
@@ -564,39 +563,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::at(root.path().join("cache")).unwrap();
         let plan = vec![3u8; 30 << 10];
-        // What an earlier Jato left: more than the room and no times.
-        for id in 0..30 {
-            bare(&store, &key(id), &plan);
-        }
-        assert!(bytes(&store) > 400 << 10);
-        // Single plans, a unit's plans under two keys, and a removal.
-        for id in 100..140u32 {
-            if id % 2 == 0 {
-                store.put_check_plans(&[(&key(id), &plan)]);
-            } else {
-                store.put_unit_plans(&[crate::cas::PlanWrite {
-                    keys: vec![key(id), key(id + 1000)],
-                    encoded: plan.clone(),
-                    deletes: vec![key(id - 1)],
-                }]);
-            }
-        }
-        // Each writer took some away once all were seen, and the last ones
-        // written are there.
-        let slack = 3 * (plan.len() as u64 + 4096);
-        assert!(bytes(&store) <= (400 << 10) + slack);
-        assert_eq!(store.get_check_plan(&key(139)), Some(plan.clone()));
-        assert_eq!(store.get_check_plan(&key(1139)), Some(plan.clone()));
-        assert!(store.get_check_plan(&key(0)).is_none());
-        assert_eq!(times(&store).len() as u64, 2 * plans(&store));
-        let stats = store.stats(false).unwrap();
-        assert_eq!(stats.plan_room, 400 << 10);
-        assert_eq!(stats.plan_bytes, bytes(&store));
-        assert!(stats.plans_seen);
-
-        // A cache an earlier Jato filled, and a build's supervisor.
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
         let old = 3 * LOOK as u32;
         for id in 0..old {
             bare(&store, &key(id), &plan);
@@ -616,7 +582,10 @@ mod tests {
         drop(other);
         // It goes on until there is nothing left to do.
         store.tend_plans_until(&stop);
-        assert!(store.stats(false).unwrap().plans_seen);
+        let stats = store.stats(false).unwrap();
+        assert!(stats.plans_seen);
+        assert_eq!(stats.plan_room, 400 << 10);
+        assert_eq!(stats.plan_bytes, bytes(&store));
         assert!(bytes(&store) <= (400 << 10) + 4096);
         assert_eq!(store.get_check_plan(&key(old)), Some(plan.clone()));
         assert_eq!(times(&store).len() as u64, 2 * plans(&store));
@@ -645,6 +614,15 @@ mod tests {
         bare(&store, &made(4), b"no plan");
         bare(&store, &[8, 5], b"JBP1 and the rest");
         bare(&store, &[9, 6], b"JTB1 and the rest");
+        let mut summary = crate::wire::Writer(b"JBP2".to_vec());
+        summary.0.extend_from_slice(&[0; 32]);
+        summary.bytes(br#"{"recorded_at_secs":400,"other":false}"#);
+        bare(&store, &[8, 7], &summary.0);
+        let mut big = crate::wire::Writer(summary.0[..36].to_vec());
+        let mut json = br#"{"recorded_at_secs":500}"#.to_vec();
+        json.resize((64 << 10) + 1, b' ');
+        big.bytes(&json);
+        bare(&store, &[12, 8], &big.0);
         assert!(stretch(&store, 1_000));
         let order: Vec<_> = times(&store)
             .into_iter()
@@ -653,9 +631,18 @@ mod tests {
             .collect();
         assert_eq!(
             order,
-            [(1, 4), (1, 5), (200, 2), (800, 1), (1_000, 3), (1_000, 6)]
+            [
+                (1, 4),
+                (1, 5),
+                (1, 8),
+                (200, 2),
+                (400, 7),
+                (800, 1),
+                (1_000, 3),
+                (1_000, 6)
+            ]
         );
-        assert_eq!(take(&store, 0, 1_000, 3).0, 3);
+        assert_eq!(take(&store, 0, 1_000, 4).0, 4);
         assert!(store.get_check_plan(&made(2)).is_none());
         assert!(store.get_check_plan(&made(1)).is_some());
     }

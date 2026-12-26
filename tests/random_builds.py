@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Random edits and commands in checkouts that share a cache.
+"""Random edits with jato dev, jato cargo and plain Cargo in several checkouts.
 
 The sources are generated from a small state, and the state says what the
 program has to print, which warnings a command has to show and whether it has
@@ -90,7 +90,8 @@ fn main() {
         println!("cargo:rerun-if-changed={}", inner.join(file).display());
     }
     let target = if BELOW {
-        let profile = out.ancestors().find(|dir| dir.ends_with("debug")).unwrap();
+        let build = out.ancestors().find(|dir| dir.ends_with("build")).unwrap();
+        let profile = build.parent().unwrap();
         profile.parent().unwrap().join("carried")
     } else {
         out.join("nested")
@@ -98,7 +99,8 @@ fn main() {
     let mut cargo = Command::new(std::env::var_os("CARGO").unwrap());
     cargo.args(["build", "-q", "--offline", "--manifest-path"]).arg(inner.join("Cargo.toml"));
     cargo.arg("--target-dir").arg(&target);
-    for name in ["CARGO_BUILD_WARNINGS", "RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
+    for name in ["CARGO_BUILD_WARNINGS", "RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_DIR",
+                 "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
         cargo.env_remove(name);
     }
     assert!(cargo.status().unwrap().success(), "the inner build failed");
@@ -253,8 +255,7 @@ COMMANDS = [
     ("test -p user --test says -- --nocapture", 2),
     ("run -q -p app", 5),
     ("run -q -p app --features app/extra", 1),
-    ("diag --workspace", 1),
-    ("diag -p user", 1),
+    ("bench -p plain", 1),
 ]
 
 
@@ -263,13 +264,27 @@ def selected(command):
     return BELOW[match.group(1)] if match else CRATES
 
 
-def actual_command(step):
-    # Plain Cargo (with or without a compiler wrapper) has no diag
-    # command. Judge its warning policy and output as the check it ran.
-    command = step["command"]
-    if step["how"] != "jato" and command.split()[0] == "diag":
-        return "check" + command[4:]
-    return command
+def invocation(jato, step):
+    words = step["command"].split()
+    mode = step["how"]
+    if mode == "plain":
+        return ["cargo", *words]
+    if mode == "dev" and words[0] == "build":
+        # Ask Cargo where it wrote this executable. Running another build to
+        # find it could repair the very result the history is meant to check.
+        if "app" in selected(step["command"]):
+            words.append("--message-format=json")
+        if step.get("implicit"):
+            words.pop(0)
+    return [jato, mode, *words]
+
+
+def clean_environment():
+    return {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("CARGO_", "JATO_", "RUSTC", "CLIPPY_"))
+        and k not in ("CARGO", "RUSTFLAGS")
+    }
 
 
 class Bench:
@@ -286,7 +301,7 @@ class Bench:
         self.states = [copy.deepcopy(FIRST) for _ in places]
         self.disk = [{} for _ in places]
         self.times = [{} for _ in places]
-        self.doubt = [False for _ in places]
+        self.reset_plain = [False for _ in places]
         for at in range(len(places)):
             self.write(at, self.states[at], False)
 
@@ -299,30 +314,20 @@ class Bench:
         return root + "-target" if at == 1 else os.path.join(root, "target")
 
     def environment(self, at, step):
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.startswith(("CARGO_", "JATO_", "RUSTC", "CLIPPY_"))
-            and k not in ("CARGO", "RUSTFLAGS")
-        }
-        for name in ("CARGO_HOME",):
-            if name in os.environ:
-                env[name] = os.environ[name]
+        env = clean_environment()
         env.update(
+            CARGO_HOME=os.path.join(self.where, "cargo-home"),
             CARGO_NET_OFFLINE="true",
             CARGO_TERM_COLOR="never",
             JATO_CACHE_DIR=os.path.join(self.where, "cache"),
             RANDOM_CACHE_HOME=os.path.join(self.where, "cache-home"),
             TMPDIR=os.path.join(self.where, "tmp"),
-            JATO_LOG=os.path.join(self.where, "log"),
         )
         env.update(self.extra)
         if at == 1:
             env["CARGO_TARGET_DIR"] = self.target(at)
         if step.get("deny"):
             env["CARGO_BUILD_WARNINGS"] = "deny"
-        if step["how"] == "wrapper":
-            env["RUSTC_WRAPPER"] = self.jato
         return env
 
     def write(self, at, state, old):
@@ -339,7 +344,7 @@ class Bench:
             before = self.times[at].get((name, text))
             if old and before is not None:
                 os.utime(path, ns=(before, before))
-                self.doubt[at] = True
+                self.reset_plain[at] = True
             self.times[at][(name, text)] = os.stat(path).st_mtime_ns
             self.disk[at][name] = text
         self.states[at] = state
@@ -369,7 +374,7 @@ class Bench:
         target = self.target(at)
         if what == "target":
             shutil.rmtree(target, ignore_errors=True)
-            self.doubt[at] = False
+            self.reset_plain[at] = False
             return
         found = []
         for dir, dirs, names in os.walk(target):
@@ -386,17 +391,16 @@ class Bench:
             gone = found[pick % len(found)]
             shutil.rmtree(gone, ignore_errors=True) if os.path.isdir(gone) else os.remove(gone)
             # Cargo alone runs no script again for a file of its that is gone.
-            self.doubt[at] |= what != "info"
+            self.reset_plain[at] |= what != "info"
 
     def run(self, at, step):
-        words = actual_command(step).split()
-        program = self.jato if step["how"] == "jato" else "cargo"
-        log = os.path.join(self.where, "log")
-        if os.path.exists(log):
-            os.remove(log)
+        # Plain Cargo trusts timestamps and cannot know that a script output
+        # disappeared. Start it clean in these cases and still check its result.
+        if self.reset_plain[at] and step["how"] == "plain":
+            self.remove(at, "target", 0)
         started = time.time()
         child = subprocess.Popen(
-            [program, *words],
+            invocation(self.jato, step),
             cwd=self.root(at),
             env=self.environment(at, step),
             stdin=subprocess.DEVNULL,
@@ -407,54 +411,58 @@ class Bench:
             umask=int(step.get("umask", "022"), 8),
             start_new_session=True,
         )
-        if step.get("stop"):
-            how, after = step["stop"]
-            try:
-                child.communicate(timeout=after)
-            except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL if how == "kill" else signal.SIGINT)
-                child.communicate()
-                self.took = time.time() - started
-                return None
+        how, after = step.get("stop", (None, 900))
         try:
-            out, err = child.communicate(timeout=900)
+            out, err = child.communicate(timeout=after)
         except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
+            os.killpg(child.pid, signal.SIGINT if how == "int" else signal.SIGKILL)
             out, err = child.communicate()
-            return f"stood still\n{out}\n{err}"
+            self.took = time.time() - started
+            self.out, self.err = out, err
+            return None if how else f"stood still\n{out}\n{err}"
         self.took = time.time() - started
         self.out, self.err = out, err
         return self.judge(at, step, child.returncode, out, err)
 
     def judge(self, at, step, code, out, err):
-        state, command = self.states[at], actual_command(step)
-        # Cargo goes by the times of files. A text that came back with its
-        # old time can be taken for the one compiled last by Cargo alone.
-        if self.doubt[at] and step["how"] != "jato":
-            return None
+        state, command = self.states[at], step["command"]
         names = selected(command)
+        binary = os.path.join(self.target(at), "debug/app")
+        if command.startswith("build") and "app" in names and step["how"] == "dev":
+            binary = None
+            diagnostics = []
+            for line in out.splitlines():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    return f"invalid Cargo message {line[:300]!r}"
+                if event["reason"] == "compiler-message":
+                    diagnostics.append(event["message"]["rendered"])
+                elif event["reason"] == "compiler-artifact" and event["target"]["name"] == "app":
+                    binary = event["executable"]
+            out = "".join(diagnostics)
         bad = [f"bad_{n}" for n in names if state[n].get("bad")]
         if "carried" in names and state["inner"]["bad"]:
             bad.append("bad_inner")
         clippy = command.startswith("clippy")
         warned = {f"unused_{n}" for n in names if state[n].get("warn")}
         linted = {f"lint_{n}" for n in names if state[n].get("lint")} if clippy else set()
-        spoken = "scripted" in names and state["scripted"]["says"] == 1
+        spoken = "scripted" in names and state["scripted"]["says"] == 1 and "-q" not in command.split()
         text = out + err
         if "panicked at" in text and "bad_inner" not in bad:
             return "something panicked"
         shown = set(re.findall(r"\bunused_\w+(?=`)", text))
+        places = set()
         if clippy and not bad:
             # Clippy shows the line in the function and names the file.
             places = re.findall(r"unneeded `return` statement\n\s*--> (\w+)/", text)
             places = {f"lint_{name}" for name in places}
             if places - linted or (linted - places and not step.get("deny")):
                 return f"lints shown for {sorted(places)} and wanted for {sorted(linted)}"
-        # A quick check shows a warning and goes by no setting on them.
-        denies = step.get("deny") and not command.startswith("diag")
+        denies = step.get("deny")
         denied = denies and (warned or linted)
         fails = bool(bad) or bool(denied)
-        if (code != 0) != fails:
+        if code != (101 if fails else 0):
             return f"exit {code}, but bad={bad} denied={sorted(warned | linted) if denies else 'no'}"
         if shown - warned:
             return f"warned of {sorted(shown - warned)}, which is not there"
@@ -464,16 +472,11 @@ class Bench:
             return None if any(b in text for b in bad) else f"says nothing of {bad}"
         if denied:
             # Cargo stops at the first crate with something to say.
-            return None if shown or linted else "says nothing of a warning"
+            return None if shown or places else "says nothing of a warning"
         if warned - shown:
             return f"no word of {sorted(warned - shown)}"
-        # A quick check runs no build script again whose record it has, and
-        # `run -q` shows no lines of scripts.
-        if (
-            spoken != ("scripted has" in text)
-            and not command.startswith("diag")
-            and "-q" not in command.split()
-        ):
+        # Quiet Cargo runs omit the build script's warnings.
+        if spoken != ("scripted has" in text):
             return f"the script's warning: wanted {spoken}"
         extra = "extra" in command
         want = f'app={state["app"]["v"]} {says(state, extra)}'
@@ -485,9 +488,12 @@ class Bench:
             if [f for f in found if f != says(state, False)] or len(found) != wanted:
                 return f"the tests printed\n  {found}\nand not\n  {says(state, False)}"
         if command.startswith("build") and "app" in names:
-            said = subprocess.run(
-                [os.path.join(self.target(at), "debug/app")], capture_output=True, text=True
-            ).stdout.strip()
+            if not binary or not os.path.isfile(binary):
+                return f"missing executable {binary!r}"
+            run = subprocess.run([binary], capture_output=True, text=True)
+            if run.returncode:
+                return f"built program exited {run.returncode}: {run.stderr}"
+            said = run.stdout.strip()
             if said != want:
                 return f"the program prints\n  {said}\nand not\n  {want}"
         return None
@@ -509,12 +515,27 @@ def generate(seed, count, checkouts, plain, stops):
     steps = []
     broken = [set() for _ in range(checkouts)]
     commands = [c for c, weight in COMMANDS for _ in range(weight)]
+    if count >= 6:
+        # Keep failures in every substantial history, even when none of the
+        # random edits happen to break a package that Cargo selects.
+        crate = rnd.choice(["app", "plain", "user"])
+        edit = {"at": 0, "do": "edit", "crate": crate, "what": "bad"}
+        check = {"at": 0, "do": "run", "command": f"check -p {crate}"}
+        steps.extend([
+            {**check, "how": "dev"},
+            {**edit, "to": 1},
+            {**check, "how": "dev"},
+            {**check, "how": "cargo"},
+            {**edit, "to": 0, "old": True},
+            {**check, "how": "cargo"},
+        ])
     while len(steps) < count:
         at = rnd.randrange(checkouts) if rnd.random() < 0.5 else 0
         x = rnd.random()
         if broken[at] and x < 0.5:
             # Mend what is broken, so that most commands have something to do.
-            crate = broken[at].pop()
+            crate = rnd.choice(sorted(broken[at]))
+            broken[at].remove(crate)
             steps.append({"at": at, "do": "edit", "crate": crate, "what": "bad", "to": 0, "old": rnd.random() < 0.3})
         elif x < 0.38:
             step = {"at": at, **edits(rnd)}
@@ -531,8 +552,10 @@ def generate(seed, count, checkouts, plain, stops):
             what = rnd.choice(["target", "list", "info", "said", "nested"])
             steps.append({"at": at, "do": "remove", "what": what, "pick": rnd.randrange(1000)})
         else:
-            how = rnd.choices(["jato", "cargo", "wrapper"], [12, plain, 1])[0]
+            how = rnd.choices(["dev", "cargo", "plain"], [7, 6, plain])[0]
             step = {"at": at, "do": "run", "command": rnd.choice(commands), "how": how}
+            if how == "dev" and step["command"].startswith("build") and rnd.random() < 0.5:
+                step["implicit"] = True
             if rnd.random() < 0.1:
                 step["deny"] = True
             if rnd.random() < 0.1:
@@ -546,7 +569,7 @@ def generate(seed, count, checkouts, plain, stops):
 def told(step):
     if step["do"] == "run":
         marks = "".join(f" {k}={step[k]}" for k in ("deny", "umask", "stop") if k in step)
-        return f"[{step['at']}] {step['how']} {step['command']}{marks}"
+        return f"[{step['at']}] {' '.join(invocation('jato', step))}{marks}"
     rest = " ".join(f"{k}={v}" for k, v in step.items() if k not in ("at", "do"))
     return f"[{step['at']}] {step['do']} {rest}"
 
@@ -564,35 +587,10 @@ def play(steps, where, args, env, loud):
     for number, step in enumerate(steps):
         wrong = bench.take(step)
         if loud and step["do"] == "run":
-            how = decided(os.path.join(where, "log"))
-            print(f"{number:4} {told(step)}: {bench.took:.1f} s {how}{' WRONG' if wrong else ''}", flush=True)
+            print(f"{number:4} {told(step)}: {bench.took:.1f} s{' WRONG' if wrong else ''}", flush=True)
         if wrong:
             return number, wrong, bench
     return None, None, bench
-
-
-def decided(log):
-    """How Jato went about a command, in a word or two."""
-    try:
-        text = open(log, errors="replace").read()
-    except OSError:
-        return ""
-    words = []
-    for sign, word in [
-        ("[cargo] hit", "hit"),
-        ("resting on another", "rests"),
-        ("continuing in-place", "in place"),
-        ("starting from", "starts from"),
-        ("from another command's up-to-date build", "keeps another's"),
-        ("[cargo] not stored", "not stored"),
-        ("[cargo] stored", "stored"),
-        ("direct exec", "direct"),
-        ("verified live binary", "live"),
-    ]:
-        if sign in text:
-            words.append(word)
-    why = re.search(r"\[cargo\] not stored: (.*)", text)
-    return ", ".join(words) + (f": {why.group(1)[:300]}" if why else "")
 
 
 def shrink(steps, args, env, where):
@@ -626,7 +624,12 @@ def knows_denied_warnings(where, env):
     for name, text in {"Cargo.toml": package("probe") + "[workspace]\n", "src/lib.rs": "fn unused() {}\n"}.items():
         with open(os.path.join(where, name), "w") as file:
             file.write(text)
-    env = {**os.environ, **env, "CARGO_BUILD_WARNINGS": "deny", "CARGO_TARGET_DIR": os.path.join(where, "target")}
+    env = dict(clean_environment(), **env)
+    env.update(
+        CARGO_HOME=os.path.join(where, "cargo-home"),
+        CARGO_BUILD_WARNINGS="deny",
+        CARGO_TARGET_DIR=os.path.join(where, "target"),
+    )
     done = subprocess.run(["cargo", "check", "-q", "--offline"], cwd=where, env=env, capture_output=True, text=True)
     shutil.rmtree(where, ignore_errors=True)
     if "unused" not in done.stderr:
@@ -651,8 +654,7 @@ def main():
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     built = os.path.join(os.environ.get("CARGO_TARGET_DIR", os.path.join(here, "target")), "debug/jato")
     args.jato = os.path.abspath(args.jato or built)
-    env = {"JATO_EDIT_WINDOW": "0", "JATO_BUSY": "0", "JATO_KEEP_FOR": "0", "JATO_PUBLISH_EDITS": "0"}
-    env.update(JATO_STAMPS_MB="4", JATO_ATTIC="0")
+    env = {"JATO_BUSY": "0", "JATO_STAMPS_MB": "4"}
     env.update(pair.split("=", 1) for pair in args.env)
     where = os.path.abspath(args.dir or tempfile.mkdtemp(prefix="jato-random-"))
     denies = knows_denied_warnings(os.path.join(where, "probe"), env)

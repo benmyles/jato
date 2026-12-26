@@ -27,7 +27,8 @@ calls = tmp / "cargo-calls"
 env = dict(os.environ, HOME=str(home), CARGO_HOME=str(tmp / "cargo"),
            CARGO_INSTALL_ROOT=str(prefix), CARGO=str(cargo), CARGO_NET_OFFLINE="true",
            PATH=str(cargo.parent) + os.pathsep + os.environ["PATH"],
-           JATO_BUSY="0", JATO_EDIT_WINDOW="0", JATO_KEEP_FOR="0", JATO_TOOLS="1")
+           JATO_BUSY="0", JATO_EDIT_WINDOW="0", JATO_KEEP_FOR="0", JATO_TOOLS="1",
+           JATO_STAMPS_MB="4")
 for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "JATO_SESSION", "JATO_DISABLE"):
     env.pop(key, None)
 recorded = {"PATH": str(recorder) + os.pathsep + env["PATH"]}
@@ -78,7 +79,8 @@ fn main() {
 (subject / "src/lib.rs").write_text(pause + '''
 #[test] fn ready() {
     pause("test");
-    let version = std::process::Command::new(std::env::var_os("RUSTC_WRAPPER").unwrap())
+    assert!(std::env::var_os("RUSTC_WRAPPER").is_none());
+    let version = std::process::Command::new(std::env::var_os("LEASED_JATO").unwrap())
         .arg("--version").output().unwrap();
     assert!(version.status.success() && version.stdout.starts_with(b"jato "));
 }
@@ -136,7 +138,7 @@ def check_tracking():
 
 try:
     finish(start("other", [cargo, "install", "--locked", "--path", "."], other), "other")
-    build = start("build", [old, "build"], subject, PAUSE_BUILD="1")
+    build = start("build", [old, "cargo", "build"], subject, PAUSE_BUILD="1")
     wait_for(build, "build", (tmp / "build.ready").exists)
     images = lock_path.parent / "images"
     image, = images.glob("*/jato")
@@ -144,7 +146,8 @@ try:
     lease = image.with_name("lease")
     assert_held(lease)
     os.utime(lease, (1, 1))
-    test = start("test", [old, "test", "--lib"], subject, JATO_DISABLE="1")
+    test = start("test", [old, "cargo", "test", "--lib"], subject,
+                 JATO_DISABLE="1", LEASED_JATO=str(image))
     wait_for(test, "test", (tmp / "test.ready").exists)
     assert lease.stat().st_mtime > 1, "startup left the hard-link lease expired"
     os.utime(lease, (1, 1))
@@ -168,7 +171,7 @@ try:
     published = [line for line in calls.read_text().splitlines() if line.startswith("install ")]
     assert published and all("--offline" in line.split() for line in published), published
     assert image.exists() and not image.samefile(old)
-    fresh = start("fresh", [old, "build"], subject)
+    fresh = start("fresh", [old, "cargo", "build"], subject)
     finish(fresh, "fresh")
     assert (tmp / "fresh.log").read_text().strip() == "replacement image"
     check_tracking()
@@ -189,7 +192,7 @@ try:
     os.link(image, race)
     with lock_path.open("r+") as gate:
         fcntl.lockf(gate, fcntl.LOCK_EX)
-        late = start("late", [race, "build"], subject)
+        late = start("late", [race, "cargo", "build"], subject)
         assert os.path.samefile(f"/proc/{late.pid}/exe", image)
         shutil.copy2(old, tmp / "new-jato")
         os.replace(tmp / "new-jato", race)
@@ -203,8 +206,8 @@ try:
     (state / "images").touch()
     (tmp / "test.ready").unlink()
     (tmp / "test.go").unlink()
-    fallback = start("fallback", [image, "test", "--lib"], subject,
-                     HOME=str(blocked), JATO_DISABLE="1")
+    fallback = start("fallback", [image, "cargo", "test", "--lib"], subject,
+                     HOME=str(blocked), JATO_DISABLE="1", LEASED_JATO=str(image))
     wait_for(fallback, "fallback", (tmp / "test.ready").exists)
     assert_held(state / "install.lock")
     (tmp / "test.go").touch()

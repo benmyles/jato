@@ -1,0 +1,188 @@
+//! The interface seen by a person or a builder invoking Jato.
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn project() -> tempfile::TempDir {
+    let base = std::env::var_os("JATO_TEST_DIR").map_or_else(std::env::temp_dir, Into::into);
+    fs::create_dir_all(&base).unwrap();
+    let temp = tempfile::tempdir_in(base).unwrap();
+    fs::create_dir_all(temp.path().join("work/src")).unwrap();
+    temp
+}
+
+fn jato(base: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_jato"));
+    for (key, _) in std::env::vars_os() {
+        let k = key.to_string_lossy();
+        if k.starts_with("CARGO_")
+            || k.starts_with("RUSTC")
+            || k.starts_with("JATO_") && !matches!(&*k, "JATO_STORAGE" | "JATO_NOTES")
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+        .current_dir(base.join("work"))
+        .env("CARGO", env!("CARGO"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_HOME", base.join("home"))
+        .env("TMPDIR", base)
+        .env("JATO_LOG", "debug")
+        .env("JATO_BUSY", "0")
+        .env("JATO_CACHE_DIR", base.join("cache"))
+        .env("JATO_STAMPS_MB", "4");
+    command
+}
+
+#[test]
+fn old_and_misspelled_commands_explain_migration_without_side_effects() {
+    let temp = project();
+    let base = temp.path();
+    for args in [
+        "build",
+        "test",
+        "run",
+        "check",
+        "diag --json",
+        "hover foo",
+        "watch",
+        "stats",
+        "attic --help",
+        "gc 0",
+        "rust-analyzer",
+        "managed build",
+        "dev clean",
+        "dev diag",
+        "cargo clean",
+        "cargo metadata",
+        "dev chek",
+        "cargo",
+    ] {
+        let output = jato(base).args(args.split_whitespace()).output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args} {err}");
+        for word in [
+            "API has changed",
+            "skill",
+            "documentation",
+            "tooling",
+            "workflows",
+            "scripts",
+            "jato dev",
+            "jato cargo",
+        ] {
+            assert!(err.contains(word), "{args} {err}");
+        }
+        assert!(!base.join("cache").exists());
+        assert!(!base.join("home").exists());
+    }
+    for args in ["", "--help", "dev --help", "cargo -h"] {
+        let output = jato(base).args(args.split_whitespace()).output().unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        for mode in ["jato dev", "jato cargo"] {
+            assert!(help.contains(mode));
+        }
+        for old in [
+            "jato managed",
+            "jato diag",
+            "rust-analyzer",
+            "jato watch",
+            "jato stats",
+        ] {
+            assert!(!help.contains(old));
+        }
+    }
+}
+
+#[test]
+fn a_cached_test_executable_still_runs_every_selected_test() {
+    let temp = project();
+    let base = temp.path();
+    let root = base.join("work");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='example_tests'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+#[test] fn always_passes() {}
+#[test] fn reads_a_fixture_at_runtime() {
+    assert_eq!(std::fs::read_to_string("fixture").unwrap(), "green");
+}
+"#,
+    )
+    .unwrap();
+    let test = |args: &[&str], expected| {
+        let result = jato(base)
+            .args(["dev", "test", "--lib", "--offline"])
+            .args(args)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(expected), "{log}");
+        (String::from_utf8(result.stdout).unwrap(), log.into_owned())
+    };
+    let fixture = root.join("fixture");
+    fs::write(&fixture, "green").unwrap();
+    test(&["--no-run"], 0);
+    let (said, _) = test(&["always_passes"], 0);
+    assert!(said.contains("1 filtered out"), "{said}");
+    let (said, _) = test(&[], 0);
+    assert!(said.contains("2 passed"), "{said}");
+    fs::write(&fixture, "red").unwrap();
+    let (said, log) = test(&[], 101);
+    assert!(
+        said.contains("reads_a_fixture_at_runtime") && said.contains("1 failed"),
+        "{said}"
+    );
+    assert!(log.contains("[example_tests] hit"), "{log}");
+}
+
+#[test]
+fn clippy_receives_the_dev_profile_and_user_flags() {
+    let temp = project();
+    let base = temp.path();
+    let work = base.join("work");
+    fs::write(
+        work.join("Cargo.toml"),
+        "[package]\nname='linted'\nversion='1.0.0'\nedition='2021'\n[profile.dev]\nopt-level=1\n",
+    )
+    .unwrap();
+    fs::write(work.join("src/lib.rs"), "pub fn success() -> bool { true }").unwrap();
+    for (mode, level) in [("dev", "0"), ("cargo", "1")] {
+        let out = jato(base)
+            .args([
+                mode,
+                "clippy",
+                "--all-targets",
+                "--message-format=json",
+                "--",
+                "-D",
+                "warnings",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let artifact = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "linted")
+            .expect("Cargo reported the linted crate");
+        assert_eq!(artifact["profile"]["opt_level"], level);
+    }
+    fs::write(work.join("src/lib.rs"), "fn unused() {}").unwrap();
+    let failed = jato(base)
+        .args(["dev", "clippy", "--", "-D", "warnings"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("unused"),
+        "{failed:?}"
+    );
+}

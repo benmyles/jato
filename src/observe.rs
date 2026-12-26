@@ -5,12 +5,12 @@
 //! process. A program canonicalizing a path can ask about each of its
 //! prefixes. Keep these link probes separate from content reads. Calls continue
 //! normally except when Cargo needs to recheck a freshness record, for
-//! example in a nested build or to learn a missing diagnostic plan. Only
+//! example in a nested build or after changing a selection. Only
 //! Cargo's read-only open sees ENOENT. The observer records that read as
 //! well. It includes what proc macros, linkers, assemblers and build scripts
 //! open, which rustc's dep-info never mentions.
 use crate::scan::Digest;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -1072,12 +1072,6 @@ impl Report {
         self.network |= part.network;
         self.sockets.extend(part.sockets);
         self.sockets.truncate(64);
-        for sock in part.bound_sockets {
-            if self.bound_sockets.len() >= 1024 {
-                break;
-            }
-            self.bound_sockets.insert(sock);
-        }
         if self.incomplete.is_none() {
             self.incomplete = part.incomplete;
         }
@@ -1141,10 +1135,6 @@ pub struct Report {
     /// Unix sockets the command connected to, and the command line of the
     /// program that did.
     pub sockets: Vec<(PathBuf, String)>,
-    /// Unix sockets newly bound by this command (or its observed children)
-    /// during the run, so internal test IPC over self-bound sockets is
-    /// distinguished from external services.
-    pub bound_sockets: BTreeSet<PathBuf>,
     /// Why the record cannot be trusted to be complete, if it cannot.
     pub incomplete: Option<String>,
     /// A program the command started was still running when it exited.
@@ -1206,44 +1196,6 @@ impl Report {
         }
     }
 
-    /// The loader can stat Cargo's search directory once, after an unsuccessful
-    /// lookup there and before opening the compiler's own driver elsewhere.
-    /// Keep every file probe, including the failed lookup. Only this directory
-    /// check may also match a checkout in which the directory is absent.
-    pub(crate) fn driver_search_only(&self, dir: &Path) -> bool {
-        let Some(d) = self.paths.get(dir) else {
-            return false;
-        };
-        if d.kind != Kind::Dir
-            || d.repeated
-            || d.link.is_some()
-            || !d.probed
-            || d.read
-            || d.others
-            || d.listing.is_some()
-            || d.link_only
-        {
-            return false;
-        }
-        self.paths.iter().any(|(path, loaded)| {
-            let Some(name) = path.file_name() else {
-                return false;
-            };
-            name.as_bytes().starts_with(b"librustc_driver-")
-                && name.as_bytes().ends_with(b".so")
-                && loaded.kind == Kind::File
-                && loaded.read
-                && !loaded.others
-                && loaded.first > d.first
-                && self.paths.get(&dir.join(name)).is_some_and(|miss| {
-                    miss.kind == Kind::Absent
-                        && miss.link.is_none()
-                        && !miss.others
-                        && miss.first < d.first
-                })
-        })
-    }
-
     /// Serialize this report to `w` for forwarding from a compiler wrapper to
     /// an unwatched build supervisor.
     pub fn encode(&self, w: &mut crate::wire::Writer) {
@@ -1258,10 +1210,9 @@ impl Report {
             w.bytes(path.as_os_str().as_bytes());
             w.bytes(caller.as_bytes());
         }
-        w.number(self.bound_sockets.len() as u64);
-        for path in &self.bound_sockets {
-            w.bytes(path.as_os_str().as_bytes());
-        }
+        // An earlier wrapper expects an empty list here in compiler
+        // and script reports. Keep the following fields at the same offsets.
+        w.number(0);
         w.number(self.reported.len() as u64);
         for (&call, &count) in &self.reported {
             w.number(u64::from(call));
@@ -1419,10 +1370,10 @@ impl Report {
             let c = String::from_utf8_lossy(r.bytes()?).into_owned();
             rep.sockets.push((p, c));
         }
-        for _ in 0..r.count()? {
-            rep.bound_sockets
-                .insert(PathBuf::from(OsString::from_vec(r.bytes()?.to_vec())));
-        }
+        anyhow::ensure!(
+            r.count()? == 0,
+            "unexpected socket data in a compiler or script report"
+        );
         for _ in 0..r.count()? {
             let call = r.number()? as u32;
             let count = r.number()?;
@@ -1544,10 +1495,6 @@ impl Report {
     }
 }
 
-pub const TEST_LIMIT_REACHED: &str = "test observation reached its event limit";
-pub const TEST_PROC_SCAN: &str = "it examined the live process table";
-pub const NEEDS_LISTENER: &str = "a program needs a system call listener of its own";
-
 #[derive(Clone)]
 pub struct VerifiedUnits {
     pub paths: HashSet<PathBuf>,
@@ -1559,11 +1506,6 @@ pub enum Recheck {
     Units(HashSet<PathBuf>),
     ClippyUnits(VerifiedUnits),
     Clippy(HashSet<PathBuf>),
-    Plans {
-        names: &'static HashSet<String>,
-        clippy: bool,
-        verified: VerifiedUnits,
-    },
 }
 
 #[derive(Default, Clone)]
@@ -1572,8 +1514,6 @@ pub struct Config {
     /// The set holds protected target-relative paths. None disables requests.
     pub recheck: Option<Recheck>,
     pub roots: crate::roots::Roots,
-    /// Limit work spent on a test that can always run directly on a later miss.
-    pub test_event_limit: Option<u64>,
     /// Nothing at or beneath these paths is recorded.
     pub ignore: Vec<PathBuf>,
     /// Directories whose enumeration is not an input, in order.
@@ -1711,7 +1651,11 @@ pub(crate) fn cached_library(cache: &Path, name: &str, bytes: &[u8]) -> Option<P
     if !matches(&path, bytes).unwrap_or(false) {
         // Processes in separate PID namespaces can have the same pid.
         // Always stage on an independently created inode before renaming.
-        crate::diag::write_atomic_bytes(&path, bytes).ok()?;
+        let dir = path.parent()?;
+        fs::create_dir_all(dir).ok()?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir).ok()?;
+        io::Write::write_all(&mut temp, bytes).ok()?;
+        temp.persist(&path).ok()?;
     }
     Some(path)
 }
@@ -1766,53 +1710,6 @@ fn ephemeral(path: &Path) -> bool {
     [&b"/proc"[..], b"/sys", b"/dev"]
         .iter()
         .any(|p| bytes.starts_with(p) && matches!(bytes.get(p.len()), None | Some(b'/')))
-}
-
-/// Whether an abstract Unix domain socket (`raw[0] == 0`) is currently listed
-/// in `/proc/net/unix` (failing closed as `true` on unreadable tables or
-/// ambiguous names containing embedded NUL, newlines, or `@`).
-pub(crate) fn abstract_socket_bound(socket: &Path) -> bool {
-    let Ok(table) = fs::read("/proc/net/unix") else {
-        return true;
-    };
-    abstract_socket_in_proc_table(socket, &table)
-}
-
-pub(crate) fn abstract_socket_in_proc_table(socket: &Path, table: &[u8]) -> bool {
-    let raw = socket.as_os_str().as_bytes();
-    let Some((&0, rest)) = raw.split_first() else {
-        return true;
-    };
-    if rest.is_empty()
-        || rest
-            .iter()
-            .any(|&b| b == 0 || b == b'\n' || b == b'\r' || b == b'@')
-    {
-        return true;
-    }
-    let mut needle = Vec::with_capacity(1 + rest.len());
-    needle.push(b'@');
-    needle.extend_from_slice(rest);
-    for line in table.split(|&b| b == b'\n').skip(1) {
-        let mut idx = 0usize;
-        let mut fields = 0usize;
-        while idx < line.len() && fields < 7 {
-            while idx < line.len() && line[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            let start = idx;
-            while idx < line.len() && !line[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            if idx > start {
-                fields += 1;
-            }
-        }
-        if fields == 7 && line.get(idx) == Some(&b' ') && &line[idx + 1..] == needle.as_slice() {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(all(
@@ -2060,6 +1957,27 @@ mod imp {
     // The same number on both architectures. libc 0.2.191 only
     // supplies SYS_fchmodat2 on x86_64.
     const FCHMODAT2: u32 = 452;
+    const FCNTL: u32 = libc::SYS_fcntl as u32;
+    const FLOCK: u32 = libc::SYS_flock as u32;
+    const SENDMSG: u32 = libc::SYS_sendmsg as u32;
+    const SENDTO: u32 = libc::SYS_sendto as u32;
+    const READS: &[u32] = &[
+        libc::SYS_read as u32,
+        libc::SYS_readv as u32,
+        libc::SYS_pread64 as u32,
+        libc::SYS_preadv as u32,
+        libc::SYS_preadv2 as u32,
+    ];
+    const SOCKET_IO: &[u32] = &[
+        libc::SYS_listen as u32,
+        libc::SYS_accept as u32,
+        libc::SYS_accept4 as u32,
+        libc::SYS_recvfrom as u32,
+        libc::SYS_recvmsg as u32,
+        libc::SYS_recvmmsg as u32,
+        libc::SYS_sendmmsg as u32,
+        libc::SYS_shutdown as u32,
+    ];
     /// Calls reported whatever their arguments.
     const ALWAYS: &[u32] = &[
         CHDIR,
@@ -2103,8 +2021,7 @@ mod imp {
     ];
 
     /// Trap directory enumeration even when the descriptor was inherited.
-    fn filter() -> Vec<Insn> {
-        let simple = ALWAYS.iter().chain(nr::LEGACY);
+    fn filter(test_channels: Option<(RawFd, Option<RawFd>)>) -> Vec<Insn> {
         let insn = |code, jt, jf, k| Insn { code, jt, jf, k };
         let mut prog = vec![
             insn(LD_ABS, 0, 0, 4), // architecture
@@ -2232,12 +2149,56 @@ mod imp {
         if x32 {
             prog.push(insn(JGE, 0, 0, 0x4000_0000));
         }
+        let mut simple = ALWAYS.to_vec();
+        simple.extend(nr::LEGACY);
+        if let Some((listener, notes)) = test_channels {
+            // Select locks and reads of stdin in the kernel. Ordinary
+            // descriptor operations and reads of files cost no wakeup.
+            let mut select = |call, argument: u32, values: &[i32], when_equal| {
+                let (yes, no) = if when_equal {
+                    (RET_USER_NOTIF, RET_ALLOW)
+                } else {
+                    (RET_ALLOW, RET_USER_NOTIF)
+                };
+                prog.push(insn(JEQ, 0, (values.len() + 3) as u8, call));
+                prog.push(insn(LD_ABS, 0, 0, 16 + 8 * argument));
+                for (i, value) in values.iter().enumerate() {
+                    prog.push(insn(JEQ, (values.len() - i) as u8, 0, *value as u32));
+                }
+                prog.push(insn(RET, 0, 0, no));
+                prog.push(insn(RET, 0, 0, yes));
+            };
+            select(
+                FCNTL,
+                1,
+                &[
+                    libc::F_GETLK,
+                    libc::F_SETLK,
+                    libc::F_SETLKW,
+                    libc::F_OFD_GETLK,
+                    libc::F_OFD_SETLK,
+                    libc::F_OFD_SETLKW,
+                    libc::F_GETLEASE,
+                    libc::F_SETLEASE,
+                ],
+                true,
+            );
+            for &call in READS {
+                select(call, 0, &[libc::STDIN_FILENO], true);
+            }
+            // install() sends the listener before anyone can answer it.
+            // The library uses sendto for each note of an ordinary read.
+            select(SENDMSG, 0, &[listener], false);
+            select(SENDTO, 0, notes.as_slice(), false);
+            simple.push(FLOCK);
+            simple.extend(SOCKET_IO);
+        }
         let tests = prog.len();
         // AT_EMPTY_PATH permits an empty name. The same flag on a
         // nonempty name still looks up that file. The observer reads
         // the string before deciding which of the two happened.
-        let notify = tests + ALWAYS.len() + nr::LEGACY.len() + 1;
-        for (i, call) in simple.enumerate() {
+        let notify = tests + simple.len() + 1;
+        for (i, call) in simple.iter().enumerate() {
             let here = tests + i;
             prog.push(insn(JEQ, (notify - here - 1) as u8, 0, *call));
         }
@@ -3188,17 +3149,6 @@ mod imp {
                     }
                 }
             }
-            if self.config.test_event_limit.is_some()
-                && let Ok(rest) = path.strip_prefix("/proc")
-                && (rest.as_os_str().is_empty() && matches!(how, Use::List)
-                    || rest
-                        .iter()
-                        .next()
-                        .is_some_and(|pid| pid.as_bytes().iter().all(u8::is_ascii_digit)))
-            {
-                self.incomplete(TEST_PROC_SCAN);
-                return;
-            }
             if self.ignored(path) {
                 if let Some(dir) = &self.config.state
                     && let Ok(rest) = path.strip_prefix(dir)
@@ -3774,7 +3724,6 @@ mod imp {
             }
             if self.report.directories.len() < 64
                 && self.config.programs_in.is_none()
-                && self.config.test_event_limit.is_none()
                 && let Some(a) = self.report.paths.get(&path)
                 && a.first == self.now
                 && !a.repeated
@@ -4107,30 +4056,15 @@ mod imp {
                     }
                 }
                 nr::BIND => match self.unix_socket_addr(tid, a[1], a[2]) {
-                    Some((true, path)) => {
-                        // Abstract names have no directory entry. Only a
-                        // test record can recheck one on a later lookup.
-                        if self.config.test_event_limit.is_none()
-                            || self.report.bound_sockets.len() >= 1024
-                            || abstract_socket_bound(&path)
-                        {
-                            self.lost(tid, "could not verify a free abstract socket");
-                        } else {
-                            self.report.bound_sockets.insert(path);
-                        }
-                    }
+                    // Abstract names have no directory entry to recheck.
+                    Some((true, _)) => self.lost(tid, "could not verify a free abstract socket"),
                     Some((false, path)) => {
                         // bind does not replace a file or an existing socket.
                         // Its result matters even if nobody ever connects.
                         match fs::symlink_metadata(&path) {
                             Ok(_) => self.touch(path, Use::Probe),
                             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                                self.touch_ref(&path, new);
-                                if self.config.test_event_limit.is_some()
-                                    && self.report.bound_sockets.len() < 1024
-                                {
-                                    self.report.bound_sockets.insert(path);
-                                }
+                                self.touch(path, new);
                             }
                             Err(_) => self.lost(tid, "could not check a socket path"),
                         }
@@ -4174,10 +4108,7 @@ mod imp {
                                     || (supervisor == Some(&name[1..])
                                         && fs::read_link(format!("/proc/{tid}/exe"))
                                             .is_ok_and(|p| crate::roots::is_own_jato_path(&p))));
-                            let local = self.config.test_event_limit.is_some()
-                                && self.report.bound_sockets.contains(&path);
                             if !supervisor
-                                && !local
                                 && !crate::command::harmless_socket(&path)
                                 && self.report.sockets.len() < 64
                             {
@@ -4192,7 +4123,7 @@ mod imp {
                     // Another listener cannot be added beneath this one, so
                     // that program will fail where it otherwise would not.
                     if a[0] == SECCOMP_SET_MODE_FILTER && a[1] & FLAG_NEW_LISTENER != 0 {
-                        self.incomplete(NEEDS_LISTENER);
+                        self.incomplete("a program needs a system call listener of its own");
                     }
                 }
                 nr::IO_URING_SETUP | nr::NAME_TO_HANDLE_AT | nr::OPEN_BY_HANDLE_AT => {
@@ -4405,9 +4336,6 @@ mod imp {
                 Some(Recheck::Units(paths)) => ("", "unverified", paths.len()),
                 Some(Recheck::ClippyUnits(units)) => ("", "unverified", units.paths.len()),
                 Some(Recheck::Clippy(paths)) => ("", "clippy", paths.len()),
-                Some(Recheck::Plans { verified, .. }) => {
-                    ("", "plan_learning", verified.paths.len())
-                }
                 None => ("nested ", "nested", 0),
             };
             let message = format!(
@@ -4424,6 +4352,7 @@ mod imp {
     /// that asked for a record of its own.
     struct State {
         whole: Tracker,
+        testing: bool,
         supervisor: Option<Vec<u8>>,
         early_rechecks: Rechecks,
         nested_rechecks: Rechecks,
@@ -4560,32 +4489,6 @@ mod imp {
         );
     }
 
-    fn plan_package(relative: &Path) -> Option<&str> {
-        let leaf = relative.file_name()?.to_str()?.strip_prefix("dep-")?;
-        // A missing library plan may be missing its script's input
-        // record too. Revisit the script compilation when Cargo asks
-        // about it, even when a whole build verified its executable.
-        if ![
-            "lib-",
-            "bin-",
-            "test-",
-            "example-",
-            "bench-",
-            "build-script-",
-        ]
-        .iter()
-        .any(|kind| leaf.starts_with(kind))
-        {
-            return None;
-        }
-        let dir = relative.parent()?;
-        if dir.file_name()? == "fingerprint" {
-            return dir.parent()?.parent()?.file_name()?.to_str();
-        }
-        let (pkg, _) = dir.file_name()?.to_str()?.rsplit_once('-')?;
-        Some(pkg)
-    }
-
     impl Recheck {
         fn needed(&self, path: &Path, target: &Path) -> bool {
             let Ok(rel) = path.strip_prefix(target) else {
@@ -4594,25 +4497,6 @@ mod imp {
             let (verified, clippy_switch) = match self {
                 Self::Units(paths) | Self::Clippy(paths) => (paths, false),
                 Self::ClippyUnits(units) => (&units.paths, units.recheck_clippy),
-                // Request an observation for missing plans even when their
-                // outputs are verified. A package name never vouches for a marker.
-                Self::Plans {
-                    names, verified, ..
-                } => {
-                    if plan_package(rel).is_some_and(|name| {
-                        names.contains(name) ||
-                            (name.contains('-') && names.contains(&name.replace('-', "_")))
-                    })
-                    // Library checks use the real crate name, including
-                    // an excluded, renamed or hyphenated path dependency.
-                    || rel.file_name().and_then(|n| n.to_str())
-                        .and_then(|n| n.strip_prefix("dep-lib-"))
-                        .is_some_and(|name| names.contains(name))
-                    {
-                        return crate::command::profile_marker(path, target);
-                    }
-                    (&verified.paths, verified.recheck_clippy)
-                }
             };
             let trusted = verified.contains(rel);
             if (trusted && !clippy_switch) || !crate::command::profile_marker(path, target) {
@@ -4662,6 +4546,7 @@ mod imp {
             let skip = std::env::var_os("JATO_SKIP_SYNC").is_none_or(|v| v != "0");
             let made_again = target.into_iter().chain(shown_at).filter(|_| skip);
             Self {
+                testing: false,
                 made_again: made_again.map(Path::to_owned).collect(),
                 early_rechecks: Rechecks::default(),
                 nested_rechecks: Rechecks::default(),
@@ -4700,19 +4585,6 @@ mod imp {
             }
         }
 
-        // Count both kernel reports and preload notes against the same budget.
-        // Only the test runner uses a prefix. A partial report can never be stored.
-        fn skip_test_event(&mut self) -> bool {
-            let Some(limit) = self.whole.config.test_event_limit else {
-                return false;
-            };
-            if self.events >= limit {
-                self.whole.incomplete(TEST_LIMIT_REACHED);
-            }
-            let report = &self.whole.report;
-            report.incomplete.is_some() || report.network || !report.sockets.is_empty()
-        }
-
         /// Whether a program that waits for this file to be safe on the disk
         /// waits for nothing. Cargo never does so for what it builds, and
         /// where the power fails builds it again. On Btrfs one such wait can
@@ -4727,17 +4599,36 @@ mod imp {
             made_again
         }
 
-        fn record_call(&mut self, data: &Data, tid: u32) -> bool {
-            if self.skip_test_event() {
-                // The kernel filter stays installed. A test requesting its own
-                // listener still needs the runner's existing direct-run fallback.
-                if data.nr as u32 == nr::SECCOMP
-                    && data.args[0] == SECCOMP_SET_MODE_FILTER
-                    && data.args[1] & FLAG_NEW_LISTENER != 0
-                {
-                    self.whole.report.incomplete = Some(NEEDS_LISTENER.to_owned());
-                }
+        /// Once a test must run again, keep answering its calls without
+        /// collecting more input. Include the preload notes in the bound.
+        fn test_done(&mut self) -> bool {
+            if !self.testing {
                 return false;
+            }
+            if self.events >= 32_768 {
+                self.whole
+                    .incomplete("test observation reached its event limit");
+            }
+            self.whole.report.incomplete.is_some()
+        }
+
+        fn record_call(&mut self, data: &Data, tid: u32) -> bool {
+            if self.testing {
+                let call = data.nr as u32;
+                if matches!(call, FLOCK | FCNTL) {
+                    self.whole.incomplete("a test used an advisory file lock");
+                } else if READS.contains(&call) {
+                    self.whole.incomplete("a test read standard input");
+                } else if matches!(
+                    call,
+                    SOCKET | SOCKETPAIR | nr::BIND | nr::CONNECT | SENDMSG | SENDTO
+                ) || SOCKET_IO.contains(&call)
+                {
+                    self.whole.incomplete("a test used a socket");
+                }
+                if self.test_done() {
+                    return false;
+                }
             }
             self.events += 1;
             let now = self.events;
@@ -4848,11 +4739,7 @@ mod imp {
             };
             let clippy_child = matches!(
                 config.recheck,
-                Some(
-                    Recheck::Clippy(_)
-                        | Recheck::ClippyUnits(_)
-                        | Recheck::Plans { clippy: true, .. }
-                )
+                Some(Recheck::Clippy(_) | Recheck::ClippyUnits(_))
             ) && ids(tid)
                 .is_some_and(|(pid, parent)| pid == tid && parent == leader);
             let primary = scope.is_none() && (tid == leader || clippy_child);
@@ -4999,9 +4886,7 @@ mod imp {
                     let len = hdrs[i].msg_len as usize;
                     self.noted(bufs[i].get(..len).unwrap_or_default(), &mut scratch);
                 }
-                // Once the test is already uncacheable, return to poll so
-                // a continuously active survivor cannot starve the exit wake.
-                if count < BATCH || self.skip_test_event() {
+                if count < BATCH || self.test_done() {
                     break;
                 }
             }
@@ -5012,7 +4897,7 @@ mod imp {
         /// One note: a program is about to open a file for reading, or to
         /// ask about a path.
         fn noted(&mut self, note: &[u8], scratch: &mut Vec<u8>) {
-            if self.skip_test_event() {
+            if self.test_done() {
                 return;
             }
             let field = |at: usize| u16::from_le_bytes([note[at], note[at + 1]]) as usize;
@@ -5593,6 +5478,77 @@ mod imp {
 
     #[cfg(test)]
     #[test]
+    fn only_test_results_depend_on_locks_stdin_and_sockets() {
+        if !available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("input");
+        fs::write(&file, "x").unwrap();
+        let fast = fast_library(&tmp.path().join("cache"));
+        let run = |test: bool, action: &str| {
+            let mut cmd = Command::new("python3");
+            cmd.arg("-B")
+                .arg("-c")
+                .arg(format!(
+                    r#"
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+assert os.read(fd, 1) == b"x"
+fcntl.fcntl(fd, fcntl.F_GETFD)
+{action}
+"#
+                ))
+                .arg(&file)
+                .stdin(std::process::Stdio::null());
+            let config = Config {
+                fast: fast.clone(),
+                ..Default::default()
+            };
+            let (mut child, session) = if test {
+                spawn_test(&mut cmd, config)
+            } else {
+                super::spawn(&mut cmd, config)
+            }
+            .unwrap();
+            assert!(child.wait().unwrap().success(), "{action}");
+            session.finish()
+        };
+        let ordinary = run(true, "");
+        assert!(ordinary.incomplete.is_none(), "{:?}", ordinary.incomplete);
+        for call in [FCNTL, FLOCK, libc::SYS_read as u32] {
+            assert!(!ordinary.reported.contains_key(&call));
+        }
+        let flock = "fcntl.flock(fd, fcntl.LOCK_SH)";
+        let compile = run(false, flock);
+        assert!(compile.incomplete.is_none(), "{:?}", compile.incomplete);
+        assert!(!compile.reported.contains_key(&FLOCK));
+        let declined = |action: &str, why: &str| {
+            let reason = run(true, action).incomplete;
+            assert!(
+                reason.as_ref().is_some_and(|r| r.contains(why)),
+                "{action}: {reason:?}"
+            );
+        };
+        declined(flock, "lock");
+        for op in [
+            libc::F_GETLK,
+            libc::F_SETLK,
+            libc::F_SETLKW,
+            libc::F_OFD_GETLK,
+            libc::F_OFD_SETLK,
+            libc::F_OFD_SETLKW,
+        ] {
+            // A zeroed flock asks for a read lock on the entire file.
+            declined(&format!("fcntl.fcntl(fd, {op}, bytes(64))"), "lock");
+        }
+        declined("os.read(0, 1)", "standard input");
+        declined("os.readv(0, [bytearray(1)])", "standard input");
+        declined("import socket; socket.socketpair()", "socket");
+    }
+
+    #[cfg(test)]
+    #[test]
     fn a_mode_change_in_private_state_requires_a_file_confined_to_it() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -5721,8 +5677,20 @@ mod imp {
         config: Config,
         supervisor: Option<&str>,
     ) -> io::Result<(Child, Session)> {
+        spawn_observed(cmd, config, supervisor, false)
+    }
+
+    pub fn spawn_test(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> {
+        spawn_observed(cmd, config, None, true)
+    }
+
+    fn spawn_observed(
+        cmd: &mut Command,
+        config: Config,
+        supervisor: Option<&str>,
+        testing: bool,
+    ) -> io::Result<(Child, Session)> {
         static FILTER: std::sync::OnceLock<Vec<Insn>> = std::sync::OnceLock::new();
-        let insns = FILTER.get_or_init(filter);
         let (ours, theirs) = pair(libc::SOCK_SEQPACKET)?;
         let (wake_read, wake) = pair(0)?;
         let child_sock = theirs.as_raw_fd();
@@ -5808,6 +5776,11 @@ mod imp {
         let notes_to = writing
             .as_ref()
             .map(|(socket, fd)| (socket.as_raw_fd(), *fd));
+        let insns = if testing {
+            std::borrow::Cow::Owned(filter(Some((child_sock, notes_to.map(|(_, fd)| fd)))))
+        } else {
+            std::borrow::Cow::Borrowed(FILTER.get_or_init(|| filter(None)).as_slice())
+        };
         unsafe {
             cmd.pre_exec(move || {
                 // Enter private target mount namespace before installing the
@@ -5832,8 +5805,12 @@ mod imp {
         // The command's own exec is reported, and the spawn below waits for
         // that exec, so the listener has to be served from another thread
         // before the spawn returns.
-        let watching_test = config.test_event_limit.is_some();
-        let state = Arc::new(Mutex::new(State::new(config, supervisor, reading)));
+        let mut state = State::new(config, supervisor, reading);
+        state.testing = testing;
+        if testing {
+            state.made_again.clear();
+        }
+        let state = Arc::new(Mutex::new(state));
         let noted = {
             let state = state.lock().unwrap_or_else(|e| e.into_inner());
             state.notes.as_ref().map_or(-1, AsRawFd::as_raw_fd)
@@ -5862,9 +5839,9 @@ mod imp {
                 loop {
                     let (ready, closed, woken, notes) =
                         readable(fd, wake_read.as_raw_fd(), noted, true);
-                    // The test has been reaped. Only surviving tasks can
-                    // make further calls; let the helper answer even a busy writer.
-                    if woken && watching_test {
+                    if testing && woken {
+                        // A busy descendant must not keep a finished
+                        // test waiting for its calls to stop.
                         return (!closed).then_some(listener);
                     }
                     if ready {
@@ -5920,9 +5897,7 @@ mod imp {
             let _ = unsafe { libc::write(self.wake.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
             let survivors = self.thread.join();
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            // A live test descendant may keep sending notes indefinitely.
-            // Its run is uncacheable and the finished test needs no more input.
-            if state.whole.config.test_event_limit.is_some() && matches!(survivors, Ok(Some(_))) {
+            if state.testing && matches!(survivors, Ok(Some(_))) {
                 state.notes = None;
             }
             state.take_notes();
@@ -6101,6 +6076,9 @@ mod imp {
     ) -> io::Result<(Child, Session)> {
         Err(io::Error::other("observation is not supported here"))
     }
+    pub fn spawn_test(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> {
+        spawn_supervised(cmd, config, None)
+    }
     pub fn available() -> bool {
         false
     }
@@ -6109,7 +6087,7 @@ mod imp {
     }
 }
 
-pub use imp::{Scopes, Session, answer, available, spawn_supervised};
+pub use imp::{Scopes, Session, answer, available, spawn_supervised, spawn_test};
 
 pub fn spawn(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> {
     spawn_supervised(cmd, config, None)
@@ -6989,28 +6967,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_profile_probe_is_an_input_even_if_the_driver_search_was_first() {
-        let mut rep = Report::default();
-        let dir = Path::new("/project/target/debug/deps");
-        let name = "librustc_driver-12345678.so";
-        rep.paths.insert(dir.join(name), seen(1, false));
-        let mut profile = seen(2, true);
-        profile.kind = Kind::Dir;
-        profile.probed = true;
-        rep.paths.insert(dir.to_owned(), profile);
-        let loaded = Path::new("/compiler/lib").join(name);
-        let mut driver = seen(3, true);
-        driver.read = true;
-        rep.paths.insert(loaded.clone(), driver);
-        assert!(rep.driver_search_only(dir));
-        rep.paths.get_mut(&loaded).unwrap().first = 1;
-        assert!(!rep.driver_search_only(dir));
-        rep.paths.get_mut(&loaded).unwrap().first = 3;
-        rep.paths.get_mut(dir).unwrap().repeated = true;
-        assert!(!rep.driver_search_only(dir));
-    }
-
-    #[test]
     fn a_competing_mkdir_needs_the_same_live_directory() {
         use DirectoryAttempt::*;
         let owner = Removing {
@@ -7043,9 +6999,6 @@ mod tests {
             ..Report::default()
         };
         rep.sockets.push((PathBuf::from("/tmp/s"), "prog".into()));
-        rep.bound_sockets.insert(PathBuf::from("/tmp/self.sock"));
-        rep.bound_sockets
-            .insert(PathBuf::from(OsStr::from_bytes(b"\0olo-test-sock")));
         rep.reported.insert(257, 9);
         rep.state.insert(OsString::from("crate-123"));
         rep.programs.push(PathBuf::from("/w/target/build-script"));
@@ -7124,7 +7077,6 @@ mod tests {
         assert_eq!(dec.noted, rep.noted);
         assert_eq!(dec.incomplete, rep.incomplete);
         assert_eq!(dec.sockets, rep.sockets);
-        assert_eq!(dec.bound_sockets, rep.bound_sockets);
         assert_eq!(dec.reported, rep.reported);
         assert_eq!(dec.state, rep.state);
         assert_eq!(dec.programs, rep.programs);
@@ -7212,7 +7164,6 @@ mod tests {
         crate::command::hold(&mut cmd, &root).unwrap();
         let cfg = Config {
             roots: crate::roots::Roots::default(),
-            test_event_limit: None,
             fast: None,
             ignore: Vec::new(),
             unlisted: Vec::new(),
@@ -7332,7 +7283,6 @@ os.rmdir(sess)
             cmd.arg("-c").arg(script).arg(&canon_work).arg(&canon_state);
             let cfg = Config {
                 roots: crate::roots::Roots::default(),
-                test_event_limit: None,
                 fast: with_fast.then(|| lib.clone()),
                 ignore: vec![cache.clone(), canon_state.clone()],
                 unlisted: Vec::new(),
@@ -7433,7 +7383,6 @@ os.rmdir(sess)
         cmd.arg("-c").arg(script).args(args);
         let cfg = Config {
             roots: crate::roots::Roots::default(),
-            test_event_limit: None,
             fast,
             ignore: vec![cache.to_owned()],
             unlisted: Vec::new(),
@@ -7483,7 +7432,6 @@ os.rmdir(sess)
                 .stdout(std::process::Stdio::null());
             let cfg = Config {
                 roots: crate::roots::Roots::default(),
-                test_event_limit: None,
                 fast: None,
                 ignore: Vec::new(),
                 unlisted: Vec::new(),
@@ -7645,7 +7593,6 @@ assert (libc.fsync(-1), ctypes.get_errno()) == (-1, 9)
                 work: None,
                 target: crate::roots::Root::target(&target),
             },
-            test_event_limit: None,
             fast: None,
             ignore: Vec::new(),
             unlisted: Vec::new(),
@@ -8038,53 +7985,6 @@ for again in range(10):
                     .get(&records.join("dep-lib-x"))
                     .is_some_and(|a| a.read)
             );
-        }
-    }
-
-    #[test]
-    fn abstract_socket_table_and_live_listener() {
-        let table = b"Num       RefCount Protocol Flags    Type St Inode Path\n\
-000000001ff9c08f: 00000002 00000000 00000000 0002 01  1234\n\
-00000000f904467d: 00000003 00000000 00000000 0001 03  9876 @/olo/plymouth-test-1\n\
-00000000f904467e: 00000003 00000000 00000000 0001 03 1082581310 @olo test space\n";
-        let hit1 = Path::new(OsStr::from_bytes(b"\0/olo/plymouth-test-1"));
-        let hit2 = Path::new(OsStr::from_bytes(b"\0olo test space"));
-        let miss = Path::new(OsStr::from_bytes(b"\0/olo/plymouth-test-2"));
-        let bad_nul = Path::new(OsStr::from_bytes(b"\0foo\0bar"));
-        let bad_at = Path::new(OsStr::from_bytes(b"\0foo@bar"));
-        let bad_fs = Path::new("/tmp/not-abstract");
-        assert!(abstract_socket_in_proc_table(hit1, table));
-        assert!(abstract_socket_in_proc_table(hit2, table));
-        assert!(!abstract_socket_in_proc_table(miss, table));
-        // Ambiguous or non-abstract names fail closed (`true`).
-        assert!(abstract_socket_in_proc_table(bad_nul, table));
-        assert!(abstract_socket_in_proc_table(bad_at, table));
-        assert!(abstract_socket_in_proc_table(bad_fs, table));
-
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::linux::net::SocketAddrExt;
-            use std::os::unix::net::{SocketAddr, UnixListener};
-            let name = format!("jato-abstract-test-{}", std::process::id());
-            let mut raw = Vec::with_capacity(1 + name.len());
-            raw.push(0);
-            raw.extend_from_slice(name.as_bytes());
-            let sock_path = PathBuf::from(OsStr::from_bytes(&raw));
-            assert!(!abstract_socket_bound(&sock_path));
-            let addr = SocketAddr::from_abstract_name(&name).unwrap();
-            let listener = UnixListener::bind_addr(&addr).unwrap();
-            assert!(abstract_socket_bound(&sock_path));
-            drop(listener);
-            // A sibling test thread mid-fork() can hold the CLOEXEC fd briefly until exec.
-            let mut unbound = !abstract_socket_bound(&sock_path);
-            for _ in 0..50 {
-                if unbound {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                unbound = !abstract_socket_bound(&sock_path);
-            }
-            assert!(unbound);
         }
     }
 }

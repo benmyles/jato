@@ -6,6 +6,10 @@ use std::process::Command;
 use std::{env, fs};
 
 fn main() {
+    println!(
+        "cargo:rustc-env=JATO_BUILD_TARGET={}",
+        env::var("TARGET").unwrap()
+    );
     for input in [
         "build.rs",
         "src/fast/shim.rs",

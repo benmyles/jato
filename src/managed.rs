@@ -19,25 +19,6 @@ pub(crate) fn active() -> bool {
     env::var_os("JATO_MANAGED").is_some_and(|v| v == "1")
 }
 
-pub const HELP: &str = "\
-Usage
-  jato managed [--shared] dev [CARGO BUILD ARGS...]    Fast development build
-  jato managed [--shared] [dev] build|check|clippy|test|run|bench [CARGO ARGS...]
-  jato managed cargo [+TOOLCHAIN] COMMAND [ARGS...]
-  jato managed diag [OPTIONS] [FILES...]   Check through Cargo in a private target
-  jato managed path      Print this checkout's private target directory
-  jato managed clean     Remove its working files, keeping cached results
-
-With --shared, self-contained projects see fixed workspace and output names
-in a private Linux mount namespace. Use the same option for run and test.
-Each command starts with an empty private target. A matching build restores
-from the cache. On an edit Cargo plans the build and Jato reuses individual
-compiler results. Cargo runs programs and tests live.
-JATO_MANAGED=1 selects this policy for ordinary build commands. Omit
---target-dir. The private target takes precedence over build directories
-set in the environment and Cargo configuration.
-";
-
 /// Cargo always owns the plan on a miss. A command that executes user
 /// code can still reuse the compilers Cargo starts to build that code.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,22 +29,13 @@ pub(crate) enum Reuse {
 }
 
 impl Reuse {
-    fn for_command(args: &[OsString], at: usize, name: &str) -> Result<Self> {
-        let only_builds = match name {
-            "test" | "t" | "bench" => args[at + 1..]
-                .iter()
-                .take_while(|a| *a != "--")
-                .any(|a| a == "--no-run"),
-            "run" | "r" => false,
-            _ => true,
-        };
+    fn for_command(args: &[OsString], name: &str) -> Result<Self> {
         if env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
             || crate::caller_wraps_rustc(args, &env::current_dir()?)
         {
             Ok(Self::Live)
-        } else if only_builds
+        } else if crate::builds_only(name, args)
             && env::var_os("JATO_WHOLE_BUILDS").is_none_or(|v| v != "0")
-            && !crate::requires_original_command(args, at, name)
         {
             Ok(Self::BuildAndCompilers)
         } else {
@@ -72,7 +44,7 @@ impl Reuse {
     }
 }
 
-fn workspace(args: &[OsString], shared: bool) -> Result<PathBuf> {
+fn workspace(args: &[OsString]) -> Result<PathBuf> {
     let cwd = env::current_dir()?;
     let mut start = cwd.clone();
     let mut words = args.iter().take_while(|a| *a != "--");
@@ -83,7 +55,7 @@ fn workspace(args: &[OsString], shared: bool) -> Result<PathBuf> {
         match option {
             b"--target-dir" | b"--artifact-dir" | b"--out-dir" | b"-C" => {
                 bail!(
-                    "managed builds own their output directory. Omit {}",
+                    "jato dev owns its output directory. Omit {} or use jato cargo",
                     word.to_string_lossy()
                 );
             }
@@ -91,10 +63,6 @@ fn workspace(args: &[OsString], shared: bool) -> Result<PathBuf> {
                 let path = value
                     .or_else(|| words.next().map(OsString::as_os_str))
                     .context("--manifest-path needs a file")?;
-                ensure!(
-                    !shared || !Path::new(path).is_absolute(),
-                    "use a workspace-relative --manifest-path with --shared"
-                );
                 start = cwd.join(path);
                 start.pop();
             }
@@ -255,7 +223,7 @@ impl Checkout {
     /// installed by rename on an exact hit. Both the observer and Cargo
     /// enter this view. Nothing is translated after a hit. Even a macro
     /// taking a hash of its working directory sees exactly the same path.
-    fn share(&mut self, work: &Path, automatic: bool) -> Result<()> {
+    fn share(&mut self, work: &Path) -> Result<()> {
         use crate::mount::{Plan, Shown};
         use std::os::unix::fs::DirBuilderExt;
         let cache = crate::cache_dir()?.canonicalize()?;
@@ -300,7 +268,7 @@ impl Checkout {
                 cwd: &cwd,
             },
         )?;
-        if automatic && !crate::mount::can_enter(&plan) {
+        if !crate::mount::can_enter(&plan) {
             command::log(
                 "dev",
                 "namespaces unavailable, building at the checkout's own path",
@@ -309,8 +277,7 @@ impl Checkout {
         }
         // SAFETY: run before starting the command or any of its workers.
         // The namespace and current directory last until this process exits.
-        unsafe { plan.enter() }
-            .context("managed --shared needs Linux user and mount namespaces")?;
+        unsafe { plan.enter() }.context("entering the private dev workspace")?;
         self.view = Some(build);
         Ok(())
     }
@@ -385,13 +352,6 @@ impl Checkout {
     }
 }
 
-pub(crate) fn supports(name: &str) -> bool {
-    matches!(
-        name,
-        "build" | "b" | "check" | "c" | "clippy" | "test" | "t" | "bench" | "run" | "r"
-    )
-}
-
 /// A Git checkout gets the same view from its first build. Carry the
 /// enclosing repository too, including sibling crates and its settings.
 /// If moving it would change Cargo's inherited configuration, stay here.
@@ -441,85 +401,32 @@ fn shared_checkout(work: &Path, args: &[OsString]) -> Option<PathBuf> {
     Some(root.into())
 }
 
-pub fn run(args: &[OsString], options: CargoOptions) -> Result<i32> {
-    run_with(args, options, false)
-}
-
 pub(crate) fn development(args: &[OsString], options: CargoOptions, share: bool) -> Result<i32> {
-    run_with(args, options, share)
-}
-
-fn run_with(args: &[OsString], options: CargoOptions, automatic: bool) -> Result<i32> {
-    if args.is_empty() || matches!(args[0].to_str(), Some("help" | "--help" | "-h")) {
-        return crate::say(HELP);
-    }
-    if args[0] == "diag" {
-        crate::install_lock::enter()?;
-        return crate::diag::cli_diag(&args[1..]);
-    }
-    let shared = args[0] == "--shared";
-    let args = &args[usize::from(shared)..];
-    let args = if args.first().is_some_and(|a| a == "cargo") {
-        &args[1..]
-    } else {
-        args
-    };
-    let mut options = options;
-    let args = if args.first().is_some_and(|a| a == "dev") {
-        options.dev = true;
-        &args[1..]
-    } else {
-        args
-    };
-    let default_build = options
-        .dev
-        .then(|| crate::dev::default_build(args))
-        .flatten();
-    let args = default_build.as_deref().unwrap_or(args);
     ensure!(
         env::var_os("JATO_SESSION").is_none(),
         "cannot start a managed build inside another build"
     );
-    let work = workspace(args, shared)?;
+    let work = workspace(args)?;
     let mut checkout = Checkout::acquire(&work)?;
-    if args.len() == 1 && args[0] == "path" {
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(checkout.target().as_os_str().as_bytes())?;
-        stdout.write_all(b"\n")?;
-        return Ok(0);
-    }
-    if args.len() == 1 && args[0] == "clean" {
-        remove(&checkout.current())?;
-        return Ok(0);
-    }
-    let (at, name) = crate::subcommand(args).context(HELP)?;
-    ensure!(supports(name), "{HELP}");
-    crate::install_lock::enter()?;
+    let name = args[0].to_str().context("expected a Cargo action")?;
     crate::why::begin(name);
-    if args
-        .iter()
-        .take_while(|a| *a != "--")
-        .any(|a| a == "--help" || a == "-h")
-    {
-        return command::passthrough(crate::native_cargo(args, options)?);
-    }
     let result = (|| {
         checkout.begin()?;
-        if shared {
-            checkout.share(&work, false)?;
-        } else if automatic && let Some(root) = shared_checkout(&work, args) {
-            checkout.share(&root, true)?;
+        if share && let Some(root) = shared_checkout(&work, args) {
+            checkout.share(&root)?;
         }
         let mut cmd = crate::native_cargo(args, options)?;
         if checkout.view.is_some() {
             cmd.env("PWD", env::current_dir()?);
-            if automatic {
-                cmd.env_remove("OLDPWD");
-            }
+            cmd.env_remove("OLDPWD");
         }
-        let reuse = Reuse::for_command(args, at, name)?;
+        let reuse = Reuse::for_command(args, name)?;
         if reuse != Reuse::Live {
-            cmd.env("RUSTC_WRAPPER", crate::install_lock::executable()?);
+            let executable = crate::install_lock::executable()?;
+            cmd.env("RUSTC_WRAPPER", &executable);
+            if name == "test" {
+                crate::test_history::offer(&mut cmd, args, &executable);
+            }
         }
         let target = checkout.target();
         cmd.env("CARGO_TARGET_DIR", &target)

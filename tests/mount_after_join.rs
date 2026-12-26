@@ -72,7 +72,7 @@ fn main() {
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_BUILD_BUILD_DIR")
-        .args(["build", "--offline"])
+        .args(["cargo", "build", "--offline"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

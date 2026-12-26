@@ -60,41 +60,11 @@ type InflightGate = Arc<(Mutex<bool>, Condvar)>;
 pub struct SharedStamps {
     map: RwLock<HashMap<(u64, u64), (Stamp, Digest)>>,
     inflight: Mutex<HashMap<(u64, u64), InflightGate>>,
-    #[cfg(target_os = "linux")]
-    waiting_plans: Mutex<Vec<Option<PlanBatch>>>,
-    #[cfg(target_os = "linux")]
-    pub(crate) hit_plans: HitPlans,
     waiting_units: Mutex<Vec<Option<Batch<JointWrite>>>>,
     sync_worker: Option<index::SyncWorker>,
 }
 
 impl SharedStamps {
-    /// A plan or script may have reached the writer queue first. Allow
-    /// one publication behind it and keep the usual publisher groups
-    /// for further arrivals. Never hold both queue mutexes together.
-    fn enroll_publication(
-        &self,
-        env: &Env,
-        bytes: usize,
-        mut offer: impl FnMut() -> JointWrite,
-    ) -> Option<Waiting<'_, JointWrite>> {
-        #[cfg(target_os = "linux")]
-        if Batch::join(
-            &mut self.waiting_plans.lock().unwrap_or_else(|e| e.into_inner()),
-            env,
-            bytes,
-            |b| {
-                !b.joined
-                    .iter()
-                    .any(|w| matches!(w, JointWrite::Publish { .. }))
-            },
-            &mut offer,
-        ) {
-            return None;
-        }
-        Batch::enroll(&self.waiting_units, env, bytes, &mut offer)
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn for_cargo() -> Self {
         Self {
@@ -486,7 +456,7 @@ struct PreparedEntry {
     recheck: bool,
     checkout: &'static str,
     markers: Option<(u8, Vec<u8>)>,
-    launch: Option<Vec<u8>>,
+    script_files: Option<Vec<u8>>,
 }
 
 /// A record in the form the index stores, and the key it has there.
@@ -507,11 +477,16 @@ impl Encoded {
 }
 
 /// What a build's record has beside it under a key of its own, bound to
-/// it: which tests were selected, and what to launch.
+/// it, covering test selection and files left by scripts.
 type BesideBuild = (Option<(u8, Vec<u8>)>, Option<Vec<u8>>);
 
 fn beside_build(key: &Digest, record: &Manifest, secondary: RecordIndex<'_>) -> BesideBuild {
-    let RecordIndex::Build { selected, exec, .. } = secondary else {
+    let RecordIndex::Build {
+        selected,
+        script_files,
+        ..
+    } = secondary
+    else {
         return (None, None);
     };
     let selection = selected.map(|selection| {
@@ -522,8 +497,8 @@ fn beside_build(key: &Digest, record: &Manifest, secondary: RecordIndex<'_>) -> 
         let stamp = blake3::keyed_hash(key, payload);
         (kind, [payload, stamp.as_bytes()].concat())
     });
-    let launch = exec.map(|bytes| crate::direct_exec::seal(key, record, bytes));
-    (selection, launch)
+    let script_files = script_files.map(|bytes| crate::script_files::seal(key, record, bytes));
+    (selection, script_files)
 }
 
 /// A queued writer can only claim prepared hardlinks or use existing
@@ -604,14 +579,10 @@ type JoinedWrite = Box<
     dyn FnOnce(&Store, &mut WriteGuard<'_>, &mut CommitGuard<'_>) -> Result<Option<Publication>>
         + Send,
 >;
-enum JointWrite {
-    Publish {
-        limit: u64,
-        apply: JoinedWrite,
-        reply: std::sync::mpsc::Sender<Publication>,
-    },
-    #[cfg(target_os = "linux")]
-    Refresh(Arc<PlanRefresh>, std::sync::mpsc::Sender<()>),
+struct JointWrite {
+    limit: u64,
+    apply: JoinedWrite,
+    reply: std::sync::mpsc::Sender<Publication>,
 }
 
 impl Submission<'_> {
@@ -635,9 +606,7 @@ impl Submission<'_> {
             return None;
         }
         let extra = match self.secondary {
-            RecordIndex::Plans(plans) if plans.len() <= 2 => PlanWrite::size(plans),
-            #[cfg(target_os = "linux")]
-            RecordIndex::Script { .. } => 172,
+            RecordIndex::Unit => 0,
             // Saved sessions often produce the same objects concurrently.
             // A collision can require installing the recorder's private
             // copy while a peer's link is still unindexed. Keep that case
@@ -678,35 +647,11 @@ impl Submission<'_> {
         let staged: Vec<_> = files.iter().map(OfferedFile::from).collect();
         // Only the queued metadata crosses threads. A state recorder
         // still owns its files until it sees the transaction's result.
-        enum OfferedIndex {
-            Plans(Vec<PlanWrite>),
-            #[cfg(target_os = "linux")]
-            Script {
-                out: Digest,
-                stdout: Digest,
-                program: Digest,
-            },
-            State {
-                replace: Vec<Candidate>,
-                origin: Option<PathBuf>,
-            },
-        }
-        let index = match self.secondary {
-            RecordIndex::Plans(plans) => OfferedIndex::Plans(plans.to_vec()),
-            #[cfg(target_os = "linux")]
-            RecordIndex::Script {
-                out,
-                stdout,
-                program,
-            } => OfferedIndex::Script {
-                out,
-                stdout,
-                program,
-            },
-            RecordIndex::State { replace, origin } => OfferedIndex::State {
-                replace: replace.to_vec(),
-                origin: origin.map(Path::to_owned),
-            },
+        let state = match self.secondary {
+            RecordIndex::Unit => None,
+            RecordIndex::State { replace, origin } => {
+                Some((replace.to_vec(), origin.map(Path::to_owned)))
+            }
             RecordIndex::Build { .. } => unreachable!(),
         };
         Box::new(move |store, wg, guard| {
@@ -727,19 +672,9 @@ impl Submission<'_> {
                 },
                 entry: &entry,
                 files: Files::Offered(&staged),
-                secondary: match &index {
-                    OfferedIndex::Plans(plans) => RecordIndex::Plans(plans),
-                    #[cfg(target_os = "linux")]
-                    OfferedIndex::Script {
-                        out,
-                        stdout,
-                        program,
-                    } => RecordIndex::Script {
-                        program: *program,
-                        out: *out,
-                        stdout: *stdout,
-                    },
-                    OfferedIndex::State { replace, origin } => RecordIndex::State {
+                secondary: match &state {
+                    None => RecordIndex::Unit,
+                    Some((replace, origin)) => RecordIndex::State {
                         replace,
                         origin: origin.as_deref(),
                     },
@@ -1170,72 +1105,10 @@ pub struct TargetIncremental {
     pub updated_unix_seconds: u64,
 }
 
-pub struct PruneReport {
-    pub evicted: u64,
-    pub earlier_bytes: u64,
-    pub damaged_bytes: u64,
-    pub stamps_removed: u64,
-    pub ra_sweep: crate::sweep::SweepSummary,
-}
-
 /// Both notes must come from one snapshot, including for a busy cache.
-pub struct BuildNotes {
+struct BuildNotes {
     pub unrecorded: Option<(u64, String)>,
     pub only_there: Option<(u64, String)>,
-}
-
-/// What the results of one kind of command hold in the cache.
-#[derive(Serialize, Default)]
-pub struct Holding {
-    pub producer: &'static str,
-    pub entries: u64,
-    /// What the results are charged against the budget.
-    pub charged_bytes: u64,
-    /// How long the commands took whose results these are.
-    pub cost_ms: u64,
-    /// Stored content any of these results refers to.
-    pub referenced_bytes: u64,
-    /// Stored content only results of this kind refer to.
-    pub exclusive_bytes: u64,
-    /// Stored content exactly one result refers to, which is of this kind.
-    pub sole_bytes: u64,
-    /// The same by how long ago a result was last used.
-    pub idle: [Idle; Holdings::IDLE.len() + 1],
-}
-
-#[derive(Serialize, Default, Clone, Copy)]
-pub struct Idle {
-    pub entries: u64,
-    pub charged_bytes: u64,
-    pub sole_bytes: u64,
-}
-
-/// Stored content by the kinds of result that refer to it together.
-#[derive(Serialize)]
-pub struct Shared {
-    pub producers: Vec<&'static str>,
-    pub objects: u64,
-    pub bytes: u64,
-}
-
-#[derive(Serialize)]
-pub struct Holdings {
-    pub entries: u64,
-    pub objects: u64,
-    pub stored_bytes: u64,
-    pub unreferenced_objects: u64,
-    pub unreferenced_bytes: u64,
-    /// The upper bounds in seconds of all but the last idle class.
-    pub idle_limits_seconds: [u64; 6],
-    pub kinds: Vec<Holding>,
-    pub shared: Vec<Shared>,
-    /// The content only one whole build refers to, for the builds with
-    /// the most of it: (rank, bytes).
-    pub whole_build_sole: Vec<(u64, u64)>,
-}
-
-impl Holdings {
-    pub const IDLE: [u64; 6] = [600, 3600, 6 * 3600, 24 * 3600, 3 * 86400, 7 * 86400];
 }
 
 #[derive(Serialize)]
@@ -1256,8 +1129,6 @@ pub struct Stats {
     pub targets_incremental: Vec<TargetIncremental>,
     pub retired_dirs: u64,
     pub retired_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub targets_storage: Option<Vec<crate::sweep::TargetStorage>>,
     pub database_bytes: u64,
     /// Damaged indexes put aside (`damaged-*`) still sitting in the cache
     /// directory, and the total bytes they hold.
@@ -1502,275 +1373,18 @@ impl Restored {
     }
 }
 
-pub(crate) type PlanEntry = (Vec<u8>, Vec<u8>);
-
-/// One encoded plan can serve the workspace, repository and rmeta keys.
-/// Compute it before taking the index writer. A linked unit produces at
-/// most two families of plans, with disjoint key prefixes.
-#[derive(Clone, Default)]
-pub struct PlanWrite {
-    pub keys: Vec<Vec<u8>>,
-    pub encoded: Vec<u8>,
-    pub deletes: Vec<Vec<u8>>,
-}
-
-#[cfg(target_os = "linux")]
-impl PlanWrite {
-    /// The same count and byte limits apply to a sequential refresh as
-    /// to concurrent compiler hits. An oversized plan is always alone.
-    pub fn fits_after(&self, pending: &[Self]) -> bool {
-        pending.is_empty()
-            || (pending.len() <= PlanBatch::MAX_JOINED
-                && PlanWrite::size(pending)
-                    .saturating_add(PlanWrite::size(std::slice::from_ref(self)))
-                    <= PlanBatch::MAX_BYTES)
-    }
-}
-
-#[cfg(target_os = "linux")]
-type HitBatch = Batch<[PlanWrite; 2]>;
-
-/// Owned by a single Cargo invocation. Only encoded plans of restored
-/// Cargo units can wait. All file observations and restoration finish
-/// before the compiler gets its reply.
-#[derive(Default)]
-pub(crate) struct HitPlans {
-    #[cfg(target_os = "linux")]
-    pending: Mutex<Option<HitBatch>>,
-    /// Reserve the next write under `pending`, then release `pending`
-    /// before doing I/O. An existing writer must never wait on either
-    /// mutex. See take_for.
-    #[cfg(target_os = "linux")]
-    publishing: Mutex<()>,
-}
-
-#[cfg(target_os = "linux")]
-impl HitPlans {
-    #[cfg(test)]
-    fn add(&self, store: &Store, plans: [PlanWrite; 2]) {
-        self.on_hit(store, plans, || ());
-    }
-
-    /// If a new plan would exceed either limit, publish the previous
-    /// batch on this thread. When the writer is busy, let Cargo start
-    /// the next crate first. All target observations are already done.
-    pub fn on_hit<T>(&self, store: &Store, plans: [PlanWrite; 2], reply: impl FnOnce() -> T) -> T {
-        if plans
-            .iter()
-            .all(|p| p.keys.is_empty() && p.deletes.is_empty())
-        {
-            return reply();
-        }
-        let size = PlanWrite::size(&plans);
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending
-            .as_ref()
-            .is_some_and(|q| !q.env.same_index(&store.env))
-        {
-            drop(pending);
-            store.refresh_unit_plans(plans);
-            return reply();
-        }
-        // A newer plan can replace an older plan under the same key.
-        // Do not let a second writer overtake the first, even for a
-        // plan too large to batch. Only that plan needs its own write.
-        if size > PlanBatch::MAX_BYTES {
-            let order = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
-            let earlier = pending.take();
-            drop(pending);
-            if let Some(batch) = earlier {
-                Self::publish(store, batch, None, false);
-            }
-            store.put_unit_plans(&plans);
-            drop(order);
-            return reply();
-        }
-        // The vector includes the first unit as well as all followers.
-        let full = if pending.as_ref().is_some_and(|q| {
-            q.joined.len() > PlanBatch::MAX_JOINED || size > PlanBatch::MAX_BYTES - q.bytes
-        }) {
-            let order = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
-            Some((pending.take().unwrap(), order))
-        } else {
-            None
-        };
-        let batch = pending.get_or_insert_with(|| Batch {
-            env: store.env.clone(),
-            bytes: 0,
-            joined: Vec::new(),
-        });
-        batch.joined.push(plans);
-        batch.bytes += size;
-        drop(pending);
-        if let Some((batch, _order)) = full {
-            if let Ok(Some(writer)) = WriteGuard::try_begin(&store.env, &store.dir, "check_plans") {
-                Self::publish(store, batch, Some(writer), false);
-            } else {
-                let result = reply();
-                Self::publish(store, batch, None, false);
-                return result;
-            }
-        }
-        reply()
-    }
-
-    /// Called after the last request thread has joined.
-    pub fn flush(&self, store: &Store) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending
-            .as_ref()
-            .is_some_and(|q| q.env.same_index(&store.env))
-        {
-            let batch = pending.take().unwrap();
-            drop(pending);
-            Self::publish(store, batch, None, true);
-        }
-    }
-
-    /// This caller already has the index writer. A full batch can be
-    /// waiting for that writer while another request waits with the
-    /// queue locked. Skip the optional join if either mutex is busy.
-    /// Keep the reservation through any retry of the transaction.
-    fn take_for(
-        &self,
-        writer: &Batch<JointWrite>,
-    ) -> Option<(HitBatch, std::sync::MutexGuard<'_, ()>)> {
-        let mut pending = self.pending.try_lock().ok()?;
-        let order = self.publishing.try_lock().ok()?;
-        let hits = pending.as_mut()?;
-        if !hits.env.same_index(&writer.env) {
-            return None;
-        }
-        let slots = PlanBatch::MAX_JOINED - writer.joined.len();
-        let room = PlanBatch::MAX_BYTES - writer.bytes;
-        if hits.joined.len() <= slots && hits.bytes <= room {
-            return Some((pending.take()?, order));
-        }
-        // A full queue has sixteen units. Even a writer with no
-        // followers can take only fifteen. Keep both plan families of
-        // each unit together, and never pass an earlier replacement.
-        let mut bytes = 0;
-        let mut count = 0;
-        for plans in hits.joined.iter().take(slots) {
-            let size = PlanWrite::size(plans);
-            if size > room - bytes {
-                break;
-            }
-            bytes += size;
-            count += 1;
-        }
-        if count == 0 {
-            return None;
-        }
-        let batch = HitBatch {
-            env: hits.env.clone(),
-            bytes,
-            joined: hits.joined.drain(..count).collect(),
-        };
-        hits.bytes -= bytes;
-        Some((batch, order))
-    }
-
-    fn publish(store: &Store, batch: HitBatch, writer: Option<WriteGuard<'_>>, defer_sync: bool) {
-        let count = batch.joined.len();
-        let plans = batch.joined.as_flattened();
-        let result = match writer {
-            Some(writer) => store.commit_unit_plans(writer, plans, defer_sync),
-            None => store.try_put_unit_plans_with(plans, defer_sync),
-        };
-        match result {
-            Ok(()) => crate::command::log(
-                "diag-rec",
-                format_args!(
-                    "refreshed hit plans for {count} unit{} in one write",
-                    if count == 1 { "" } else { "s" }
-                ),
-            ),
-            Err(err) => {
-                crate::command::log("diag-rec", format_args!("hit plan refresh failed: {err:#}"));
-                // An invalid plan must not keep other units from
-                // publishing. Keep each compiler's two families atomic.
-                if count > 1 {
-                    for plans in batch.joined {
-                        if defer_sync {
-                            let _ = store.try_put_unit_plans_with(&plans, true);
-                        } else {
-                            store.put_unit_plans(&plans);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Script inputs are needed by later compilers in this same invocation.
-/// Keep their updates and invalidations synchronous. A standalone or
-/// nested compiler can also share a waiting writer.
-#[cfg(target_os = "linux")]
-enum PlanRefresh {
-    Unit([PlanWrite; 2]),
-    Script {
-        out: Digest,
-        value: Option<[u8; 128]>,
-    },
-}
-
-#[cfg(target_os = "linux")]
-impl PlanRefresh {
-    fn size(&self) -> usize {
-        match self {
-            Self::Unit(plans) => PlanWrite::size(plans),
-            // Include the aux table's kind byte and timestamp.
-            Self::Script { .. } => 1 + 32 + 8 + 128,
-        }
-    }
-
-    fn apply(&self, store: &Store, tx: &mut crate::mdbx::RwTxn<'_>) -> Result<()> {
-        match self {
-            Self::Unit(plans) => store.write_plans(tx, plans),
-            Self::Script { out, value } => index::aux_put(
-                tx,
-                &store.tables,
-                index::AUX_KIND_SCRIPT_INPUTS,
-                out,
-                now() / 1_000_000,
-                value.as_ref().map_or(&[][..], |v| v.as_slice()),
-            ),
-        }
-    }
-
-    fn standalone(&self, store: &Store) {
-        match self {
-            Self::Unit(plans) => store.put_unit_plans(plans),
-            Self::Script { out, value } => store.put_aux(
-                index::AUX_KIND_SCRIPT_INPUTS,
-                out,
-                value.as_ref().map_or(&[][..], |v| v.as_slice()),
-            ),
-        }
-    }
-}
-
 pub(crate) const COMPILER_MARK_BATCH: usize = 128;
 
-fn aux_operation(kind: u8, empty: bool) -> &'static str {
+fn aux_operation(kind: u8) -> &'static str {
     match kind {
         index::AUX_KIND_MARK => "compiler_mark",
         index::AUX_KIND_PROBE => "compiler_probe",
-        index::AUX_KIND_SCRIPT_INPUTS if empty => "script_invalidate",
-        index::AUX_KIND_SCRIPT_INPUTS => "script_inputs",
         _ => "aux",
     }
 }
 
-/// A supervisor may restore many compilers while a different process
-/// owns the index writer. Let their plan updates join the first waiter,
-/// but never wait to fill a batch. Each caller retains its own request
-/// until commit so it can retry independently on failure.
-#[cfg(target_os = "linux")]
-type PlanBatch = Batch<JointWrite>;
-
+/// Concurrent publishers can join the first waiter on their own index.
+/// The caller keeps its private files until publication succeeds.
 pub(crate) const PUBLICATIONS_PER_BATCH: usize = 16;
 
 struct Batch<T> {
@@ -1789,25 +1403,6 @@ impl<T> Batch<T> {
             && bytes <= Self::MAX_BYTES - self.bytes
     }
 
-    fn join(
-        batches: &mut [Option<Self>],
-        env: &Env,
-        bytes: usize,
-        eligible: impl Fn(&Self) -> bool,
-        join: impl FnOnce() -> T,
-    ) -> bool {
-        let Some(batch) = batches
-            .iter_mut()
-            .flatten()
-            .find(|b| b.accepts(env, bytes) && eligible(b))
-        else {
-            return false;
-        };
-        batch.joined.push(join());
-        batch.bytes += bytes;
-        true
-    }
-
     fn enroll<'a>(
         queue: &'a Mutex<Vec<Option<Self>>>,
         env: &Env,
@@ -1815,7 +1410,9 @@ impl<T> Batch<T> {
         join: impl FnOnce() -> T,
     ) -> Option<Waiting<'a, T>> {
         let mut batches = queue.lock().unwrap_or_else(|e| e.into_inner());
-        if Self::join(&mut batches, env, bytes, |_| true, join) {
+        if let Some(batch) = batches.iter_mut().flatten().find(|b| b.accepts(env, bytes)) {
+            batch.joined.push(join());
+            batch.bytes += bytes;
             return None;
         }
         // Reuse holes. The queue is bounded by the number of active workers.
@@ -1835,18 +1432,6 @@ impl<T> Batch<T> {
             queue,
             slot: Some(slot),
         })
-    }
-}
-
-impl PlanWrite {
-    fn size(plans: &[PlanWrite]) -> usize {
-        plans
-            .iter()
-            .map(|plan| {
-                let keys: usize = plan.keys.iter().chain(&plan.deletes).map(Vec::len).sum();
-                keys.saturating_add(plan.encoded.len().saturating_mul(plan.keys.len().max(1)))
-            })
-            .fold(0, usize::saturating_add)
     }
 }
 
@@ -1881,44 +1466,21 @@ pub enum TestSelection {
     Bits(Vec<u8>),
 }
 
-/// Secondary lookups published atomically with a record. A build can
-/// seed other commands, while an individual unit can supply compiler plans.
+/// Secondary lookups published atomically with a record.
 #[derive(Clone, Copy)]
 pub enum RecordIndex<'a> {
-    Plans(&'a [PlanWrite]),
-    #[cfg(target_os = "linux")]
-    Script {
-        out: Digest,
-        stdout: Digest,
-        program: Digest,
-    },
+    Unit,
     Build {
         env_tag: Digest,
         kind: u8,
         selected: Option<&'a TestSelection>,
-        exec: Option<&'a [u8]>,
+        script_files: Option<&'a [u8]>,
         only_there: Option<&'a str>,
     },
     State {
         replace: &'a [Candidate],
         origin: Option<&'a Path>,
     },
-}
-
-/// A single run or test can open several short-lived stores. Keep only
-/// the shared environment alive between them. Every Store still flushes
-/// its own bookkeeping and releases all transactions and target locks.
-#[derive(Default)]
-pub struct CommandIndex(Option<Env>);
-
-impl CommandIndex {
-    pub fn retain(&mut self, store: &Store) {
-        self.0 = Some(store.env.clone());
-    }
-
-    pub fn release(&mut self) {
-        self.0 = None;
-    }
 }
 
 #[derive(Default)]
@@ -1932,6 +1494,7 @@ pub(crate) struct FlushStats {
 
 /// A measurement taken while the target is locked. Keep the complete old
 /// row (including both activity times) to detect intervening publishers.
+#[cfg(test)]
 pub(crate) struct SweptTarget {
     key: Vec<u8>,
     previous: Option<[u8; 32]>,
@@ -2133,56 +1696,6 @@ fn verified_table_clone(source: &Path, dest: &Path, output: &crate::manifest::Ou
     }
     let _ = fs::remove_file(dest);
     false
-}
-
-/// Atomically copy an overlay file. Keep large extents shared where possible.
-pub(crate) fn clone_or_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
-    let mut reader = File::open(src)?;
-    stage_copy(&mut reader, dst, None)?
-        .persist(dst)
-        .map_err(|e| e.error)?;
-    Ok(())
-}
-
-/// Keep the new bytes private until the caller has finished verifying
-/// them. An expected length bounds the streaming fallback on a growing
-/// source. A clone must satisfy the same length check.
-fn stage_copy(
-    reader: &mut File,
-    dst: &Path,
-    expected: Option<u64>,
-) -> io::Result<tempfile::NamedTempFile> {
-    let parent = dst.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".jato-clone-")
-        .tempfile_in(parent)?;
-    // Cloning a newly written file can wait for writeback even if all its
-    // bytes are in the page cache. A kernel copy_file_range can do the
-    // same thing. Use bounded reads and writes for small overlay files.
-    let len = match expected {
-        Some(len) => len,
-        None => reader.metadata()?.len(),
-    };
-    if len <= 64 << 10 {
-        let mut bytes = vec![0; len as usize];
-        reader.read_exact(&mut bytes)?;
-        if reader.read(&mut [0])? != 0 {
-            return Err(io::Error::other("source grew during overlay copy"));
-        }
-        temp.as_file_mut().write_all(&bytes)?;
-    } else if clone_file(reader, temp.as_file()).is_err() {
-        match expected {
-            Some(len) => io::copy(&mut reader.take(len), temp.as_file_mut())?,
-            None => io::copy(reader, temp.as_file_mut())?,
-        };
-    }
-    if let Some(len) = expected
-        && temp.as_file().metadata()?.len() != len
-    {
-        return Err(io::Error::other("unexpected length for staged file"));
-    }
-    Ok(temp)
 }
 
 pub(crate) fn object_path(dir: &Path, digest: &Digest, packed: bool) -> PathBuf {
@@ -2963,7 +2476,7 @@ fn refresh_times() -> [libc::timespec; 2] {
     ]
 }
 
-/// Update the time of a private diagnostic file without following a
+/// Update the time of a cache file without following a
 /// replacement link or changing the access time.
 pub(crate) fn touch_path_now(path: &Path) {
     if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
@@ -3467,7 +2980,7 @@ impl Store {
             let _ = self.put_compiler_marks(&[(key, payload)]);
             return;
         }
-        let operation = aux_operation(kind, payload.is_empty());
+        let operation = aux_operation(kind);
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, operation)?;
             let now_secs = now() / 1_000_000;
@@ -3481,8 +2994,7 @@ impl Store {
     pub(crate) fn put_compiler_marks(&self, items: &[(&[u8], &[u8])]) -> Result<()> {
         for batch in items.chunks(COMPILER_MARK_BATCH) {
             let kind = index::AUX_KIND_MARK;
-            let Some(mut wg) =
-                WriteGuard::try_begin(&self.env, &self.dir, aux_operation(kind, false))?
+            let Some(mut wg) = WriteGuard::try_begin(&self.env, &self.dir, aux_operation(kind))?
             else {
                 self.stamps.add_counter(
                     crate::stamps::counter_slot("compiler_mark_busy").unwrap(),
@@ -3499,115 +3011,6 @@ impl Store {
         Ok(())
     }
 
-    /// Use the same open file for its stamp and for materialization. Hash
-    /// the private snapshot on a cold lookup and whenever restore
-    /// verification is required, even with a cached source digest.
-    pub(crate) fn restore_diag_metadata(
-        &self,
-        src: &Path,
-        dst: &Path,
-        size: u64,
-        digest: Digest,
-    ) -> Option<()> {
-        self.restore_verified_file(src, dst, size, digest, None)
-    }
-
-    /// Verify an overlay file or its cached source without writing a
-    /// copy. Even a hit that skips compilation must have intact inputs.
-    pub(crate) fn verified_overlay_file(
-        &self,
-        path: &Path,
-        size: u64,
-        digest: Digest,
-        mode: Option<u32>,
-    ) -> Option<()> {
-        use std::os::unix::fs::MetadataExt;
-        let mut file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file()
-            || meta.len() != size
-            || meta.nlink() != 1
-            || mode.is_some_and(|m| meta.mode() & 0o7777 != m & 0o777)
-        {
-            return None;
-        }
-        let stamp = Stamp::of(&meta);
-        let cached = self.stamps.get(&stamp);
-        if cached.is_some_and(|got| got != digest) {
-            return None;
-        }
-        if self.verify || cached.is_none() {
-            let (actual, n, _) = scan::digest_open(&mut file, &[]).ok()?;
-            if actual != digest || n != size {
-                return None;
-            }
-            self.stamps.put(&stamp, digest);
-        }
-        let now = fs::symlink_metadata(path).ok()?;
-        (now.is_file() && Stamp::of(&now) == stamp).then_some(())
-    }
-
-    /// Use one open description throughout. Another worktree can replace the
-    /// cached directory while we restore a library and its metadata.
-    pub(crate) fn restore_verified_file(
-        &self,
-        src: &Path,
-        dst: &Path,
-        expected_size: u64,
-        digest: Digest,
-        mode: Option<u32>,
-    ) -> Option<()> {
-        use std::io::Seek;
-        let mut file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(src)
-            .ok()?;
-        let st = file.metadata().ok()?;
-        let size = st.len();
-        if !st.is_file() || expected_size != size {
-            return None;
-        }
-        let stamp = Stamp::of(&st);
-        let cached = self.stamps.get(&stamp);
-        if cached.is_some_and(|known| known != digest) {
-            return None;
-        }
-        let mut temp = stage_copy(&mut file, dst, Some(size)).ok()?;
-        if Stamp::of(&file.metadata().ok()?) != stamp {
-            return None;
-        }
-        if self.verify || cached.is_none() {
-            temp.as_file_mut().rewind().ok()?;
-            let (actual, n, _) = scan::digest_open(temp.as_file_mut(), &[]).ok()?;
-            if actual != digest || n != size {
-                return None;
-            }
-            if cached.is_none() {
-                self.stamps.put(&stamp, actual);
-            }
-        }
-        if let Some(mode) = mode {
-            temp.as_file()
-                .set_permissions(fs::Permissions::from_mode(mode & 0o777))
-                .ok()?;
-        }
-        let placed = temp.persist(dst).ok()?;
-        // A test runner looks up the binary by its new inode. Let it reuse
-        // the digest of the bytes we just verified.
-        let written = Stamp::of(&placed.metadata().ok()?);
-        self.stamps.put(&written, digest);
-        if mode.is_some_and(|mode| mode & 0o111 != 0) {
-            drop(placed);
-            until_nobody_writes(std::iter::once(dst));
-        }
-        Some(())
-    }
-
     /// What stamps a file this cache directory has to know again.
     pub fn secret(&self) -> Option<Digest> {
         self.kept.secret(&self.dir)
@@ -3615,33 +3018,6 @@ impl Store {
 
     pub fn supports_clones(&self) -> bool {
         self.clone
-    }
-
-    fn write_plans(&self, tx: &mut crate::mdbx::RwTxn<'_>, plans: &[PlanWrite]) -> Result<()> {
-        let at = (now() / 1_000_000) as u64;
-        for plan in plans {
-            for key in &plan.deletes {
-                crate::plans::del(tx, &self.tables, key)?;
-            }
-            for key in &plan.keys {
-                crate::plans::put(tx, &self.tables, key, &plan.encoded, at)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// A stretch of the plans, looked at before the writer is taken
-    /// (`plans.rs`).
-    fn look_at_plans(&self) -> Option<crate::plans::Seen> {
-        let ro = self.env.begin_ro().ok()?;
-        crate::plans::look(
-            &ro,
-            &self.tables,
-            (now() / 1_000_000) as u64,
-            crate::plans::WRITER_LOOK,
-            crate::plans::WRITER_PATIENCE,
-        )
-        .ok()
     }
 
     fn plan_room(&self, limit: Option<u64>) -> u64 {
@@ -3652,9 +3028,8 @@ impl Store {
         )
     }
 
-    /// What a writer of plans does for all of them while it is there: it
-    /// keeps what the look found, and takes the oldest away where they are
-    /// over their room or too old to be used.
+    /// Date a batch of records from an older index, then enforce the
+    /// age and storage limits in the same transaction.
     fn tend_plans(
         &self,
         tx: &mut crate::mdbx::RwTxn<'_>,
@@ -3676,10 +3051,8 @@ impl Store {
         Ok(())
     }
 
-    /// Look through the plans an earlier Jato left, and take away what is
-    /// over their room, a step at a time until there is nothing left to do
-    /// or the build is over. One process of a cache does this at a time,
-    /// and none where a writer of plans has nothing to catch up with.
+    /// Retire old compiler plans in bounded steps while Cargo runs.
+    /// Only one process per cache does this at a time.
     pub fn tend_plans_until(&self, stop: &std::sync::atomic::AtomicBool) {
         use std::sync::atomic::Ordering;
         if std::env::var_os("JATO_PLANS_TEND").is_some_and(|v| v == "0") {
@@ -3744,177 +3117,6 @@ impl Store {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn refresh_unit_plans(&self, plans: [PlanWrite; 2]) {
-        if plans
-            .iter()
-            .all(|p| p.keys.is_empty() && p.deletes.is_empty())
-        {
-            return;
-        }
-        self.refresh_plans(PlanRefresh::Unit(plans));
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn refresh_script_inputs(&self, out: Digest, value: Option<[u8; 128]>) {
-        self.refresh_plans(PlanRefresh::Script { out, value });
-    }
-
-    #[cfg(target_os = "linux")]
-    fn refresh_plans(&self, update: PlanRefresh) {
-        let bytes = update.size();
-        let Some(shared) = self
-            .shared
-            .as_ref()
-            .filter(|_| bytes <= PlanBatch::MAX_BYTES)
-        else {
-            return update.standalone(self);
-        };
-        let request = Arc::new(update);
-        let mut completion = None;
-        // A restored compiler or script can be blocked on the same
-        // index as a completed compilation. Use a waiting publisher's
-        // spare room before reserving a second place in the writer queue.
-        // Drop the queue lock before waiting for its commit.
-        let joined = Batch::join(
-            &mut shared
-                .waiting_units
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-            &self.env,
-            bytes,
-            |_| true,
-            || {
-                let (done, rx) = std::sync::mpsc::channel();
-                completion = Some(rx);
-                JointWrite::Refresh(request.clone(), done)
-            },
-        );
-        if joined {
-            if completion.unwrap().recv().is_ok() {
-                self.stamps
-                    .add_counter(crate::stamps::Counter::index_plan_joined as usize, 1);
-                return;
-            }
-            // No part of an aborted transaction is visible. Retain this
-            // request and retry with the other independent plan updates.
-            self.stamps
-                .add_counter(crate::stamps::Counter::index_plan_retry as usize, 1);
-            completion = None;
-        }
-        let Some(mut waiting) = PlanBatch::enroll(&shared.waiting_plans, &self.env, bytes, || {
-            let (done, rx) = std::sync::mpsc::channel();
-            completion = Some(rx);
-            JointWrite::Refresh(request.clone(), done)
-        }) else {
-            if completion.unwrap().recv().is_err() {
-                request.standalone(self);
-            }
-            return;
-        };
-        let update = &*request;
-        let operation = match update {
-            PlanRefresh::Script { value, .. } => {
-                aux_operation(index::AUX_KIND_SCRIPT_INPUTS, value.is_none())
-            }
-            PlanRefresh::Unit(_) => "check_plans",
-        };
-        let writer = WriteGuard::begin(&self.env, &self.dir, operation);
-        // Close admission before the first mutation. No queue mutex is
-        // held while waiting for the writer, publishing or notifying peers.
-        let batch = waiting.take().unwrap();
-        let retry = !batch.joined.is_empty();
-        let count = 1 + batch
-            .joined
-            .iter()
-            .filter(|w| matches!(w, JointWrite::Refresh(..)))
-            .count();
-        let result = writer.and_then(|mut wg| {
-            update.apply(self, &mut wg.tx)?;
-            self.group(wg, None, batch.joined, &[], &mut None)
-        });
-        match result {
-            Ok(_) => {
-                if count > 1 {
-                    crate::command::log(
-                        "diag-rec",
-                        format_args!("refreshed plans for {count} units in one write"),
-                    );
-                }
-            }
-            Err(err) => {
-                crate::command::log("diag-rec", format_args!("plan refresh failed: {err:#}"));
-                if retry {
-                    update.standalone(self);
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn put_unit_plans(&self, plans: &[PlanWrite]) {
-        if let Err(err) = self.try_put_unit_plans(plans) {
-            crate::command::log("diag-rec", format_args!("put_unit_plans failed: {err:#}"));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn try_put_unit_plans(&self, plans: &[PlanWrite]) -> Result<()> {
-        self.try_put_unit_plans_with(plans, false)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn try_put_unit_plans_with(&self, plans: &[PlanWrite], defer_sync: bool) -> Result<()> {
-        if plans
-            .iter()
-            .all(|p| p.keys.is_empty() && p.deletes.is_empty())
-        {
-            return Ok(());
-        }
-        if !defer_sync {
-            self.flush_ahead_of_sync();
-        }
-        let seen = self.look_at_plans();
-        let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
-        self.tend_plans(&mut wg.tx, seen, crate::plans::WRITER_TRIM)?;
-        self.commit_unit_plans(wg, plans, defer_sync)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn commit_unit_plans(
-        &self,
-        mut wg: WriteGuard<'_>,
-        plans: &[PlanWrite],
-        defer_sync: bool,
-    ) -> Result<()> {
-        self.write_plans(&mut wg.tx, plans)?;
-        let policy = if defer_sync {
-            index::SyncPolicy::DeferSteady
-        } else {
-            self.sync_worker()
-                .map_or(index::SyncPolicy::Inline, index::SyncPolicy::Worker)
-        };
-        wg.finish_with_policy(&self.env, &self.stamps, false, policy, || {})
-    }
-
-    /// Fresh artifacts are independent units. A failed transaction
-    /// should not cost the others their individual refreshes.
-    #[cfg(target_os = "linux")]
-    pub fn flush_fresh_plans(&self, plans: &mut Vec<PlanWrite>) {
-        if plans.len() <= 1 {
-            self.put_unit_plans(plans);
-        } else if let Err(err) = self.try_put_unit_plans(plans) {
-            crate::command::log(
-                "diag-rec",
-                format_args!("retrying fresh plans individually: {err:#}"),
-            );
-            for plan in plans.iter() {
-                self.put_unit_plans(std::slice::from_ref(plan));
-            }
-        }
-        plans.clear();
-    }
-
     /// A steady sync writes out every page committed since the last one
     /// while it holds the writer, and every other writer of the cache waits
     /// behind it. Where one is due within the second, write the pages out
@@ -3951,32 +3153,6 @@ impl Store {
         }
     }
 
-    pub fn put_check_plans(&self, items: &[(&[u8], &[u8])]) {
-        self.put_check_plans_with_deletes(items, &[]);
-    }
-
-    pub fn put_check_plans_with_deletes(&self, items: &[(&[u8], &[u8])], deletes: &[&[u8]]) {
-        if items.is_empty() && deletes.is_empty() {
-            return;
-        }
-        self.flush_ahead_of_sync();
-        let seen = self.look_at_plans();
-        if let Err(err) = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
-            let at = (now() / 1_000_000) as u64;
-            for &k in deletes {
-                let _ = crate::plans::del(&mut wg.tx, &self.tables, k);
-            }
-            for &(k, v) in items {
-                crate::plans::put(&mut wg.tx, &self.tables, k, v, at)?;
-            }
-            self.tend_plans(&mut wg.tx, seen, crate::plans::WRITER_TRIM)?;
-            wg.commit_synced(&self.env, &self.stamps)
-        })() {
-            crate::command::log("diag-rec", format_args!("put_check_plans failed: {err:#}"));
-        }
-    }
-
     /// Read a single serialized entry from `check_plans` by exact key.
     pub fn get_check_plan(&self, key: &[u8]) -> Option<Vec<u8>> {
         let ro = self.env.begin_ro().ok()?;
@@ -3984,101 +3160,7 @@ impl Store {
             .ok()
             .flatten()
             .map(<[u8]>::to_vec)
-            .or_else(|| self.kept.launch(key))
-    }
-
-    /// Compare the serialized plan while its index page is still pinned.
-    pub fn has_check_plan(&self, key: &[u8], encoded: &[u8]) -> bool {
-        self.env
-            .begin_ro()
-            .is_ok_and(|ro| ro.get(self.tables.check_plans, key).ok().flatten() == Some(encoded))
-    }
-
-    /// A prefix probe needs only the first key, even if there are
-    /// thousands of plans for the next workspace in the index.
-    pub fn has_check_plan_prefix(&self, prefix: &[u8]) -> bool {
-        let Ok(ro) = self.env.begin_ro() else {
-            return false;
-        };
-        let Ok(mut cursor) = ro.cursor(self.tables.check_plans) else {
-            return false;
-        };
-        matches!(cursor.set_range(prefix), Ok(Some((key, _))) if key.starts_with(prefix))
-    }
-
-    #[cfg(test)]
-    pub fn list_check_plans(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
-        self.read_plans(prefix, None, |_, value| value.to_vec())
-            .unwrap_or_default()
-    }
-
-    /// Keep the keys for record verification and migration.
-    pub fn list_check_plan_entries(&self, prefix: &[u8]) -> Vec<PlanEntry> {
-        self.try_list_check_plan_entries(prefix).unwrap_or_default()
-    }
-
-    pub fn try_list_check_plan_entries(&self, prefix: &[u8]) -> Result<Vec<PlanEntry>> {
-        self.read_plans(prefix, None, |k, v| (k.to_vec(), v.to_vec()))
-    }
-
-    /// Choose which bytes to copy from each plan while the read snapshot is
-    /// open. Callers must leave decoding and filesystem work until later.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn copy_plan_records<T>(
-        &self,
-        prefix: &[u8],
-        copy: impl Fn(&[u8], &[u8]) -> T,
-    ) -> Result<Vec<T>> {
-        self.read_plans(prefix, None, copy)
-    }
-
-    /// A replacement enriches its exact predecessor. Other variants
-    /// need copying and decompressing only when a trim is due.
-    #[cfg(target_os = "linux")]
-    pub fn plan_variants_for_write(
-        &self,
-        prefix: &[u8],
-        replacing: &[u8],
-        keep: usize,
-    ) -> Vec<PlanEntry> {
-        self.read_plans(prefix, Some((replacing, keep)), |k, v| {
-            (k.to_vec(), v.to_vec())
-        })
-        .unwrap_or_default()
-    }
-
-    fn read_plans<T>(
-        &self,
-        prefix: &[u8],
-        replacement: Option<(&[u8], usize)>,
-        copy: impl Fn(&[u8], &[u8]) -> T,
-    ) -> Result<Vec<T>> {
-        let ro = self.env.begin_ro()?;
-        if replacement.is_none() {
-            // A repository can have a hundred megabytes of plans.
-            ro.cursor(self.tables.check_plans)?.ask_ahead(prefix)?;
-        }
-        let mut cur = ro.cursor(self.tables.check_plans)?;
-        let mut out = Vec::new();
-        let mut variants = Vec::new();
-        let mut item = cur.set_range(prefix)?;
-        while let Some((k, v)) = item {
-            if !k.starts_with(prefix) {
-                break;
-            }
-            if replacement.is_some_and(|(key, _)| key != k) {
-                // Borrow from the read snapshot. Nothing here opens files
-                // or decompresses records while holding the snapshot.
-                variants.push((k, v));
-            } else {
-                out.push(copy(k, v));
-            }
-            item = cur.next()?;
-        }
-        if replacement.is_some_and(|(_, keep)| variants.len() >= keep) {
-            out.extend(variants.into_iter().map(|(k, v)| copy(k, v)));
-        }
-        Ok(out)
+            .or_else(|| self.kept.script_files(key))
     }
 
     /// Inspect a small recorded text file without publishing it. In
@@ -4155,8 +3237,8 @@ impl Store {
         let encodings: &[bool] = match &indexed {
             Some(row) if row.size == size => std::slice::from_ref(&row.packed),
             Some(_) => return Ok(false),
-            // A diagnostic plan can outlive the last entry referring to
-            // an object. Neither name is authoritative in that case.
+            // A retained record may outlive the last indexed reference.
+            // Neither name is authoritative in that case.
             // Try both, verifying even on a checksumming volume.
             None => &[false, true],
         };
@@ -4275,6 +3357,7 @@ impl Store {
     }
 
     /// Remember a directory for what this cache gives up, or none.
+    #[cfg(test)]
     pub fn set_attic(&mut self, attic: Option<(&str, Option<u64>)>) -> Result<()> {
         let next = if let Some((dir, most)) = attic {
             let attic = crate::attic::Attic::new(dir, most, &self.dir)?;
@@ -4408,27 +3491,6 @@ impl Store {
             .get(self.tables.settings, b"remote")?
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(str::to_owned))
-    }
-
-    /// Persist or clear the remote cache URL in the local index.
-    pub fn set_remote_url(&mut self, url: Option<&str>) -> Result<Option<String>> {
-        let mut wg = WriteGuard::begin(&self.env, &self.dir, "set_remote")?;
-        match url {
-            Some(raw) => {
-                let parsed = crate::remote::Remote::parse(raw)?;
-                wg.tx
-                    .put(self.tables.settings, b"remote", parsed.url.as_bytes())?;
-                wg.commit_synced(&self.env, &self.stamps)?;
-                self.remote = Some(parsed.clone());
-                Ok(Some(parsed.url))
-            }
-            None => {
-                let _ = wg.tx.del(self.tables.settings, b"remote")?;
-                wg.commit_synced(&self.env, &self.stamps)?;
-                self.remote = None;
-                Ok(None)
-            }
-        }
     }
 
     /// Pull a matching entry for `recipe` from the configured remote cache,
@@ -4839,20 +3901,6 @@ impl Store {
         Ok(self.env_memory.or(stored).unwrap_or(0))
     }
 
-    pub fn set_memory_budget(&mut self, size: Option<u64>) -> Result<u64> {
-        let mut wg = WriteGuard::begin(&self.env, &self.dir, "set_memory")?;
-        match size {
-            Some(size) if size > 0 => {
-                index::set_u64_setting(&mut wg.tx, &self.tables, b"memory", size)?
-            }
-            _ => {
-                let _ = wg.tx.del(self.tables.settings, b"memory")?;
-            }
-        }
-        wg.commit_synced(&self.env, &self.stamps)?;
-        self.memory_budget()
-    }
-
     /// Whether newly staged objects on a non-cloning filesystem should be kept
     /// uncompressed in the hot memory tier (O(1) live aggregate check).
     fn use_hot_tier(&self) -> bool {
@@ -4875,8 +3923,8 @@ impl Store {
         current < mem
     }
 
-    /// Record the surviving incremental directory count and allocated bytes for
-    /// a target directory so `jato stats` can report growth outside the cache.
+    /// Record the surviving incremental directory count and allocated bytes.
+    #[cfg(test)]
     pub fn record_target_incremental(&mut self, target: &Path, dirs: u64, bytes: u64) {
         self.record_target_incremental_inner(target, dirs, bytes, false);
     }
@@ -4886,6 +3934,7 @@ impl Store {
         self.record_target_incremental_inner(target, dirs, bytes, true);
     }
 
+    #[cfg(test)]
     pub(crate) fn measure_swept_target(
         &self,
         canonical: &Path,
@@ -4910,6 +3959,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn record_swept_targets(&self, targets: &[SweptTarget]) {
         if targets.is_empty() {
             return;
@@ -4941,6 +3991,7 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     fn record_target_incremental_inner(
         &mut self,
         target: &Path,
@@ -4986,6 +4037,7 @@ impl Store {
             .unwrap_or_else(|| default_budget(&self.dir)))
     }
 
+    #[cfg(test)]
     pub fn set_budget(&mut self, size: Option<u64>) -> Result<u64> {
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "set_budget")?;
         match size {
@@ -6242,12 +5294,12 @@ impl Store {
             return false;
         }
         self.remember_build_location(&encoded.key, record);
-        let (selection, launch) = beside_build(&encoded.key, record, secondary);
+        let (selection, script_files) = beside_build(&encoded.key, record, secondary);
         let kept = crate::kept::Kept {
             cost_ms,
             record: encoded.record.to_vec(),
             detail: detail.to_vec(),
-            launch,
+            script_files,
             selection,
         };
         self.kept.put(&self.dir, &encoded.key, kept)
@@ -6262,8 +5314,11 @@ impl Store {
         let read = || {
             let ro = self.env.begin_ro().ok()?;
             let record = ro.get(self.tables.entry_manifest, key).ok()??.to_vec();
-            let launch = ro
-                .get(self.tables.check_plans, &crate::direct_exec::exec_key(key))
+            let script_files = ro
+                .get(
+                    self.tables.check_plans,
+                    &crate::script_files::record_key(key),
+                )
                 .ok()?
                 .map(<[u8]>::to_vec);
             let selection = [index::AUX_KIND_TEST_FILES, index::AUX_KIND_TEST_MARKERS]
@@ -6278,7 +5333,7 @@ impl Store {
                 cost_ms,
                 record,
                 detail,
-                launch,
+                script_files,
                 selection,
             })
         };
@@ -6304,6 +5359,7 @@ impl Store {
         Some((now() - at).max(0) as u64 / 1_000_000)
     }
 
+    #[cfg(test)]
     pub fn last_reason(&self, recipe: &Digest) -> Option<(u64, String)> {
         let (age, reason) = self.reason_age(recipe)?;
         Some((age.max(0) as u64 / 1_000_000, reason))
@@ -7748,33 +6804,8 @@ impl Store {
         digests
     }
 
-    /// Filter an in-memory list against short index snapshots. Rows
-    /// without a required object do not need a read transaction.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn retain_indexed<T>(
-        &self,
-        items: &mut Vec<T>,
-        required: impl Fn(&T) -> Option<&Digest>,
-    ) {
-        let mut snapshot = None;
-        let mut remaining = 0;
-        items.retain(|item| {
-            let Some(digest) = required(item) else {
-                return true;
-            };
-            if remaining == 0 {
-                drop(snapshot.take());
-                snapshot = self.env.begin_ro().ok();
-                remaining = 256;
-            }
-            remaining -= 1;
-            snapshot
-                .as_ref()
-                .is_some_and(|ro| ro.exists(self.tables.objects, digest).unwrap_or(false))
-        });
-    }
-
     /// Whether the cache index already holds an object with this digest.
+    #[cfg(test)]
     pub fn has_object(&self, digest: &Digest) -> bool {
         self.env
             .begin_ro()
@@ -7914,16 +6945,10 @@ impl Store {
     }
 
     /// What the cache has learned to keep.
+    #[cfg(test)]
     pub fn retention(&self) -> Result<crate::retain::Summary> {
         let ro = self.env.begin_ro()?;
         crate::retain::summary(&ro, &self.tables, now())
-    }
-
-    /// The records that would be given up next for room, worst first.
-    /// Nothing is changed: the transaction that scores them is dropped.
-    pub fn next_victims(&self, all: bool) -> Result<Vec<crate::retain::Victim>> {
-        let ro = self.env.begin_ro()?;
-        crate::retain::preview(&ro, &self.tables, now(), all)
     }
 
     /// Count a record as used now, when the index is next written.
@@ -7956,23 +6981,6 @@ impl Store {
             StateSave::Probe { stored, attempt }
         } else {
             StateSave::Decline { stored, attempt }
-        }
-    }
-
-    /// Best-effort non-blocking touch of records (e.g. CAS saved state seeded
-    /// by `jato diag` or direct test) without waiting behind a busy index
-    /// writer or forcing a steady sync.
-    pub fn touch_if_free(&self, keys: &[Digest]) {
-        if keys.is_empty() {
-            return;
-        }
-        let Ok(Some(mut wg)) = WriteGuard::try_begin(&self.env, &self.dir, "hit_usage") else {
-            return;
-        };
-        let time = now();
-        let empty = BTreeMap::new();
-        if index::write_bookkeeping(&mut wg.tx, &self.tables, &empty, keys, &[], time).is_ok() {
-            let _ = wg.commit_deferred(&self.env, &self.stamps);
         }
     }
 
@@ -8012,19 +7020,6 @@ impl Store {
         kept: &Digest,
         record: &Manifest,
     ) -> Result<Option<Digest>> {
-        self.commit_beside_plans(producer, recipe, kept, record, RecordIndex::Plans(&[]))
-    }
-
-    /// As [`Self::commit_beside`], publishing `secondary` index entries (such
-    /// as unit plans for `jato diag`) atomically with `record`.
-    pub fn commit_beside_plans(
-        &mut self,
-        producer: &str,
-        recipe: &Digest,
-        kept: &Digest,
-        record: &Manifest,
-        secondary: RecordIndex<'_>,
-    ) -> Result<Option<Digest>> {
         let (detail, cost) = {
             let ro = self.env.begin_ro()?;
             let Some(detail) = ro.get(self.tables.entry_detail, kept)?.map(<[u8]>::to_vec) else {
@@ -8045,7 +7040,7 @@ impl Store {
             &detail,
             cost,
             &mut [],
-            secondary,
+            RecordIndex::Unit,
         )? {
             CommitOutcome::Stored(key) => Ok(Some(key)),
             CommitOutcome::TooLarge | CommitOutcome::Missing(_) => Ok(None),
@@ -8309,7 +7304,7 @@ impl Store {
             detail,
             cost_ms,
             staged,
-            RecordIndex::Plans(&[]),
+            RecordIndex::Unit,
         )? {
             CommitOutcome::Stored(key) => Ok(Some(key)),
             CommitOutcome::TooLarge => Ok(None),
@@ -8475,7 +7470,7 @@ impl Store {
         }
         // Authenticate the selection against the final manifest key before
         // taking the writer. No separate publication can race eviction.
-        let (markers, launch) = beside_build(&key, record, secondary);
+        let (markers, script_files) = beside_build(&key, record, secondary);
         outputs.truncate(private_count);
         let entry = PreparedEntry {
             key,
@@ -8490,7 +7485,7 @@ impl Store {
             recheck: recheck.into_inner(),
             checkout: crate::why::admission_checkout(&dir),
             markers,
-            launch,
+            script_files,
         };
         let mut prepared_cleanup = PreparedCleanup {
             env: &self.env,
@@ -8578,18 +7573,16 @@ impl Store {
         queue: &mut Option<crate::ofd_lock::OfdLock>,
     ) -> Result<Publication> {
         let mut others = Vec::new();
-        #[cfg(target_os = "linux")]
-        let mut hits = None;
         let mut writer = None;
         if !self.standalone_probe
             && let Some(shared) = &self.shared
             && let Some(bytes) = item.batch_size()
         {
             let mut completion = None;
-            match shared.enroll_publication(&self.env, bytes, || {
+            match Batch::enroll(&shared.waiting_units, &self.env, bytes, || {
                 let (reply, rx) = std::sync::mpsc::channel();
                 completion = Some(rx);
-                JointWrite::Publish {
+                JointWrite {
                     limit: item.entry.limit,
                     apply: item.offer(),
                     reply,
@@ -8610,21 +7603,11 @@ impl Store {
                     self.flush_ahead_of_sync();
                     writer = Some(WriteGuard::begin(&self.env, &self.dir, "publish")?);
                     let batch = waiting.take().unwrap();
-                    #[cfg(target_os = "linux")]
-                    {
-                        hits = shared.hit_plans.take_for(&batch);
-                    }
                     others = batch.joined;
                 }
             }
         }
-        #[cfg(target_os = "linux")]
-        let plans = hits
-            .as_ref()
-            .map_or(&[][..], |(b, _)| b.joined.as_flattened());
-        #[cfg(not(target_os = "linux"))]
-        let plans = &[];
-        if !others.is_empty() || !plans.is_empty() {
+        if !others.is_empty() {
             let Files::Local(files) = &item.files else {
                 unreachable!()
             };
@@ -8634,24 +7617,8 @@ impl Store {
                 ..item
             };
             let result = self
-                .group(writer.take().unwrap(), Some(attempt), others, plans, queue)
+                .group(writer.take().unwrap(), Some(attempt), others, queue)
                 .map(|first| first.expect("publisher led the batch"));
-            #[cfg(target_os = "linux")]
-            if let Some((hits, _order)) = hits {
-                // The transaction and its rollback guard have both finished.
-                // A refused or aborted publication cannot lose a valid hit.
-                let count = hits.joined.len() as u64;
-                let counter = if result
-                    .as_ref()
-                    .is_ok_and(|r| !matches!(r, Publication::Declined(_)))
-                {
-                    crate::stamps::Counter::index_plan_joined
-                } else {
-                    HitPlans::publish(self, hits, None, false);
-                    crate::stamps::Counter::index_plan_retry
-                };
-                self.stamps.add_counter(counter as usize, count);
-            }
             match result {
                 Ok(result) => return Ok(result),
                 Err(e) => {
@@ -8699,29 +7666,24 @@ impl Store {
         Ok(result)
     }
 
-    /// A refresh leader has already applied its own update. In either
-    /// direction, apply followers in order under one rollback guard.
+    /// Apply the publishers in order under a single rollback guard.
     fn group(
         &self,
         wg: WriteGuard<'_>,
         leader: Option<Submission<'_>>,
         others: Vec<JointWrite>,
-        restored: &[PlanWrite],
         queue: &mut Option<crate::ofd_lock::OfdLock>,
     ) -> Result<Option<Publication>> {
         // Keep follower reply senders outliving `wg` and `guard` so any
         // rollback unlinks claimed/installed files under the writer lock
         // before waking followers to retry.
         let mut replies = Vec::new();
-        #[cfg(target_os = "linux")]
-        let mut refreshed = Vec::new();
         let mut abandoned = Vec::new();
         let mut remaining = others;
         remaining.reverse();
         let mut wg = wg;
         let mut guard = CommitGuard::new(&self.objects);
         let mut limit = leader.as_ref().map(|item| item.entry.limit);
-        // Only plans, scripts and saved state can join a group.
         let sync = self.sync_worker();
         let mut first = leader
             .map(|item| self.insert_submission(&mut wg, &mut guard, item))
@@ -8730,22 +7692,12 @@ impl Store {
             return Ok(first);
         }
         while let Some(queued) = remaining.pop() {
-            let (budget, apply) = match queued {
-                JointWrite::Publish {
-                    limit,
-                    apply,
-                    reply,
-                } => {
-                    abandoned.push(reply);
-                    (limit, apply)
-                }
-                #[cfg(target_os = "linux")]
-                JointWrite::Refresh(update, done) => {
-                    refreshed.push(done);
-                    update.apply(self, &mut wg.tx)?;
-                    continue;
-                }
-            };
+            let JointWrite {
+                limit: budget,
+                apply,
+                reply,
+            } = queued;
+            abandoned.push(reply);
             // The writer may have retired a few unrelated variants.
             // Keep the scan bounded. A worker needing a retired object
             // must retry after this writer has closed.
@@ -8773,7 +7725,6 @@ impl Store {
             let reply = abandoned.pop().expect("reply pushed before apply");
             replies.push((reply, result));
         }
-        self.write_plans(&mut wg.tx, restored)?;
         // Delaying the capacity trim lets every entry claim its objects
         // before we schedule any eviction unlinks. If all entries already
         // existed, a refresh alone does not start maintenance.
@@ -8805,13 +7756,9 @@ impl Store {
             // The rows are visible and no rollback can touch the files.
             // Wake joined workers before the periodic sync and cleanup.
             // On an aborted commit, `guard` drops here under the writer lock
-            // while `replies` and `refreshed` drop only after `wg` releases it.
+            // while the reply channels drop only after the writer lock releases.
             for (reply, result) in replies.drain(..) {
                 let _ = reply.send(result);
-            }
-            #[cfg(target_os = "linux")]
-            for done in refreshed.drain(..) {
-                let _ = done.send(());
             }
         })?;
         Ok(first)
@@ -8848,89 +7795,76 @@ impl Store {
         let metadata_bytes = (manifest.len() + detail.len()) as u64;
         let object_limit = limit / 2 - metadata_bytes;
         let recheck = entry.recheck;
-        let launch = &entry.launch;
+        let script_files = &entry.script_files;
         let markers = &entry.markers;
-        let write_secondary = |tx: &mut crate::mdbx::RwTxn<'_>| match secondary {
-            RecordIndex::Plans(plans) => self.write_plans(tx, plans),
-            #[cfg(target_os = "linux")]
-            RecordIndex::Script {
-                out,
-                stdout,
-                program,
-            } => {
-                if tx.exists(self.tables.entries, &key)? {
-                    let value =
-                        crate::scripts_cache::plan_input_value(&stdout, recipe, &key, &program);
-                    index::aux_put(
-                        tx,
-                        &self.tables,
-                        index::AUX_KIND_SCRIPT_INPUTS,
-                        &out,
-                        now() / 1_000_000,
-                        &value,
-                    )?;
-                }
-                Ok(())
-            }
-            RecordIndex::State { origin, .. } => {
-                if let Some(path) = origin
-                    && tx.exists(self.tables.entries, &key)?
-                {
-                    index::aux_put(
-                        tx,
-                        &self.tables,
-                        index::AUX_KIND_STATE_ORIGIN,
-                        &key,
-                        now() / 1_000_000,
-                        path.as_os_str().as_bytes(),
-                    )?;
-                }
-                Ok(())
-            }
-            RecordIndex::Build {
-                env_tag,
-                kind,
-                only_there,
-                ..
-            } => {
-                // These describe the last publication, even when it was
-                // immediately evicted. A later writer must not race them.
-                self.write_note(tx, b"unrecorded", None)?;
-                self.write_note(tx, b"only_there", only_there)?;
-                // Capacity eviction can retire this very entry. Never
-                // replace a usable seed with a reference to a missing key.
-                if tx.exists(self.tables.entries, &key)? {
-                    index::note_build(
-                        tx,
-                        &self.tables,
-                        recipe,
-                        &key,
-                        record.outputs.len(),
-                        &env_tag,
-                        kind,
-                        now(),
-                    )?;
-                    let launch_key = crate::direct_exec::exec_key(&key);
-                    if let Some(value) = launch {
-                        let at = (now() / 1_000_000) as u64;
-                        crate::plans::put(tx, &self.tables, &launch_key, value, at)?;
-                    } else {
-                        // Republishing without a launch must retire any
-                        // earlier capture, even if the binary is unchanged.
-                        crate::plans::del(tx, &self.tables, &launch_key)?;
-                    }
-                    index::clear_other_selection(
-                        tx,
-                        &self.tables,
-                        &key,
-                        markers.as_ref().map(|(kind, _)| *kind),
-                    )?;
-                    if let Some((kind, payload)) = markers {
-                        index::aux_put(tx, &self.tables, *kind, &key, now() / 1_000_000, payload)?;
+        let write_secondary = |tx: &mut crate::mdbx::RwTxn<'_>| -> Result<()> {
+            match secondary {
+                RecordIndex::Unit => (),
+                RecordIndex::State { origin, .. } => {
+                    if let Some(path) = origin
+                        && tx.exists(self.tables.entries, &key)?
+                    {
+                        index::aux_put(
+                            tx,
+                            &self.tables,
+                            index::AUX_KIND_STATE_ORIGIN,
+                            &key,
+                            now() / 1_000_000,
+                            path.as_os_str().as_bytes(),
+                        )?;
                     }
                 }
-                Ok(())
+                RecordIndex::Build {
+                    env_tag,
+                    kind,
+                    only_there,
+                    ..
+                } => {
+                    // These describe the last publication, even when it was
+                    // immediately evicted. A later writer must not race them.
+                    self.write_note(tx, b"unrecorded", None)?;
+                    self.write_note(tx, b"only_there", only_there)?;
+                    // Capacity eviction can retire this very entry. Never
+                    // replace a usable seed with a reference to a missing key.
+                    if tx.exists(self.tables.entries, &key)? {
+                        index::note_build(
+                            tx,
+                            &self.tables,
+                            recipe,
+                            &key,
+                            record.outputs.len(),
+                            &env_tag,
+                            kind,
+                            now(),
+                        )?;
+                        let script_key = crate::script_files::record_key(&key);
+                        if let Some(value) = script_files {
+                            crate::plans::put(tx, &self.tables, &script_key, value)?;
+                        } else {
+                            // Republishing the same entry without script files
+                            // must retire its previous list.
+                            crate::plans::del(tx, &self.tables, &script_key)?;
+                        }
+                        index::clear_other_selection(
+                            tx,
+                            &self.tables,
+                            &key,
+                            markers.as_ref().map(|(kind, _)| *kind),
+                        )?;
+                        if let Some((kind, payload)) = markers {
+                            index::aux_put(
+                                tx,
+                                &self.tables,
+                                *kind,
+                                &key,
+                                now() / 1_000_000,
+                                payload,
+                            )?;
+                        }
+                    }
+                }
             }
+            Ok(())
         };
         // Charge only the net change before enforcing capacity. Keep
         // sessions a concurrent publisher added while this one staged.
@@ -9370,16 +8304,6 @@ impl Store {
         !self.counts.is_empty() || !self.noted.is_empty()
     }
 
-    /// Parallel test binaries can share recency writes at the end of
-    /// the run. Bound the pending updates per worker, and still commit
-    /// run markers and required counters before taking another request.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn flush_test_updates_if_needed(&mut self) {
-        if self.requires_commit() || self.pending_updates() >= 64 {
-            self.flush();
-        }
-    }
-
     pub fn flush(&mut self) {
         Self::flush_pool(std::slice::from_mut(self));
     }
@@ -9465,16 +8389,17 @@ impl Store {
     }
 
     /// Evict down to `requested` bytes (or to the budget) and sweep any strays,
-    /// RA targets, and earlier cache formats on demand. Normal operation never
+    /// including earlier cache formats on demand. Normal operation never
     /// requires calling this because eviction, stamp replacement, page
     /// recycling, and shard stray sweeps all happen inline as you go.
-    pub fn prune(&mut self, requested: Option<u64>) -> Result<PruneReport> {
+    #[cfg(test)]
+    pub fn prune(&mut self, requested: Option<u64>) -> Result<u64> {
         let limit = match requested {
             Some(limit) => limit,
             None => self.budget()?,
         };
         let dir = self.dir.clone();
-        let evicted = {
+        {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "prune")?;
             // Sweep against the committed view. After trimming, an old
             // object could look stray even though an abort still needs it.
@@ -9488,16 +8413,8 @@ impl Store {
                 time - index::RAN_MAX_AGE_US,
                 usize::MAX,
             )?;
-            let count = evicted.entries;
             wg.record_removals(Default::default(), evicted);
             wg.commit_and_sync_now(&self.env, &self.stamps)?;
-            count
-        };
-        let ra_sweep = crate::sweep::sweep_ra_targets(&dir, &HashSet::new());
-        #[cfg(target_os = "linux")]
-        {
-            crate::diag::OVERLAYS.prune(&dir, None);
-            crate::direct_test::overlays().prune(&dir, None);
         }
         if limit == 0 {
             // Whoever clears the cache means all it knew, wherever it is.
@@ -9509,31 +8426,9 @@ impl Store {
                 attic.clear()?;
             }
         }
-        if limit == 0
-            && let Ok(pool) = Directory::in_cache(&dir, "direct-test")
-        {
-            let _ = fs::remove_dir_all(pool.anchored().join("shared"));
-        }
         let damaged_bytes = remove_damaged_indexes(&dir, (limit > 0).then(damaged_max_age_secs));
-        Ok(PruneReport {
-            evicted,
-            earlier_bytes: remove_earlier_formats(&dir, None),
-            damaged_bytes,
-            stamps_removed: 0,
-            ra_sweep,
-        })
-    }
-
-    pub fn measure_disk(&self, helper: &[std::ffi::OsString]) -> Result<()> {
-        #[allow(clippy::unnecessary_cast)]
-        let btrfs = filesystem(&self.dir).is_some_and(|info| info.f_type as i64 == 0x9123_683e);
-        let sample = storage::sample(&self.dir, btrfs, helper)?;
-        let encoded = serde_json::to_string(&sample)?;
-        let mut wg = WriteGuard::begin(&self.env, &self.dir, "disk_sample")?;
-        wg.tx
-            .put(self.tables.settings, b"disk_sample", encoded.as_bytes())?;
-        wg.commit_synced(&self.env, &self.stamps)?;
-        Ok(())
+        remove_earlier_formats(&dir, None);
+        Ok(damaged_bytes)
     }
 
     fn target_records(
@@ -9574,49 +8469,25 @@ impl Store {
         Ok(rows)
     }
 
-    /// Existing tracked target directories plus shared analyzer targets,
-    /// deduplicated by canonical path. Release the snapshot before any walk.
+    /// Existing target directories deduplicated by canonical path.
     pub fn tracked_target_paths(&self) -> Result<Vec<PathBuf>> {
         let records = self.target_records(&self.env.begin_ro()?, None)?;
         Ok(self.existing_targets(&records))
     }
 
     fn existing_targets(&self, records: &[TargetIncremental]) -> Vec<PathBuf> {
-        let ra_root = crate::sweep::ra_target_root(&self.dir);
-        let ra_root_canon = fs::canonicalize(&ra_root).unwrap_or_else(|_| ra_root.clone());
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        let mut out: Vec<PathBuf> = Vec::new();
-        let mut push_if_new = |p: PathBuf| {
-            if !p.is_dir() {
-                return;
-            }
-            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            if canon == ra_root_canon || p == ra_root {
-                return;
-            }
-            if seen.insert(canon) {
-                out.push(p);
-            }
-        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
         for row in records {
-            push_if_new(PathBuf::from(&row.path));
-        }
-        if let Ok(entries) = fs::read_dir(&ra_root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() && !p.is_symlink() {
-                    push_if_new(p);
-                }
+            let path = PathBuf::from(&row.path);
+            if path.is_dir()
+                && seen.insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone()))
+            {
+                out.push(path);
             }
         }
         out.sort();
         out
-    }
-
-    /// The workspace report needs only these two keys. In particular, do
-    /// not wait for compiler admission while explaining a stalled build.
-    pub fn build_notes(&self) -> Result<BuildNotes> {
-        Ok(self.notes_in(&self.env.begin_ro()?))
     }
 
     fn notes_in(&self, ro: &crate::mdbx::RoTxn<'_>) -> BuildNotes {
@@ -9629,167 +8500,6 @@ impl Store {
     #[cfg(test)]
     pub fn stats(&self, recent: bool) -> Result<Stats> {
         self.stats_with_target(recent, None)
-    }
-
-    /// What the cache holds, by the kind of command that produced each
-    /// result and by how long ago it was last used: how many results, what
-    /// they are charged, and how much of the stored content nothing else
-    /// refers to. Read from one snapshot of the index.
-    pub fn holdings(&self) -> Result<Holdings> {
-        struct Object {
-            stored: u64,
-            kinds: u16,
-            refs: u32,
-            owner: u64,
-        }
-        let ro = self.env.begin_ro()?;
-        let now = now();
-        let mut objects: HashMap<Digest, Object> = HashMap::new();
-        {
-            let mut cur = ro.cursor(self.tables.objects)?;
-            let mut item = cur.first()?;
-            while let Some((k, v)) = item {
-                if let (Ok(digest), Some(row)) = (Digest::try_from(k), index::ObjectRow::decode(v))
-                {
-                    objects.insert(
-                        digest,
-                        Object {
-                            stored: row.stored,
-                            kinds: 0,
-                            refs: 0,
-                            owner: 0,
-                        },
-                    );
-                }
-                item = cur.next()?;
-            }
-        }
-        // id -> (kind, idle bucket, charged bytes, cost)
-        let mut entries: HashMap<u64, (usize, usize, u64, u64)> = HashMap::new();
-        {
-            let mut cur = ro.cursor(self.tables.entries_by_lru)?;
-            let mut item = cur.first()?;
-            while let Some((k, v)) = item {
-                if k.len() == 16 && (v.len() == 72 || v.len() == 80) {
-                    let used =
-                        u64::from_be_bytes(k[0..8].try_into().unwrap()).min(i64::MAX as u64) as i64;
-                    let id = u64::from_be_bytes(k[8..16].try_into().unwrap());
-                    let cost = i64::from_le_bytes(v[64..72].try_into().unwrap()).max(0) as u64;
-                    let outputs = ro
-                        .get(self.tables.entry_outputs, &id.to_be_bytes())?
-                        .unwrap_or_default();
-                    let (digests, tag) = outputs.split_at(outputs.len() - outputs.len() % 32);
-                    let kind = match tag {
-                        [code] => crate::stamps::producer_index(*code),
-                        _ if digests.len() >= 64 * 32 => {
-                            crate::stamps::producer_code("whole build") as usize
-                        }
-                        _ => 0,
-                    };
-                    let charged = if v.len() == 80 {
-                        u64::from_le_bytes(v[72..80].try_into().unwrap())
-                    } else {
-                        0
-                    };
-                    let idle = now.saturating_sub(used).max(0) as u64 / 1_000_000;
-                    let bucket = Holdings::IDLE
-                        .iter()
-                        .position(|&limit| idle < limit)
-                        .unwrap_or(Holdings::IDLE.len());
-                    entries.insert(id, (kind, bucket, charged, cost));
-                    for digest in digests.as_chunks::<32>().0 {
-                        if let Some(object) = objects.get_mut(digest) {
-                            object.kinds |= 1 << kind;
-                            if object.refs == 0 {
-                                object.owner = id;
-                            }
-                            object.refs += 1;
-                        }
-                    }
-                }
-                item = cur.next()?;
-            }
-        }
-        drop(ro);
-        let names = crate::stamps::producer_names();
-        let mut kinds: Vec<Holding> = names
-            .iter()
-            .map(|name| Holding {
-                producer: name,
-                ..Holding::default()
-            })
-            .collect();
-        for (kind, bucket, charged, cost) in entries.values() {
-            let holding = &mut kinds[*kind];
-            holding.entries += 1;
-            holding.charged_bytes += charged;
-            holding.cost_ms += cost;
-            holding.idle[*bucket].entries += 1;
-            holding.idle[*bucket].charged_bytes += charged;
-        }
-        let mut combinations: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
-        let mut unreferenced = (0u64, 0u64);
-        let mut sole: HashMap<u64, u64> = HashMap::new();
-        for object in objects.values() {
-            if object.refs == 0 {
-                unreferenced.0 += 1;
-                unreferenced.1 += object.stored;
-                continue;
-            }
-            let combination = combinations.entry(object.kinds).or_default();
-            combination.0 += 1;
-            combination.1 += object.stored;
-            for (kind, holding) in kinds.iter_mut().enumerate() {
-                if object.kinds & (1 << kind) != 0 {
-                    holding.referenced_bytes += object.stored;
-                    if object.kinds == 1 << kind {
-                        holding.exclusive_bytes += object.stored;
-                    }
-                }
-            }
-            if object.refs == 1 {
-                *sole.entry(object.owner).or_default() += object.stored;
-            }
-        }
-        let mut largest: Vec<(u64, u64)> = Vec::new();
-        for (id, bytes) in &sole {
-            if let Some((kind, bucket, ..)) = entries.get(id) {
-                kinds[*kind].sole_bytes += bytes;
-                kinds[*kind].idle[*bucket].sole_bytes += bytes;
-                if names[*kind] == "whole build" {
-                    largest.push((*bytes, *id));
-                }
-            }
-        }
-        largest.sort_unstable_by(|a, b| b.cmp(a));
-        let whole_build_sole = [0, 1, 10, 100, 1000]
-            .iter()
-            .filter_map(|&at| largest.get(at).map(|(bytes, _)| (at as u64, *bytes)))
-            .collect();
-        kinds.retain(|holding| holding.entries > 0);
-        Ok(Holdings {
-            entries: entries.len() as u64,
-            objects: objects.len() as u64,
-            stored_bytes: objects.values().map(|object| object.stored).sum(),
-            unreferenced_objects: unreferenced.0,
-            unreferenced_bytes: unreferenced.1,
-            idle_limits_seconds: Holdings::IDLE,
-            kinds,
-            shared: combinations
-                .into_iter()
-                .map(|(mask, (count, bytes))| Shared {
-                    producers: names
-                        .iter()
-                        .enumerate()
-                        .filter(|(kind, _)| mask & (1 << kind) != 0)
-                        .map(|(_, name)| *name)
-                        .collect(),
-                    objects: count,
-                    bytes,
-                })
-                .collect(),
-            whole_build_sole,
-        })
     }
 
     pub fn stats_with_target(&self, recent: bool, target: Option<&Path>) -> Result<Stats> {
@@ -9848,8 +8558,8 @@ impl Store {
         } = self.notes_in(&ro);
         drop(ro);
 
-        // A slow filesystem or btrfs subprocess must not pin old index pages
-        // while other builds are publishing results.
+        // Drop the snapshot before filesystem queries so slow operations
+        // cannot pin old index pages while other builds publish results.
         let limit_bytes = limit.unwrap_or_else(|| default_budget(&self.dir));
         for name in crate::stamps::counter_names() {
             counters.entry(name.to_owned()).or_insert(0);
@@ -9866,17 +8576,6 @@ impl Store {
         let (damaged_indexes, damaged_index_bytes) = damaged_index_summary(&self.dir);
         let remembered_files = self.stamps.approx_entries();
 
-        let ra_root = crate::sweep::ra_target_root(&self.dir);
-        let targets_storage = if let Some(path) = target {
-            let measured = crate::sweep::measure_target_storage(path)
-                .with_context(|| format!("cannot measure target directory {}", path.display()))?;
-            Some(vec![measured])
-        } else if recent {
-            let paths = self.existing_targets(&targets_incremental);
-            Some(crate::sweep::measure_targets_storage(&paths))
-        } else {
-            None
-        };
         let mut retired_dirs = 0u64;
         let mut retired_bytes = 0u64;
         for row in &targets_incremental {
@@ -9886,7 +8585,7 @@ impl Store {
         }
         targets_incremental.retain(|row| {
             let path = Path::new(&row.path);
-            (row.dirs > 0 || row.bytes > 0) && path != ra_root && path.is_dir()
+            (row.dirs > 0 || row.bytes > 0) && path.is_dir()
         });
         targets_incremental.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
 
@@ -9902,7 +8601,6 @@ impl Store {
             targets_incremental,
             retired_dirs,
             retired_bytes,
-            targets_storage,
             #[allow(clippy::unnecessary_cast)]
             filesystem_available_bytes: filesystem(&self.dir)
                 .map(|s| (s.f_bavail as u64).saturating_mul(s.f_bsize as u64)),
@@ -10488,6 +9186,7 @@ impl Store {
 
 /// Remove what interrupted commands left: object files the index does not
 /// know, dead temp staging files, and any legacy pre-0.21 lock files.
+#[cfg(test)]
 fn sweep_strays(rw: &crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Path) -> Result<()> {
     let grace = stray_grace_secs().min(60);
     let _ = sweep_legacy_locks(dir, Some(0), None);
@@ -10515,6 +9214,7 @@ fn sweep_strays(rw: &crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Path) -> Res
 /// Remove the files of cache formats before `index-v3.mdbx` (v1 and v2 SQLite
 /// indexes), respecting an optional minimum idle age so concurrent processes
 /// finishing an upgrade are never disturbed. Returns the bytes they held.
+#[cfg(test)]
 fn remove_earlier_formats(dir: &Path, min_age_secs: Option<u64>) -> u64 {
     remove_earlier_formats_checked(dir, min_age_secs).0
 }
@@ -11743,64 +10443,6 @@ mod tests {
     }
 
     #[test]
-    fn overlay_copies_check_small_lengths_and_publish_only_complete_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("input");
-        let dest = dir.path().join("nested/output");
-        let limit = 64 << 10;
-        for n in [0, 1, limit - 1, limit, limit + 1] {
-            let data: Vec<_> = (0..n).map(|x| (x % 251) as u8).collect();
-            fs::write(&src, &data).unwrap();
-            clone_or_copy_file(&src, &dest).unwrap();
-            assert_eq!(fs::read(&dest).unwrap(), data);
-            let input = || File::open(&src).unwrap();
-            let private = stage_copy(&mut input(), &dest, Some(n as u64)).unwrap();
-            assert_eq!(fs::read(private.path()).unwrap(), data);
-            fs::write(&src, b"replacement").unwrap();
-            assert_eq!(fs::read(&dest).unwrap(), data);
-            assert_eq!(fs::read(private.path()).unwrap(), data);
-            for wrong in [0, 10, 12, 65536] {
-                assert!(stage_copy(&mut input(), &dest, Some(wrong)).is_err());
-                assert_eq!(fs::read(&dest).unwrap(), data);
-            }
-        }
-    }
-
-    #[test]
-    fn verified_metadata_checks_the_staged_bytes_even_with_a_matching_stamp() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut store = Store::at(tmp.path().join("cache")).unwrap();
-        store.verify = true;
-        let src = tmp.path().join("from.rmeta");
-        let dst = tmp.path().join("to.rmeta");
-        let expected = *blake3::hash(b"valid").as_bytes();
-        fs::write(&src, b"wrong").unwrap();
-        fs::write(&dst, b"keep").unwrap();
-        // Simulate damage invisible to stat on a non-checksumming volume.
-        store
-            .stamps()
-            .put(&Stamp::of(&fs::metadata(&src).unwrap()), expected);
-        assert!(
-            store
-                .verified_overlay_file(&src, 5, expected, None)
-                .is_none()
-        );
-        assert!(
-            store
-                .restore_diag_metadata(&src, &dst, 5, expected)
-                .is_none()
-        );
-        assert_eq!(fs::read(&dst).unwrap(), b"keep");
-        fs::write(&src, b"valid").unwrap();
-        assert!(
-            store
-                .restore_diag_metadata(&src, &dst, 5, expected)
-                .is_some()
-        );
-        assert_eq!(fs::read(&dst).unwrap(), b"valid");
-    }
-
-    #[test]
     fn clone_probes_leave_preexisting_names_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let sentinel = dir
@@ -12035,7 +10677,7 @@ mod tests {
     }
 
     #[test]
-    fn orphan_representation_does_not_shadow_a_packed_diagnostic_input() {
+    fn orphan_representation_does_not_shadow_a_packed_input() {
         check_orphan_representation(true, false, true);
     }
 
@@ -12060,7 +10702,7 @@ mod tests {
     }
 
     #[test]
-    fn orphan_representation_is_verified_before_unindexed_diagnostic_use() {
+    fn orphan_representation_is_verified_before_unindexed_use() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
         store.verify = false;
@@ -12096,7 +10738,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_diagnostic_rename_keeps_the_destination_and_no_staging_file() -> Result<()> {
+    fn a_failed_rename_keeps_the_destination_and_no_staging_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::at(dir.path().join("cache"))?;
         let digest = *blake3::hash(b"good").as_bytes();
@@ -13628,7 +12270,7 @@ mod tests {
                        env_tag,
                        bits: &[u8],
                        only_there: Option<&str>,
-                       exec: Option<&[u8]>| {
+                       script_files: Option<&[u8]>| {
             let CommitOutcome::Stored(key) = store
                 .commit_with_missing(
                     "whole build",
@@ -13641,7 +12283,7 @@ mod tests {
                         env_tag,
                         kind: 1,
                         selected: Some(&TestSelection::Bits(bits.to_vec())),
-                        exec,
+                        script_files,
                         only_there,
                     },
                 )
@@ -13663,12 +12305,12 @@ mod tests {
             [5u8; 32],
             &[1],
             Some("prior target"),
-            Some(b"launch"),
+            Some(b"script_files"),
         );
-        let launch_key = crate::direct_exec::exec_key(&key);
+        let script_key = crate::script_files::record_key(&key);
         assert_eq!(
-            store.get_check_plan(&launch_key),
-            Some(crate::direct_exec::seal(&key, &manifest, b"launch"))
+            store.get_check_plan(&script_key),
+            Some(crate::script_files::seal(&key, &manifest, b"script_files"))
         );
         let stats = store.stats(false).unwrap();
         assert!(stats.unrecorded.is_none());
@@ -13695,7 +12337,7 @@ mod tests {
         let before = writes();
         assert_eq!(publish(&mut store, &mut [], env_tag, &[0], None, None), key);
         assert!(store.get_aux(index::AUX_KIND_TEST_FILES, &key).is_none());
-        assert!(store.get_check_plan(&launch_key).is_none());
+        assert!(store.get_check_plan(&script_key).is_none());
         assert_eq!(
             writes() - before,
             1,
@@ -13715,7 +12357,7 @@ mod tests {
             publish(&mut store, &mut [], env_tag, &[0], None, Some(b"fresh")),
             key
         );
-        let fresh = crate::direct_exec::seal(&key, &manifest, b"fresh");
+        let fresh = crate::script_files::seal(&key, &manifest, b"fresh");
         // Neither a failed capacity trim nor a failed variant replacement
         // may unlink the files of a record that survives the abort.
         let object = object_path(&cache, &digest, staged[0].packed);
@@ -13738,13 +12380,13 @@ mod tests {
             assert!(!wg.tx.exists(store.tables.entries, &key).unwrap());
             drop(wg);
             assert!(store.entry_still_present(&key));
-            assert_eq!(store.get_check_plan(&launch_key).as_ref(), Some(&fresh));
+            assert_eq!(store.get_check_plan(&script_key).as_ref(), Some(&fresh));
             assert_eq!(fs::read(&object).unwrap(), bytes);
         }
 
         // Retiring the entry must also remove its `builds` row and object.
         store.retire(&key);
-        assert!(store.get_check_plan(&launch_key).is_none());
+        assert!(store.get_check_plan(&script_key).is_none());
         assert_eq!(store.whole_builds(&env_tag, &[9u8; 32]).unwrap().len(), 0);
         assert!(!store.has_object(&digest));
         assert!(!object.exists());
@@ -13788,27 +12430,6 @@ mod tests {
             !object_path(&cache, &digest2, packed2).exists(),
             "failed commit must not leave moved object file orphaned"
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn command_index_keeps_only_the_environment_between_stores() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("cache");
-        let path = dir.join("index-v3.mdbx");
-        let mut index = CommandIndex::default();
-        let store = Store::at(dir.clone()).unwrap();
-        index.retain(&store);
-        drop(store);
-        assert!(Env::open_idle(&path).is_err());
-        let peer = Store::at(dir.clone()).unwrap();
-        let writer = WriteGuard::try_begin(&peer.env, &dir, "test")
-            .unwrap()
-            .unwrap();
-        writer.commit_synced(&peer.env, &peer.stamps).unwrap();
-        drop(peer);
-        index.release();
-        drop(Env::open_idle(&path).unwrap());
     }
 
     #[test]
@@ -13987,8 +12608,6 @@ mod tests {
         let mut store = Store::at(dir.clone()).unwrap();
         let names = [
             "left_to_cargo_disabled",
-            "dt_fb_other",
-            "diag_slow_goal",
             "scratch_swept_entries",
             "scratch_swept_bytes",
         ];
@@ -14352,260 +12971,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn parallel_test_workers_keep_recency_bounded_and_flush_run_markers() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
-        let mut workers = [store.for_worker(), store.for_worker()];
-        for worker in &mut workers {
-            worker.used = vec![[1; 32]; 63];
-            worker.flush_test_updates_if_needed();
-            assert_eq!(worker.pending_updates(), 63);
-        }
-        let stats = Store::flush_pool(&mut workers);
-        assert_eq!(stats.batches, 1);
-        assert_eq!(stats.failed, 0);
-        assert_eq!(store.stamps.index_writers()["hit_usage"].writes, 1);
-        workers[0].used = vec![[1; 32]; 64];
-        workers[0].flush_test_updates_if_needed();
-        assert_eq!(workers[0].pending_updates(), 0);
-        workers[1].noted.push([2; 32]);
-        workers[1].flush_test_updates_if_needed();
-        assert_eq!(workers[1].pending_updates(), 0);
-        assert_eq!(store.stamps.index_writers()["bookkeeping"].writes, 1);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn plan_batches_respect_cache_identity_and_limits() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
-        let peer = Store::at(store.dir.clone()).unwrap();
-        let other = Store::at(root.path().join("other")).unwrap();
-        let plans = [
-            PlanWrite {
-                keys: vec![vec![0; 8], vec![1; 8]],
-                deletes: vec![vec![2; 8]],
-                encoded: vec![7; 1024],
-            },
-            PlanWrite::default(),
-        ];
-        let bytes = PlanWrite::size(&plans);
-        assert_eq!(bytes, 2072);
-        assert!(plans[0].fits_after(&plans[..1]));
-        let oversized = PlanWrite {
-            keys: vec![vec![1]],
-            encoded: vec![0; PlanBatch::MAX_BYTES],
-            ..PlanWrite::default()
-        };
-        assert!(oversized.fits_after(&[]));
-        assert!(!oversized.fits_after(&plans[..1]));
-        assert!(!plans[0].fits_after(&[oversized]));
-        let mut batch = PlanBatch {
-            env: store.env.clone(),
-            bytes: PlanBatch::MAX_BYTES - bytes,
-            joined: Vec::new(),
-        };
-        assert!(batch.accepts(&peer.env, bytes));
-        assert!(!batch.accepts(&other.env, bytes));
-        assert!(!batch.accepts(&peer.env, bytes + 1));
-        let plans = Arc::new(PlanRefresh::Unit(plans));
-        for _ in 0..PlanBatch::MAX_JOINED {
-            batch.joined.push(JointWrite::Refresh(
-                plans.clone(),
-                std::sync::mpsc::channel().0,
-            ));
-        }
-        assert!(!batch.accepts(&peer.env, bytes));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn just_one_restored_plan_batch_can_publish_after_the_reply() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
-        let hits = HitPlans::default();
-        let plans = |key, value| {
-            [
-                PlanWrite {
-                    keys: vec![vec![key]],
-                    encoded: vec![value; PlanBatch::MAX_BYTES - 1],
-                    ..Default::default()
-                },
-                PlanWrite::default(),
-            ]
-        };
-        // Each batch fills on bytes with a single unit. Two successive
-        // units replace the same key. A third is ready to drain them
-        // as soon as the second compiler has received its answer.
-        hits.add(&store, plans(1, 1));
-        let writer = PlanBatch {
-            env: store.env.clone(),
-            bytes: 0,
-            joined: Vec::new(),
-        };
-        let gate = crate::ofd_lock::OfdLock::lock(&store.dir, "index-writer", 1).unwrap();
-        let (answer, receiver) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            let first = scope.spawn(|| {
-                hits.on_hit(&store, plans(1, 2), || {
-                    answer.send(()).unwrap();
-                    Err::<(), _>("disconnected")
-                })
-            });
-            let early = receiver.recv_timeout(Duration::from_secs(30));
-            // An unrelated writer must keep going without taking the
-            // second batch. Release our gate even if the reply is late.
-            let queue_free = hits.pending.try_lock().is_ok();
-            let reserved = hits.publishing.try_lock().is_err();
-            let skipped = hits.take_for(&writer).is_none();
-            let empty = store.get_check_plan(&[1]).is_none();
-            scope.spawn(|| {
-                hits.on_hit(&store, plans(3, 3), || {
-                    // The writer is free now. The update commits before
-                    // the compiler gets its answer.
-                    assert_eq!(store.get_check_plan(&[1]).unwrap()[0], 2);
-                    assert!(store.get_check_plan(&[3]).is_none());
-                });
-            });
-            drop(gate);
-            assert_eq!(first.join().unwrap(), Err("disconnected"));
-            assert!(early.is_ok() && queue_free && reserved && skipped && empty);
-        });
-        assert_eq!(store.get_check_plan(&[1]).unwrap()[0], 2);
-        assert!(store.get_check_plan(&[3]).is_none());
-        // The same nonblocking rule applies when only the queue is busy.
-        let queue = hits.pending.lock().unwrap();
-        assert!(hits.take_for(&writer).is_none());
-        drop(queue);
-        hits.flush(&store);
-        assert_eq!(store.get_check_plan(&[3]).unwrap()[0], 3);
-        assert_eq!(store.stamps.index_writers()["check_plans"].writes, 3);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn restored_plans_drain_at_the_count_and_byte_limits_and_at_exit() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
-        let peer = Store::at(store.dir.clone()).unwrap();
-        let other = Store::at(root.path().join("other")).unwrap();
-        let writes = || store.stamps.index_writers()["check_plans"].writes;
-        let hits = HitPlans::default();
-        let plans = |id: u8, size: usize| {
-            [
-                PlanWrite {
-                    keys: vec![vec![id]],
-                    encoded: vec![id; size],
-                    ..Default::default()
-                },
-                PlanWrite::default(),
-            ]
-        };
-        hits.add(&store, Default::default());
-        hits.flush(&store);
-        for id in 0..16 {
-            hits.add(&store, plans(id, 1));
-        }
-        assert_eq!(writes(), 0);
-        hits.add(&other, plans(90, 1));
-        hits.flush(&other);
-        assert_eq!(other.get_check_plan(&[90]), Some(vec![90]));
-        assert_eq!(writes(), 0);
-        hits.add(&peer, plans(16, 1));
-        assert_eq!(writes(), 1);
-        assert!(store.get_check_plan(&[16]).is_none());
-        for id in 0..16 {
-            assert_eq!(store.get_check_plan(&[id]), Some(vec![id]));
-        }
-        hits.add(&store, plans(17, PlanBatch::MAX_BYTES - 1));
-        assert_eq!(writes(), 2);
-        assert_eq!(store.get_check_plan(&[16]), Some(vec![16]));
-        // An oversized replacement drains earlier writes first.
-        hits.add(&store, plans(17, PlanBatch::MAX_BYTES));
-        assert_eq!(writes(), 4);
-        assert_eq!(
-            store.get_check_plan(&[17]).unwrap().len(),
-            PlanBatch::MAX_BYTES
-        );
-        hits.flush(&peer);
-        hits.flush(&store);
-        assert_eq!(
-            store.get_check_plan(&[17]).unwrap().len(),
-            PlanBatch::MAX_BYTES
-        );
-        assert_eq!(writes(), 4);
-        assert!(store.get_check_plan(&[90]).is_none());
-        assert!(other.get_check_plan(&[16]).is_none());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn restored_plan_retry_keeps_both_families_of_each_unit_atomic() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
-        let hits = HitPlans::default();
-        for id in 0..3 {
-            hits.add(
-                &store,
-                [
-                    PlanWrite {
-                        keys: vec![vec![id]],
-                        encoded: vec![id],
-                        ..Default::default()
-                    },
-                    PlanWrite {
-                        keys: vec![vec![id; if id == 1 { 65536 } else { 2 }]],
-                        encoded: vec![id, id],
-                        ..Default::default()
-                    },
-                ],
-            );
-        }
-        hits.flush(&store);
-        for id in [0, 2] {
-            assert_eq!(store.get_check_plan(&[id]), Some(vec![id]));
-            assert_eq!(store.get_check_plan(&[id, id]), Some(vec![id, id]));
-        }
-        assert!(store.get_check_plan(&[1]).is_none());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn unrelated_plan_variants_stay_in_the_index_until_a_trim_is_due() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
-        store.put_check_plans(&[(b"va", b"a"), (b"vb", b"b"), (b"xa", b"x")]);
-        let read = |key: &[u8], cap| store.plan_variants_for_write(b"v", key, cap);
-        assert!(read(b"vc", 3).is_empty());
-        assert_eq!(read(b"vb", 2), [(b"vb".to_vec(), b"b".to_vec())]);
-        assert_eq!(read(b"vc", 2), store.list_check_plan_entries(b"v"));
-        assert_eq!(read(b"vb", 1).len(), 2);
-        assert_eq!(store.list_check_plans(b"v"), [b"a".to_vec(), b"b".to_vec()]);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fresh_plan_retry_preserves_independent_updates_and_atomic_keys() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
-        let mut updates: Vec<_> = (0..3u8)
-            .map(|id| PlanWrite {
-                keys: vec![vec![id], vec![id; if id == 1 { 65536 } else { 2 }]],
-                encoded: vec![id],
-                ..Default::default()
-            })
-            .collect();
-        store.flush_fresh_plans(&mut updates);
-        assert!(updates.is_empty());
-        for id in [0, 2] {
-            assert_eq!(store.get_check_plan(&[id]), Some(vec![id]));
-            assert_eq!(store.get_check_plan(&[id; 2]), Some(vec![id]));
-        }
-        assert!(store.get_check_plan(&[1]).is_none());
-    }
-
     #[test]
     #[cfg(target_os = "linux")]
     fn a_waiting_compiler_can_read_the_published_recipe_before_sync_and_retirement() -> Result<()> {
@@ -14640,7 +13005,7 @@ mod tests {
                 &detail,
                 3,
                 &mut [],
-                RecordIndex::Plans(&[]),
+                RecordIndex::Unit,
                 &mut queue,
             )?;
             assert!(matches!(outcome, CommitOutcome::Stored(k) if k == key));
@@ -14684,7 +13049,7 @@ mod tests {
                 &detail,
                 3,
                 &mut [],
-                RecordIndex::Plans(&[]),
+                RecordIndex::Unit,
                 &mut None,
             )?;
             assert_eq!(store.candidates(&recipe)?.len(), 1);
@@ -14723,8 +13088,6 @@ mod tests {
         });
         store.set_shared_stamps(shared.clone());
         let detail = crate::command::encode_detail(0, b"output", b"");
-        let out = [1; 32];
-        let stdout = [2; 32];
         for state in [false, true] {
             let entry = Manifest {
                 detail: *blake3::hash(&detail).as_bytes(),
@@ -14739,11 +13102,7 @@ mod tests {
                     replace: &[],
                 }
             } else {
-                RecordIndex::Script {
-                    out,
-                    stdout,
-                    program: [5; 32],
-                }
+                RecordIndex::Unit
             };
             let mut writer = store.for_worker();
             // Do not move the next deadline while a sync is in progress.
@@ -14762,18 +13121,43 @@ mod tests {
             )?;
             assert!(matches!(result, CommitOutcome::Stored(k) if k == key));
             assert_eq!(store.candidates(&recipe)?[0].key, key);
-            let ro = store.env.begin_ro()?;
-            let (kind, binding) = if state {
-                (index::AUX_KIND_STATE_ORIGIN, key)
-            } else {
-                (index::AUX_KIND_SCRIPT_INPUTS, out)
-            };
-            assert!(index::aux_get(&ro, &store.tables, kind, &binding).is_some());
+            assert_eq!(
+                store.get_aux(index::AUX_KIND_STATE_ORIGIN, &key).is_some(),
+                state
+            );
         }
         shared.join_sync();
         let counters = store.stamps.read_counters();
         assert!(counters.contains(&("index_worker_syncs", 2)));
         assert!(counters.contains(&("index_elapsed_syncs", 2)));
+        Ok(())
+    }
+
+    #[test]
+    fn publishers_only_join_the_same_index_within_both_batch_limits() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::at(tmp.path().join("index"))?;
+        let peer = Store::at(store.dir.clone())?;
+        let other = Store::at(tmp.path().join("other"))?;
+        let queue = Mutex::new(Vec::new());
+        for (size, slots) in [
+            (Batch::<usize>::MAX_BYTES - 1, 1),
+            (1, Batch::<usize>::MAX_JOINED),
+        ] {
+            let mut leader = Batch::enroll(&queue, &store.env, size, || unreachable!()).unwrap();
+            let mut separate = Batch::enroll(&queue, &other.env, 1, || unreachable!()).unwrap();
+            for id in 0..slots {
+                assert!(Batch::enroll(&queue, &peer.env, 1, || id).is_none());
+            }
+            let next = Batch::enroll(&queue, &peer.env, 1, || unreachable!()).unwrap();
+            assert!(separate.take().unwrap().joined.is_empty());
+            assert_eq!(
+                leader.take().unwrap().joined,
+                (0..slots).collect::<Vec<_>>()
+            );
+            drop(next);
+            assert!(queue.lock().unwrap().is_empty());
+        }
         Ok(())
     }
 
@@ -15001,27 +13385,18 @@ mod tests {
                                     .expect("joined publication still waiting for sync");
                             })));
                         }
-                        let plans = [PlanWrite {
-                            keys: vec![
-                                vec![id as u8],
-                                vec![id as u8; if invalid { 65536 } else { 2 }],
-                            ],
-                            encoded: vec![id as u8; 27],
-                            ..Default::default()
-                        }];
+                        // Force MDBX to reject one subscriber's bookkeeping
+                        // after the shared writer has claimed its objects.
+                        if invalid {
+                            worker.counts.insert("x".repeat(65536), 1);
+                        }
                         let secondary = if state {
                             RecordIndex::State {
                                 replace: &earlier,
                                 origin: (!independent).then_some(origin.as_path()),
                             }
-                        } else if id == 1 {
-                            RecordIndex::Script {
-                                out: recipe,
-                                stdout: [35; 32],
-                                program: [45; 32],
-                            }
                         } else {
-                            RecordIndex::Plans(&plans)
+                            RecordIndex::Unit
                         };
                         let mut result = worker.commit_queued(
                             if state {
@@ -15130,8 +13505,6 @@ mod tests {
                 counters.get("index_publish_retry").copied().unwrap_or(0),
                 retries as u64
             );
-            let report = crate::report(&store.stats(false).unwrap());
-            assert!(report.contains(&format!("Grouped    {joined} publications joined another writer's commit, {retries} retried separately")), "{report}");
             let ro = store.env.begin_ro().unwrap();
             if case == Pending {
                 let retired = index::get_counter_ro(&ro, &store.tables, b"evicted").unwrap();
@@ -15173,513 +13546,9 @@ mod tests {
                             root.path().join("incremental").as_os_str().as_bytes()
                         );
                     }
-                } else if i == 1 {
-                    let (_, value) = store
-                        .get_aux(index::AUX_KIND_SCRIPT_INPUTS, &recipe)
-                        .unwrap();
-                    assert_eq!(
-                        value,
-                        crate::scripts_cache::plan_input_value(&[35; 32], &recipe, &key, &[45; 32])
-                    );
-                } else {
-                    assert_eq!(
-                        store.get_check_plan(&[i as u8]),
-                        (!invalid).then(|| vec![i as u8; 27])
-                    );
                 }
             }
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn publications_take_the_hit_plans_that_fit_in_order_and_retry_on_abort() {
-        for (count, bytes, invalid, different, joined) in [
-            (1, 8, false, false, 1),
-            (15, 8, false, false, 15),
-            (16, 8, false, false, 15),
-            (2, PlanBatch::MAX_BYTES / 2 - 1, false, false, 1),
-            (1, PlanBatch::MAX_BYTES - 1, false, false, 0),
-            (2, 8, false, true, 0),
-            (3, 8, true, false, 3),
-            (16, 8, true, false, 15),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let dir = root.path().join("cache");
-            let shared = Arc::new(SharedStamps::new());
-            let mut store = Store::at(dir.clone()).unwrap();
-            store.set_shared_stamps(shared.clone());
-            let reader = Store::at(if different {
-                root.path().join("other")
-            } else {
-                dir
-            })
-            .unwrap();
-            for id in 0..count {
-                let mut plans = [
-                    PlanWrite {
-                        keys: vec![vec![id]],
-                        encoded: vec![id; bytes],
-                        ..Default::default()
-                    },
-                    PlanWrite::default(),
-                ];
-                if invalid && id == 1 {
-                    plans[1].keys.push(vec![id; 65536]);
-                }
-                shared.hit_plans.add(&reader, plans);
-            }
-            let record = Manifest {
-                detail: *blake3::hash(b"unit").as_bytes(),
-                ..Default::default()
-            };
-            let key = store
-                .commit("Rust compiler", &[55; 32], &record, b"unit", 10, &mut [])
-                .unwrap()
-                .unwrap();
-            assert!(store.entry(&key).unwrap().is_some());
-            for id in 0..count {
-                assert_eq!(
-                    store.get_check_plan(&[id]).is_some(),
-                    id < joined && !(invalid && id == 1)
-                );
-            }
-            let left = count - joined;
-            assert_eq!(
-                shared
-                    .hit_plans
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|q| (q.joined.len(), q.bytes)),
-                (left > 0).then_some((usize::from(left), usize::from(left) * (1 + bytes)))
-            );
-            shared.hit_plans.flush(&reader);
-            for id in 0..count {
-                let plan = reader.get_check_plan(&[id]);
-                assert_eq!(plan, (!(invalid && id == 1)).then(|| vec![id; bytes]));
-                if different {
-                    assert!(store.get_check_plan(&[id]).is_none());
-                }
-            }
-            let stats = reader.stamps.index_writers();
-            assert_eq!(
-                stats["check_plans"].writes,
-                u64::from(left > 0) + if invalid { u64::from(joined - 1) } else { 0 }
-            );
-            let counters: BTreeMap<_, _> = store.stamps.read_counters().into_iter().collect();
-            assert_eq!(
-                counters
-                    .get(if invalid {
-                        "index_plan_retry"
-                    } else {
-                        "index_plan_joined"
-                    })
-                    .copied()
-                    .unwrap_or(0),
-                u64::from(joined)
-            );
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_short_plan_batch_cannot_skip_a_replacement_or_its_delete() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
-        let hits = HitPlans::default();
-        let write = |key: u8, val: u8| PlanWrite {
-            keys: vec![vec![key]],
-            encoded: vec![val],
-            ..Default::default()
-        };
-        hits.add(&store, [write(0, 1), write(1, 1)]);
-        hits.add(&store, [write(0, 2), write(1, 2)]);
-        hits.add(
-            &store,
-            [
-                PlanWrite {
-                    deletes: vec![vec![1]],
-                    ..Default::default()
-                },
-                write(2, 3),
-            ],
-        );
-        let mut writer = PlanBatch {
-            env: store.env.clone(),
-            bytes: PlanBatch::MAX_BYTES - 7,
-            joined: Vec::new(),
-        };
-        // Three bytes would fit the last unit. It must stay behind
-        // the four-byte unit that replaces both of the first two keys.
-        let (batch, order) = hits.take_for(&writer).unwrap();
-        assert_eq!((batch.bytes, batch.joined.len()), (4, 1));
-        writer.bytes = 0;
-        assert!(hits.take_for(&writer).is_none());
-        HitPlans::publish(&store, batch, None, false);
-        assert_eq!(store.get_check_plan(&[1]), Some(vec![1]));
-        drop(order);
-        let (batch, _order) = hits.take_for(&writer).unwrap();
-        assert_eq!((batch.bytes, batch.joined.len()), (7, 2));
-        HitPlans::publish(&store, batch, None, false);
-        assert_eq!(store.get_check_plan(&[0]), Some(vec![2]));
-        assert!(store.get_check_plan(&[1]).is_none());
-        assert_eq!(store.get_check_plan(&[2]), Some(vec![3]));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_refresh_accepts_one_publication_only_from_its_own_index() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
-        let peer = Store::at(store.dir.clone()).unwrap();
-        let other = Store::at(root.path().join("other")).unwrap();
-        let shared = SharedStamps::new();
-        let mut leader =
-            PlanBatch::enroll(&shared.waiting_plans, &store.env, 32, || unreachable!()).unwrap();
-        let separate = |env: &Env| {
-            assert!(
-                shared
-                    .enroll_publication(env, 1, || unreachable!())
-                    .is_some()
-            );
-        };
-        separate(&other.env);
-        assert!(
-            shared
-                .enroll_publication(&peer.env, 1, || JointWrite::Publish {
-                    limit: 1024,
-                    apply: Box::new(|_, _, _| unreachable!()),
-                    reply: std::sync::mpsc::channel().0,
-                })
-                .is_none()
-        );
-        separate(&peer.env);
-        let batch = leader.take().unwrap();
-        assert_eq!((batch.joined.len(), batch.bytes), (1, 33));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn concurrent_plan_refreshes_commit_together_and_retry_individually() {
-        use crate::ofd_lock::OfdLock;
-        // Hold the writer while peers arrive. Exercise both caps, including
-        // requests that arrive after the first batch has filled.
-        for (count, bytes, fail, mixed, publisher, commits) in [
-            (4, 5, false, false, None, 1),
-            (4, 5, true, false, None, 3),
-            (36, 5, false, false, None, 3),
-            (6, 400 * 1024, false, false, None, 3),
-            (8, 5, false, true, None, 1),
-            (8, 5, true, true, None, 7),
-            (8, 5, false, true, Some(0), 1),
-            (8, 5, true, true, Some(0), 7),
-            // A script invalidation queues first. The failing update
-            // arrives after the publisher and rolls back its files too.
-            (8, 5, false, true, Some(1), 1),
-            (8, 5, true, true, Some(1), 7),
-            (8, 5, true, true, Some(2), 7),
-            // A plan, a publication, then another plan in one transaction.
-            (3, 5, false, false, Some(1), 1),
-            (17, 5, false, false, Some(16), 2),
-            (2, PlanBatch::MAX_BYTES - 8, false, false, Some(1), 2),
-        ] {
-            let check_order = !mixed && publisher == Some(1) && commits == 1;
-            let root = tempfile::tempdir().unwrap();
-            let dir = root.path().join("cache");
-            let store = Store::at(dir.clone()).unwrap();
-            let shared = Arc::new(SharedStamps::new());
-            let peers: Vec<_> = (0..count)
-                .map(|_| {
-                    let mut peer = Store::open_at(dir.clone()).unwrap();
-                    peer.set_shared_stamps(shared.clone());
-                    peer
-                })
-                .collect();
-            let writes = || {
-                store
-                    .stamps
-                    .read_counters()
-                    .into_iter()
-                    .find_map(|(name, count)| (name == "index_writes").then_some(count))
-                    .unwrap_or(0)
-            };
-            // The first new entry can complete the legacy format sweep.
-            // Make this a current-format cache so its one-time cleanup
-            // transaction stays out of the publication and plan counts.
-            if publisher.is_some() {
-                let mut tx = store.env.begin_rw().unwrap();
-                index::set_u64_setting(&mut tx, &store.tables, b"legacy_cleaned", 3).unwrap();
-                tx.commit().unwrap();
-            }
-            let initial = writes();
-            std::thread::scope(|scope| {
-                let gate = OfdLock::lock(&dir, "index-writer", 0).unwrap();
-                // Stop the first writer just after commit. Joined plan
-                // readers must be able to finish before periodic sync.
-                let (read, ready) = std::sync::mpsc::channel();
-                let mut wait = (mixed && !fail).then_some(ready);
-                for (id, peer) in peers.into_iter().enumerate() {
-                    let before_sync = wait.take();
-                    let path = root.path().join("result");
-                    let read = read.clone();
-                    let worker = scope.spawn(move || {
-                        if let Some(ready) = before_sync {
-                            index::BEFORE_SYNC.set(Some(Box::new(move || {
-                                for _ in 1..count {
-                                    ready
-                                        .recv_timeout(Duration::from_secs(10))
-                                        .expect("joined plan reader still waiting for sync");
-                                }
-                            })));
-                        }
-                        let invalid = fail && id == 2;
-                        if publisher == Some(id) {
-                            let mut peer = peer;
-                            fs::write(&path, b"published bytes").unwrap();
-                            let file = peer.stage(&path, &Roots::default()).unwrap();
-                            let object = object_path(&peer.dir, &file.digest, file.packed);
-                            let record = Manifest {
-                                detail: *blake3::hash(b"unit").as_bytes(),
-                                outputs: vec![crate::manifest::Output {
-                                    root: crate::roots::ABSOLUTE,
-                                    path,
-                                    digest: file.digest,
-                                    size: file.size,
-                                    mode: file.mode,
-                                    encoding: file.encoding,
-                                }],
-                                ..Default::default()
-                            };
-                            let recipe = [55; 32];
-                            // Overwrite the preceding plan. The following
-                            // refresh must in turn overwrite our second key.
-                            let plans = [PlanWrite {
-                                keys: vec![vec![0], vec![2; if invalid { 65536 } else { 1 }]],
-                                encoded: b"published".to_vec(),
-                                ..Default::default()
-                            }];
-                            let secondary = if check_order || invalid {
-                                &plans[..]
-                            } else {
-                                &[]
-                            };
-                            let published = peer.commit_with_missing(
-                                "Rust compiler",
-                                &recipe,
-                                &record,
-                                b"unit",
-                                10,
-                                &mut [file],
-                                RecordIndex::Plans(secondary),
-                            );
-                            if invalid {
-                                assert!(published.is_err());
-                                assert!(peer.candidates(&recipe).unwrap().is_empty());
-                                assert!(peer.get_check_plan(&[0]).is_none());
-                                assert!(!object.exists());
-                                return;
-                            }
-                            let CommitOutcome::Stored(key) = published.unwrap() else {
-                                panic!("publication failed");
-                            };
-                            assert!(peer.entry(&key).unwrap().is_some());
-                            assert!(object.is_file());
-                            if mixed && id != 0 && !fail {
-                                read.send(()).unwrap();
-                            }
-                            return;
-                        }
-                        if mixed && (id % 2 == 1 || id == 0) {
-                            let out = [id as u8; 32];
-                            let value = (id % 4 == 1).then_some([id as u8; 128]);
-                            peer.refresh_script_inputs(out, value);
-                            let (_, actual) =
-                                peer.get_aux(index::AUX_KIND_SCRIPT_INPUTS, &out).unwrap();
-                            assert_eq!(actual, value.map(|v| v.to_vec()).unwrap_or_default());
-                            if id != 0 && !fail {
-                                read.send(()).unwrap();
-                            }
-                            return;
-                        }
-                        let key = vec![id as u8];
-                        let check = PlanWrite {
-                            keys: vec![key.clone()],
-                            encoded: vec![id as u8; bytes],
-                            ..Default::default()
-                        };
-                        let build = PlanWrite {
-                            // MDBX rejects oversized keys. The earlier check
-                            // in this same request must roll back too.
-                            keys: vec![vec![id as u8; if invalid { 65536 } else { 2 }]],
-                            encoded: b"build".to_vec(),
-                            ..Default::default()
-                        };
-                        peer.refresh_unit_plans([check, build]);
-                        let expected = if check_order && id == 0 {
-                            Some(b"published".to_vec())
-                        } else {
-                            (!invalid).then(|| vec![id as u8; bytes])
-                        };
-                        assert_eq!(peer.get_check_plan(&key), expected);
-                        assert_eq!(
-                            peer.get_check_plan(&[id as u8; 2]),
-                            (!invalid).then(|| b"build".to_vec())
-                        );
-                        if mixed && !fail {
-                            read.send(()).unwrap();
-                        }
-                    });
-                    let start = std::time::Instant::now();
-                    let queued = || {
-                        let plans = shared
-                            .waiting_plans
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .flatten()
-                            .map(|batch| 1 + batch.joined.len())
-                            .sum::<usize>();
-                        plans
-                            + shared
-                                .waiting_units
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .flatten()
-                                .map(|batch| 1 + batch.joined.len())
-                                .sum::<usize>()
-                    };
-                    while queued() != id + 1 {
-                        assert!(
-                            start.elapsed() < Duration::from_secs(20),
-                            "worker {id} did not join"
-                        );
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    assert!(!worker.is_finished());
-                }
-                assert_eq!(writes(), initial);
-                drop(gate);
-            });
-            assert!(shared.waiting_plans.lock().unwrap().is_empty());
-            assert!(shared.waiting_units.lock().unwrap().is_empty());
-            if fail && publisher == Some(0) {
-                // The valid plan requests can join one another on retry.
-                assert!((2..=commits).contains(&(writes() - initial)));
-            } else {
-                assert_eq!(writes() - initial, commits);
-            }
-            if publisher == Some(0) {
-                let counters: BTreeMap<_, _> = store.stamps.read_counters().into_iter().collect();
-                let name = if fail {
-                    "index_plan_retry"
-                } else {
-                    "index_plan_joined"
-                };
-                assert_eq!(counters.get(name).copied(), Some((count - 1) as u64));
-            } else if publisher.is_some() {
-                let counters: BTreeMap<_, _> = store.stamps.read_counters().into_iter().collect();
-                let name = if fail {
-                    "index_publish_retry"
-                } else {
-                    "index_publish_joined"
-                };
-                assert_eq!(
-                    counters.get(name).copied().unwrap_or(0),
-                    u64::from(fail || commits == 1)
-                );
-                assert_eq!(
-                    store.stamps.index_writers()["publish"].writes,
-                    u64::from(!(fail && publisher == Some(2)))
-                );
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn both_plan_families_commit_once_and_empty_updates_skip_the_writer() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().join("cache")).unwrap();
-        let stamps = store.stamps.clone();
-        let writes = || {
-            stamps
-                .read_counters()
-                .into_iter()
-                .find_map(|(name, count)| (name == "index_writes").then_some(count))
-                .unwrap_or(0)
-        };
-        store.put_check_plans(&[(b"old-check", b"a"), (b"old-build", b"b")]);
-        let initial = writes();
-        let check = PlanWrite {
-            keys: vec![
-                b"workspace-check".to_vec(),
-                b"repo-check".to_vec(),
-                b"by-rmeta".to_vec(),
-            ],
-            encoded: b"check".to_vec(),
-            deletes: vec![b"old-check".to_vec()],
-        };
-        let build = PlanWrite {
-            keys: vec![b"workspace-build".to_vec(), b"repo-build".to_vec()],
-            encoded: b"build".to_vec(),
-            deletes: vec![b"old-build".to_vec()],
-        };
-        store.put_unit_plans(&[check, build]);
-        assert_eq!(writes(), initial + 1);
-        for key in ["workspace-check", "repo-check", "by-rmeta"] {
-            assert_eq!(store.get_check_plan(key.as_bytes()).unwrap(), b"check");
-        }
-        for key in ["workspace-build", "repo-build"] {
-            assert_eq!(store.get_check_plan(key.as_bytes()).unwrap(), b"build");
-        }
-        assert!(store.get_check_plan(b"old-check").is_none());
-        assert!(store.get_check_plan(b"old-build").is_none());
-        store.put_unit_plans(&[PlanWrite::default(), PlanWrite::default()]);
-        assert_eq!(writes(), initial + 1);
-    }
-
-    #[test]
-    fn cache_maintenance_does_not_prune_a_linked_test_tree() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("cache");
-        let mut store = Store::at(cache.clone()).unwrap();
-        let outside = dir.path().join("elsewhere");
-        fs::create_dir_all(outside.join("shared")).unwrap();
-        let data = outside.join("shared/existing");
-        fs::write(&data, b"keep").unwrap();
-        let folder = cache.join("direct-test");
-        std::os::unix::fs::symlink(&outside, &folder).unwrap();
-        store.prune(Some(0)).unwrap();
-        assert_eq!(fs::read(&data).unwrap(), b"keep");
-        fs::remove_file(&folder).unwrap();
-        fs::create_dir_all(folder.join("shared")).unwrap();
-        fs::write(folder.join("shared/old"), b"remove").unwrap();
-        store.prune(Some(0)).unwrap();
-        assert!(!folder.join("shared").exists());
-    }
-
-    #[test]
-    fn cache_maintenance_does_not_prune_linked_analyzer_logs() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("cache");
-        let outside = dir.path().join("elsewhere");
-        fs::create_dir_all(&cache).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        for i in 0..14 {
-            let file = File::create(outside.join(format!("backend-{i}.log"))).unwrap();
-            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
-        }
-        let logs = cache.join("rust-analyzer");
-        std::os::unix::fs::symlink(&outside, &logs).unwrap();
-        let sweep = || crate::sweep::sweep_ra_logs_at(&cache, SystemTime::now());
-        assert_eq!(sweep(), 0);
-        assert_eq!(fs::read_dir(&outside).unwrap().count(), 14);
-        fs::remove_file(&logs).unwrap();
-        fs::rename(&outside, &logs).unwrap();
-        assert_eq!(sweep(), 2);
     }
 
     #[test]
@@ -17628,7 +15497,9 @@ mod tests {
             (mistaken.name.as_str(), mistaken.kind),
             ("libother.rlib", "Rust compiler")
         );
-        assert_eq!(store.next_victims(false).unwrap().len(), 1);
+        let ro = store.env.begin_ro().unwrap();
+        let batch = crate::retain::choose(&ro, &store.tables, now(), 64).unwrap();
+        assert_eq!(batch.victims.len(), 1);
     }
 
     /// A command line keeps so many results. The one that goes for the
@@ -18165,16 +16036,20 @@ mod tests {
         fs::write(&path, vec![17; reused[0].stored as usize]).unwrap();
         assert!(matches!(
             store.commit_with_missing("whole build", &[2;32], &manifest, &detail, 20,
-                &mut reused, RecordIndex::Plans(&[])).unwrap(),
+                &mut reused, RecordIndex::Unit).unwrap(),
             CommitOutcome::Missing(ref missing) if missing == &[digest]
         ));
         // Commit referencing `digest` with empty `staged` reports `Missing` cleanly.
         let mut staged2: Vec<Staged> = Vec::new();
-        let plans = [PlanWrite {
-            keys: vec![b"test-plan".to_vec()],
-            encoded: b"verified".to_vec(),
-            deletes: Vec::new(),
-        }];
+        let secondary = RecordIndex::Build {
+            env_tag: [4; 32],
+            kind: 1,
+            selected: None,
+            script_files: Some(b"verified"),
+            only_there: None,
+        };
+        let key = manifest.encode_with_key(&[2; 32]).unwrap().0;
+        let script_key = crate::script_files::record_key(&key);
         match store
             .commit_with_missing(
                 "whole build",
@@ -18183,7 +16058,7 @@ mod tests {
                 &detail,
                 20,
                 &mut staged2,
-                RecordIndex::Plans(&plans),
+                secondary,
             )
             .unwrap()
         {
@@ -18191,7 +16066,7 @@ mod tests {
             other => panic!("expected Missing, got {:?}", std::mem::discriminant(&other)),
         }
 
-        assert!(store.get_check_plan(b"test-plan").is_none());
+        assert!(store.get_check_plan(&script_key).is_none());
         // Re-stage from disk unconditionally and retry commit -> succeeds!
         let restaged = store.restage_many(&[out_file.as_path()], &roots);
         assert_eq!(restaged.len(), 1);
@@ -18207,7 +16082,7 @@ mod tests {
                 &detail,
                 20,
                 &mut staged2,
-                RecordIndex::Plans(&plans),
+                secondary,
             )
             .unwrap()
         {
@@ -18217,7 +16092,10 @@ mod tests {
                 std::mem::discriminant(&other)
             ),
         }
-        assert_eq!(store.get_check_plan(b"test-plan").unwrap(), b"verified");
+        assert_eq!(
+            store.get_check_plan(&script_key),
+            Some(crate::script_files::seal(&key, &manifest, b"verified"))
+        );
         assert!(store.has_object(&digest));
     }
 
@@ -18716,8 +16594,7 @@ mod tests {
         assert_eq!(stats2.damaged_index_bytes, group2_bytes);
 
         // `prune(Some(0))` clears remaining damaged indexes immediately.
-        let report = store.prune(Some(0))?;
-        assert_eq!(report.damaged_bytes, group2_bytes);
+        assert_eq!(store.prune(Some(0))?, group2_bytes);
         assert!(!d2.exists() && !d2_why.exists());
         let stats3 = store.stats(false)?;
         assert_eq!(stats3.damaged_indexes, 0);
@@ -18860,7 +16737,7 @@ mod tests {
             &detail,
             10,
             &mut staged,
-            RecordIndex::Plans(&[]),
+            RecordIndex::Unit,
         )?;
         drop(gate);
         assert!(
@@ -18916,7 +16793,7 @@ mod tests {
                     &worker_detail,
                     10,
                     &mut worker_staged,
-                    RecordIndex::Plans(&[]),
+                    RecordIndex::Unit,
                 )
                 .unwrap();
             let _ = done_tx.send((outcome, worker_staged));
@@ -18979,7 +16856,7 @@ mod tests {
             &detail,
             10,
             &mut worker_staged,
-            RecordIndex::Plans(&[]),
+            RecordIndex::Unit,
         )?;
         assert!(
             matches!(stored, CommitOutcome::Stored(_)),
@@ -19079,7 +16956,7 @@ mod tests {
                     &worker_detail,
                     10,
                     &mut batch,
-                    RecordIndex::Plans(&[]),
+                    RecordIndex::Unit,
                 )
                 .unwrap();
             let _ = done_tx.send((outcome, batch));
@@ -19159,7 +17036,7 @@ mod tests {
         let err = store.group(
             wg,
             None,
-            vec![JointWrite::Publish {
+            vec![JointWrite {
                 limit: store.budget()?,
                 apply: Box::new(move |store, wg, guard| {
                     assert!(prepared.claim(&wg.tx, &store.tables, guard)?);
@@ -19167,7 +17044,6 @@ mod tests {
                 }),
                 reply: reply_tx,
             }],
-            &[],
             &mut queue,
         );
         assert!(err.is_err());
@@ -19176,7 +17052,7 @@ mod tests {
             .expect("follower wakeup check did not complete");
         watcher.join().unwrap();
 
-        // 2. Two concurrent `Plans` units sharing an identical output (such as
+        // 2. Two concurrent units sharing an identical output (such as
         // two binary crates' 0-byte `.rmeta` files) must leave every committed
         // object intact on disk even if a colliding pre-link triggers `group()`
         // rollback and retry.
@@ -19232,7 +17108,7 @@ mod tests {
                 &d_tool,
                 10,
                 &mut tool_staged,
-                RecordIndex::Plans(&[]),
+                RecordIndex::Unit,
             )
         });
         let h_app = std::thread::spawn(move || {
@@ -19243,7 +17119,7 @@ mod tests {
                 &d_app,
                 10,
                 &mut app_staged,
-                RecordIndex::Plans(&[]),
+                RecordIndex::Unit,
             )
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -19395,7 +17271,7 @@ mod tests {
                     &worker_detail,
                     10,
                     &mut batch,
-                    RecordIndex::Plans(&[]),
+                    RecordIndex::Unit,
                 )
                 .unwrap();
             let _ = done_tx.send(outcome);

@@ -213,15 +213,6 @@ mod imp {
         Ok(())
     }
 
-    /// Show the compiler private copies of editor files or generated directories.
-    pub fn attach_files(cmd: &mut Command, files: &[(PathBuf, PathBuf)]) -> io::Result<()> {
-        let plan = Plan::bindings(files.iter().map(|(a, b)| (a.as_path(), b.as_path())))?;
-        unsafe {
-            cmd.pre_exec(move || plan.enter());
-        }
-        Ok(())
-    }
-
     /// Enter a private unprivileged user+mount namespace in the current process
     /// right before `exec()` (when no `fork()` precedes `unshare()`).
     ///
@@ -352,8 +343,6 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use imp::attach_files;
 pub(crate) use imp::can_enter;
 pub use imp::{Plan, attach, attach_shown, available, enter_for_exec};
 

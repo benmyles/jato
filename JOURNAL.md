@@ -1,5 +1,33 @@
 # Work journal
 
+## 2026-12-26 · Two commands
+
+The API for 0.23.0 has two modes and six actions. Cargo selects and runs
+programs, tests and benchmarks. Removed the editor and watcher, direct
+diagnostic and program launch paths, and the maintenance interface.
+
+The new policy supersedes the initial live-only trial below. A development
+test executable can be skipped after a successful observed invocation.
+A two-crate trial skipped both executables, then reran just the edited
+crate. Cargo mode ran both twice. A runtime fixture changed without a
+compiler miss and the executable reported the failure. Advisory locks
+and reads from stdin are observed separately for development tests.
+
+In an Olo color conversion example, the cold Cargo build with the inherited
+development optimization levels used 56.0 CPU seconds. At optimization
+level zero it used 13.6. Median CPU time for two million conversions went
+from 28.5 to 36.9 ms, with identical output. This is one workload. The
+four edits reused 14 compiler invocations apiece. Keeping one Btrfs tree
+per checkout and omitting throwaway incremental state reduced the median
+private build CPU per edit from 3.0 to 2.3 s. A warm ordinary target took
+1.8 s. Host load varied substantially.
+
+An image change on admission can start Jato a second time. Taking the
+installation lease before setting the dev environment fixed the shared
+view in that case. The first CLI preview passed the 51-command comparison
+with fresh Cargo (seed 810811). The first suite on the new CLI also found
+old command expectations and missing pre-execution checks in warm targets.
+
 ## 2026-12-26 · Managed builds
 
 An earlier Jato let an in-place compiler change give a script one answer

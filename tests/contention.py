@@ -42,7 +42,7 @@ def wait_until(predicate, why):
 def check(root, label):
     log = base / (root.name + "-" + label + ".log")
     cmd_env = dict(env, JATO_LOG=str(log), CARGO_TARGET_DIR=str(root / "target"))
-    cmd = [jato, "check", "--lib"]
+    cmd = [jato, "cargo", "check", "--lib"]
     if mode == "writers" and root.name in ("project1", "project3") and env.get("JATO_TEST_PID_NAMESPACES") == "1":
         # Two clients see themselves as PID 1, alongside ordinary users of
         # the same cache. Requires unprivileged user and mount namespaces.
@@ -172,7 +172,7 @@ os.execvp(sys.argv[1], sys.argv[1:])
     shutil.copytree(p, other, ignore=shutil.ignore_patterns("target"))
     (other / "leaf/src/lib.rs").write_text("pub const N: u32 = 3;")
     cmd_env = dict(env, CARGO_TARGET_DIR=str(p / "target"), JATO_TEST_DOUBT="forced", JATO_LOG=str(base/"doubt.log"))
-    subprocess.run([jato, "check", "--lib"], cwd=other, env=cmd_env, check=True, capture_output=True)
+    subprocess.run([jato, "cargo", "check", "--lib"], cwd=other, env=cmd_env, check=True, capture_output=True)
     retry_log = (base / "doubt.log").read_text()
     assert retry_log.count("Cargo did not remake forced.") == 1, retry_log
     assert retry_log.count("so Cargo runs once more") == 1, retry_log

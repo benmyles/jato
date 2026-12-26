@@ -1,87 +1,59 @@
-# Managed builds
+# How dev builds work
 
-Run `jato managed build` in the same place you run Cargo. To use this policy
-for a whole shell or job, set `JATO_MANAGED=1` before the ordinary Jato
-build, check, Clippy, run, bench or test command. Each workspace has a
-private target beside the cache. Checkouts using one cache have separate
-locks and separate writable files.
+Use `jato dev build` in the original checkout and every worktree. Jato
+never counts worktrees to decide whether to change the build environment.
+Adding a worktree leaves existing targets and the cache intact.
 
-```sh
-jato managed check --workspace --locked
-jato managed test -p parser --lib
-jato managed build --release
-"$(jato managed path)/release/my-program"
-jato managed clean
-```
+## One writer per checkout
 
-`jato managed path` waits for the current writer, recovers interrupted
-work and prints the absolute target. The path stays the same. Its contents
-belong to the last successful command here, including the selection and
-profile of that command. Read them after the build ends and before starting
-another one. Keep your own files elsewhere. `jato managed clean` removes the
-working files, leaving the object cache and ordinary Cargo target intact.
+The canonical workspace and cache paths identify a private directory
+beside the cache. Its ownership marker and lock protect the current
+generation. A writer moves the previous generation aside, creates an
+empty one and runs Cargo or restores a complete matching build. Success
+commits the new generation. Failure rolls back. After an interruption,
+the next command takes the lock and recovers before doing any work.
 
-## Share across worktrees
+An earlier writable target supplies no evidence for a cache hit. A whole
+build and a compilation each have their own record. On a whole miss,
+Cargo plans from scratch and Jato can answer the individual compiler
+commands it actually requests. A compiler probe started by a build
+script stays in the observation of that script. An unrecordable command
+can still succeed.
 
-Use the same cache and run `jato managed --shared check --workspace` in each
-self-contained checkout. Each process enters its own Linux mount namespace.
-It sees the checkout as `work` and the writable generation as `build` under
-a fixed directory beside the cache. The compiler, scripts and the observer
-use those same paths. The real target and its lock belong to the checkout.
-Changing a visible environment value, even a session identifier, can still
-cause a miss.
+Private working files are outside the object cache's budget. Allow space
+for the previous build and the one in progress. Keep personal files out
+of these directories. Build scripts, programs and tests have normal
+access to your machine. Changes outside the private target, including
+lockfile updates, are outside rollback.
 
-This changes what `env!("CARGO_MANIFEST_DIR")`, `OUT_DIR`, absolute debug
-paths and searches above the workspace see. Keep external path dependencies
-and settings in mind. Use ordinary managed builds when the original location
-matters. Start a shared command inside its workspace, use a relative
-`--manifest-path` if needed, and put the cache outside the workspace.
-The command fails if the kernel will not grant a private user and mount
-namespace. It never silently changes those paths on a retry.
+## Reuse across worktrees
 
-Run a program that relies on the shared paths with
-`jato managed --shared run`. Those paths are only mounted for that command
-and its descendants. A binary under the directory printed by `jato managed path` may need
-them at runtime. Use `jato managed --shared test` for tests of this view.
-`jato managed diag` checks through Cargo with literal paths. Combining it
-with `--no-fallback` reports that the check is incomplete.
+On supported Linux hosts Jato can give an entire Git checkout and its
+private target consistent names in a user and mount namespace. Cargo,
+the compiler, scripts and the observer all see those names. The files
+are still private to each checkout. Without namespace support the build
+can use its own physical paths, which can reduce sharing. Jato also keeps
+physical paths for explicit manifests, machine-readable artifact messages
+and inherited Cargo settings that would change in the shared view.
 
-## What a hit means
+Names embedded by `env!("CARGO_MANIFEST_DIR")`, `OUT_DIR` and debug info
+can refer to that view. Use `jato dev run` to run a program there. For
+projects that depend on paths outside the repository or need real names
+at runtime, use `jato cargo`. Use that mode too for workspace-specific
+target directories and explicit output overrides.
 
-Jato moves the last successful target aside under the checkout lock. A
-matching command can restore a complete recorded build into the empty
-target. It checks the literal arguments, working directory, environment,
-compiler and observed inputs. Missing objects, a new selection or changed
-inputs leave Cargo an empty target to plan in. Independently verified
-compiler results can still save work. For example, if an application uses
-two libraries and you change one, Cargo asks for both. Jato can answer
-the unchanged library from its own record while the changed library and
-the application compile. Set `JATO_WHOLE_BUILDS=0` to exercise this path
-on every invocation. A build that cannot be recorded can
-succeed normally. A failed build restores the previous files. After a kill,
-the next managed command recovers them before proceeding.
+## Private and shared evidence
 
-Cargo runs programs, tests and benchmarks live. A command that only builds
-test binaries with `--no-run` can itself have a build hit. Direct diagnostic
-plans are separate and cannot authorize a managed build.
+A dev recipe includes the actual command, working directory, executable
+identity, environment and creation mask. Jato removes the shell's
+previous directory from the shared build's environment and sets `PWD`
+to the directory Cargo sees. A session-specific environment value can
+still cost a cache hit. Reuse requires matching observations, including
+missing names, directory listings and file contents. A network connection,
+an incomplete observation or an output outside the private target rules
+out recording the build.
 
-The managed target overrides Cargo's environment and project directory
-settings. Omit command-line output directory overrides. Use ordinary Jato
-when you need to write into an existing target, preserve an incremental
-script's working files across edits, or run a command outside this list.
-
-## Assumptions and limits
-
-Use this mode for deterministic projects. The observer sees files, directory
-listings and failed lookups. A program can also depend on a clock, chance,
-process scheduling, an inherited resource or a machine service. Observation
-alone cannot guarantee repeatability. Keep such jobs live with
-`JATO_DISABLE=1 jato managed build`. Jato's own transport variables and file
-descriptors are private. Do not give them meaning in a project.
-
-Build scripts and tests still have your normal access to the machine.
-Workspace edits by Cargo, including a lockfile update, and side effects
-outside the target are not rolled back. Use a private cache and leave
-the managed directory to Jato. Provision space for both the current and
-previous target during a command. The working target, like a normal Cargo
-target, is outside the object cache's size limit.
+A test pass has a different identity. It starts with the bytes of the
+executable Cargo actually launched. A previous pass can save the work
+of a development run, subject to the [test policy](../README.md#what-a-skipped-test-means).
+It cannot supply the verdict for a `jato cargo test` invocation.

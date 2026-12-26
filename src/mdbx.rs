@@ -94,7 +94,6 @@ unsafe extern "C" {
         val_len: *mut usize,
     ) -> c_int;
     fn jato_mdbx_cursor_del(cur: *mut RawCursor) -> c_int;
-    fn jato_mdbx_ask_ahead(cur: *mut RawCursor, prefix: *const c_void, len: usize) -> c_int;
     fn jato_mdbx_dbi_entries(txn: *const RawTxn, dbi: u32, out_entries: *mut u64) -> c_int;
     fn jato_mdbx_dbi_bytes(txn: *const RawTxn, dbi: u32, out_bytes: *mut u64) -> c_int;
     fn jato_mdbx_env_info(
@@ -868,13 +867,6 @@ impl<'txn> RoCursor<'txn> {
     pub fn set_range(&mut self, key: &[u8]) -> Result<Option<(&'txn [u8], &'txn [u8])>> {
         self.step(CUR_SET_RANGE, Some(key))
     }
-
-    /// Have the kernel read every row under `prefix` that isn't in memory,
-    /// all of them at once. Reading them one after the other waits for each.
-    pub fn ask_ahead(self, prefix: &[u8]) -> Result<()> {
-        let rc = unsafe { jato_mdbx_ask_ahead(self.raw, prefix.as_ptr().cast(), prefix.len()) };
-        check(rc, "libmdbx asking for rows")
-    }
 }
 
 /// Deleting a row can invalidate references to other rows. Hold the
@@ -1021,68 +1013,6 @@ mod tests {
             }
         }
         panic!("{said:?}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn all_rows_under_a_prefix_are_asked_for_at_once() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("index-v3.mdbx");
-        // Values of one page, of several and small ones beside their keys,
-        // under three prefixes of 600 keys each: several leaves, and values
-        // that lie one after the other in the file.
-        let row = |n: u32| vec![n as u8; [100, 3000, 5000, 40_000][n as usize % 4]];
-        let key = |prefix: u8, n: u32| [&[prefix; 40][..], &n.to_be_bytes()].concat();
-        {
-            let env = Env::open(&path, Geometry::default())?;
-            let mut writer = env.begin_rw()?;
-            let db = writer.open_or_create_db("rows")?;
-            for prefix in [1, 2, 3] {
-                for n in 0..600 {
-                    writer.put(db, &key(prefix, n), &row(n))?;
-                }
-            }
-            writer.commit()?;
-            env.sync()?;
-        }
-        forgotten_until(&path, |there| {
-            let env = Env::open(&path, Geometry::default())?;
-            let ro = env.begin_ro()?;
-            let db = ro.open_db("rows")?;
-            let before = there();
-            ro.cursor(db)?.ask_ahead(&[2; 40])?;
-            // 150 values each of 3,000 and 5,000 bytes in one page and in
-            // two, or beside their keys, and 150 of ten or eleven pages.
-            let wanted = 150 * 10;
-            let more = || there().saturating_sub(before);
-            for _ in 0..200 {
-                if more() >= wanted {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            let read = more();
-            // Nothing is missing, and nothing more is read for it.
-            let mut cursor = ro.cursor(db)?;
-            let mut item = cursor.set_range(&[2; 40])?;
-            for n in 0..600 {
-                let (k, v) = item.unwrap();
-                assert_eq!((k, v), (&key(2, n)[..], &row(n)[..]));
-                item = cursor.next()?;
-            }
-            let then = more();
-            // Prefixes with no rows, before, between and behind the others.
-            for prefix in [&[0_u8][..], &[2, 3], &[9; 40], &[]] {
-                ro.cursor(db)?.ask_ahead(prefix)?;
-            }
-            Ok(
-                if (wanted..wanted + 1200).contains(&read) && then <= read + 40 {
-                    Ok(())
-                } else {
-                    Err(format!("{read} pages, then {then}"))
-                },
-            )
-        })
     }
 
     #[cfg(target_os = "linux")]

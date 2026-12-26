@@ -72,7 +72,7 @@ exec rustc "$@"
     fs::set_permissions(&driver, Permissions::from_mode(0o755)).unwrap();
     let out = command(base, env!("CARGO_BIN_EXE_jato"))
         .env("RUSTC", driver)
-        .args(["managed", "build", "-q"])
+        .args(["dev", "build", "-q"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");

@@ -88,8 +88,7 @@ fn jato(root: &Path) -> Command {
 
 fn build(root: &Path, revision: &str) -> Command {
     let mut cmd = jato(root);
-    cmd.env("REVISION", revision)
-        .args(["managed", "build", "-q"]);
+    cmd.env("REVISION", revision).args(["dev", "build", "-q"]);
     cmd
 }
 
@@ -99,20 +98,55 @@ fn success(cmd: &mut Command) -> Output {
     out
 }
 
+fn git(root: &Path, args: &[&str]) {
+    success(
+        command(root, "git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Jato",
+                "-c",
+                "user.email=jato@example.invalid",
+            ])
+            .args(args),
+    );
+}
+
+fn commit_project(root: &Path) {
+    success(command(root, env!("CARGO")).arg("generate-lockfile"));
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "first"]);
+}
+
 fn target(root: &Path) -> PathBuf {
-    let out = success(jato(root).args(["managed", "path"]));
-    let path = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim_end());
-    assert!(path.is_absolute(), "{path:?}");
-    path
+    // Read the physical generation, even when Cargo saw a mount private to
+    // its process. Two checkouts share the cache parent in the worktree tests.
+    let work = root.canonicalize().unwrap();
+    let parent = work.parent().unwrap();
+    let cache = parent.join("cache");
+    let mut hash = blake3::Hasher::new_derive_key("jato managed target v1");
+    for path in [&cache, &work] {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    let id = hash.finalize().to_hex();
+    parent.join(format!(".jato-managed-{}/current/target", &id[..32]))
+}
+
+fn dev(root: &Path) -> PathBuf {
+    target(root).join("jato-dev")
 }
 
 // A failed Cargo build can leave the preceding binary intact while its
 // build script has already overwritten the file the binary was made from.
-fn check(target: &Path, revision: &str) {
-    let run = success(&mut Command::new(target.join("debug/app")));
+fn check(profile: &Path, revision: &str) {
+    let run = success(&mut Command::new(profile.join("app")));
     assert_eq!(run.stdout, revision.as_bytes());
     // Some Cargo versions group each package's units under its own name.
-    let messages: Vec<_> = ignore::WalkBuilder::new(target.join("debug/build"))
+    let messages: Vec<_> = ignore::WalkBuilder::new(profile.join("build"))
         .standard_filters(false)
         .build()
         .map(|e| e.unwrap().into_path())
@@ -122,21 +156,24 @@ fn check(target: &Path, revision: &str) {
     assert_eq!(messages, [revision]);
 }
 
-#[test]
-fn failed_build_returns_with_the_last_complete_target_in_place() {
-    let temp = project();
-    let root = temp.path().join("project");
-    success(&mut build(&root, "good"));
-    let published = target(&root);
-    let out = build(&root, "broken").output().unwrap();
+fn fail_build(root: &Path) {
+    let out = build(root, "broken").output().unwrap();
     assert_eq!(out.status.code(), Some(101), "{out:?}");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("failed after writing the message"),
         "{out:?}"
     );
+}
+
+#[test]
+fn failed_build_returns_with_the_last_complete_target_in_place() {
+    let temp = project();
+    let root = temp.path().join("project");
+    success(&mut build(&root, "good"));
+    let published = dev(&root);
+    fail_build(&root);
     check(&published, "good");
     success(&mut build(&root, "fixed"));
-    assert_eq!(target(&root), published);
     check(&published, "fixed");
 }
 
@@ -188,15 +225,16 @@ fn paused_build(root: &Path) -> (Child, File) {
 }
 
 #[test]
-fn managed_path_recovers_the_last_success_after_an_interruption() {
+fn the_next_build_recovers_the_last_success_after_an_interruption() {
     let temp = project();
     let root = temp.path().join("project");
     success(&mut build(&root, "good"));
-    let published = target(&root);
+    let published = dev(&root);
     let (mut child, gate) = paused_build(&root);
     kill_group(&mut child);
     drop(gate);
-    assert_eq!(target(&root), published);
+    // A successful command would replace the evidence of recovery.
+    fail_build(&root);
     check(&published, "good");
     success(&mut build(&root, "recovered"));
     check(&published, "recovered");
@@ -207,25 +245,11 @@ fn writers_queue_for_the_same_checkout_while_another_worktree_builds() {
     let temp = project();
     let root = temp.path().join("project");
     let other = temp.path().join("other checkout");
-    let git = |args: &[&str]| {
-        success(
-            Command::new("git")
-                .current_dir(&root)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .args([
-                    "-c",
-                    "user.name=Jato",
-                    "-c",
-                    "user.email=jato@example.invalid",
-                ])
-                .args(args),
-        );
-    };
-    git(&["init", "-q"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "first"]);
-    git(&["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+    commit_project(&root);
+    git(
+        &root,
+        &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+    );
 
     let (first, gate) = paused_build(&root);
     let mut next = build(&root, "next").process_group(0).spawn().unwrap();
@@ -250,9 +274,8 @@ fn writers_queue_for_the_same_checkout_while_another_worktree_builds() {
     drop(gate);
     finish(first);
     finish(next);
-    assert_ne!(target(&root), target(&other));
-    check(&target(&root), "next");
-    check(&target(&other), "other");
+    check(&dev(&root), "next");
+    check(&dev(&other), "other");
 }
 
 #[test]
@@ -266,40 +289,39 @@ fn managed_builds_leave_ordinary_targets_and_unmanaged_files_alone() {
             .env("REVISION", "ordinary")
             .args(["build", "-q"]),
     );
-    let mine = ordinary.join("debug/mine");
+    let mine = ordinary.join("mine");
     fs::write(&mine, "keep me").unwrap();
     let managed = target(&root);
     assert!(!managed.starts_with(&ordinary));
     success(&mut build(&root, "managed"));
-    assert_eq!(target(&root), managed);
-    assert!(!managed.join("debug/mine").exists());
-    check(&managed, "managed");
+    assert!(!managed.join("mine").exists());
+    assert!(!managed.join("debug/app").exists());
+    check(&dev(&root), "managed");
 
     // Even names in the disposable target may point at people's files.
-    let foreign = managed.join("debug/foreign");
+    let foreign = managed.join("foreign");
     symlink(&ordinary, &foreign).unwrap();
-    success(
-        jato(&root)
-            .env("JATO_MANAGED", "1")
-            .env("REVISION", "second")
-            .args(["build", "-q"]),
-    );
-    assert_eq!(target(&root), managed);
+    success(jato(&root).env("REVISION", "second").args(["dev", "-q"]));
     assert_eq!(
         fs::symlink_metadata(foreign).unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
-    check(&managed, "second");
-    success(jato(&root).args(["managed", "clean"]));
-    assert!(!managed.join("debug/app").exists());
-    check(&ordinary, "ordinary");
+    check(&dev(&root), "second");
+    success(
+        jato(&root)
+            .env("REVISION", "second")
+            .args(["dev", "check", "-q"]),
+    );
+    assert!(!dev(&root).join("app").exists());
+    check(&ordinary.join("debug"), "ordinary");
     assert_eq!(fs::read_to_string(mine).unwrap(), "keep me");
 }
 
 #[test]
-fn neither_build_nor_clean_adopts_an_unmarked_or_substituted_directory() {
+fn dev_never_adopts_an_unmarked_or_substituted_directory() {
     let temp = project();
     let root = temp.path().join("project");
+    success(&mut build(&root, "good"));
     let managed = target(&root);
     let private = managed.parent().unwrap().parent().unwrap();
     assert_eq!(
@@ -311,9 +333,9 @@ fn neither_build_nor_clean_adopts_an_unmarked_or_substituted_directory() {
         fs::create_dir_all(&managed).unwrap();
         let mine = managed.join("mine");
         fs::write(&mine, "keep me").unwrap();
-        let mut clean = jato(&root);
-        clean.args(["managed", "clean"]);
-        for mut cmd in [build(&root, "new"), clean] {
+        let mut check = jato(&root);
+        check.env("REVISION", "new").args(["dev", "check"]);
+        for mut cmd in [build(&root, "new"), check] {
             let out = cmd.output().unwrap();
             assert!(!out.status.success(), "{cmd:?}: {out:?}");
             assert_eq!(fs::read_to_string(&mine).unwrap(), "keep me");
@@ -344,24 +366,14 @@ fn damage_to_a_restored_program_does_not_reach_the_record() {
             .env("CARGO_TARGET_DIR", root.join("target"))
             .arg("generate-lockfile"),
     );
-    let hits = || {
-        let stats = success(jato(&root).args(["stats", "--json"]));
-        let data: serde_json::Value = serde_json::from_slice(&stats.stdout).unwrap();
-        data["counters"]["build_hit"].as_u64().unwrap_or(0)
-    };
     let compile = || success(build(&root, "one").env("JATO_LOG", "debug"));
     let restore = || {
-        let before = hits();
         let out = compile();
-        assert_eq!(
-            hits(),
-            before + 1,
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(log.contains("[cargo] hit"), "{log}");
     };
     compile();
-    let program = target(&root).join("debug/app");
+    let program = dev(&root).join("app");
     let digest = || blake3::hash(&fs::read(&program).unwrap());
     let original = digest();
     restore();
@@ -410,26 +422,26 @@ fn managed_dev_uses_one_profile_for_cold_builds_repeats_and_edits() {
         );
         String::from_utf8(out.stderr).unwrap()
     };
-    let dev = ["managed", "dev", "--locked"];
-    compile(&dev, "jato-dev", "0");
-    let log = compile(&dev, "jato-dev", "0");
+    let default = ["dev", "--locked"];
+    compile(&default, "jato-dev", "0");
+    let log = compile(&default, "jato-dev", "0");
     assert!(
         log.contains("[cargo] hit") || log.contains("[app] hit"),
         "{log}"
     );
     fs::write(source, "fn main() { println!(\"edited\"); }").unwrap();
-    let log = compile(&dev, "jato-dev", "0");
+    let log = compile(&default, "jato-dev", "0");
     assert!(
         !log.contains("[app] hit") && !log.contains("[cargo] hit"),
         "{log}"
     );
     assert_eq!(
-        success(&mut Command::new(target(&root).join("jato-dev/app"))).stdout,
+        success(&mut Command::new(dev(&root).join("app"))).stdout,
         b"edited\n"
     );
-    compile(&["dev", "managed", "build", "--profile=dev"], "debug", "1");
-    compile(&["managed", "dev", "--release"], "release", "2");
-    compile(&["dev", "--cargo-profile", "build"], "debug", "1");
+    compile(&["dev", "build", "--profile", "dev"], "debug", "1");
+    compile(&["dev", "--release"], "release", "2");
+    compile(&["dev", "build", "--cargo-profile"], "debug", "1");
     let tests = success(jato(&root).args([
         "dev",
         "test",
@@ -477,11 +489,11 @@ fn a_changed_dependency_rebuilds_its_reader_and_reuses_its_sibling() {
         let out = success(
             jato(&root)
                 .env("JATO_LOG", "debug")
-                .args(["managed", "build", "--locked", "-q"]),
+                .args(["dev", "build", "--locked", "-q"]),
         );
         String::from_utf8(out.stderr).unwrap()
     };
-    let value = || success(&mut Command::new(target(&root).join("debug/app"))).stdout;
+    let value = || success(&mut Command::new(dev(&root).join("app"))).stdout;
     compile();
     assert_eq!(value(), b"2");
     let repeat = compile();
@@ -511,22 +523,7 @@ fn dev_shares_from_the_first_checkout_before_another_worktree_exists() {
         r#"fn main() {print!("{}:{}", app::VALUE, env!("CARGO_MANIFEST_DIR"));}"#,
     )
     .unwrap();
-    success(command(&root, env!("CARGO")).arg("generate-lockfile"));
-    let git = |args: &[&str]| {
-        success(
-            command(&root, "git")
-                .args([
-                    "-c",
-                    "user.name=Jato",
-                    "-c",
-                    "user.email=jato@example.invalid",
-                ])
-                .args(args),
-        );
-    };
-    git(&["init", "-q"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-qm", "one"]);
+    commit_project(&root);
     let build = |here: &Path| {
         let out = success(
             jato(here)
@@ -538,15 +535,17 @@ fn dev_shares_from_the_first_checkout_before_another_worktree_exists() {
         String::from_utf8(out.stderr).unwrap()
     };
     let said = |here: &Path| {
-        let path = target(here).join("jato-dev/app");
+        let path = dev(here).join("app");
         String::from_utf8(success(&mut Command::new(path)).stdout).unwrap()
     };
-    build(&root);
+    let initial = build(&root);
     let first = said(&root);
     let other = temp.path().join("new tree");
-    git(&["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+    git(
+        &root,
+        &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+    );
     let log = build(&other);
-    assert_ne!(target(&root), target(&other));
     let shared = first != format!("one:{}", root.display());
     if shared {
         assert!(
@@ -555,6 +554,7 @@ fn dev_shares_from_the_first_checkout_before_another_worktree_exists() {
         );
         assert_eq!(said(&other), first);
     } else {
+        assert!(initial.contains("namespaces unavailable"), "{initial}");
         assert_eq!(said(&other), format!("one:{}", other.display()));
     }
     let source = other.join("src/main.rs");
@@ -582,7 +582,7 @@ fn dev_shares_from_the_first_checkout_before_another_worktree_exists() {
 }
 
 #[test]
-fn shared_view_restores_another_checkout_and_replans_a_backdated_edit() {
+fn dev_reuses_a_build_in_a_git_clone_and_replans_a_backdated_edit() {
     use std::io::Write;
     let temp = project();
     let root = temp.path().join("project");
@@ -592,46 +592,39 @@ fn shared_view_restores_another_checkout_and_replans_a_backdated_edit() {
         r#"fn main() {print!("one {}", env!("CARGO_MANIFEST_DIR"));}"#,
     )
     .unwrap();
-    success(command(&root, env!("CARGO")).arg("generate-lockfile"));
+    commit_project(&root);
     let other = temp.path().join("other workspace");
-    fs::create_dir_all(other.join("src")).unwrap();
-    for name in ["Cargo.toml", "Cargo.lock", "src/main.rs"] {
-        fs::copy(root.join(name), other.join(name)).unwrap();
-    }
+    git(&root, &["clone", "-q", ".", other.to_str().unwrap()]);
     let compile = |wd: &Path| {
-        let out = jato(wd)
-            .env("JATO_LOG", "debug")
-            .env("PWD", wd)
-            .args(["managed", "--shared", "build", "--locked", "-q"])
-            .output()
-            .unwrap();
-        let log = String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() && log.contains("needs Linux user and mount namespaces") {
-            assert!(
-                log.contains("Operation not permitted")
-                    || log.contains("Permission denied")
-                    || log.contains("Function not implemented"),
-                "{log}"
-            );
-            return None;
-        }
-        assert!(out.status.success(), "{log}");
-        Some(log.into_owned())
+        let out = success(
+            jato(wd)
+                .env("JATO_LOG", "debug")
+                .env("PWD", wd)
+                .args(["dev", "build", "--locked", "-q"]),
+        );
+        String::from_utf8(out.stderr).unwrap()
     };
-    let Some(first) = compile(&root) else { return };
+    let first = compile(&root);
     assert!(!first.contains("[cargo] hit"), "{first}");
-    let program = |wd: &Path| target(wd).join("debug/app");
+    let program = |wd: &Path| dev(wd).join("app");
     let said =
         |wd: &Path| String::from_utf8(success(&mut Command::new(program(wd))).stdout).unwrap();
     let original = said(&root);
-    assert!(
-        original.starts_with("one ") && original.ends_with("/work"),
-        "{original}"
-    );
-    let log = compile(&other).unwrap();
-    assert!(log.contains("[cargo] hit"), "{log}");
-    assert_ne!(target(&root), target(&other));
-    assert_eq!(said(&other), original);
+    let log = compile(&other);
+    let copy = said(&other);
+    if original == format!("one {}", root.display()) {
+        // Without mount namespaces each build retains the physical path.
+        assert!(first.contains("namespaces unavailable"), "{first}");
+        assert_eq!(copy, format!("one {}", other.display()));
+        assert!(!log.contains("[cargo] hit"), "{log}");
+    } else {
+        assert!(
+            original.starts_with("one ") && original.ends_with("/work"),
+            "{original}"
+        );
+        assert!(log.contains("[cargo] hit"), "{log}");
+        assert_eq!(copy, original);
+    }
     let source = other.join("src/main.rs");
     let mut file = File::options().write(true).open(source).unwrap();
     let date = file.metadata().unwrap().modified().unwrap();
@@ -639,51 +632,60 @@ fn shared_view_restores_another_checkout_and_replans_a_backdated_edit() {
         .unwrap();
     file.set_modified(date).unwrap();
     drop(file);
-    let log = compile(&other).unwrap();
+    let log = compile(&other);
     assert!(!log.contains("[cargo] hit"), "{log}");
-    assert_eq!(said(&other), original.replacen("one ", "two ", 1));
+    assert_eq!(said(&other), copy.replacen("one ", "two ", 1));
     assert_eq!(said(&root), original);
-    let ordinary = success(jato(&root).args(["managed", "run", "-q"]));
+    let ordinary = success(
+        jato(&root)
+            .env("JATO_MOUNT", "0")
+            .args(["dev", "run", "-q"]),
+    );
     assert_eq!(
         ordinary.stdout,
         format!("one {}", root.display()).as_bytes()
     );
-    let shared = success(jato(&root).args(["managed", "--shared", "run", "-q"]));
+    let shared = success(jato(&root).args(["dev", "run", "-q"]));
     assert_eq!(shared.stdout, original.as_bytes());
 }
 
 #[test]
-fn managed_diagnostics_require_cargo_even_with_an_ordinary_plan() {
+fn dev_check_reports_cargo_diagnostics_after_an_ordinary_success() {
     let temp = project();
     let root = temp.path().join("project");
     fs::remove_file(root.join("build.rs")).unwrap();
     fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
-    success(jato(&root).arg("check"));
-    let incomplete = jato(&root)
-        .args(["managed", "diag", "--no-fallback", "--json", "src/main.rs"])
-        .output()
-        .unwrap();
-    assert_eq!(incomplete.status.code(), Some(2), "{incomplete:?}");
-    assert!(
-        String::from_utf8_lossy(&incomplete.stdout).contains("managed diagnostics require Cargo")
-    );
-    let ok = success(
+    let ordinary = temp.path().join("ordinary");
+    success(
         jato(&root)
-            .env("JATO_MANAGED", "1")
-            .args(["diag", "--json", "src/main.rs"]),
+            .env("CARGO_TARGET_DIR", &ordinary)
+            .args(["cargo", "check", "-q"]),
     );
-    let report: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
-    assert_eq!(report["compiler_check"], "passed", "{report}");
-    assert!(target(&root).join("debug").is_dir());
+    assert!(ordinary.join("debug").is_dir());
+    let args = ["dev", "check", "--message-format=json"];
+    success(jato(&root).args(args));
+    assert!(dev(&root).is_dir());
     fs::write(root.join("src/main.rs"), "fn main(){ missing(); }").unwrap();
-    let err = jato(&root)
-        .args(["managed", "diag", "--json", "src/main.rs"])
-        .output()
-        .unwrap();
-    assert!(!err.status.success());
+    let err = jato(&root).args(args).output().unwrap();
+    assert_eq!(err.status.code(), Some(101), "{err:?}");
+    let messages: Vec<serde_json::Value> = String::from_utf8_lossy(&err.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert!(
-        String::from_utf8_lossy(&err.stdout).contains("missing"),
+        messages.iter().any(|item| {
+            item["reason"] == "compiler-message"
+                && item["message"]["level"] == "error"
+                && item["message"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("missing"))
+        }),
         "{err:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|item| item["reason"] == "build-finished" && item["success"] == false)
     );
 }
 
@@ -701,7 +703,7 @@ fn managed_commands_keep_caller_targets_and_configured_build_dirs_untouched() {
         cmd
     };
     success(&mut compile());
-    let published = target(&root);
+    let published = dev(&root);
     check(&published, "managed");
     success(compile().arg("--help"));
     for args in [
@@ -742,7 +744,7 @@ fn main() {
     let run = || {
         jato(&root)
             .env("JATO_LOG", "debug")
-            .args(["managed", "build", "-q"])
+            .args(["dev", "build", "-q"])
             .output()
             .unwrap()
     };

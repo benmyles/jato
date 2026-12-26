@@ -148,6 +148,7 @@ fn in_use(path: &Path) -> bool {
     }
 }
 
+#[cfg(test)]
 fn make_directory(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -438,6 +439,7 @@ impl Attic {
         self.data().map(drop)
     }
 
+    #[cfg(test)]
     pub fn create(&self) -> Result<()> {
         make_directory(&self.dir)?;
         if self.lock()?.is_none() {
@@ -527,6 +529,7 @@ impl Attic {
 
     /// Only remove recognized files. A private directory can contain
     /// unrelated data even after it was initialized by Jato.
+    #[cfg(test)]
     pub fn clear(&self) -> Result<()> {
         let Ok(root) = self.root() else { return Ok(()) };
         let Ok(Some(data)) = self.existing(&root) else {
@@ -840,6 +843,7 @@ pub fn tend_until(store: &mut Store, stop: &AtomicBool) {
 }
 
 /// Copy all there is to copy now, whoever else is at it.
+#[cfg(test)]
 pub fn fill(store: &mut Store) -> Result<Tally> {
     let attic = store.attic().cloned().context("no attic is set")?;
     let never = AtomicBool::new(false);

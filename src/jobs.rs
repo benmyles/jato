@@ -46,7 +46,7 @@ const LINK_QUEUE: &str = "link-queue";
 
 /// Scheduling class for global compiler slots.
 ///
-/// Metadata-only checks (`cargo check`, `clippy`, `jato diag`) are short,
+/// Metadata-only checks (`cargo check`, `clippy`) are short,
 /// mostly single-threaded front-end passes that shouldn't stall for seconds
 /// behind multi-core LLVM/linker jobs. On multi-core hosts they get a bounded
 /// fast-lane overflow pool (`fast-0..fast-{k-1}`) plus priority on ties, while
@@ -208,7 +208,7 @@ pub fn load_aware_enabled() -> bool {
 /// - Above 15% combined PSI, smoothly scales normal slots down toward a
 ///   guaranteed floor (`(limit / 4).clamp(2, 16)`, e.g. 16 on 64-core) at 85%
 ///   combined PSI, leaving the `FastMetadata` fast-lane open so interactive
-///   `jato diag` stays responsive.
+///   metadata compilation stays responsive.
 pub fn effective_slot_limit(limit: usize, pressure: HostPressure) -> usize {
     if limit < 4 {
         return limit;
@@ -290,10 +290,6 @@ fn record_lock(
             return Err(e);
         }
     }
-}
-
-pub fn take_metadata(cache: &Path, deadline: Option<Instant>) -> io::Result<Place> {
-    take_one_of_priority(cache, limit(), Priority::FastMetadata, deadline)
 }
 
 pub fn take_with_priority(cache: &Path, priority: Priority) -> io::Result<Place> {
