@@ -141,7 +141,6 @@ pub(super) fn visit(target: &Path, remove: bool, stop: impl Fn() -> bool) -> Swe
 #[cfg(target_os = "linux")]
 pub(crate) fn tend(store: &crate::cas::Store, stop: &std::sync::atomic::AtomicBool) {
     use std::sync::atomic::Ordering;
-    crate::attic::step_back();
     let stopped = || stop.load(Ordering::Acquire);
     let Ok(Some(_one)) = crate::ofd_lock::OfdLock::try_lock(&store.dir, "plans", 2) else {
         return;

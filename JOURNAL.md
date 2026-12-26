@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341 · Helpers at the build’s own priority
+
+The threads that work beside Cargo ran at nice 19 with idle I/O: the attic’s copies, the clean-up of old debug files and compiler state. On a host with 200 to 280 threads for 64 processors one of them removed 1,024 files in a directory on Btrfs while another process created and removed files beside it. In eight alternating pairs that neighbour’s p99 was 638 ms with the helper at the lowest priority and 172 ms with it at the build’s own, and its p95 243 and 111 ms. The removal itself took 6.07 s and 2.49 s. A thread that sleeps in the kernel with a lock of the filesystem held and then waits for a processor keeps everybody else waiting. All helpers now have the build’s priority. They stay one process at a time.
+
 ## 2026-12-26 · Jato 0.22.341 · Temporary files of a whole build
 
 Keep the private names through the last publication attempt. Outside the index writer, up to four workers remove them together, as they do for saved compiler state. The recording line gives the calls and their share of `cleanup_ms` as `temp_unlinks` and `temp_unlink_ms`.

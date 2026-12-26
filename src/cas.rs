@@ -4934,7 +4934,6 @@ impl Store {
         if env::var_os("JATO_TRIM_AHEAD").is_some_and(|v| v == "0") {
             return;
         }
-        crate::attic::step_back();
         index::room::Cache {
             env: &self.env,
             tables: &self.tables,

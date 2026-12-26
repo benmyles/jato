@@ -13,9 +13,9 @@
 //! build is put together again from its compilers' results.
 //!
 //! No command waits for a copy to be made. The supervisor of a build makes
-//! them while Cargo runs, at the lowest priority and one process at a time.
-//! It goes through the cache's results in the order they were last used and
-//! remembers how far it came. When the directory is full, what nobody used
+//! them while Cargo runs, one process at a time. It goes through the
+//! cache's results in the order they were last used and remembers how far
+//! it came. When the directory is full, what nobody used
 //! for longest goes first.
 //!
 //! Nothing here is written to the disk with care. What a crash leaves half
@@ -613,18 +613,6 @@ impl Attic {
     }
 }
 
-/// This thread has less to say than any compiler.
-#[cfg(target_os = "linux")]
-pub(crate) fn step_back() {
-    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
-    const IDLE: libc::c_int = 3 << 13;
-    // SAFETY: both calls take numbers alone, and zero names this thread.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IDLE);
-    }
-}
-
 /// Make copies while a build runs. One process does at a time. The others
 /// ask now and then, because its build may be over before theirs.
 #[cfg(target_os = "linux")]
@@ -632,7 +620,6 @@ pub fn tend_until(store: &mut Store, stop: &AtomicBool) {
     let Some(attic) = store.attic().cloned() else {
         return;
     };
-    step_back();
     while !stop.load(Ordering::Acquire) {
         match attic.tend(store, stop, false) {
             Ok(Some(tally)) => {

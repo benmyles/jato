@@ -860,7 +860,6 @@ pub fn tend_until(store: &mut crate::cas::Store, target: &Path, cargo: u32, stop
     if !wanted() && way.is_none() {
         return;
     }
-    crate::attic::step_back();
     // Cargo reads its manifests before it locks anything.
     let mut patience = Duration::from_millis(50);
     let profiles = loop {
