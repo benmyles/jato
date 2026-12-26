@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build first, serialize Cargo publication, then retire unused images."""
 
-from contextlib import nullcontext
 import errno
 import fcntl
 import os
@@ -74,10 +73,16 @@ def prune(images):
 
 
 def main():
-    target = os.environ.get("CARGO_TARGET_DIR")
-    staging = nullcontext(target) if target else tempfile.TemporaryDirectory(prefix="jato-install-")
-    with staging as target:
+    # An extracted archive can be older than every file in a reused
+    # target, even when the embedded skill or the program has changed.
+    # Share staging only between this build and its offline publication.
+    parent = os.environ.get("CARGO_TARGET_DIR") or None
+    if parent:
+        Path(parent).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="jato-install-", dir=parent) as target:
+        target = os.path.abspath(target)
         os.environ["CARGO_TARGET_DIR"] = target
+        os.environ["CARGO_BUILD_BUILD_DIR"] = target
         code = subprocess.call(["cargo", "build", "--release", "--locked", "--bin", "jato"])
         if code:
             sys.exit(code)

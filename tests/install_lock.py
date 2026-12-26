@@ -222,8 +222,15 @@ try:
     finish(start("again", [installer], replacement, CARGO_TARGET_DIR=None, **recorded), "again")
     assert not image.parent.exists() and (young / "jato").exists()
 
-    (replacement / "src/main.rs").write_text('compile_error!("install failed");')
-    failed = start("failed", [installer], replacement, **recorded)
+    # Archive timestamps can be much older than an unrelated build already
+    # in a shared CARGO_TARGET_DIR. A failed build must never publish it.
+    shared = tmp / "shared"
+    finish(start("prime", [cargo, "build", "--release", "--locked", "--bin", "jato"],
+                 replacement, CARGO_TARGET_DIR=str(shared)), "prime")
+    source = replacement / "src/main.rs"
+    source.write_text('compile_error!("install failed");')
+    os.utime(source, (1_100_000_000, 1_100_000_000))
+    failed = start("failed", [installer], replacement, CARGO_TARGET_DIR=str(shared), **recorded)
     assert failed.wait(timeout=90) != 0
     assert "proceeding" not in (tmp / "failed.log").read_text()
     assert subprocess.check_output([old], text=True).strip() == "replacement image"

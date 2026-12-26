@@ -109,7 +109,9 @@ cargo install --locked --git https://github.com/benmyles/jato
 ```
 
 From this checkout, `just install` or `./scripts/install-bin` installs the
-executable. Check the installation with `jato --version`.
+executable. Each installation builds in a fresh directory. If you set
+`CARGO_TARGET_DIR`, the installer puts that directory inside it. Check
+the installation with `jato --version`.
 
 **The command API changed in 0.23.** Update tools, scripts and workflows using
 [the migration guide](docs/upgrading.md). See `jato --help` for the

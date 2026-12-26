@@ -144,3 +144,14 @@ Four background test processes inherited an ignored SIGINT from their
 shell. The interrupt test now starts its child with the foreground signal
 disposition. In foreground and background reruns the command returned
 130 and the test executable never ran.
+
+## 2026-12-26 · Install from an archive
+
+A Cargo package carries normalized timestamps. Extracted over a warm
+build location, the new package appeared older than the previous binary.
+Cargo returned the previous executable in 0.06 seconds. An isolated
+package build passed the agent kit tests. The same mistake in the binary
+installer was reproducible even with a backdated compile error. Each
+installation now builds and publishes from its own temporary directory.
+The regression on stable and 1.89 confirms a failed build never reaches
+publication.
