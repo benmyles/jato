@@ -17422,8 +17422,10 @@ fn main() {
             );
             if setting == "first" {
                 let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+                // The script names that file for a setting, so its own
+                // Cargo's look at it is the script's.
                 assert!(
-                    why.contains("inside/.rustc_info.json before writing it (owner=nested_cargo "),
+                    why.contains("inside/.rustc_info.json before writing it (owner=mixed "),
                     "script cache {scripts}: {why}"
                 );
             }
