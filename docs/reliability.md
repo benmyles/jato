@@ -50,8 +50,8 @@ the release verdict. Account setup has its own command,
 
 - [x] Remove stale configuration, reporting, benchmarks and instructions.
 - [x] Verify the installer and benchmark helpers on the build server.
-- [ ] Check formatting, Clippy and the locked suite with the pinned nightly and mold.
-- [ ] Repeat with kernel observation, packed storage and Rust 1.89.
+- [x] Check formatting, Clippy and the locked suite with the pinned nightly and mold.
+- [x] Repeat with kernel observation, packed storage and Rust 1.89.
 - [x] Run new random histories with stops, mixed Cargo commands and lockfile changes.
-- [ ] Resolve discrepancies and repeat the affected checks.
-- [ ] Verify the final commit, update the journal and confirm the remote branch.
+- [x] Resolve discrepancies and repeat the affected checks.
+- [x] Verify the final commit, update the journal and confirm the remote branch.

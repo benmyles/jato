@@ -155,3 +155,25 @@ installer was reproducible even with a backdated compile error. Each
 installation now builds and publishes from its own temporary directory.
 The regression on stable and 1.89 confirms a failed build never reaches
 publication.
+
+## 2026-12-26 · Qualification
+
+The locked suite at d91bd4e passed on the build server, including 624
+unit tests, 647 Cargo integration cases and the separate CLI, worktree,
+test history, toolchain, permissions, signal and upgrade cases. The suite
+enabled upstream mold and nightly-2026-11-14. The four configuration
+runs covered stable, Rust 1.89, kernel observation and packed storage.
+The affected cases passed targeted reruns after the Cargo probe,
+configuration diagnostic, writer lock and interrupt fixes.
+
+From 9e29b12, `just install` in a private account installed 0.23.0 and
+created no agent files. The executable matched a clean build of the Cargo
+source package byte for byte. Its setup command installed the bundled
+skill at all three destinations. Removal left the executable installed.
+
+The full locked suite at ba92605, including the embedded agent kit, passed
+1,316 tests. The ignored item is a manual compiler-slot measurement.
+The separate mount harness passed too. Formatting and all-target Clippy
+with warnings denied passed. The binary installer change in 9e29b12
+left the executable sources unchanged. The updated installation test
+passed on stable and 1.89.
