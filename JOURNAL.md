@@ -45,6 +45,14 @@ That workspace on a copy of its sources, with a cache of its own, 16 compilers a
 | the test program after an edit in the library below it (13 compilations) | not measured | 177 s |
 | the test program after a mistake was taken back | 155 s | 7 s |
 
+## 2026-12-26 · Files with the names of Cargo’s locks and caches
+
+A build script read `.global-cache-list`. We changed the word in it from `first` to `other`, cleaned the target and built again. Jato put back a program that printed `first`. The same happened with a script reading `target/generated/incremental/word` and with a compiler reading `.package-cache-data` through `include_str!` with whole builds off.
+
+Jato now checks who used names beginning with `.global-cache` or `.package-cache`, names matching `.cargo-*lock` and directories named `incremental` in the first three levels of the target. The compiler’s own saved state is set aside in its observer. A file a script or compiler read under one of these names is an input.
+
+We kept the existing cache versions. An older build or compilation that missed such an input can still give the old answer until its record is replaced. For a project that used one of these names, `jato gc 0` clears the entire cache at once, including records for other projects that share it.
+
 ## 2026-12-26 · Separate metadata on Cargo 1.102 nightly
 
 Cargo on Rust 1.100.1 gave the compiler one `--extern` for a linked library. On `nightly-2026-11-14` it gave the compiler two under the same name, an archive and a metadata file. In a small project on Jato 0.22.338 both edits to a binary went back to Cargo on nightly and neither did on stable. Both counted four launches in `direct_exec`, including the first build and a repeat.

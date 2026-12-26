@@ -63,6 +63,19 @@ pub(crate) fn shared_library(path: &Path) -> bool {
         .is_some_and(|ext| ext == "so" || ext == "dylib")
 }
 
+/// Cargo opens the locks and the database it keeps between commands.
+/// A script or a compiler can use a file with the same name as a
+/// source. Even Cargo can read one when packaging a crate.
+pub(crate) fn cargo_lock_or_cache(path: &Path, access: &observe::Access) -> bool {
+    if !access.cargo_only || (access.read && !access.written) {
+        return false;
+    }
+    let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    name.starts_with(".cargo-") && name.ends_with("lock")
+        || name.starts_with(".package-cache")
+        || name.starts_with(".global-cache")
+}
+
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
 /// A compiler that lost a scratch directory race depends on the
@@ -4063,18 +4076,21 @@ impl Job {
         Some((argv, seen))
     }
 
-    /// Files a tool keeps for its own later runs: locks, and what rustc
-    /// saves to compile incrementally. They are neither inputs nor outputs.
-    fn recorded_path<'a>(&self, path: &'a Path) -> Option<(u8, &'a Path)> {
-        let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
-        if name.starts_with(".cargo-") && name.ends_with("lock")
-            || name.starts_with(".package-cache")
-            || name.starts_with(".global-cache")
-        {
+    /// The compiler's private directory is excluded in its own observer.
+    /// Cargo makes the directory for it. Only Cargo's own look there
+    /// belongs with its locks and caches.
+    fn recorded_path<'a>(
+        &self,
+        path: &'a Path,
+        access: &observe::Access,
+    ) -> Option<(u8, &'a Path)> {
+        if cargo_lock_or_cache(path, access) {
             return None;
         }
         let (root, rest) = self.roots.split(path);
         if root == roots::TARGET
+            && access.cargo_only
+            && !access.read
             && rest
                 .components()
                 .take(3)
@@ -19946,7 +19962,7 @@ fn record(
             {
                 return None;
             }
-            let (root, rel) = job.recorded_path(path)?;
+            let (root, rel) = job.recorded_path(path, access)?;
             Some((path, (access, root, rel)))
         })
         .collect();

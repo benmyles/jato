@@ -11697,6 +11697,100 @@ fn binding_a_udp_port_without_connecting_is_still_network_use() {
 }
 
 #[test]
+fn a_scripts_own_file_named_like_cargos_global_cache_is_an_input() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+        println!("cargo:rerun-if-changed=.global-cache-list");
+        println!("cargo:rustc-env=WORD={}",std::fs::read_to_string(".global-cache-list").unwrap());
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("WORD"));}"#,
+    );
+    for word in ["first", "other"] {
+        write(p.root.join(".global-cache-list"), word);
+        let out = success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_LOG", "debug")
+                .args(["build", "-q"]),
+        );
+        assert_eq!(
+            app_says(&p.root),
+            word.as_bytes(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        p.clean();
+    }
+}
+
+#[test]
+fn a_script_can_keep_its_own_input_in_a_directory_named_incremental() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+        let name = "target/generated/incremental/word";
+        println!("cargo:rerun-if-changed={name}");
+        println!("cargo:rustc-env=WORD={}",std::fs::read_to_string(name).unwrap());
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("WORD"));}"#,
+    );
+    for word in ["first", "other"] {
+        write(p.root.join("target/generated/incremental/word"), word);
+        let out = success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .env("JATO_LOG", "debug")
+                .args(["build", "-q"]),
+        );
+        assert_eq!(
+            app_says(&p.root),
+            word.as_bytes(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        p.clean();
+    }
+}
+
+#[test]
+fn a_compiler_can_read_a_source_named_like_cargos_package_cache() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",include_str!(".package-cache-data"));}"#,
+    );
+    for word in ["first", "other"] {
+        write(p.root.join("src/.package-cache-data"), word);
+        let out = success(p.command().env("JATO_LOG", "debug").args(["build", "-q"]));
+        assert_eq!(
+            app_says(&p.root),
+            word.as_bytes(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        p.clean();
+    }
+}
+
+#[test]
 fn a_script_can_observe_the_top_level_compiler_cache() {
     if !observes() {
         return;
