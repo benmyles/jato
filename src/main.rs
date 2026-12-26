@@ -311,7 +311,8 @@ Environment
   JATO_SAVED_STATE=0  Leave rustc's incremental state out of the cache
   JATO_STATE_FROM_CHECKOUTS=0
                       Start no compiler from the incremental state in another
-                      checkout's target directory
+                      checkout's target directory. Keep saving state
+                      in the cache instead
   JATO_NOTES=0        Have the kernel report every file call of a watched
                       program; none are told of by the program itself
   JATO_COALESCE=0     Let identical concurrent compilations run independently

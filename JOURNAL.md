@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341 · One copy of a compiler session
+
+In 24 hours the shared cache saved 8,350 compiler sessions and handed 102 to a compiler. Another target directory supplied a session 9,870 times. Once a target directory says which command saved a session, the recorder now leaves it there. Removing that directory can cost the next edit its head start.
+
+On Olo, after an edit to one assertion and a link of the 1.01 GB test program, packing 2.72 GB of state took 2.58 and 3.05 seconds. In two alternating pairs the mean wait for the last recorders fell from 4.59 to 2.20 seconds, the wait from Cargo’s exit to the reply from 6.43 to 5.34. On a generated library with a 603 MB test program the medians over four pairs fell from 3.09 to 0.28 and from 3.14 to 1.04 seconds. One stripped binary per project switched on the successful note, with `JATO_KEEP_FOR=0` and `JATO_RETAIN=0`. Each measured build compiled one crate in place and was recorded.
+
 ## 2026-12-26 · Jato 0.22.341 · Counting incremental files while Cargo runs
 
 In seven hours on 0.22.338, Olo’s commands spent 681 seconds scanning incremental state and 162 seconds removing it. ShiftUp’s spent 435 and 148 seconds. In 577 of 582 scans after Cargo, Cargo itself had run longer than the scan took.

@@ -237,9 +237,9 @@ pub fn note(
     session: &Path,
     unit: Option<&Manifest>,
     millis: u64,
-) {
+) -> bool {
     if !enabled() {
-        return;
+        return false;
     }
     let written = || {
         let crate_dir = session.parent()?;
@@ -267,9 +267,11 @@ pub fn note(
         }
         .write(&secret, directory, &name)
     };
-    if written().is_none() {
+    let noted = written().is_some();
+    if !noted {
         log(job.name(), "could not note which command saved its state");
     }
+    noted
 }
 
 /// The directories that hold the same profile's state in the other target

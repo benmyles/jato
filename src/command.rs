@@ -25009,10 +25009,11 @@ pub fn keep_state(
         Left::Seen(_, unit) => Some(*unit),
         Left::Since(_) => None,
     };
-    crate::elsewhere::note(job, store, &base, &session, unit, cost_ms.unwrap_or(0));
-    // Another checkout gets it from this target directory or from the one
-    // that holds the same. A copy in the cache would take the room of
-    // results, to be given up within minutes.
+    // Once the note is in place another checkout can get this session
+    // here. If the note failed, another target may still have one.
+    if crate::elsewhere::note(job, store, &base, &session, unit, cost_ms.unwrap_or(0)) {
+        return;
+    }
     if crate::elsewhere::is_held(job, store, &base) {
         store.count("state_held_elsewhere", 1);
         return;

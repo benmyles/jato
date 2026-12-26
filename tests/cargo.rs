@@ -23103,7 +23103,9 @@ fn on_a_busy_machine_compilations_in_a_built_target_are_not_watched() {
     // A build made from nothing is recorded however busy the machine is.
     let busy = || {
         let mut cmd = p.command();
-        cmd.env("JATO_EDIT_WINDOW", "600").env("JATO_BUSY", "0.001");
+        cmd.env("JATO_EDIT_WINDOW", "600")
+            .env("JATO_BUSY", "0.001")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0");
         cmd
     };
     success(busy().args(["build"]));
@@ -27765,6 +27767,56 @@ fn edit_leaf(root: &Path, text: &str) {
 }
 
 #[test]
+fn a_checkout_note_spares_a_copy_until_the_note_cannot_be_written() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let build = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_KEEP_FOR", "0").arg("build");
+        cmd
+    };
+    success(&mut build());
+    assert_eq!(p.count("state_saved"), 0, "{}", p.stats());
+
+    // Once the only target directory is gone there is nothing to hand on.
+    p.clean();
+    edit_leaf(&p.root, "after cleaning");
+    success(&mut build());
+    assert_eq!(p.count("state_given"), 0, "{}", p.stats());
+    assert_eq!(p.count("state_saved"), 0, "{}", p.stats());
+
+    // Block just the library's note. Its session must now go in the cache.
+    let note = fs::read_dir(p.root.join("target/debug/incremental"))
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".jato-state.leaf.")
+        })
+        .unwrap()
+        .path();
+    fs::remove_file(&note).unwrap();
+    fs::create_dir(&note).unwrap();
+    let log = p.temp.path().join("log");
+    edit_leaf(&p.root, "without a note");
+    success(build().env("JATO_LOG", &log));
+    let log = fs::read_to_string(log).unwrap();
+    assert!(
+        log.contains("[leaf] could not note which command saved its state"),
+        "{log}"
+    );
+    assert!(log.contains("[leaf] kept what the compiler saved"), "{log}");
+    assert_eq!(p.count("state_saved"), 1, "{}", p.stats());
+    p.clean();
+    edit_leaf(&p.root, "from the cache");
+    success(&mut build());
+    assert_eq!(p.count("state_given"), 1, "{}", p.stats());
+}
+
+#[test]
 fn concurrent_edits_share_one_saved_session_but_run_their_own_programs() {
     if !observes() {
         return;
@@ -27788,7 +27840,11 @@ fn concurrent_edits_share_one_saved_session_but_run_their_own_programs() {
         for (i, root) in checkouts.iter().enumerate() {
             let mut cmd = p.command_in(root);
             scope.spawn(move || {
-                success(cmd.env("JATO_KEEP_FOR", "600").arg("build"));
+                success(
+                    cmd.env("JATO_KEEP_FOR", "600")
+                        .env("JATO_STATE_FROM_CHECKOUTS", "0")
+                        .arg("build"),
+                );
                 let out = success(&mut Command::new(root.join("target/debug/app")));
                 assert_eq!(out.stdout, format!("{}\n", i + 1).as_bytes());
             });
@@ -27981,6 +28037,7 @@ fn saved_state_follows_a_library_into_a_target_directory_elsewhere() {
         let mut cmd = p.command_in(root);
         cmd.env("JATO_EDIT_WINDOW", "600")
             .env("JATO_MOUNT", "0")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0")
             .env("CARGO_TARGET_DIR", target);
         cmd
     };
@@ -28960,7 +29017,11 @@ fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
     let p = Project::new();
     // 1. Cold build with default mount enabled must record cleanly (no
     //    `reported writing .../mnt/target/.../*.d, which was not seen`).
-    success(p.command().args(["build"]));
+    success(
+        p.command()
+            .env("JATO_STATE_FROM_CHECKOUTS", "0")
+            .arg("build"),
+    );
     assert_eq!(p.count("uncacheable"), 0, "{}", p.stats());
     assert!(p.count("stored") >= 2, "{}", p.stats());
     assert!(p.count("state_saved") >= 1, "{}", p.stats());
@@ -28968,7 +29029,11 @@ fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
     // 2. Clean target in the same checkout must hit the cache cleanly.
     p.clean();
     let (hits, misses) = p.during(|| {
-        success(p.command().args(["build"]));
+        success(
+            p.command()
+                .env("JATO_STATE_FROM_CHECKOUTS", "0")
+                .arg("build"),
+        );
     });
     assert!(
         hits >= 2 && misses == 0,
@@ -28995,6 +29060,7 @@ fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
             .env("JATO_CACHE_DIR", p.temp.path().join("cache"))
             .env("RUSTC_WRAPPER", bin)
             .env("JATO_EDIT_WINDOW", "600")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0")
             .env("JATO_BUSY", "0.001")
             .env("TERM", "xterm-256color")
             .env_remove("CI")
@@ -29123,7 +29189,12 @@ fn verify_state_from_another_checkout(checkouts: &str) {
     };
     sources(&p.root);
     success(command(&p.root).args(["build"]));
-    assert_eq!(p.count("state_saved"), 2, "{}", p.stats());
+    assert_eq!(
+        p.count("state_saved"),
+        if checkouts == "0" { 2 } else { 0 },
+        "{}",
+        p.stats()
+    );
 
     let second = checkout("second");
     success(command(&second).args(["build"]));
@@ -42384,6 +42455,7 @@ fn saved_state_skips_fast_crates_and_external_cargo_dependencies() {
         p.command()
             .env("CARGO_INCREMENTAL", "1")
             .env("JATO_SAVED_STATE", "1")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0")
             .env("JATO_STATE_MIN_MS", "60000")
             .args(["build", "-q"]),
     );
@@ -42420,6 +42492,7 @@ fn saved_state_skips_fast_crates_and_external_cargo_dependencies() {
         p.command()
             .env("CARGO_INCREMENTAL", "1")
             .env("JATO_SAVED_STATE", "1")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0")
             .env("JATO_STATE_MIN_MS", "0")
             .args(["build", "-q"]),
     );
@@ -51085,6 +51158,7 @@ fn check_cross_worktree_seed(unmounted: bool) {
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_STATE_MIN_MS", "0")
             .env("JATO_KEEP_FOR", "0")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0")
             .env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
             .env_remove("CI")
             .env_remove("RUST_TEST_THREADS")
@@ -58720,6 +58794,7 @@ fn direct_test_seeds_incremental_state_and_verifies_with_nightly_ich() {
             .env("JATO_LOAD_AWARE", "0")
             .env("JATO_STATE_MIN_MS", "0")
             .env("JATO_KEEP_FOR", "0")
+            .env("JATO_STATE_FROM_CHECKOUTS", "0")
             .env_remove("RUSTC_WRAPPER")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .env_remove("JATO_DISABLE")
