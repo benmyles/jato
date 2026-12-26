@@ -10897,7 +10897,7 @@ fn a_scripts_package_list_depends_on_git_before_the_first_commit() {
         .args(["package", "--list", "--offline", "--allow-dirty", "--no-verify",
                "--manifest-path", "inner/Cargo.toml", "--target-dir", "target/nested"])
         .output().unwrap();
-    assert!(list.status.success());
+    assert!(list.status.success(), "{}", String::from_utf8_lossy(&list.stderr));
     let listed = String::from_utf8(list.stdout).unwrap().lines().any(|line| line == "extra");
     println!("cargo:rustc-env=CARRIED={listed}");
     println!("cargo:rerun-if-changed=inner/src");
@@ -10906,7 +10906,9 @@ fn a_scripts_package_list_depends_on_git_before_the_first_commit() {
     );
     write(p.root.join(".gitignore"), "/target\n");
     p.run(&["cargo", "generate-lockfile"]);
-    git(&p.root, &["init", "-q"]);
+    // To Cargo 1.89 a repository without a commit is an empty one only
+    // while HEAD names the branch that libgit2 would give a new one.
+    git(&p.root, &["init", "-q", "-b", "master"]);
     git(&p.root, &["add", "-A"]);
     let exclude = p.root.join(".git/info/exclude");
     write(&exclude, "extra\n");
