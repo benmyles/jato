@@ -800,6 +800,20 @@ impl Access {
             }
     }
 
+    /// The placed digest of an incremental archive ignores the compiler's
+    /// session in its member names. A script can read those bytes too.
+    /// Check the original bytes even for a relative name and keep that
+    /// check in the target directory where it applies.
+    pub(crate) fn reads_archive(&self, root: u8, path: &Path) -> bool {
+        root == crate::roots::TARGET
+            && self.read
+            && self.kind == Kind::File
+            && !self.created
+            && !self.written
+            && !self.removed
+            && path.extension() == Some(OsStr::new("rlib"))
+    }
+
     /// A listing away from the target and its ancestors can be
     /// checked under both names. Otherwise each check would have
     /// to exclude a different set of the command's own outputs.

@@ -20174,8 +20174,9 @@ fn record(
                 || binary_dependency
                 || (access.can_check_both(root, path, roots)
                     && (job.scope == Scope::Build || access.kind != Kind::File)));
-        if anchored
-            && !both
+        let archive = job.scope == Scope::Build && access.others && access.reads_archive(root, path);
+        let both = both || archive;
+        if (archive || (anchored && !both))
             && let Some(base) = roots.path(root)
         {
             if !manifest.pins.iter().any(|(id, _)| *id == root) {
@@ -20184,7 +20185,11 @@ fn record(
                 } else {
                     "target"
                 };
-                log(job.name(), format_args!("observed absolute {which} input"));
+                if archive {
+                    log(job.name(), format_args!("a script read {}", path.display()));
+                } else {
+                    log(job.name(), format_args!("observed absolute {which} input"));
+                }
                 manifest.pins.push((root, base.to_owned()));
             }
             bound_input |= access.by.is_empty() || access.stray;

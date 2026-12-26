@@ -16770,6 +16770,54 @@ fn nested_cargo_reports_a_compiler_cache_read_before_replacement() {
     }
 }
 
+fn script_archive(p: &Project, session: &str) -> Vec<u8> {
+    let member = p
+        .temp
+        .path()
+        .join(format!("codec-abc.5wad9z.{session}.rcgu.o"));
+    write(&member, "body");
+    let path = p.temp.path().join(format!("{session}.rlib"));
+    success(Command::new("ar").arg("crs").arg(&path).arg(member));
+    fs::read(path).unwrap()
+}
+
+/// The compiler ignores the random part of a member name. A script
+/// opening the archive by a relative name sees the whole name too.
+#[test]
+fn a_script_can_read_the_member_names_of_an_archive_it_found() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["1", "0"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+    let bytes = std::fs::read("target/carry.rlib").unwrap();
+    let names = String::from_utf8_lossy(&bytes);
+    let session = names.split_once(".rcgu.o").unwrap().0.rsplit('.').next().unwrap();
+    println!("cargo:rerun-if-changed=target/carry.rlib");
+    println!("cargo:rustc-env=SESSION={session}");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() { print!("{}", env!("SESSION")); }"#,
+        );
+        let build = || {
+            success(p.command().env("JATO_CACHE_SCRIPTS", scripts).arg("build"));
+            app_says(&p.root)
+        };
+        let target = p.root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let path = target.join("carry.rlib");
+        fs::write(&path, script_archive(&p, "early11")).unwrap();
+        assert_eq!(build(), b"early11");
+        fs::write(&path, script_archive(&p, "other33")).unwrap();
+        assert_eq!(build(), b"other33", "scripts={scripts}");
+    }
+}
+
 /// The session in an archive member's name is immaterial to a compiler
 /// linking the archive. A script can read the name itself.
 #[test]
@@ -16778,16 +16826,6 @@ fn a_script_can_read_the_member_names_of_the_archive_it_replaced() {
         return;
     }
     let p = Project::whole();
-    let archive = |session: &str| {
-        let member = p
-            .temp
-            .path()
-            .join(format!("codec-abc.5wad9z.{session}.rcgu.o"));
-        write(&member, "body");
-        let path = p.temp.path().join(format!("{session}.rlib"));
-        success(Command::new("ar").arg("crs").arg(&path).arg(member));
-        fs::read(path).unwrap()
-    };
     write(
         p.root.join("build.rs"),
         r#"use std::{env, fs, path::PathBuf};
@@ -16815,9 +16853,9 @@ fn main() {
         app_says(&p.root)
     };
     let next = p.root.join("next");
-    fs::write(&next, archive("early11")).unwrap();
+    fs::write(&next, script_archive(&p, "early11")).unwrap();
     assert_eq!(build("earlier"), b"none");
-    fs::write(&next, archive("ready22")).unwrap();
+    fs::write(&next, script_archive(&p, "ready22")).unwrap();
     assert_eq!(build("cache"), b"early11");
     assert_eq!(build("cache"), b"early11");
     let target = p.root.join("target");
@@ -16825,7 +16863,7 @@ fn main() {
         .into_iter()
         .find(|path| path.ends_with("out/carry.rlib"))
         .unwrap();
-    fs::write(target.join(path), archive("other33")).unwrap();
+    fs::write(target.join(path), script_archive(&p, "other33")).unwrap();
     assert_eq!(build("cache"), b"other33");
 }
 

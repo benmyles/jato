@@ -968,8 +968,8 @@ pub fn record(
         }
         let (root, rel) = roots.split(path);
         let anchored = access.absolute_input(root, false, false);
-        if anchored
-            && !access.can_check_both(root, path, roots)
+        let archive = access.reads_archive(root, path);
+        if (archive || (anchored && !access.can_check_both(root, path, roots)))
             && let Some(base) = roots.path(root)
         {
             child_pins.insert((root, base.to_owned()));
@@ -1163,7 +1163,7 @@ pub fn record(
             }
             Kind::Other => continue,
         };
-        if anchored && access.can_check_both(root, path, roots) {
+        if archive || (anchored && access.can_check_both(root, path, roots)) {
             let mut original = state.clone();
             if root == roots::TARGET
                 && let State::File(digest, _, _) = &mut original
