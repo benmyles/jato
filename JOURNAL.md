@@ -59,13 +59,21 @@ That workspace on a copy of its sources, with a cache of its own, 16 compilers a
 
 A build script read `.global-cache-list`. We changed the word in it from `first` to `other`, cleaned the target and built again. Jato put back a program that printed `first`. The same happened with a script reading `target/generated/incremental/word` and with a compiler reading `.package-cache-data` through `include_str!` with whole builds off.
 
-Jato now checks who used names beginning with `.global-cache` or `.package-cache`, names matching `.cargo-*lock` and directories named `incremental` in the first three levels of the target. A file a script or compiler reads under one of these names is an input.
+Jato now passes over the nine names that Cargo 1.89 to 1.102 and SQLite give their locks and caches, and only where a Cargo wrote the file, nobody else touched it and no Cargo opened it just to read. A directory named `incremental` in the first three levels of the target counts as a compiler’s own only for that compiler. Any other file a script or compiler reads under one of these names is an input.
+
+A script’s Cargo can also look for settings under such a name. With `cargo --config .cargo-my-lock` or an alias that says so, the file was missing at first, then there with an error in it, and Jato gave the script’s old answer. The name a script gives its Cargo is now the script’s to look for. The same rule covers a file of the workspace that a script’s Cargo looked for and did not find: `cargo metadata` in a script had listed one target of a package, and after the package got a `build.rs` Jato’s build still said one. Both happened in 0.22.339 as well, with `JATO_CACHE_SCRIPTS=0`; a script with a record of its own ran again as it should.
 
 With the target set to `../artifacts`, a compiler’s private lock ended up among the outputs and prevented a restore. The same lock was put back in an empty target when a script started Cargo without the wrapper. Jato now compares the compiler’s state directory relative to the target. Without the wrapper it checks the running compiler against the ones beside Cargo and uses that compiler’s own `-C incremental` directory. The empty target got 35 files instead of 36, with no lock.
 
 We kept the existing versions for whole builds and compilations. An older build or compilation that missed such an input can still give the old answer until its record is replaced. For a project that used one of these names, `jato gc 0` clears the entire cache at once, including records for other projects that share it.
 
 A script ran `cargo check` and told its own compiler whether the check passed. Only the inner compiler opened the file with the error in it. After we fixed the error and cleaned the target, Jato gave the script’s old answer, `false`. The whole build accounts for that compiler, even when it fails. A separate script record cannot, so Jato now names the source and declines that record. Script records from before this change are no longer used. An older whole build that already took the wrong answer from one can still need replacing.
+
+## 2026-12-26 · What a script’s Cargo reads of the repository
+
+0.22.340 was to leave out what a script’s Cargo reads in the repository’s own directory, as it does for the Cargo of the build: on the nightly toolchain that reading kept a workspace’s builds from being put back after each commit. The first rule went by the program file a process runs. Three scripts got an old answer under it. A shell that had started the build’s Cargo ran again under a script and read `HEAD`. `cargo package --list` before the first commit goes by the index and `info/exclude`. `cargo --config .git/config build` takes the repository’s settings for its own.
+
+Now the first call a program makes after it was started is where Jato looks at its name, its command and its variables, while the program stands still. Only a command that builds, with `.git` in none of them, leaves its reading out. None of the three was in a release.
 
 ## 2026-12-26 · Separate metadata on Cargo 1.102 nightly
 
