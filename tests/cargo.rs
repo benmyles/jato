@@ -13346,6 +13346,143 @@ fn main() {
     }
 }
 
+/// What only Cargo looked at has Cargo plan the build again. In a target
+/// that holds the build, whose script went by files it had not made yet,
+/// a test build goes on like any other: the script stays alone, and of the
+/// compilations only what is new is asked for.
+#[test]
+fn a_test_build_goes_on_in_place_where_cargo_plans_it_again() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env, fs, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let file = out.join("flag");
+    let existed = file.exists();
+    fs::write(&file, "file").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=OBSERVED={existed}");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("result={}",env!("OBSERVED"));}
+#[test] fn report(){main();}"#,
+        );
+        write(
+            p.root.join("tests/first.rs"),
+            r#"#[test] fn first(){println!("first={}",env!("OBSERVED"));}"#,
+        );
+        let run = |expected: &[&str]| {
+            let output = success(
+                p.command()
+                    .env("JATO_DIRECT_EXEC", "0")
+                    .env("JATO_DIRECT_TEST", "0")
+                    .env("JATO_CACHE_TESTS", "0")
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", "debug")
+                    .args(["test", "-p", "app", "--", "--nocapture"]),
+            );
+            let trace = String::from_utf8_lossy(&output.stderr).into_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for word in expected {
+                assert!(
+                    stdout.contains(word),
+                    "scripts={scripts} expected {word}, got {stdout}\n{trace}"
+                );
+            }
+            trace
+        };
+        run(&["result=false", "first=false"]);
+        run(&["result=false"]);
+        run(&["result=false"]);
+        let manifest = fs::read_to_string(p.root.join("Cargo.toml")).unwrap();
+        type Step<'a> = (&'a str, &'a dyn Fn(), &'a [&'a str]);
+        let steps: [Step; 5] = [
+            (
+                "a manifest that says more and changes nothing",
+                &|| write(p.root.join("Cargo.toml"), &format!("# new\n{manifest}")),
+                &["result=false", "first=false"],
+            ),
+            (
+                "a first example",
+                &|| write(p.root.join("examples/shown.rs"), "fn main() {}"),
+                &["result=false", "first=false"],
+            ),
+            (
+                "another test program",
+                &|| {
+                    write(
+                        p.root.join("tests/second.rs"),
+                        r#"#[test] fn second(){println!("second={}",env!("OBSERVED"));}"#,
+                    )
+                },
+                &["result=false", "first=false", "second=false"],
+            ),
+            (
+                "an edit beside a program that is gone",
+                &|| {
+                    fs::remove_file(p.root.join("tests/second.rs")).unwrap();
+                    write(
+                        p.root.join("tests/first.rs"),
+                        r#"#[test] fn first(){println!("edited={}",env!("OBSERVED"));}"#,
+                    );
+                },
+                &["result=false", "edited=false"],
+            ),
+            ("nothing", &|| (), &["result=false", "edited=false"]),
+        ];
+        for (what, change, expected) in steps {
+            let (stored, continued) = (p.count("build_stored"), p.count("build_continued"));
+            change();
+            let trace = run(expected);
+            if what == "nothing" {
+                // Cargo confirms the build once. Then it is a hit.
+                let (stored, hits) = (p.count("build_stored"), p.count("build_hit"));
+                let trace = run(expected);
+                assert_eq!(
+                    (p.count("build_stored"), p.count("build_hit")),
+                    (stored, hits + 1),
+                    "scripts={scripts} {what}\n{trace}"
+                );
+                continue;
+            }
+            assert!(
+                trace.contains("continuing in-place from recorded build")
+                    && trace.contains("and Cargo plans the build again")
+                    && !trace.contains("[script:"),
+                "scripts={scripts} {what}\n{trace}"
+            );
+            assert_eq!(
+                (p.count("build_stored"), p.count("build_continued")),
+                (stored + 1, continued + 1),
+                "scripts={scripts} {what}\n{trace}"
+            );
+        }
+        // Whoever starts from nothing has the same files. A program that
+        // was there stays, as it does where Cargo alone builds.
+        let mut ours = files_in(&p.root.join("target"));
+        let there = ours.len();
+        ours.retain(|file, _| !file.to_string_lossy().contains("/second-"));
+        assert_eq!(ours.len() + 1, there, "scripts={scripts}");
+        p.clean();
+        success(
+            p.command()
+                .env("JATO_CACHE_DIR", p.temp.path().join("other-cache"))
+                .env("JATO_DIRECT_TEST", "0")
+                .env("JATO_CACHE_SCRIPTS", scripts)
+                .args(["test", "-p", "app", "--", "--nocapture"]),
+        );
+        let archive = |file: &Path| file.extension().is_some_and(|kind| kind == "rlib");
+        assert_same_files(&ours, &files_in(&p.root.join("target")), archive, scripts);
+    }
+}
+
 #[test]
 fn a_test_after_a_build_only_pass_keeps_a_custom_scripts_generated_headers() {
     if !observes() {

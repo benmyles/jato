@@ -13101,8 +13101,11 @@ fn try_near(
                     // again. Nothing of it may be put back before it has
                     // run, and nothing it examines here may be taken away:
                     // go on from the build where it stands, as a build
-                    // that is not checked unit by unit does.
-                    if matches!(miss.stage, "script" | "script_probe")
+                    // that is not checked unit by unit does. The same where
+                    // Cargo has to plan again for something it alone looked
+                    // at: what the scripts left is theirs here and nowhere
+                    // else.
+                    if matches!(miss.stage, "script" | "script_probe" | "cargo")
                         && job.mixed_target.is_none()
                         && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0")
                     {
