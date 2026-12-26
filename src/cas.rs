@@ -6954,8 +6954,14 @@ impl Store {
             let mut name = base.to_owned();
             name.push(format!(".jato-{}-{serial}", std::process::id()));
             let staging_dir = parent.join(name);
-            let created =
-                fs::create_dir_all(parent).and_then(|()| crate::own_tree::create_dir(&staging_dir));
+            let created = fs::create_dir_all(parent).and_then(|()| {
+                if crate::managed::active() {
+                    // Its checkout already has a tree for all generations.
+                    fs::create_dir(&staging_dir)
+                } else {
+                    crate::own_tree::create_dir(&staging_dir).map(|_| ())
+                }
+            });
             created.ok().map(|_| staging_dir)
         } else {
             None

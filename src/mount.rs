@@ -287,23 +287,28 @@ mod imp {
     pub(super) fn probe(cache: &Path) -> Option<PathBuf> {
         let mp = cache.join("mnt").join("target");
         let plan = Plan::new(&mp, &mp).ok()?;
+        can_enter(&plan).then_some(mp)
+    }
+
+    /// Probe in a disposable child. A failed mount can leave a process
+    /// partway through changing its namespace.
+    pub(crate) fn can_enter(plan: &Plan) -> bool {
         let pid = unsafe { libc::fork() };
         if pid < 0 {
-            return None;
+            return false;
         }
         if pid == 0 {
             let ok = unsafe { plan.enter() }.is_ok();
             unsafe { libc::_exit(if ok { 0 } else { 1 }) };
         }
         let mut status: libc::c_int = 0;
-        let ok = loop {
+        loop {
             let r = unsafe { libc::waitpid(pid, &raw mut status, 0) };
             if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break r == pid && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-        };
-        ok.then_some(mp)
+        }
     }
 }
 
@@ -342,10 +347,14 @@ mod imp {
     pub fn available(_: &Path) -> Option<PathBuf> {
         None
     }
+    pub(crate) fn can_enter(_: &Plan) -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub use imp::attach_files;
+pub(crate) use imp::can_enter;
 pub use imp::{Plan, attach, attach_shown, available, enter_for_exec};
 
 /// A workspace, the place it is bound at for a compiler that is not to

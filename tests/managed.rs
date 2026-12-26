@@ -379,6 +379,75 @@ fn damage_to_a_restored_program_does_not_reach_the_record() {
 }
 
 #[test]
+fn managed_dev_uses_one_profile_for_cold_builds_repeats_and_edits() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    let manifest = root.join("Cargo.toml");
+    let mut toml = fs::read_to_string(&manifest).unwrap();
+    toml.push_str("opt-level=1\n[profile.test]\nopt-level=2\n[profile.release]\nopt-level=2\n");
+    fs::write(manifest, toml).unwrap();
+    let source = root.join("src/main.rs");
+    fs::write(&source, "fn main() {}").unwrap();
+    success(command(&root, env!("CARGO")).arg("generate-lockfile"));
+    let compile = |args: &[&str], profile: &str, level: &str| {
+        let out = success(
+            jato(&root)
+                .env("JATO_LOG", "debug")
+                .args(args)
+                .arg("--message-format=json"),
+        );
+        let artifact = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|v| v["reason"] == "compiler-artifact" && v["target"]["name"] == "app")
+            .unwrap();
+        assert_eq!(artifact["profile"]["opt_level"], level);
+        assert_eq!(
+            Path::new(artifact["executable"].as_str().unwrap()),
+            target(&root).join(profile).join("app")
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let dev = ["managed", "dev", "--locked"];
+    compile(&dev, "jato-dev", "0");
+    let log = compile(&dev, "jato-dev", "0");
+    assert!(
+        log.contains("[cargo] hit") || log.contains("[app] hit"),
+        "{log}"
+    );
+    fs::write(source, "fn main() { println!(\"edited\"); }").unwrap();
+    let log = compile(&dev, "jato-dev", "0");
+    assert!(
+        !log.contains("[app] hit") && !log.contains("[cargo] hit"),
+        "{log}"
+    );
+    assert_eq!(
+        success(&mut Command::new(target(&root).join("jato-dev/app"))).stdout,
+        b"edited\n"
+    );
+    compile(&["dev", "managed", "build", "--profile=dev"], "debug", "1");
+    compile(&["managed", "dev", "--release"], "release", "2");
+    compile(&["dev", "--cargo-profile", "build"], "debug", "1");
+    let tests = success(jato(&root).args([
+        "dev",
+        "test",
+        "--cargo-profile",
+        "--no-run",
+        "--message-format=json",
+    ]));
+    let test = String::from_utf8(tests.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|v| v["reason"] == "compiler-artifact" && v["profile"]["test"] == true)
+        .unwrap();
+    assert_eq!(test["profile"]["opt_level"], "2");
+    assert!(!root.join("target").exists());
+}
+
+#[test]
 fn a_changed_dependency_rebuilds_its_reader_and_reuses_its_sibling() {
     let temp = project();
     let root = temp.path().join("project");
@@ -429,6 +498,87 @@ fn a_changed_dependency_rebuilds_its_reader_and_reuses_its_sibling() {
     assert_eq!(value(), b"3");
     let repeat = compile();
     assert!(repeat.contains("[cargo] hit"), "{repeat}");
+}
+
+#[test]
+fn dev_shares_from_the_first_checkout_before_another_worktree_exists() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub const VALUE: &str = \"one\";").unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() {print!("{}:{}", app::VALUE, env!("CARGO_MANIFEST_DIR"));}"#,
+    )
+    .unwrap();
+    success(command(&root, env!("CARGO")).arg("generate-lockfile"));
+    let git = |args: &[&str]| {
+        success(
+            command(&root, "git")
+                .args([
+                    "-c",
+                    "user.name=Jato",
+                    "-c",
+                    "user.email=jato@example.invalid",
+                ])
+                .args(args),
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "one"]);
+    let build = |here: &Path| {
+        let out = success(
+            jato(here)
+                .env("JATO_LOG", "debug")
+                .env("PWD", here)
+                .env("OLDPWD", here.join("previous"))
+                .args(["dev", "--locked", "-q"]),
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let said = |here: &Path| {
+        let path = target(here).join("jato-dev/app");
+        String::from_utf8(success(&mut Command::new(path)).stdout).unwrap()
+    };
+    build(&root);
+    let first = said(&root);
+    let other = temp.path().join("new tree");
+    git(&["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+    let log = build(&other);
+    assert_ne!(target(&root), target(&other));
+    let shared = first != format!("one:{}", root.display());
+    if shared {
+        assert!(
+            log.contains("[cargo] hit") || log.contains("[app] hit"),
+            "{log}"
+        );
+        assert_eq!(said(&other), first);
+    } else {
+        assert_eq!(said(&other), format!("one:{}", other.display()));
+    }
+    let source = other.join("src/main.rs");
+    let date = fs::metadata(&source).unwrap().modified().unwrap();
+    let changed = fs::read_to_string(&source)
+        .unwrap()
+        .replace("app::VALUE", "\"two\"");
+    fs::write(&source, changed).unwrap();
+    File::open(&source).unwrap().set_modified(date).unwrap();
+    let edit = build(&other);
+    assert!(!edit.contains("[cargo] hit"), "{edit}");
+    assert!(edit.contains("[app] hit"), "{edit}");
+    assert!(said(&other).starts_with("two:"));
+    assert_eq!(said(&root), first);
+    let ordinary = success(
+        jato(&other)
+            .env("JATO_MOUNT", "0")
+            .args(["dev", "run", "-q"]),
+    );
+    assert_eq!(
+        ordinary.stdout,
+        format!("two:{}", other.display()).as_bytes()
+    );
+    assert_eq!(said(&root), first);
 }
 
 #[test]

@@ -1,46 +1,65 @@
 ---
 name: jato
-description: Use Jato to build, check, test, lint and run Cargo projects, check edits on save, share rust-analyzer across Git worktrees, navigate Rust code from a terminal and explain cache decisions.
+description: Use jato dev for fast Cargo development in any checkout or Git worktree. Run, check, test, lint, diagnose cache decisions and share rust-analyzer.
 ---
 
 # Use Jato in a Cargo project
 
-Start where the project runs Cargo. Check `jato --version` on first use. Preserve the project's pinned toolchain, working directory, package selection, feature and profile flags, lockfile policy, environment and test arguments. If Jato is unavailable, run the project's original Cargo command.
+**Agents and builders should use `jato dev` for the edit loop.** It builds
+the default members and prioritizes compilation speed over runtime speed.
+Reserve `jato build` for an explicit request for the project's usual build.
+Use the same commands in the original checkout and every Git worktree.
+Do not count worktrees, switch modes, choose a shared target or run a
+warm-up build.
 
-## Managed workspaces
+Start in the directory where the project runs Cargo. Check `jato dev --help`
+on first use. Keep the requested toolchain, package selection, features,
+lockfile policy, environment and arguments. Use the original Cargo command
+when Jato is unavailable.
 
-On a Jato with `managed` in its help, preserve a project’s managed policy.
-`jato managed build` and `JATO_MANAGED=1 jato build` use a private target.
-`jato managed path` prints its location. The next successful command replaces
-its contents. `jato managed diag` uses Cargo. Tests and programs always run.
-Omit explicit output directory overrides. Use `--shared` after `managed`
-only when the project expects the fixed paths inside its own Linux mount
-namespace, including when running or testing the program.
+## Choose the next command
 
-## Choose the next check
-
-| Need | Command |
+| Task | Command |
 | --- | --- |
-| Check types in a cold target | `jato check -p PKG` |
-| Check an edit in a warm target | `jato diag --no-fallback --errors-only FILE...` |
-| Check Clippy lints while editing | `jato diag --clippy --no-deps FILE...` (from 0.22.334 with the lint options of the last `jato clippy`) |
-| Run one unit test | `jato test -p PKG --lib FILTER` |
-| Run an integration test | `jato test -p PKG --test TARGET FILTER -- --nocapture` |
-| Run a program | `jato run -p PKG --bin NAME -- PROGRAM_ARGS...` |
-| Check the workspace | `jato check --workspace --locked` |
-| Run the full requested Clippy check | `jato clippy --all-targets -- -D warnings` |
-| Select a toolchain | `jato cargo +stable build --release` |
+| Build while editing | `jato dev` or `jato dev -p PKG` |
+| Run a program | `jato dev run -p PKG --bin NAME -- PROGRAM_ARGS...` |
+| Check types without linking | `jato dev check -p PKG` |
+| Run a unit test | `jato dev test -p PKG --lib FILTER` |
+| Run an integration test | `jato dev test -p PKG --test TARGET FILTER -- --nocapture` |
+| Lint the code under development | `jato dev clippy -p PKG` |
+| Recheck files on save | `jato dev watch` |
+| Find the private target | `jato dev path` |
+| Use Cargo's default profile for a test | `jato dev --cargo-profile test -p PKG` |
+| Build with a named project profile | `jato dev --profile NAME` |
+| Make an optimized release build | `jato build --release` |
+| Run the project's required validation | Keep its exact flags and profile, e.g. `jato clippy --all-targets -- -D warnings` |
 
-Use the command the project needs next. A warm-up build, workspace check or `test --no-run` adds work before a single test. A harness that pins the binaries and environment may build once for several shards. Specify `-p` for a focused test. Keep the full scope for required tests, Clippy, examples, benches, doctests, harness registration and migrations.
+The fast profile requests optimization level 0 for workspace code,
+dependencies and build tools, disables link-time optimization and reduces
+debug info. Use `--cargo-profile` to keep Cargo's settings for the action,
+including the test profile for tests. Keep arguments for a program or
+test after `--`. A release or CI check must use the project's requested
+profile. On older installations that lack `--cargo-profile`, leave out
+`dev` for the project's usual profile.
 
-Keep one target per active checkout, including any project `[build] target-dir` setting. Keep that target across edits. Run one build command at a time per target. Separate worktrees can share the cache. Use an isolated target and `JATO_CACHE_DIR` for a clean comparison or when the project requires isolation. Repeating the same command with the same options gives Jato the best opportunity to reuse the whole result.
+## Targets and worktrees
+
+When `jato dev --help` lists `path`, Jato manages a private target per
+checkout. A repeat can restore an entire build. On an edit Cargo plans
+afresh and Jato reuses matching compiler results crate by crate. Run
+programs with `jato dev run` and tests with `jato dev test` so they see the
+same paths as the build. Both run live. `jato dev path` prints the target
+root. The next successful command can replace its contents. Use
+`jato dev clean` only to discard that checkout's private outputs.
+
+On older versions, `jato dev` builds into `target/jato-dev`. Keep one
+target per checkout. Use an isolated target and `JATO_CACHE_DIR` for
+clean comparisons or when the project requires them.
 
 When checking a compiler’s `.d` file, compare the names to the left of `: ` with the files in Cargo’s target directory. After a compilation error, rustc can leave a rule for a file it never finished. Report a private mount name in a rule head with the command and target location. A source name or environment value can legitimately contain the same text.
 
 If a target has already served another checkout, leave it intact. Cargo can confirm a build script’s current output once. On an unchanged repeat, `verified previously applied script outputs in place` in the log means Jato kept that result. A switch from check to build can supply the confirmation if Cargo keeps the same script. A newly run script still needs Cargo on the next pass when the files it looked for are now present.
 
-- `jato watch` checks on save. Use `jato watch --help` for file selection and custom checks.
-- `jato dev run` and `jato dev test` use a separate `jato-dev` profile with workspace line tables. This changes the profile, so keep the project's required checks in their usual profile.
 - For tools that launch Cargo themselves, `RUSTC_WRAPPER="$(command -v jato)" COMMAND` enables compilation reuse. Keep an existing custom wrapper intact. Prefer the top-level Jato command for whole-build reuse.
 - You can set `RUST_LOG` after `jato test --no-run`. Runtime logging alone can reuse the build. A compiler or build script that depends on the value still needs a matching environment.
 - If prebuild and test flags differ, look for `using verified files from another Cargo command` in `jato why`. The `package_selection` count covers compilations Cargo needs to reconsider because they may depend on which packages you selected. From 0.22.293 `package_selection_kept` counts those Jato left as they were because the earlier command is known to have told them the same. Use the same words for check, Clippy, build and test (`--workspace` on all or on none, no `-p` on one of them) to keep them: the second command of another kind in a target then costs about what Cargo’s own freshness check costs.

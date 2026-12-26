@@ -1586,7 +1586,7 @@ fn why_reads_build_history_without_waiting_for_a_place() {
     );
     let report = fs::read_to_string(path).unwrap();
     assert!(returned && report.contains("Cargo check\n"), "{report}");
-    assert!(report.contains("Last build recorded cleanly"), "{report}");
+    assert!(report.contains("No unrecorded build reported"), "{report}");
 }
 
 #[test]
@@ -34334,11 +34334,11 @@ fn a_program_found_earlier_on_path_is_noticed() {
 }
 
 #[test]
-fn fast_development_profile_keeps_project_settings_and_argument_boundaries() {
+fn fast_development_profile_skips_optimization_and_preserves_explicit_profiles_and_arguments() {
     let p = Project::new();
     let manifest = p.root.join("Cargo.toml");
     let mut contents = fs::read_to_string(&manifest).unwrap();
-    contents.push_str("\n[profile.dev]\nopt-level=1\n");
+    contents.push_str("\n[profile.dev]\nopt-level=1\n[profile.dev.package.\"*\"]\nopt-level=3\n");
     write(&manifest, &contents);
     write(
         p.root.join("src/main.rs"),
@@ -34361,9 +34361,12 @@ fn fast_development_profile_keeps_project_settings_and_argument_boundaries() {
         .unwrap();
     assert_eq!(app["profile"]["debuginfo"], "line-tables-only");
     assert_eq!(leaf["profile"]["debuginfo"], 0);
-    assert_eq!(app["profile"]["opt_level"], "1");
+    assert_eq!(app["profile"]["opt_level"], "0");
+    assert_eq!(leaf["profile"]["opt_level"], "0");
     assert_eq!(app["profile"]["debug_assertions"], true);
-    assert!(p.root.join("target/jato-dev/app").is_file());
+    let private = p.run(&["dev", "path"]);
+    let private = Path::new(std::str::from_utf8(&private.stdout).unwrap().trim());
+    assert!(private.join("jato-dev/app").is_file());
     // Workspace debug info must be emitted as unpacked `.dwo` companions
     // beside the objects instead of copied into the linked executable.
     fn has_dwo_in(dir: &Path) -> bool {
@@ -34382,13 +34385,21 @@ fn fast_development_profile_keeps_project_settings_and_argument_boundaries() {
         false
     }
     assert!(
-        has_dwo_in(&p.root.join("target/jato-dev")),
+        has_dwo_in(&private.join("jato-dev")),
         "jato dev should emit unpacked split-debuginfo .dwo files"
     );
     assert_eq!(
-        p.run(&["dev", "run", "-q", "--", "--profile=release", "two words"])
-            .stdout,
-        b"true [\"--profile=release\", \"two words\"]\n"
+        p.run(&[
+            "dev",
+            "run",
+            "-q",
+            "--",
+            "--profile=release",
+            "--cargo-profile",
+            "two words"
+        ])
+        .stdout,
+        b"true [\"--profile=release\", \"--cargo-profile\", \"two words\"]\n"
     );
     assert_eq!(
         p.run(&["dev", "cargo", "--offline", "run", "-qr"]).stdout,
@@ -34397,7 +34408,7 @@ fn fast_development_profile_keeps_project_settings_and_argument_boundaries() {
     assert!(p.root.join("target/release/app").is_file());
     p.run(&["dev", "test", "-q", "--", "--list"]);
     p.run(&["dev", "cargo", "clean"]);
-    assert!(!p.root.join("target/jato-dev/app").exists());
+    assert!(!private.exists());
     assert!(p.root.join("target/release/app").is_file());
 }
 
@@ -34496,7 +34507,9 @@ fn check_watcher(fast: bool) {
         );
     }
     if fast {
-        assert!(p.root.join("target/jato-dev").is_dir());
+        let private = p.run(&["dev", "path"]);
+        let private = Path::new(std::str::from_utf8(&private.stdout).unwrap().trim());
+        assert!(private.join("jato-dev").is_dir());
     }
     write(p.root.join("target/ignored"), "build output");
     assert!(recv.recv_timeout(Duration::from_millis(180)).is_err());
@@ -38349,7 +38362,7 @@ fn memory_hot_tier_parallel_verification_and_why_command_work() {
     // `jato why` and `jato memory --unset` work cleanly.
     let why = success(p.command().arg("why"));
     assert!(
-        String::from_utf8_lossy(&why.stdout).contains("Last build recorded cleanly"),
+        String::from_utf8_lossy(&why.stdout).contains("No unrecorded build reported"),
         "{}",
         String::from_utf8_lossy(&why.stdout)
     );

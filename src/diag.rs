@@ -19325,19 +19325,58 @@ exclude = ["crates/skipped"]
 
     #[test]
     fn diag_budget_explicit_timeout_kills_and_bails() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::ExitStatusExt;
+
+        // Start the budget only once the shell has a child of its own.
+        // Its child waits for input we never send. If it survives to
+        // the socket timeout, it reports that before closing the socket.
+        let (mut parent, peer) = UnixStream::pair().unwrap();
+        for socket in [&parent, &peer] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+        }
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "exec 3<&0; (printf r; read -r line <&3; printf survived) & wait",
+            ])
+            .process_group(0)
+            .stdin(Stdio::from(OwnedFd::from(peer.try_clone().unwrap())))
+            .stdout(Stdio::from(OwnedFd::from(peer)))
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        parent.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"r");
+        let completion = crate::command::child_exit_fd(&child);
         let started = Instant::now();
         let budget = DiagBudget::new(started, Some(1), Duration::from_millis(10), "rustc");
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30"]);
-        let err = capture_command_with_budget(cmd, Path::new("/"), &budget)
+        let err = wait_for_diagnostic(&mut child, &budget, completion)
             .expect_err("explicit --timeout must abort");
         assert!(
             err.to_string()
                 .contains("timed out after 1 s checking with rustc"),
             "unexpected error: {err:#}"
         );
-        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(started.elapsed() >= Duration::from_secs(1));
         assert!(!budget.was_slow_reported());
+        let rc = unsafe { libc::waitpid(child.id() as i32, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(parent.read(&mut [0]).unwrap(), 0);
+
+        // A later step must receive the same timeout before trying to
+        // execute this invalid program.
+        let late =
+            capture_command_with_budget(Command::new("/"), Path::new("/"), &budget).unwrap_err();
+        assert_eq!(late.to_string(), err.to_string());
     }
 
     #[test]

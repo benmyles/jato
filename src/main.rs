@@ -197,8 +197,34 @@ pub(crate) fn accelerated() -> bool {
 }
 
 const HELP: &str = "\
-Jato — remembers Rust builds, so the same build is never done twice
+Jato builds Rust projects with Cargo and reuses verified results.
 
+Development
+  jato dev                     Build quickly in this checkout
+  jato dev -p NAME             Build one package
+  jato dev check               Check types without linking
+  jato dev run -- ARGS...      Run a program
+  jato dev test [FILTER]       Run tests
+  jato dev watch               Check files on save
+  jato dev path                Find this checkout's private target
+
+Use the same commands in every worktree. The dev profile favors compile
+speed. Use jato dev --cargo-profile for Cargo's usual settings.
+
+Project commands
+  jato build --release         Build with the release profile
+  jato check|test|clippy       Use the project's usual profiles and flags
+  jato cargo ARGS...           Pass a command through to Cargo
+
+Diagnostics and help
+  jato why                     Explain recent decisions here
+  jato stats                   Show cache usage and hits
+  jato help dev                See profile options and examples
+  jato help commands           See all commands, including cache and editor tools
+  jato help env                See environment settings
+";
+
+const COMMANDS: &str = "\
 Usage
   jato check|build|test|bench|run|clippy [CARGO_ARGUMENTS...]
   jato cargo [ARGUMENTS...]        Run any Cargo command, including +toolchain
@@ -212,6 +238,9 @@ Usage
   jato hover <FILE:LINE:COL>       Show type signature and docs via warm rust-analyzer (Linux)
   jato symbols [FILE|--query Q]    List file or workspace symbols via warm rust-analyzer (Linux)
   jato stats [--json] [--storage]  Show cache counters, recent admissions and tracked target sizes
+  jato stats --holdings            Show storage by command kind
+  jato stats --retention           Show eviction history
+  jato stats --victims[=all]       Show candidates for eviction
   jato stats --target-dir DIR      Measure just DIR and show cache-wide counters and admissions
   jato stats --disk [-- COMMAND]   Update the object disk sample (Btrfs uses compsize)
   jato why                         Explain compiler, diagnostic and test decisions here
@@ -222,7 +251,7 @@ Usage
   jato remote [URL|--unset]        Read or set shared/remote cache (file:// or http://)
   jato attic [DIR [SIZE]|--unset]  Read or set where results go that the cache gives up
   jato attic --fill                Copy what the cache has now to that directory
-  jato gc [SIZE]                   Evict least-recently-used results to SIZE
+  jato gc [SIZE]                   Evict to a budget. Explicit 0 clears cache and attic
   jato sweep [--dry-run] [--json] [--only-target DIR | --exclude-target DIR]...
                           Sweep idle incremental dirs and registered scratch cache objects
                           --only-target limits cleanup to named targets' incremental dirs
@@ -230,8 +259,8 @@ Usage
   jato --version
 
 Examples
-  jato check --all-targets
-  jato test -p parser -- --nocapture
+  jato dev check --all-targets
+  jato dev test -p parser -- --nocapture
   jato cargo +stable build --release
   jato gc 20GiB
 
@@ -241,6 +270,9 @@ recorded and restored only by the commands above.
   [build]
   rustc-wrapper = \"jato\"
 
+";
+
+const ENV_HELP: &str = "\
 Environment
   JATO_CACHE_DIR      Private local cache, default $XDG_CACHE_HOME/jato
   JATO_SCRATCH_MAX_AGE  Idle lifetime in seconds at first use of a private Linux TMPDIR cache
@@ -593,16 +625,13 @@ fn main() {
     }
     // Set the policy once, while this process is still single-threaded.
     // A compiler reached through Cargo inherits the same policy.
-    if env::args_os().nth(1).is_some_and(|arg| arg == "managed") || managed::active() {
-        unsafe {
-            env::set_var("JATO_MANAGED", "1");
-            env::set_var("JATO_NOTES", "0");
-            env::set_var("JATO_JOBSERVER", "0");
-            env::set_var("JATO_CACHE_SCRIPTS", "0");
-            env::set_var("JATO_MOUNT", "0");
-            env::set_var("JATO_SAVED_STATE", "0");
-            env::set_var("JATO_ASYNC_RECORD", "0");
-        }
+    if env::args_os()
+        .skip(1)
+        .find(|a| a != "dev")
+        .is_some_and(|a| a == "managed")
+        || managed::active()
+    {
+        configure_managed();
     }
     match run() {
         Ok(code) => std::process::exit(code),
@@ -610,6 +639,19 @@ fn main() {
             eprintln!("jato: {e:#}");
             std::process::exit(1);
         }
+    }
+}
+
+// Called by the CLI dispatcher before any worker threads start.
+fn configure_managed() {
+    unsafe {
+        env::set_var("JATO_MANAGED", "1");
+        env::set_var("JATO_NOTES", "0");
+        env::set_var("JATO_JOBSERVER", "0");
+        env::set_var("JATO_CACHE_SCRIPTS", "0");
+        env::set_var("JATO_MOUNT", "0");
+        env::set_var("JATO_SAVED_STATE", "0");
+        env::set_var("JATO_ASYNC_RECORD", "0");
     }
 }
 
@@ -1188,15 +1230,13 @@ fn build_only(args: &[OsString], at: usize) -> Option<Vec<OsString>> {
 /// that goes on to run what it built has its build filled in or made first,
 /// so that it too is recorded as a whole, and is then left to Cargo.
 fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
-    if managed::active()
-        && subcommand(args).is_some_and(|(_, name)| {
-            matches!(
-                name,
-                "build" | "b" | "check" | "c" | "test" | "t" | "clippy" | "run" | "r" | "bench"
-            )
-        })
-    {
+    if managed::active() && subcommand(args).is_some_and(|(_, name)| managed::supports(name)) {
         return managed::run(args, options);
+    }
+    if env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
+        || args.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h")
+    {
+        return command::passthrough(native_cargo(args, options)?);
     }
     install_lock::enter()?;
     let sub = subcommand(args);
@@ -1377,6 +1417,11 @@ fn stats_command(options: &[OsString]) -> Result<i32> {
             }
         }
     }
+    let special = usize::from(holdings) + usize::from(retention) + usize::from(victims.is_some());
+    anyhow::ensure!(
+        special == 0 || (special == 1 && !disk && !storage && target.is_none()),
+        "choose a single stats report. See jato stats --help"
+    );
     let store = Store::open()?;
     if holdings {
         return say(&format!(
@@ -2285,32 +2330,58 @@ fn report(stats: &cas::Stats) -> String {
     out
 }
 
-fn run() -> Result<i32> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let mut options = CargoOptions::default();
-    let mut args = &args[..];
-    while let Some(flag) = args.first() {
-        match flag.to_str() {
-            Some("dev") => options.dev = true,
-            _ => break,
+fn command_help(name: &str) -> Result<i32> {
+    use std::fmt::Write;
+    let prefix = format!("  jato {name} ");
+    let mut out = String::new();
+    for line in COMMANDS.lines().take_while(|line| *line != "Examples") {
+        if line.starts_with(&prefix) {
+            let _ = writeln!(out, "{line}");
         }
-        args = &args[1..];
     }
-    if options.dev {
+    anyhow::ensure!(!out.is_empty(), "unknown command {name:?}. Run jato help commands");
+    say(&format!("Usage\n{out}"))
+}
+
+fn run() -> Result<i32> {
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    let mut options = CargoOptions::default();
+    let dev = args.first().is_some_and(|a| a == "dev");
+    if dev {
+        let mut flags = true;
+        options.dev = true;
+        args.retain(|word| {
+            if word == "--" {
+                flags = false;
+            }
+            if flags && word == "--cargo-profile" {
+                options.dev = false;
+                return false;
+            }
+            true
+        });
+    }
+    let mut args = &args[..];
+    if dev {
+        args = &args[1..];
         if matches!(
             args.first().and_then(|a| a.to_str()),
             Some("-h" | "--help" | "help")
         ) {
             return say(dev::HELP);
         }
-        if args.is_empty()
-            || (args[0].as_encoded_bytes().starts_with(b"-")
-                && args[0] != "--version"
-                && args[0] != "-V")
-        {
-            let mut build = vec![OsString::from("build")];
-            build.extend_from_slice(args);
-            return cargo(&build, options);
+        let build = dev::default_build(args);
+        let words = build.as_deref().unwrap_or(args);
+        let command = words
+            .strip_prefix(&[OsString::from("cargo")])
+            .unwrap_or(words);
+        if dev::isolated(command) {
+            let share = env::var_os("JATO_MOUNT").is_none_or(|v| v != "0");
+            configure_managed();
+            return managed::development(command, options, share);
+        }
+        if build.is_some() {
+            return cargo(words, options);
         }
     }
     #[cfg(target_os = "linux")]
@@ -2338,6 +2409,26 @@ fn run() -> Result<i32> {
     }
     let first = args.first().map(OsString::as_os_str);
     let verb = first.and_then(OsStr::to_str);
+    if verb == Some("help") && args.len() > 1 {
+        anyhow::ensure!(args.len() == 2, "usage: jato help [COMMAND | commands | env]");
+        let topic = args[1].to_str().context("expected a command name")?;
+        match topic {
+            "dev" => return say(dev::HELP),
+            "managed" => return say(managed::HELP),
+            "commands" => return say(COMMANDS),
+            "env" => return say(ENV_HELP),
+            "cargo" => return command::passthrough(native_cargo(&["--help".into()], options)?),
+            verb if managed::supports(verb) => {
+                return command::passthrough(native_cargo(&[verb.into(), "--help".into()], options)?);
+            }
+            _ => return command_help(topic),
+        }
+    }
+    if let Some(name @ ("limit" | "memory" | "remote" | "attic" | "gc" | "sweep" | "why" | "stats")) = verb
+        && args.iter().skip(1).take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h")
+    {
+        return command_help(name);
+    }
     if matches!(verb, Some("diag" | "def" | "refs" | "hover" | "symbols")) {
         install_lock::enter()?;
     }
@@ -2439,7 +2530,7 @@ fn run() -> Result<i32> {
                     let _ = writeln!(out, "Last build not recorded ({ago} s ago): {why}");
                 }
                 None => {
-                    let _ = writeln!(out, "Last build recorded cleanly.");
+                    let _ = writeln!(out, "No unrecorded build reported.");
                 }
             }
             if let Some((ago, why)) = &notes.only_there {
@@ -2473,6 +2564,7 @@ fn run() -> Result<i32> {
             println!("{size} bytes");
         }
         Some("remote") if args.len() <= 2 => {
+            anyhow::ensure!(args.get(1).is_none_or(|a| a == "--unset" || !a.as_encoded_bytes().starts_with(b"-")), "usage: jato remote [URL | --unset]");
             let mut store = Store::open()?;
             let url = match args.get(1) {
                 None => store.remote_url()?,
@@ -2487,6 +2579,13 @@ fn run() -> Result<i32> {
             }
         }
         Some("attic") if args.len() <= 3 => {
+            if let Some(arg) = args.get(1) {
+                anyhow::ensure!(
+                    (!arg.is_empty() && !arg.as_encoded_bytes().starts_with(b"-"))
+                        || (args.len() == 2 && (arg == "--fill" || arg == "--unset")),
+                    "usage: jato attic [DIR [SIZE] | --fill | --unset]"
+                );
+            }
             let mut store = Store::open()?;
             match args.get(1) {
                 None => (),
