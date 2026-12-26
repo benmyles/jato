@@ -22939,6 +22939,37 @@ fn a_cached_script_can_supply_the_directory_a_compiler_lists() {
 }
 
 #[test]
+fn a_compiler_can_list_a_directory_kept_from_a_scripts_first_run() {
+    if !observes() {
+        return;
+    }
+    let p = leaf_search_directory();
+    let target = p.root.join("target");
+    let build = || {
+        p.run(&["build"]);
+        success(&mut Command::new(target.join("debug/app"))).stdout
+    };
+    assert_eq!(build(), b"true\n");
+    let dir = script_search_dir(&target, "one");
+    let main = p.root.join("src/main.rs");
+    write(&main, r#"fn main() { print!("edited {}", leaf::value()) }"#);
+    make_old(&main);
+    assert_eq!(build(), b"edited true");
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert_eq!(p.count("build_continued"), 1, "{why}");
+    assert_eq!(p.count("build_stored"), 2, "{why}");
+    assert_as_from_nothing(&p, &target, "edited");
+
+    // The new compiler listed this exact name. That still cannot
+    // stand in for the successful mkdir of the original script.
+    p.clean();
+    write(dir.join("one"), "one");
+    let hits = p.count("build_hit");
+    assert_eq!(build(), b"edited false");
+    assert_eq!(p.count("build_hit"), hits);
+}
+
+#[test]
 fn a_compiler_sees_only_a_scripts_new_files_in_an_existing_search_directory() {
     if !observes() {
         return;

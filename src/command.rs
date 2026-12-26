@@ -21943,7 +21943,8 @@ fn record(
                     // observation that still held has to say the same.
                     if input.root == roots::TARGET
                         && input.link.is_none()
-                        && input.state.observed_listing().is_some()
+                        && (input.state.observed_listing().is_some()
+                            || matches!(input.state, State::SuppliedDirectory(_)))
                         && parts
                             .numbers
                             .get(&place)
@@ -22936,6 +22937,34 @@ fn record(
         // name: the record asks for the directory with the names it
         // found, each of which it asks for as a file besides.
         let explained = listed_in_place.contains(&place) || found_listings.contains_key(&place);
+        // An edit can leave a script and all its outputs alone while a
+        // new compiler searches the directory again. Its listing cannot
+        // replace the script's condition that it found the name free.
+        if let Some(&State::SuppliedDirectory(mode)) = earlier_listings.get(&place) {
+            let dir = (place.0, place.1.as_path());
+            if explained
+                || input.state != State::output_listing(mode)
+                || listings.contains_key(&place)
+                || !dir_own.get(&dir).is_some_and(|names| {
+                    names
+                        .iter()
+                        .all(|name| carried.contains_key(&(place.0, place.1.join(name))))
+                        && start.is_some_and(|start| {
+                            let old =
+                                prior_names.get_or_insert_with(|| start.manifest.index_dir_own());
+                            old.get(&dir) == Some(names)
+                        })
+                })
+            {
+                return Err(format!(
+                    "inconsistent observations of {}",
+                    input.path.display()
+                ));
+            }
+            earlier_listings.remove(&place);
+            input.state = State::SuppliedDirectory(mode);
+            continue;
+        }
         if explained && let State::Dir(Some(_), dir) = &input.state {
             let found = found_listings.get(&place).copied().unwrap_or(nothing_found);
             if let Some(State::Dir(earlier, was)) = earlier_listings.remove(&place)

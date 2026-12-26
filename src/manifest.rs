@@ -3046,7 +3046,10 @@ impl Manifest {
         let mut by_dir = OutputNames::new();
         let mut listed = [false; 256];
         for input in &self.inputs {
-            if matches!(input.state, State::Dir(Some(_), _)) {
+            if matches!(
+                input.state,
+                State::Dir(Some(_), _) | State::SuppliedDirectory(_)
+            ) {
                 listed[usize::from(input.root)] = true;
                 by_dir
                     .entry((input.root, input.path.as_path()))
