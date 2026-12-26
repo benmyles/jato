@@ -822,8 +822,9 @@ impl Access {
             && path.extension() == Some(OsStr::new("rlib"))
     }
 
-    /// Cargo looks for these targets by name. The package description
-    /// says which ones it found, even when no compiler reads them.
+    /// Cargo looks for these files by name and asks no more than
+    /// whether each is there. The package description says which ones
+    /// it found, even when nobody reads them.
     pub(crate) fn cargo_target_probe(&self, root: u8, path: &Path) -> bool {
         self.cargo_only
             && !self.build_only
@@ -833,9 +834,15 @@ impl Access {
             && !self.executed
             && !self.written
             && !self.removed
-            && (path.ends_with("build.rs")
-                || path.ends_with("src/lib.rs")
-                || path.ends_with("src/main.rs"))
+            && match path.file_name().and_then(OsStr::to_str) {
+                // A directory below src/bin, examples, tests or benches
+                // is a target where it has a main.rs.
+                Some("build.rs" | "main.rs") => true,
+                Some("lib.rs") => path.ends_with("src/lib.rs"),
+                // Named in the description where the manifest doesn't.
+                Some("README.md" | "README.txt" | "README") => true,
+                _ => false,
+            }
     }
 
     /// A listing away from the target and its ancestors can be

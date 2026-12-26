@@ -12026,14 +12026,21 @@ fn script_metadata(present: bool) {
     let script = p.root.join("inner/build.rs");
     if present {
         write(&script, "fn main() {}");
+        write(p.root.join("inner/README.md"), "short");
+        write(p.root.join("inner/src/bin/more/main.rs"), "fn main() {}");
     }
     assert_eq!(build(), present.to_string().as_bytes());
     assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
     p.clean();
     if present {
-        // Target discovery in the inner package asks whether lib.rs
-        // exists. Nothing in this build reads what it says.
+        // To describe the inner package Cargo asks whether these are
+        // there. Nothing in this build reads what they say.
         write(p.root.join("inner/src/lib.rs"), "pub fn longer() {}");
+        write(p.root.join("inner/README.md"), "a longer text");
+        write(
+            p.root.join("inner/src/bin/more/main.rs"),
+            "fn main() { println!() }",
+        );
         assert_eq!(build(), b"true");
         assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
         p.clean();
