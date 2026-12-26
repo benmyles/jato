@@ -41,13 +41,13 @@
 pub(crate) mod run;
 
 use crate::cas::Store;
-use crate::command::{Job, Scope, is_clippy_program, log};
+use crate::command::{Job, Scope, is_clippy_program, log, program_stamp};
 use crate::diag::{
     CompilerInputs, FingerprintedSources, GuardCheck, GuardFile, SourceDigests, SourceEntry,
     artifact_crate_name, capture_unit_inc_mark, digest_file_fast, digest_stamped_file,
     discover_local_repo_crates, extract_target_rel_from_search_arg, finalize_staged_inc_session,
     newest_completed_session, now_secs, observed_plan_guards, parse_build_script_output,
-    parse_depfile_sources, profile_dir_of, program_stamp, resolve_program_path, resolve_target_dir,
+    parse_depfile_sources, profile_dir_of, resolve_program_path, resolve_target_dir, root_hash,
     write_atomic_bytes,
 };
 use crate::direct_exec::{ExecTarget, ReadyExec, TestSelector};
@@ -159,7 +159,7 @@ struct BuildPlan {
     #[serde(default)]
     marker: crate::overlay::PackageMarker,
     program: PathBuf,
-    rustc_stamp: [u64; 4],
+    rustc_stamp: Digest,
     args: Vec<Vec<u8>>,
     cwd: PathBuf,
     env: Vec<(Vec<u8>, Vec<u8>)>,
@@ -637,12 +637,14 @@ impl WorkspaceDiscovery {
         work: &Path,
         parsed: &DirectTestArgs,
         config: &crate::overlay::CargoConfig,
+        store: &Store,
     ) -> Option<Digest> {
         Self::identity(
             work,
             &env::current_dir().ok()?,
             parsed.toolchain.as_deref(),
             config,
+            store,
         )
     }
 
@@ -652,7 +654,7 @@ impl WorkspaceDiscovery {
         config: &crate::overlay::CargoConfig,
         store: &Store,
     ) -> Option<Self> {
-        let identity = Self::test_identity(work, parsed, config)?;
+        let identity = Self::test_identity(work, parsed, config, store)?;
         if let Some(bytes) = store.get_check_plan(&Self::key(work))
             && let Some(previous) = DirectTestBinding::decode(&bytes)
             && now_secs().saturating_sub(previous.recorded_at_secs) <= PLAN_MAX_AGE_SECS
@@ -921,12 +923,6 @@ struct CachedBuildUnitMeta {
 }
 
 // ---- MDBX key layout -------------------------------------------------------
-
-fn root_hash(ctx: &str, root: &Path) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key(ctx);
-    h.update(root.as_os_str().as_bytes());
-    *h.finalize().as_bytes()
-}
 
 fn build_ws_prefix(work: &Path) -> [u8; 33] {
     let mut out = [0u8; 33];
@@ -1409,7 +1405,7 @@ pub fn prepare_unit_plan(
     if !script && is_clippy_program(&program) {
         return;
     }
-    let Some(rustc_stamp) = program_stamp(&program) else {
+    let Some(rustc_stamp) = program_stamp(&program, store.stamps()) else {
         return;
     };
 
@@ -2842,7 +2838,7 @@ fn check_plan_guards(
     shared: &mut crate::diag::SharedGuards,
 ) -> Result<(), PlanMismatch> {
     let stamps = store.stamps();
-    if shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp) {
+    if shared.compiler_stamp(&plan.program, stamps) != Some(plan.rustc_stamp) {
         return Err(PlanMismatch::Compiler);
     }
     if let Some(i) = shared.first_changed(&plan.guard_files, workspace_root, store, relocated) {
@@ -3318,15 +3314,13 @@ fn direct_inc_identity(
         extra_link_args,
         diagnostics,
     )?;
-    let mut h = blake3::Hasher::new_derive_key("jato direct_test inc mark v1");
+    let mut h = crate::command::observed_hasher("jato direct_test inc mark v1");
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
         h.update(b);
     };
     feed(&mut h, plan.program.as_os_str().as_bytes());
-    for word in plan.rustc_stamp {
-        h.update(&word.to_le_bytes());
-    }
+    h.update(&plan.rustc_stamp);
     feed(&mut h, workspace_root.as_os_str().as_bytes());
     feed(&mut h, plan.cwd.as_os_str().as_bytes());
     for arg in &key_argv {
@@ -3696,9 +3690,7 @@ fn build_unit_fingerprint<'a>(
     };
     h.update(&UNIT_CACHE_VERSION.to_le_bytes());
     feed(&mut h, plan.program.as_os_str().as_bytes());
-    for word in plan.rustc_stamp {
-        h.update(&word.to_le_bytes());
-    }
+    h.update(&plan.rustc_stamp);
     h.update(&[
         u8::from(plan.test_harness),
         if has_out_dir_materialized {
@@ -4919,7 +4911,7 @@ pub fn try_run_direct_test(
         );
         return Ok(None);
     }
-    if WorkspaceDiscovery::test_identity(&workspace_root, &parsed, &config)
+    if WorkspaceDiscovery::test_identity(&workspace_root, &parsed, &config, &store)
         != Some(bind.discovery.identity)
         || !bind.discovery.holds(&workspace_root, &store)
     {
@@ -7410,7 +7402,7 @@ mod tests {
             pinned: true,
             marker: Default::default(),
             program: PathBuf::from("/usr/bin/rustc"),
-            rustc_stamp: [1, 2, 3, 4],
+            rustc_stamp: [1; 32],
             args: Vec::new(),
             cwd: PathBuf::new(),
             env: Vec::new(),
@@ -8079,7 +8071,7 @@ mod tests {
             pinned: false,
             marker: Default::default(),
             program: PathBuf::from("/usr/bin/rustc"),
-            rustc_stamp: [1, 2, 3, 4],
+            rustc_stamp: [1; 32],
             args: vec![b"--crate-type".to_vec(), b"lib".to_vec()],
             cwd: PathBuf::new(),
             env: Vec::new(),

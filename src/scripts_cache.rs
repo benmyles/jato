@@ -37,14 +37,6 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-// Older script records can lack the inputs of a compiler started by
-// the script's own Cargo, including one whose failure was the answer.
-const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v25 arm64 open flags"
-} else {
-    "jato build script v25"
-};
-
 pub const REQ_SCRIPT: u8 = 1;
 pub const HIT: u8 = 0;
 pub const RUN: u8 = 1;
@@ -296,7 +288,7 @@ pub fn script_roots(req: &ScriptRequest, target: Option<&Path>) -> Roots {
 }
 
 pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest) -> Digest {
-    let mut hash = blake3::Hasher::new_derive_key(SCRIPT_EPOCH);
+    let mut hash = blake3::Hasher::new_derive_key(command::SCRIPT_EPOCH);
     if let Some(identity) = roots.link_identity() {
         field(&mut hash, &identity);
     }
@@ -356,7 +348,7 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
 /// it. A compiler plan needs the script's original inputs even when its only
 /// output was a rustc-env directive. Eviction simply makes Cargo run again.
 fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
-    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v10");
+    let mut hash = command::observed_hasher("jato build script plan inputs v10");
     field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
     field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
     Some(*hash.finalize().as_bytes())
@@ -370,7 +362,7 @@ fn script_plan_key(req: &ScriptRequest, roots: &Roots) -> Option<Digest> {
 /// output. Both layouts keep each unit in its own directory. Identical
 /// executable bytes under different feature sets can have different inputs.
 pub(crate) fn script_program(binary: &Path, digest: &Digest) -> Digest {
-    let mut key = blake3::Hasher::new_derive_key("jato build script compilation v1");
+    let mut key = command::observed_hasher("jato build script compilation v1");
     field(
         &mut key,
         binary
@@ -1747,7 +1739,7 @@ mod tests {
         let hash = *blake3::hash(stdout).as_bytes();
         // The first publication also records completion of the legacy
         // cache sweep. Keep that separate from the per-script writes.
-        record(
+        let previous = record(
             &req,
             &roots,
             &[42; 32],
@@ -1758,6 +1750,24 @@ mod tests {
         )
         .unwrap();
         forget_plan_inputs(&req, &roots, &store);
+        // The script binding contains its own recipe and record key.
+        // Identical directives from an earlier generation cannot supply
+        // a plan with observations through that binding.
+        let mut key = blake3::Hasher::new_derive_key("jato build script plan inputs v10");
+        for path in [&work, &out] {
+            field(
+                &mut key,
+                path.canonicalize().unwrap().as_os_str().as_bytes(),
+            );
+        }
+        let old = [42; 32];
+        let value = plan_input_value(&hash, &old, &previous.key(&old), &[9; 32]);
+        store.put_aux(
+            crate::index::AUX_KIND_SCRIPT_INPUTS,
+            key.finalize().as_bytes(),
+            &value,
+        );
+        assert!(plan_inputs(&work, &out, &hash, &store).is_none());
         for _ in 0..2 {
             let before = writes(&store);
             let manifest = record(

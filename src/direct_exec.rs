@@ -130,9 +130,12 @@ impl ReadyExec {
 /// of the binary or the build diagnostics. Each *verified build* needs
 /// its own launch record.
 pub(crate) fn exec_key(build: &Digest) -> [u8; 33] {
+    // The build key already includes the observation generation. Keep
+    // the index derivation stable so evicting an earlier build still
+    // removes its launch. These rows have no expiry of their own.
     let mut key = [0u8; 33];
     key[0] = SCOPE_EXEC;
-    key[1..].copy_from_slice(&blake3::derive_key(crate::command::EXEC_ENV_EPOCH, build));
+    key[1..].copy_from_slice(&blake3::derive_key("jato ready exec v10", build));
     key
 }
 
@@ -1806,6 +1809,25 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_earlier_launch_stays_addressable_only_for_eviction() {
+        let build = [3; 32];
+        let manifest = Manifest {
+            verified_key: Some(build),
+            ..Default::default()
+        };
+        let before = "jato ready exec v10";
+        assert_eq!(exec_key(&build)[1..], blake3::derive_key(before, &build));
+        let mut encoded = encode_stored(&StoredExec::default()).unwrap();
+        let mut hash = blake3::Hasher::new_keyed(&build);
+        hash.update(before.as_bytes());
+        hash.update(&manifest.detail);
+        hash.update(&(encoded.len() as u64).to_le_bytes());
+        hash.update(&encoded);
+        encoded.extend_from_slice(hash.finalize().as_bytes());
+        assert!(open(&manifest, &encoded).is_none());
+    }
 
     #[test]
     fn a_launch_requires_the_verified_build_and_the_original_record() {

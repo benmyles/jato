@@ -2,13 +2,17 @@
 
 ## Unreleased
 
+- [ ] Complete [managed builds and reliability qualification](docs/reliability.md).
+- [x] Run test binaries live by default and include all visible environment values when the caller enables replay.
+- [x] Retire every observation-derived lookup together, including records kept in a target and direct plans.
+
 - [x] Check the observed sources of a build script and its local build dependencies before a direct test or `jato diag` uses the script’s directives (0.22.341).
 - [x] Make room for new results while Cargo runs. Finish interrupted removals during another build and spare files a new record holds (0.22.341).
 - [x] Share library compilations when Cargo’s `-L dependency` search moves with the host profile beside a named target. Check files read there under both names and keep results that name the profile in place (0.22.341).
 
 - [x] Measure how much time publishers spend removing older results of the same command line. Let them give the files to a running worker and count the reasons they keep a batch (0.22.341).
-- [ ] Have Cargo ask again about a compiler that was replaced in place by one of the same length and dates. A build script still gets the old one’s `CARGO_CFG_*` while the sources get the new one’s `cfg!`, and the result can be put back later.
-- [ ] Observe calls that change a file’s mode. A build script that changes the mode of a file it didn’t make is answered from its record, and the mode stays as it was.
+- [x] Refresh Cargo’s answers after a configured compiler or driver changes despite matching length and modification time.
+- [x] Observe mode changes, including those made through a descriptor, and keep persistent effects live.
 - [x] Leave a build script alone in the target directory its build was made in while the files it replaced are as it left them, for the same command and for another (0.22.340).
 - [x] Go on from the last recorded build after one that failed or was not recorded, without running every script again (0.22.340).
 - [x] Record the first build of a workspace whose script’s own Cargo has its compilers search a directory that a build script made (0.22.340).

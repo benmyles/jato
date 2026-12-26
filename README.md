@@ -4,6 +4,18 @@
 
 Jato works with Cargo on Linux. Each Git worktree keeps its own `target/`, but you can reuse builds across worktrees. Editors and coding agents can also share one rust-analyzer process for the same repository.
 
+## Isolated builds
+
+Use `jato managed build` to start with a clean, private target, replay only a
+matching whole build and leave edits to Cargo. `jato managed path` prints the
+target. A failed command restores the previous successful build. See
+[managed builds](docs/managed.md) for the execution contract and limits.
+
+Tests run live by default. Only opt deterministic suites into result reuse
+with `JATO_CACHE_TESTS=1 jato test`. Managed tests always run live. This
+change retires earlier observation records, including previously learned
+diagnostic plans. Keep the cache. The first builds will take longer.
+
 ## When is Jato useful?
 
 [Cargo](https://doc.rust-lang.org/cargo/reference/build-cache.html) already reuses what’s in `target/`. A fresh checkout starts without those files. [Kache](https://github.com/kunobi-ninja/kache) shares compiler results across checkouts and can bring prebuilt dependencies into a new `target/`. Cargo still works out what to build.
@@ -265,7 +277,7 @@ For large binary outputs, the same readers can also check for embedded workspace
 | Task | How Jato helps |
 | --- | --- |
 | Check an edit | `jato diag` can run rustc or Clippy directly in a separate directory while a build uses `target/`. Focused checks can skip unrelated crates while verifying the full dependency chain. When Cargo has to check a package, Jato can learn missing local patches, path dependencies and workspace libraries with build scripts in the same pass. A bindings generator can watch Cargo’s target triple without requiring the caller to set `TARGET`. |
-| Run a test suite | `jato test` can run test binaries in parallel and reuse passing results. A change to a fixture can invalidate even a test that only checked whether it existed. Jato never caches tests that use the network. |
+| Run a test suite | `jato test` can run test binaries in parallel and, with `JATO_CACHE_TESTS=1`, reuse passing results. A change to a fixture can invalidate even a test that only checked whether it existed. Jato never caches tests that use the network. |
 | Repeat a focused test | After a Rust edit, Jato can rebuild just the affected crates without waiting for Cargo’s build lock. |
 | Navigate code | With `jato rust-analyzer`, terminal queries can see unsaved edits in your editor. |
 | Run several agents at once | Jato limits how many compilers run across builds using the same local cache. When one compilation finishes, waiting Linux builds can check and restore the result in parallel, even during cache cleanup. Each build checks its own inputs, including files read by macros. If lookup shows that two checkouts have different versions of a C header, their native compilers can proceed independently. Compilers finishing together can also share an index write for their incremental state. |
@@ -296,7 +308,7 @@ jato clippy --all-targets -- -D warnings
 jato run
 ```
 
-`jato run` can launch an up-to-date binary directly. Your program runs every time. To run every test even if Jato has a saved result, use `JATO_CACHE_TESTS=0 jato test`.
+`jato run` can launch an up-to-date binary directly. Your program runs every time. `jato test` runs each selected test binary unless the caller has explicitly enabled replay.
 
 If one test uses the network, Jato may run the full test binary without observing it for 24 hours. A focused run such as `jato test --test mixed pure` can still record and reuse a passing result. Each nonempty leading test filter has its own backoff. Empty filters and calls that start with a test flag share the whole binary’s backoff.
 

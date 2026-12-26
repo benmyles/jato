@@ -332,7 +332,29 @@ pub(crate) fn compilers_go_by_the_selection(
     own: impl Fn(&OsStr, &Path) -> bool,
 ) -> bool {
     const SELECTS: &[u8] = b"--no-deps";
-    let selects = |text: &[u8]| memchr::memmem::find(text, SELECTS).is_some();
+    check_compilers(env, args, cwd, clippy, own, |text| {
+        memchr::memmem::find(text, SELECTS).is_some()
+    })
+}
+
+/// A compiler or workspace wrapper supplied in the environment or in
+/// Cargo's settings. The flags Clippy passes do not select a program.
+pub(crate) fn configured_compiler(
+    env: &BTreeMap<OsString, OsString>,
+    args: &[OsString],
+    cwd: &Path,
+) -> bool {
+    check_compilers(env, args, cwd, false, |_, _| false, |_| false)
+}
+
+fn check_compilers(
+    env: &BTreeMap<OsString, OsString>,
+    args: &[OsString],
+    cwd: &Path,
+    clippy: bool,
+    own: impl Fn(&OsStr, &Path) -> bool,
+    selects: impl Fn(&[u8]) -> bool,
+) -> bool {
     let said = |name: &str| env.get(OsStr::new(name));
     // `cargo clippy` says itself what its driver is given, and that its
     // driver is started.
@@ -449,6 +471,28 @@ mod tests {
         for none in [&["check"][..], &["cargo", "check"], &["check", "+x"], &[]] {
             assert_eq!(chosen(none), None);
         }
+    }
+
+    #[test]
+    fn compiler_overrides_are_distinct_from_flags_for_the_compiler() {
+        let home = tempfile::tempdir().unwrap();
+        let configured = |args: &[&str]| {
+            let env = BTreeMap::from([("CLIPPY_ARGS".into(), "--no-deps".into())]);
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            configured_compiler(&env, &args, home.path())
+        };
+        assert!(!configured(&["check", "--config", "build.jobs=1"]));
+        assert!(!configured(&[
+            "check",
+            "--config=build.rustflags=['--cfg=rustc']"
+        ]));
+        assert!(!configured(&["run", "--", "--config=build.rustc='mine'"]));
+        assert!(configured(&["build", "--config=build.rustc='mine'"]));
+        assert!(configured(&[
+            "build",
+            "--config",
+            "build.rustc-workspace-wrapper='driver'"
+        ]));
     }
 
     /// Compilers go by the package selection where somebody else than Cargo

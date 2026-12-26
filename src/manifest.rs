@@ -1394,6 +1394,13 @@ impl Output {
     // A second name in private incremental state is visible to later
     // processes through metadata().nlink() on the public file.
     const STATE_LINK: u32 = 1 << 30;
+    // A compiler that called chmod may choose the same permissions
+    // regardless of the caller's mask.
+    const KEEP_UMASK: u32 = 1 << 29;
+
+    pub(crate) fn keep_umask(&mut self) {
+        self.mode |= Self::KEEP_UMASK;
+    }
 
     pub(crate) fn mark_state_link(&mut self) {
         self.mode |= Self::STATE_LINK;
@@ -1441,13 +1448,13 @@ impl Output {
     /// `to_mask` when the compiler asked for ordinary creation modes (`0666`
     /// or `0777` less the process mask) and no special bits. Preserves
     /// Jato's high flag bits (`SINGLE_LINK`, `STATE_LINK`). Returns `None`
-    /// for custom permissions, special bits, or any mask that clears owner
+    /// for explicit permissions, special bits, or any mask that clears owner
     /// bits.
     pub(crate) fn remap_mode_for_umask(mode: u32, from_mask: u32, to_mask: u32) -> Option<u32> {
         if from_mask == to_mask {
             return Some(mode);
         }
-        if (from_mask & !0o077) != 0 || (to_mask & !0o077) != 0 {
+        if mode & Self::KEEP_UMASK != 0 || (from_mask & !0o077) != 0 || (to_mask & !0o077) != 0 {
             return None;
         }
         let perm = mode & 0o7777;
@@ -2439,13 +2446,15 @@ fn same_links(recorded: u64, seen: &Seen, input: &Input, roots: &Roots, compiler
 /// it: inside the workspace and the target directory, which the one who
 /// builds there made, for a file that is the caller's own. A test or a
 /// build script can read a mode and copy it, and anything recorded for
-/// one is compared bit for bit.
+/// one is compared bit for bit. Managed commands require all the
+/// bits for compilers too, including code a macro runs inside rustc.
 fn same_mode(recorded: u16, seen: &Seen, root: u8, compiler: bool) -> bool {
     recorded == seen.mode
         || (compiler
             && seen.owned
             && matches!(root, WORK | crate::roots::TARGET)
-            && recorded & OWNER == seen.mode & OWNER)
+            && recorded & OWNER == seen.mode & OWNER
+            && !crate::admission::exact_only())
 }
 
 /// Whether a directory is to whoever asks now what a record's says it
@@ -6750,6 +6759,12 @@ mod tests {
             Some(Output::SINGLE_LINK | 0o600)
         );
         // Custom modes, special bits, and masks that clear owner bits are declined.
+        let explicit = Output::KEEP_UMASK | 0o644;
+        assert_eq!(Output::remap_mode_for_umask(explicit, 0o022, 0o077), None);
+        assert_eq!(
+            Output::remap_mode_for_umask(explicit, 0o022, 0o022),
+            Some(explicit)
+        );
         assert_eq!(Output::remap_mode_for_umask(0o600, 0o022, 0o077), None);
         assert_eq!(Output::remap_mode_for_umask(0o640, 0o022, 0o077), None);
         assert_eq!(Output::remap_mode_for_umask(0o644, 0o077, 0o022), None);

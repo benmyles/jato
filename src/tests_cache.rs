@@ -1,14 +1,12 @@
-//! Observed hermetic test caching and parallel workspace test execution.
+//! Parallel workspace tests and opt-in reuse of passing runs.
 //!
-//! When `jato test` runs compiled test binaries, Cargo invokes `jato __test`
-//! via `CARGO_TARGET_<TRIPLE>_RUNNER`, passing Cargo's exact environment,
-//! working directory, binary path, and arguments. Each test binary run is
-//! looked up by the binary's content digest, arguments, and filtered
-//! environment, and verified against every file, directory, symlink, and
-//! subprocess observed during the earlier run. Passing, hermetic,
-//! side-effect-free test runs can be replayed at the same location.
-//! Cache misses across a workspace execute in parallel across
-//! available cores while presenting deterministic Cargo-formatted output.
+//! When Cargo dispatches test binaries, it invokes `jato __test` as the
+//! target runner, passing Cargo's environment,
+//! working directory, binary path, and arguments. Tests run live by default.
+//! With `JATO_CACHE_TESTS=1`, the caller declares that successful, effect-free
+//! runs are repeatable given those inputs and the files, directory entries,
+//! links and subprocesses observed during execution. Only such passing runs
+//! can be replayed. Both modes support parallel workspace tests.
 use crate::cas::Store;
 use crate::command::{
     self, decode_detail, encode_detail, exit_code, field, harmless_socket, log, own_environment,
@@ -18,6 +16,7 @@ use crate::manifest::{Env, Here, Input, Manifest, Place, State, path_dirs, which
 use crate::observe::{self, Kind, Report, Stamp};
 use crate::roots::{self, Roots};
 use crate::scan::Digest;
+use crate::test_output::Printed;
 use crate::wire::{self, Reader, Writer};
 use anyhow::{Context, Result};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -499,30 +498,27 @@ pub(crate) fn dispatch_field(name: &[u8]) -> bool {
     )
 }
 
-fn excluded_env(name: &[u8]) -> bool {
-    dispatch_field(name)
-        // Ephemeral terminal/Rex/agent-session harness IDs that change per
-        // pane, session, or shell command and are never inputs of hermetic tests.
-        || matches!(
-            name,
-            b"CLAUDE_PID"
-                | b"CLAUDE_CODE_SESSION_ID"
-                | b"CLAUDE_CODE_CHILD_NOTES_DIR"
-                | b"CLAUDE_CODE_TMPDIR"
-                | b"CODEX_TOOL_CALL_ID"
-                | b"CODEX_THREAD_ID"
-                | b"CODEX_SESSION_ID"
-                | b"INVOCATION_ID"
-                | b"GPG_TTY"
-                | b"TERM_SESSION_ID"
-                | b"ITERM_SESSION_ID"
-                | b"TMUX_PANE"
-                | b"STY"
-                | b"WINDOWID"
-        )
-        || name.starts_with(b"REX_")
-        || name.starts_with(b"CLAUDE_CODE_MESSAGING_")
-        || name.starts_with(b"ANTIGRAVITY_")
+impl TestRequest {
+    // Use the same sequence for hashing and exec. Even a session identifier
+    // can change the outcome without an observable file access.
+    fn environment<'a>(
+        &'a self,
+        runner_var: &'a str,
+    ) -> impl Iterator<Item = (&'a OsString, &'a OsString)> {
+        self.env.iter().filter(move |(name, _)| {
+            !dispatch_field(name.as_bytes()) && name.as_os_str() != runner_var
+        })
+    }
+}
+
+// own_environment removes the loader entries used to watch a build and
+// normalizes their separators. The test runner and the direct launcher
+// run outside that observer. Keep even an empty caller value distinct
+// from an absent variable, as Cargo does when launching a test.
+fn keep_test_preload(vars: &mut Env) {
+    if let Some(value) = env::var_os("LD_PRELOAD") {
+        vars.insert("LD_PRELOAD".into(), value);
+    }
 }
 
 fn test_roots(req: &TestRequest) -> Roots {
@@ -542,7 +538,12 @@ fn test_roots(req: &TestRequest) -> Roots {
     )
 }
 
-fn test_recipe(req: &TestRequest, roots: &Roots, binary_digest: &Digest) -> Digest {
+fn test_recipe(
+    req: &TestRequest,
+    roots: &Roots,
+    binary_digest: &Digest,
+    runner_var: &str,
+) -> Digest {
     let mut hash = blake3::Hasher::new_derive_key(TEST_EPOCH);
     if let Some(identity) = roots.link_identity() {
         field(&mut hash, &identity);
@@ -560,11 +561,9 @@ fn test_recipe(req: &TestRequest, roots: &Roots, binary_digest: &Digest) -> Dige
         field(&mut hash, arg.as_bytes());
     }
     field(&mut hash, b"environment");
-    for (name, value) in &req.env {
-        if !excluded_env(name.as_bytes()) {
-            field(&mut hash, name.as_bytes());
-            field(&mut hash, value.as_bytes());
-        }
+    for (name, value) in req.environment(runner_var) {
+        field(&mut hash, name.as_bytes());
+        field(&mut hash, value.as_bytes());
     }
     field(&mut hash, &umask().to_le_bytes());
     *hash.finalize().as_bytes()
@@ -635,13 +634,27 @@ fn test_stem_backoff_secs() -> u64 {
         .unwrap_or(TEST_STEM_BACKOFF_DEFAULT_SECS)
 }
 
-/// Whether a cached pass may stand in for this run. `JATO_CACHE_TESTS=0`
-/// says no — every test binary runs — and it keeps the parallel runner:
-/// it was handed to Cargo whole, which ran the binaries one after another,
-/// so a forced run (a measurement, a fail-first) cost the suite its
-/// parallelism as well as its cache.
-fn replays() -> bool {
-    !env::var_os("JATO_CACHE_TESTS").is_some_and(|v| v == "0")
+/// A test can depend on time, randomness or other unobserved state. Only
+/// the caller can opt in to replay. Cargo's [env] still reaches the test.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum TestPolicy {
+    Live = 0,
+    Cache = 1,
+    Forced = 2,
+}
+
+impl TestPolicy {
+    fn caller() -> Self {
+        match env::var_os("JATO_CACHE_TESTS")
+            .as_deref()
+            .map(OsStr::as_bytes)
+        {
+            Some(b"1") => Self::Cache,
+            Some(b"0") => Self::Forced,
+            _ => Self::Live,
+        }
+    }
 }
 
 /// Keep the literal names of abstract sockets with the verified output.
@@ -803,11 +816,7 @@ fn lookup_test(
 fn test_command(req: &TestRequest, runner_var: &str) -> Command {
     let mut cmd = Command::new(&req.binary);
     cmd.args(&req.args).current_dir(&req.cwd).env_clear();
-    for (k, v) in &req.env {
-        if !dispatch_field(k.as_bytes()) && k != runner_var {
-            cmd.env(k, v);
-        }
-    }
+    cmd.envs(req.environment(runner_var));
     cmd
 }
 
@@ -815,17 +824,18 @@ fn test_command(req: &TestRequest, runner_var: &str) -> Command {
 // status until we know whether we or Cargo are reporting the failure.
 struct TestRun {
     status: ExitStatus,
-    stdout: Option<Vec<u8>>,
-    stderr: Option<Vec<u8>>,
+    stdout: Printed,
+    stderr: Printed,
     millis: u64,
 }
 
-impl TestRun {
-    fn finish(self) -> Output {
-        Output {
-            status: self.status,
-            stdout: self.stdout.unwrap_or_default(),
-            stderr: self.stderr.unwrap_or_default(),
+impl From<Output> for TestRun {
+    fn from(output: Output) -> Self {
+        Self {
+            status: output.status,
+            stdout: output.stdout.into(),
+            stderr: output.stderr.into(),
+            millis: 0,
         }
     }
 }
@@ -990,7 +1000,9 @@ fn execute(
         let config = observe::Config {
             roots: test_roots(req),
             test_event_limit: Some(limit),
-            fast: observe::fast_library(&store.dir),
+            // Observe through the kernel. The notes library would add
+            // LD_PRELOAD and a per-run socket identifier after hashing.
+            fast: None,
             ignore,
             ..Default::default()
         };
@@ -1067,7 +1079,7 @@ fn record_test(
             format!("abstract socket @{name} remained active after the test"),
         ));
     }
-    let (Some(stdout), Some(stderr)) = (&ran.stdout, &ran.stderr) else {
+    let (Some(stdout), Some(stderr)) = (&ran.stdout.bytes, &ran.stderr.bytes) else {
         return Err((
             "test_output_limit",
             "it printed more than can be kept".into(),
@@ -1293,21 +1305,18 @@ fn run_one(
     store: &mut Store,
     runner_var: &str,
     stream: bool,
-    replay: bool,
-) -> Result<Output> {
-    let label = test_label(&req.binary);
-    // A forced result cannot answer an ordinary invocation. Keep the
-    // parallel runner, but skip hashing, observing and storing the pass.
-    if !replay {
-        store.count("test_forced", 1);
-        return run_direct(
-            req,
-            runner_var,
-            stream,
-            store,
-            "forced by JATO_CACHE_TESTS=0",
-        );
+    policy: TestPolicy,
+) -> Result<TestRun> {
+    if policy != TestPolicy::Cache {
+        let reason = if policy == TestPolicy::Forced {
+            store.count("test_forced", 1);
+            "forced by JATO_CACHE_TESTS=0"
+        } else {
+            "test caching requires JATO_CACHE_TESTS=1"
+        };
+        return run_direct(req, runner_var, stream, store, reason);
     }
+    let label = test_label(&req.binary);
     let limit = env::var("JATO_TEST_EVENT_LIMIT")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -1316,13 +1325,13 @@ fn run_one(
     let meta = fs::metadata(&req.binary)
         .with_context(|| format!("examining test binary {}", req.binary.display()))?;
     let binary_digest = store.digest_known(&req.binary, Stamp::of(&meta))?;
-    let recipe = test_recipe(req, &roots, &binary_digest);
+    let recipe = test_recipe(req, &roots, &binary_digest, runner_var);
     if let Ok(Some(hit)) = lookup_test(req, &roots, &recipe, store) {
         if stream {
             let _ = io::stdout().write_all(&hit.stdout);
             let _ = io::stderr().write_all(&hit.stderr);
         }
-        return Ok(hit);
+        return Ok(hit.into());
     }
     if limit == 0 {
         return run_direct(req, runner_var, stream, store, "test observation disabled");
@@ -1423,7 +1432,7 @@ fn run_direct(
     stream: bool,
     store: &mut Store,
     why: &str,
-) -> Result<Output> {
+) -> Result<TestRun> {
     let label = test_label(&req.binary);
     let starting = why
         .strip_prefix("ran unobserved")
@@ -1459,7 +1468,7 @@ fn finish_run(
     label: &str,
     ran: TestRun,
     rejected: Option<(&str, String)>,
-) -> Output {
+) -> TestRun {
     store.count("test_miss", 1);
     if !ran.status.success() {
         store.count("test_failed", 1);
@@ -1491,7 +1500,7 @@ fn finish_run(
         crate::why::event(label, "stored a passing run");
     }
     log(label, format_args!("ran {} ms", ran.millis));
-    ran.finish()
+    ran
 }
 
 // ---- wrapper side (`jato __test <binary> [args...]`) ----------------------
@@ -1555,6 +1564,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
         w.bytes(arg.as_bytes());
     }
     let mut vars: Env = own_environment().collect();
+    keep_test_preload(&mut vars);
     if let Some(value) = &threads {
         vars.insert("RUST_TEST_THREADS".into(), value.into());
     }
@@ -1587,7 +1597,11 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
         RUN_SYNC => {
             // Cargo's [env] can set JATO_CACHE_TESTS in this process.
             // Honor the decision made by the original caller.
-            let replay = r.byte()? != 0;
+            let policy = match r.byte()? {
+                n if n == TestPolicy::Cache as u8 => TestPolicy::Cache,
+                n if n == TestPolicy::Forced as u8 => TestPolicy::Forced,
+                _ => TestPolicy::Live,
+            };
             let runner_var = String::from_utf8_lossy(r.bytes()?).into_owned();
             // Run with exactly the environment used for the lookup above.
             set_test_wrapper(&mut vars, r.optional()?.map(os));
@@ -1598,7 +1612,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 env: vars,
             };
             let mut store = Store::open()?;
-            let outcome = run_one(&req, &mut store, &runner_var, true, replay)?;
+            let outcome = run_one(&req, &mut store, &runner_var, true, policy)?;
             store.flush();
             if outcome.status.signal().is_some() {
                 let _ = writeln!(io::stderr(), "test terminated by {}", outcome.status);
@@ -1615,7 +1629,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
 struct ParallelResult {
     binary: PathBuf,
     failure_args: Vec<OsString>,
-    outcome: Option<Output>,
+    outcome: Option<TestRun>,
 }
 
 struct Pool {
@@ -1624,6 +1638,7 @@ struct Pool {
     done: Condvar,
     stores: Mutex<TestStores>,
     runner_var: String,
+    policy: TestPolicy,
     fail_fast: bool,
 }
 
@@ -1707,13 +1722,12 @@ impl Pool {
             } else {
                 let run = match self.open_store() {
                     Ok(mut store) => {
-                        let result = run_one(&req, &mut store, &self.runner_var, false, replays());
+                        let result =
+                            run_one(&req, &mut store, &self.runner_var, false, self.policy);
                         self.return_store(store);
                         result
                     }
-                    Err(_) => {
-                        execute(&req, None, &self.runner_var, false).map(|(ran, _)| ran.finish())
-                    }
+                    Err(_) => execute(&req, None, &self.runner_var, false).map(|(ran, _)| ran),
                 };
                 Some(run.unwrap_or_else(|e| {
                     Output {
@@ -1722,6 +1736,7 @@ impl Pool {
                         stderr: format!("jato: error running {}: {e:#}\n", req.binary.display())
                             .into_bytes(),
                     }
+                    .into()
                 }))
             };
             let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -1837,8 +1852,8 @@ pub(crate) struct LaunchOutput<'a> {
     pub test_harness: bool,
 }
 
-/// Execute a single verified test binary directly through the observed test
-/// cache (skipping the second Cargo invocation). Returns `Ok(None)` if direct
+/// Launch a single verified test binary under the caller's test policy,
+/// skipping the second Cargo invocation. Returns `Ok(None)` if direct
 /// execution should defer to `tests_cache::run` (e.g. custom runner, `--list`,
 /// `JATO_DISABLE=1`, or observer unavailable).
 pub(crate) fn run_single_direct(
@@ -1861,6 +1876,7 @@ pub(crate) fn run_single_direct(
     let Some(runner_var) = direct_runner(cargo_args, &caller_cwd, Some(&req_env)) else {
         return Ok(None);
     };
+    keep_test_preload(&mut req_env);
     let project_cfg = load_project_test_config(cargo_args, &caller_cwd);
     let available_cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let concurrency = resolve_test_concurrency(
@@ -1914,7 +1930,7 @@ pub(crate) fn run_single_direct(
         args: test_args,
         env: req_env,
     };
-    let outcome = run_one(&req, store, &runner_var, true, replays())?;
+    let outcome = run_one(&req, store, &runner_var, true, TestPolicy::caller())?;
     store.count("direct_exec", 1);
     store.settle();
     if outcome.status.success() {
@@ -1955,7 +1971,7 @@ pub(crate) fn compiler_for_runner() -> bool {
         && observe::runs_this_jato(runner)
 }
 
-/// Run `cargo test` with observed test caching and (when appropriate)
+/// Run `cargo test` with optional test caching and (when appropriate)
 /// parallel workspace test binary execution.
 pub fn run(
     cmd: Command,
@@ -2086,6 +2102,7 @@ pub fn run(
             store.put_unit_plans(&[plan]);
         }
     };
+    let policy = TestPolicy::caller();
     let Some(workers) = concurrency.parallel_workers else {
         // Synchronous mode: Cargo owns stdout/stderr directly; supervisor
         // serves instant cache hits and hands misses back for live streaming.
@@ -2094,8 +2111,11 @@ pub fn run(
         let rv = runner_var.clone();
         let accept = std::thread::spawn(move || {
             let mut binding = None;
-            let replay = replays();
-            let mut store = if replay { Store::open().ok() } else { None };
+            let mut store = if policy == TestPolicy::Cache {
+                Store::open().ok()
+            } else {
+                None
+            };
             for mut stream in listener.incoming().flatten() {
                 if stopping.load(Ordering::Acquire) {
                     break;
@@ -2112,7 +2132,7 @@ pub fn run(
                     if let Ok(meta) = fs::metadata(&req.binary)
                         && let Ok(digest) = store.digest_known(&req.binary, Stamp::of(&meta))
                     {
-                        let recipe = test_recipe(&req, &roots, &digest);
+                        let recipe = test_recipe(&req, &roots, &digest, &rv);
                         if let Ok(Some(hit)) = lookup_test(&req, &roots, &recipe, store) {
                             store.flush();
                             let mut w = Writer(vec![DONE]);
@@ -2124,7 +2144,7 @@ pub fn run(
                         }
                     }
                 }
-                let mut w = Writer(vec![RUN_SYNC, u8::from(replay)]);
+                let mut w = Writer(vec![RUN_SYNC, policy as u8]);
                 w.bytes(rv.as_bytes());
                 w.optional(
                     req.env
@@ -2142,8 +2162,8 @@ pub fn run(
         return Ok(exit_code(status));
     };
 
-    // Parallel mode: Cargo dispatches every test binary rapidly via `__test`
-    // while our worker pool executes cache hits & observed misses across cores.
+    // Cargo dispatches each test binary through `__test` while workers
+    // run them under the same policy as a single direct launch.
 
     let pool = Arc::new(Pool {
         queue: Mutex::new(PoolState::default()),
@@ -2151,6 +2171,7 @@ pub fn run(
         done: Condvar::new(),
         stores: Mutex::new(TestStores::default()),
         runner_var,
+        policy,
         fail_fast,
     });
     let mut handles = Vec::with_capacity(workers);
@@ -2200,8 +2221,8 @@ pub fn run(
     let child = cmd.spawn().context("running cargo test")?;
     let captured = crate::test_output::capture(child, "cargo test", false, usize::MAX, || {})?;
     let status = captured.status;
-    let cargo_out = captured.stdout.unwrap_or_default();
-    let cargo_err = captured.stderr.unwrap_or_default();
+    let cargo_out = captured.stdout.bytes.unwrap_or_default();
+    let cargo_err = captured.stderr.bytes.unwrap_or_default();
 
     stop.store(true, Ordering::Release);
     let _ = UnixStream::connect_addr(&address(OsStr::new(&socket))?);
@@ -2265,10 +2286,8 @@ pub fn run(
             io::stderr().write_all(header)?;
             io::stderr().flush()?;
         }
-        io::stdout().write_all(&outcome.stdout)?;
-        io::stdout().flush()?;
-        io::stderr().write_all(&outcome.stderr)?;
-        io::stderr().flush()?;
+        outcome.stdout.write_to(io::stdout().lock())?;
+        outcome.stderr.write_to(io::stderr().lock())?;
         if !outcome.status.success() && (failure_code.is_none() || !fail_fast) {
             failure_code.get_or_insert_with(|| test_status(outcome.status, fail_fast));
             let rerun = if total == 1 {
@@ -2384,7 +2403,7 @@ mod tests {
                 args: vec![arg.into()],
                 env: [(OsString::from("DATA"), OsString::from(setting))].into(),
             };
-            test_recipe(&req, &test_roots(&req), &[1; 32])
+            test_recipe(&req, &test_roots(&req), &[1; 32], "")
         };
         let key = recipe("/w", "/w/test", "arg", "/w");
         assert_ne!(key, recipe("/v", "/w/test", "arg", "/w"));
@@ -2730,25 +2749,41 @@ test-threads = 3
     }
 
     #[test]
-    fn excluded_env_and_binary_stem_backoff_helpers() {
-        for ephemeral in [
+    fn test_keys_include_every_variable_the_binary_receives() {
+        let runner = "CARGO_TARGET_HOST_RUNNER";
+        let recipe = |name: &[u8], value: &[u8], visible: bool| {
+            let req = TestRequest {
+                cwd: "/w".into(),
+                binary: "/w/test".into(),
+                args: vec![],
+                env: [(os(name), os(value))].into(),
+            };
+            let cmd = test_command(&req, runner);
+            let expected =
+                visible.then_some((OsStr::from_bytes(name), Some(OsStr::from_bytes(value))));
+            assert_eq!(cmd.get_envs().next(), expected);
+            test_recipe(&req, &test_roots(&req), &[1; 32], runner)
+        };
+        for private in [
+            runner.as_bytes(),
+            b"JATO_TEST_SESSION",
+            b"JATO_TEST_PARALLEL",
+            b"JATO_WHY_RUN",
+            b"JATO_BUILD_GROUP",
+        ] {
+            assert_eq!(recipe(private, b"a", false), recipe(private, b"b", false));
+        }
+        for name in [
             &b"REX_BLOCK"[..],
             b"REX_SESSION",
             b"CLAUDE_CODE_TMPDIR",
+            b"CLAUDE_CODE_MESSAGING_ID",
+            b"CODEX_THREAD_ID",
+            b"ANTIGRAVITY_SESSION",
             b"GPG_TTY",
             b"TERM_SESSION_ID",
             b"TMUX_PANE",
-            b"JATO_TEST_SESSION",
-            b"JATO_WHY_RUN",
-        ] {
-            assert!(
-                excluded_env(ephemeral),
-                "{} must be excluded from test recipes",
-                String::from_utf8_lossy(ephemeral)
-            );
-        }
-        for real in [
-            &b"DATABASE_URL"[..],
+            b"DATABASE_URL",
             b"RUST_LOG",
             b"APP_ENV",
             b"JATO_CACHE_TESTS",
@@ -2764,12 +2799,17 @@ test-threads = 3
             b"LD_PRELOAD",
             b"LD_LIBRARY_PATH",
         ] {
-            assert!(
-                !excluded_env(real),
+            assert_ne!(
+                recipe(name, b"\xfe", true),
+                recipe(name, b"\xff", true),
                 "{} must stay in test recipes",
-                String::from_utf8_lossy(real)
+                String::from_utf8_lossy(name)
             );
         }
+    }
+
+    #[test]
+    fn backoff_uses_the_test_binary_stem() {
         assert_eq!(
             test_binary_stem(Path::new("/t/debug/deps/shiftup_bdd-0123456789abcdef")),
             "shiftup_bdd"

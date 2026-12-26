@@ -1095,6 +1095,28 @@ fn look_no_longer_than(cost_ms: u64) -> Duration {
     Duration::from_millis((cost_ms / 50).clamp(30, 500))
 }
 
+/// A managed generation replaces only its own target. Apply the same
+/// restriction to local records and to everything imported from elsewhere.
+/// Ordinary remote results may also produce files in the workspace.
+pub(crate) fn invalid_destination(manifest: &Manifest, target_only: bool) -> Option<&Path> {
+    manifest
+        .outputs
+        .iter()
+        .chain(&manifest.saved)
+        .map(|o| (o.root, o.path.as_path()))
+        .chain(manifest.removed.iter().map(|(r, p)| (*r, p.as_path())))
+        .find_map(|(root, path)| {
+            let allowed =
+                root == crate::roots::TARGET || (!target_only && root == crate::roots::WORK);
+            (!allowed
+                || path.as_os_str().is_empty()
+                || path
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_))))
+            .then_some(path)
+        })
+}
+
 /// Where results can be had that this cache doesn't hold.
 struct Source<'a> {
     remote: crate::remote::Remote,
@@ -4523,21 +4545,8 @@ impl Store {
                 }
                 continue;
             };
-            // Paths recorded on another host cannot authorize writes to an
-            // absolute location or traversal outside the chosen local roots.
-            let paths = manifest
-                .outputs
-                .iter()
-                .chain(&manifest.saved)
-                .map(|o| (o.root, o.path.as_path()))
-                .chain(manifest.removed.iter().map(|(r, p)| (*r, p.as_path())));
-            if !paths.into_iter().all(|(root, p)| {
-                matches!(root, crate::roots::TARGET | crate::roots::WORK)
-                    && !p.as_os_str().is_empty()
-                    && p.components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)))
-            }) {
-                crate::command::log("remote", "rejected non-relative output path");
+            if invalid_destination(&manifest, crate::managed::active()).is_some() {
+                crate::command::log("remote", "rejected output outside the allowed directories");
                 continue;
             }
             if blake3::hash(&entry.detail).as_bytes() != &manifest.detail {
@@ -10677,6 +10686,40 @@ fn remove_damaged_indexes(dir: &Path, min_age_secs: Option<u64>) -> u64 {
 mod tests {
     use super::*;
     use crate::stamps::COARSE_TEST;
+
+    #[test]
+    fn managed_records_only_affect_relative_names_in_the_target() {
+        use crate::roots::{ABSOLUTE, TARGET, WORK};
+        for (root, path, ordinary, managed) in [
+            (TARGET, "debug/app", true, true),
+            (WORK, "Cargo.lock", true, false),
+            (ABSOLUTE, "/tmp/app", false, false),
+            (TARGET, "/tmp/app", false, false),
+            (TARGET, "", false, false),
+            (TARGET, "debug/../../outside", false, false),
+        ] {
+            let output = crate::manifest::Output {
+                root,
+                path: path.into(),
+                digest: [1; 32],
+                size: 1,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            };
+            let mut manifest = Manifest::default();
+            let check = |record: &Manifest| {
+                assert_eq!(invalid_destination(record, false).is_none(), ordinary);
+                assert_eq!(invalid_destination(record, true).is_none(), managed);
+            };
+            manifest.outputs.push(output);
+            check(&manifest);
+            manifest.saved = std::mem::take(&mut manifest.outputs);
+            check(&manifest);
+            manifest.saved.clear();
+            manifest.removed.push((root, path.into()));
+            check(&manifest);
+        }
+    }
 
     /// A cache in the same Btrfs subvolume as what a test keeps beside it,
     /// for files that go from one to the other by a rename. One that a

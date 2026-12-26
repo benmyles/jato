@@ -1841,6 +1841,7 @@ mod imp {
         pub const UNLINK: u32 = 87;
         pub const SYMLINK: u32 = 88;
         pub const READLINK: u32 = 89;
+        pub const CHMOD: u32 = 90;
         pub const MKNOD: u32 = 133;
         pub const PIVOT_ROOT: u32 = 155;
         pub const CHROOT: u32 = 161;
@@ -1871,7 +1872,7 @@ mod imp {
         /// Calls that only this architecture's table has.
         pub const LEGACY: &[u32] = &[
             OPEN, STAT, LSTAT, ACCESS, GETDENTS, RENAME, MKDIR, RMDIR, CREAT, LINK, UNLINK,
-            SYMLINK, READLINK, MKNOD,
+            SYMLINK, READLINK, CHMOD, MKNOD,
         ];
     }
     #[cfg(target_arch = "aarch64")]
@@ -1891,6 +1892,7 @@ mod imp {
         pub const SYMLINK: u32 = u32::MAX - 11;
         pub const MKNOD: u32 = u32::MAX - 12;
         pub const READLINK: u32 = u32::MAX - 13;
+        pub const CHMOD: u32 = u32::MAX - 14;
         pub const MKNODAT: u32 = 33;
         pub const MKDIRAT: u32 = 34;
         pub const UNLINKAT: u32 = 35;
@@ -1940,6 +1942,8 @@ mod imp {
         assert!(nr::READLINKAT as i64 == libc::SYS_readlinkat as i64);
         #[cfg(target_arch = "x86_64")]
         assert!(nr::READLINK as i64 == libc::SYS_readlink as i64);
+        #[cfg(target_arch = "x86_64")]
+        assert!(nr::CHMOD as i64 == libc::SYS_chmod as i64);
         assert!(nr::MKNODAT as i64 == libc::SYS_mknodat as i64);
         #[cfg(target_arch = "x86_64")]
         assert!(nr::MKNOD as i64 == libc::SYS_mknod as i64);
@@ -2051,6 +2055,11 @@ mod imp {
     const SOCKETPAIR: u32 = libc::SYS_socketpair as u32;
     const FSYNC: u32 = libc::SYS_fsync as u32;
     const FDATASYNC: u32 = libc::SYS_fdatasync as u32;
+    const FCHMOD: u32 = libc::SYS_fchmod as u32;
+    const FCHMODAT: u32 = libc::SYS_fchmodat as u32;
+    // The same number on both architectures. libc 0.2.191 only
+    // supplies SYS_fchmodat2 on x86_64.
+    const FCHMODAT2: u32 = 452;
     /// Calls reported whatever their arguments.
     const ALWAYS: &[u32] = &[
         CHDIR,
@@ -2073,6 +2082,9 @@ mod imp {
         nr::MKNODAT,
         nr::UNLINKAT,
         nr::TRUNCATE,
+        FCHMOD,
+        FCHMODAT,
+        FCHMODAT2,
         nr::BIND,
         nr::CONNECT,
         SOCKET,
@@ -3877,6 +3889,62 @@ mod imp {
             );
         }
 
+        /// A linker or a script can set permissions on a file it just
+        /// wrote. The output already carries its final permission bits.
+        /// A chmod alone supplies no bytes to put back, and directories,
+        /// extra links and special bits cannot be restored as file modes.
+        /// We see the attempt before the kernel says whether it succeeded.
+        fn chmod(&mut self, tid: u32, fd: i32, name: Option<u64>, mode: u64, flags: u32) {
+            let name = match name {
+                None => Vec::new(), // fchmod
+                Some(address) => match self.string(tid, address) {
+                    Some(name) if !name.is_empty() || flags & AT_EMPTY_PATH != 0 => name,
+                    _ => return self.lost(tid, "a mode change had no usable name"),
+                },
+            };
+            let Some(path) = self.resolve(tid, fd, &name) else {
+                return self.lost(tid, "the file of a mode change could not be named");
+            };
+            // A descriptor can still name a file that has been unlinked,
+            // even if a new file has exactly the name /proc reports.
+            let descriptor = if name.is_empty() {
+                Some(fd)
+            } else {
+                name.strip_prefix(b"/proc/self/fd/")
+                    .and_then(|s| std::str::from_utf8(s).ok()?.parse::<i32>().ok())
+            };
+            if flags & !(AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW as u32) == 0
+                && mode & 0o7000 == 0
+                && let Some(a) = self.report.paths.get(&path)
+                && a.created
+                && !a.removed
+                && a.wrote == self.under
+                && let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.is_file()
+                && meta.nlink() == 1
+                // An unsuccessful O_TRUNC or rename may have left the
+                // original file exactly where it was.
+                && !a.stamp.is_some_and(|old| old.same_contents(&Stamp::of(&meta)))
+                && descriptor.is_none_or(|fd| {
+                    fs::metadata(format!("/proc/{tid}/fd/{fd}"))
+                        .is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+                })
+            {
+                return self.touch_ref(
+                    &path,
+                    Use::Write {
+                        mode: WriteMode::Existing,
+                        read: false,
+                    },
+                );
+            }
+            self.incomplete(&format!(
+                "`{}` tried to change the mode of {}, which cannot be reproduced",
+                command_line(tid),
+                path.display(),
+            ));
+        }
+
         fn handle(&mut self, data: &Data, tid: u32, cargo: bool, supervisor: Option<&[u8]>) {
             self.caller = tid;
             let a = &data.args;
@@ -3986,6 +4054,10 @@ mod imp {
                 nr::MKDIRAT => self.mkdir(tid, a[0] as i32, a[1], new),
                 nr::MKNOD => self.at(tid, CWD, a[0], new),
                 nr::MKNODAT => self.at(tid, a[0] as i32, a[1], new),
+                nr::CHMOD => self.chmod(tid, CWD, Some(a[0]), a[1], 0),
+                FCHMOD => self.chmod(tid, a[0] as i32, None, a[1], 0),
+                FCHMODAT => self.chmod(tid, a[0] as i32, Some(a[1]), a[2], 0),
+                FCHMODAT2 => self.chmod(tid, a[0] as i32, Some(a[1]), a[2], a[3] as u32),
                 nr::TRUNCATE => self.at(
                     tid,
                     CWD,
@@ -4553,6 +4625,12 @@ mod imp {
     }
 
     impl Report {
+        pub(crate) fn changed_modes(&self) -> bool {
+            [nr::CHMOD, FCHMOD, FCHMODAT, FCHMODAT2]
+                .iter()
+                .any(|nr| self.reported.contains_key(nr))
+        }
+
         fn for_config(config: &Config) -> Self {
             Self {
                 update_budget: config.predecessors.as_ref().map(|p| p.updates.clone()),
@@ -5426,7 +5504,8 @@ mod imp {
             state.under_program(process)
         }
 
-        /// The record for `root`'s descendants, which have all exited.
+        /// The wrapper has waited for its program. A grandchild can
+        /// outlive it even after closing all of the compiler's pipes.
         pub fn end(&self, root: u32) -> Option<Report> {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
             state.take_notes();
@@ -5435,12 +5514,65 @@ mod imp {
                 state.started.remove(&root);
                 state.under.remove(&root);
             }
-            state.owner.retain(|_, (scope, _)| *scope != Some(root));
             let mut report = tracker.report;
+            let managed = crate::managed::active();
+            state.owner.retain(|&tid, (scope, _)| {
+                if *scope != Some(root) {
+                    return true;
+                }
+                if managed && !report.survivors {
+                    report.survivors = may_still_run(tid);
+                }
+                false
+            });
             report.events = state.events;
             report.forget_taken_names();
             Some(report)
         }
+    }
+
+    /// A zombie has finished but its parent has yet to reap it. Only a
+    /// known exit is enough to rule out further effects from this task.
+    fn may_still_run(tid: u32) -> bool {
+        match fs::read(format!("/proc/{tid}/stat")) {
+            Err(e) => !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+            // A task name can contain spaces and closing parentheses.
+            Ok(stat) => !matches!(
+                stat.rsplit(|b| *b == b')').next(),
+                Some([b' ', b'Z' | b'X' | b'x', ..])
+            ),
+        }
+    }
+
+    #[test]
+    fn a_zombie_in_a_compiler_scope_has_finished() {
+        assert!(may_still_run(std::process::id()));
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        loop {
+            // SAFETY: wait for this child with writable status, leaving
+            // it for Child::wait so the test can observe the zombie.
+            if unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    status.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            } == 0
+            {
+                break;
+            }
+            assert_eq!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::Interrupted
+            );
+        }
+        let zombie = may_still_run(pid);
+        assert!(child.wait().unwrap().success());
+        assert!(!zombie);
+        assert!(!may_still_run(pid));
     }
 
     #[cfg(test)]
@@ -5859,6 +5991,11 @@ mod imp {
 )))]
 mod imp {
     use super::*;
+    impl Report {
+        pub(crate) fn changed_modes(&self) -> bool {
+            false
+        }
+    }
     pub struct Session;
     #[derive(Clone)]
     pub struct Scopes;
@@ -7312,6 +7449,98 @@ os.rmdir(sess)
         let (opened, without) = looked_at(Path::new(""));
         assert!(!opened);
         assert_eq!(looked_at(&dir), (true, without));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn mode_changes_name_the_file_even_through_a_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let file = dir.join("mode");
+        fs::write(&file, "original").unwrap();
+        // Issue the calls directly. The libc wrappers can fall back to
+        // one another, and fchmodat2 is absent on older kernels.
+        for (nr, args) in [
+            #[cfg(target_arch = "x86_64")]
+            (libc::SYS_chmod, "name, 0o600"),
+            (libc::SYS_fchmod, "fd, 0o600"),
+            (libc::SYS_fchmodat, "directory, b'mode', 0o600"),
+            (452, "directory, b'mode', 0o600, 0x1000"),
+            (452, "fd, b'', 0o600, 0x1000"),
+        ] {
+            let script = format!(
+                r#"
+import ctypes, errno, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+name = os.fsencode(sys.argv[1])
+directory = os.open(os.path.dirname(name), os.O_DIRECTORY)
+fd = os.open(name, os.O_RDONLY)
+if libc.syscall({nr}, {args}) != 0:
+    assert {nr} == 452 and ctypes.get_errno() in (errno.ENOSYS, errno.EINVAL)
+"#
+            );
+            let report = watched_python(&script, &[&file], &dir.join("cache"), None, None);
+            assert_eq!(reported_calls(&report, &[nr]), 1, "{nr}: {args}");
+            assert!(report.changed_modes());
+            let why = report.incomplete.unwrap();
+            assert!(why.contains(file.to_str().unwrap()), "{nr}: {args}: {why}");
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn creating_a_name_does_not_always_cover_a_mode_change() {
+        for action in [
+            "os.mkdir(name)\nos.chmod(name, 0o700)",
+            "open(name, 'w').close()\nos.chmod(name, 0o1644)",
+            "os.link(old, name)\nos.chmod(name, 0o600)",
+            "os.symlink(old, name)\nos.chmod(name, 0o600)",
+            // An attempted creation can fail and leave the old bytes.
+            r#"
+try:
+    os.open(old, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_DIRECTORY)
+except OSError:
+    os.chmod(old, 0o600)
+else:
+    raise AssertionError("opened a regular file as a directory")
+"#,
+            // The descriptor still points at old's other link. The
+            // synthetic name in /proc must never identify a new file.
+            r#"
+os.link(old, name)
+fd = os.open(name, os.O_RDONLY)
+os.unlink(name)
+open(name + " (deleted)", 'w').close()
+os.chmod(f"/proc/self/fd/{fd}", 0o600)
+"#,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().canonicalize().unwrap();
+            let old = dir.join("old");
+            fs::write(&old, "keep").unwrap();
+            let script = format!("import os, sys\nold, name = sys.argv[1:]\n{action}");
+            let report = watched_python(
+                &script,
+                &[&old, &dir.join("new")],
+                &dir.join("cache"),
+                None,
+                None,
+            );
+            assert!(
+                report
+                    .incomplete
+                    .as_deref()
+                    .is_some_and(|why| why.contains("change the mode of")),
+                "{action}: {:?}",
+                report.incomplete
+            );
+        }
     }
 
     /// Whether a program waited is told by a pipe with a name: the kernel

@@ -1,3 +1,4 @@
+mod admission;
 mod attic;
 mod cas;
 mod command;
@@ -56,6 +57,7 @@ mod facts;
 mod install_lock;
 mod jobs;
 mod kept;
+mod managed;
 mod manifest;
 mod marker;
 mod mount;
@@ -177,6 +179,7 @@ mod stamps;
 mod storage;
 mod target_cleanup;
 mod target_lock;
+mod toolchain;
 mod tools;
 mod watch;
 mod wire;
@@ -199,6 +202,7 @@ Jato — remembers Rust builds, so the same build is never done twice
 Usage
   jato check|build|test|bench|run|clippy [CARGO_ARGUMENTS...]
   jato cargo [ARGUMENTS...]        Run any Cargo command, including +toolchain
+  jato managed COMMAND [ARGS...]    Use an isolated target. See jato managed --help
   jato dev [ACTION] [ARGS...]       Use the fast development profile (default build)
   jato watch [OPTIONS]             Check on save, with changed packages first
   jato rust-analyzer [CMD]         Share cache-backed rust-analyzer across sessions & worktrees (Linux)
@@ -348,7 +352,8 @@ Environment
   JATO_REMOTE_READONLY=1
                       Pull from remote cache without pushing local results
   JATO_REMOTE_TOKEN   Bearer token for HTTP remote cache Authorization header
-  JATO_CACHE_TESTS=0  Run every test binary without observing or caching test results
+  JATO_MANAGED=1      Use a private target and exact matching for Cargo commands
+  JATO_CACHE_TESTS=1  Opt deterministic tests into replay outside managed builds
   JATO_TEST_EVENT_LIMIT  Observer events per test miss (default 32768, 0 runs misses directly)
   JATO_TEST_BACKOFF   Seconds to run structurally uncacheable test binaries
                       unobserved after a miss (default 86400 = 24h; 0 disables)
@@ -585,6 +590,19 @@ fn main() {
             unsafe { env::set_var("PATH", cleaned) };
         }
         unsafe { env::set_var("JATO_PATH", "1") };
+    }
+    // Set the policy once, while this process is still single-threaded.
+    // A compiler reached through Cargo inherits the same policy.
+    if env::args_os().nth(1).is_some_and(|arg| arg == "managed") || managed::active() {
+        unsafe {
+            env::set_var("JATO_MANAGED", "1");
+            env::set_var("JATO_NOTES", "0");
+            env::set_var("JATO_JOBSERVER", "0");
+            env::set_var("JATO_CACHE_SCRIPTS", "0");
+            env::set_var("JATO_MOUNT", "0");
+            env::set_var("JATO_SAVED_STATE", "0");
+            env::set_var("JATO_ASYNC_RECORD", "0");
+        }
     }
     match run() {
         Ok(code) => std::process::exit(code),
@@ -848,7 +866,8 @@ fn cargo_command(args: &[OsString], options: CargoOptions) -> Result<Command> {
     // A tool started through another cache does its work where it cannot
     // be watched, and the build could not be recorded.
     if env::var_os("JATO_DISABLE").is_none_or(|v| v != "1") {
-        for (name, tool) in past_launchers(&env::current_dir()?) {
+        let cwd = env::current_dir()?;
+        for (name, tool) in past_launchers(&cwd) {
             cmd.env(name, tool);
         }
         // The C compilers and assemblers that build scripts start ask for
@@ -857,6 +876,7 @@ fn cargo_command(args: &[OsString], options: CargoOptions) -> Result<Command> {
         if let Ok(cache) = cache_dir() {
             tools::offer(&mut cmd, &cache);
         }
+        toolchain::prepare(&mut cmd, args, &cwd);
     }
     Ok(cmd)
 }
@@ -1168,6 +1188,16 @@ fn build_only(args: &[OsString], at: usize) -> Option<Vec<OsString>> {
 /// that goes on to run what it built has its build filled in or made first,
 /// so that it too is recorded as a whole, and is then left to Cargo.
 fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
+    if managed::active()
+        && subcommand(args).is_some_and(|(_, name)| {
+            matches!(
+                name,
+                "build" | "b" | "check" | "c" | "test" | "t" | "clippy" | "run" | "r" | "bench"
+            )
+        })
+    {
+        return managed::run(args, options);
+    }
     install_lock::enter()?;
     let sub = subcommand(args);
     if let Some((
@@ -2332,6 +2362,7 @@ fn run() -> Result<i32> {
                 std::path::Path::new(&args[1]),
             );
         }
+        Some("managed") => return managed::run(&args[1..], options),
         Some("watch") => return watch::run(&args[1..], options),
         Some("rust-analyzer") => return ra::main(&args[1..]),
         Some("diag") => return diag::cli_diag(&args[1..]),

@@ -1,0 +1,379 @@
+//! Publication and recovery of a managed target, as seen by Cargo projects.
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
+use std::fs::{self, File};
+use std::os::unix::fs::{DirBuilderExt, FileExt, symlink};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output};
+use std::time::{Duration, Instant};
+
+fn project() -> tempfile::TempDir {
+    let base = std::env::var_os("JATO_TEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&base).unwrap();
+    let temp = tempfile::tempdir_in(base).unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[profile.dev]\ndebug=0\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { print!("{}", include_str!(concat!(env!("OUT_DIR"), "/message"))); }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf};
+fn main() {
+    println!("cargo:rerun-if-env-changed=REVISION");
+    println!("cargo:rerun-if-env-changed=PAUSE_AT");
+    let revision = env::var("REVISION").unwrap();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("message"), &revision).unwrap();
+    if revision == "broken" {
+        panic!("failed after writing the message");
+    }
+    if let Some(gate) = env::var_os("PAUSE_AT") {
+        let gate = PathBuf::from(gate);
+        fs::write(gate.with_extension("ready"), "").unwrap();
+        fs::File::open(gate).unwrap().lock_shared().unwrap();
+    }
+}"#,
+    )
+    .unwrap();
+    temp
+}
+
+fn command(root: &Path, program: &str) -> Command {
+    let dir = root.parent().unwrap();
+    let mut cmd = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if (name.starts_with("JATO_") && !matches!(&*name, "JATO_STORAGE" | "JATO_NOTES"))
+            || name.starts_with("CARGO_")
+            || name.starts_with("RUSTC")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.current_dir(root)
+        .env_remove("RUSTFLAGS")
+        .env_remove("PAUSE_AT")
+        .env("CARGO", env!("CARGO"))
+        .env("CARGO_HOME", dir.join("cargo"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("TMPDIR", dir)
+        .env("JATO_CACHE_DIR", dir.join("cache"))
+        .env("JATO_WHOLE_BUILDS", "1")
+        .env("JATO_BUSY", "0")
+        .env("JATO_STAMPS_MB", "4")
+        .env("JATO_KEEP_FOR", "0")
+        .env("JATO_EDIT_WINDOW", "0")
+        .env("JATO_PUBLISH_EDITS", "0")
+        .env("JATO_ATTIC", "0");
+    cmd
+}
+
+fn jato(root: &Path) -> Command {
+    command(root, env!("CARGO_BIN_EXE_jato"))
+}
+
+fn build(root: &Path, revision: &str) -> Command {
+    let mut cmd = jato(root);
+    cmd.env("REVISION", revision)
+        .args(["managed", "build", "-q"]);
+    cmd
+}
+
+fn success(cmd: &mut Command) -> Output {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{cmd:?}: {out:?}");
+    out
+}
+
+fn target(root: &Path) -> PathBuf {
+    let out = success(jato(root).args(["managed", "path"]));
+    let path = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim_end());
+    assert!(path.is_absolute(), "{path:?}");
+    path
+}
+
+// A failed Cargo build can leave the preceding binary intact while its
+// build script has already overwritten the file the binary was made from.
+fn check(target: &Path, revision: &str) {
+    let run = success(&mut Command::new(target.join("debug/app")));
+    assert_eq!(run.stdout, revision.as_bytes());
+    // Some Cargo versions group each package's units under its own name.
+    let messages: Vec<_> = ignore::WalkBuilder::new(target.join("debug/build"))
+        .standard_filters(false)
+        .build()
+        .map(|e| e.unwrap().into_path())
+        .filter(|path| path.ends_with("out/message"))
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect();
+    assert_eq!(messages, [revision]);
+}
+
+#[test]
+fn failed_build_returns_with_the_last_complete_target_in_place() {
+    let temp = project();
+    let root = temp.path().join("project");
+    success(&mut build(&root, "good"));
+    let published = target(&root);
+    let out = build(&root, "broken").output().unwrap();
+    assert_eq!(out.status.code(), Some(101), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("failed after writing the message"),
+        "{out:?}"
+    );
+    check(&published, "good");
+    success(&mut build(&root, "fixed"));
+    assert_eq!(target(&root), published);
+    check(&published, "fixed");
+}
+
+fn kill_group(child: &mut Child) {
+    // SAFETY: these builds each started in their own process group. Include
+    // Cargo and the script waiting on the file lock in the interruption.
+    let sent = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+}
+
+fn wait_for(child: &mut Child, what: &str, ready: impl Fn(Option<ExitStatus>) -> bool) {
+    let start = Instant::now();
+    loop {
+        let status = child.try_wait().unwrap();
+        if ready(status) {
+            return;
+        }
+        if let Some(status) = status {
+            panic!("build exited with {status} before {what}");
+        }
+        if start.elapsed() > Duration::from_secs(90) {
+            kill_group(child);
+            panic!("timed out waiting for {what}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn finish(mut child: Child) {
+    wait_for(&mut child, "a successful build", |status| {
+        status.is_some_and(|s| s.success())
+    });
+}
+
+fn paused_build(root: &Path) -> (Child, File) {
+    let path = root.parent().unwrap().join("pause");
+    let gate = File::create(&path).unwrap();
+    gate.lock().unwrap();
+    let mut child = build(root, "pending")
+        .env("PAUSE_AT", &path)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    wait_for(&mut child, "the script to write its output", |_| {
+        path.with_extension("ready").exists()
+    });
+    (child, gate)
+}
+
+#[test]
+fn managed_path_recovers_the_last_success_after_an_interruption() {
+    let temp = project();
+    let root = temp.path().join("project");
+    success(&mut build(&root, "good"));
+    let published = target(&root);
+    let (mut child, gate) = paused_build(&root);
+    kill_group(&mut child);
+    drop(gate);
+    assert_eq!(target(&root), published);
+    check(&published, "good");
+    success(&mut build(&root, "recovered"));
+    check(&published, "recovered");
+}
+
+#[test]
+fn writers_queue_for_the_same_checkout_while_another_worktree_builds() {
+    let temp = project();
+    let root = temp.path().join("project");
+    let other = temp.path().join("other checkout");
+    let git = |args: &[&str]| {
+        success(
+            Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Jato",
+                    "-c",
+                    "user.email=jato@example.invalid",
+                ])
+                .args(args),
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "first"]);
+    git(&["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+
+    let (first, gate) = paused_build(&root);
+    let mut next = build(&root, "next").process_group(0).spawn().unwrap();
+    // Establish that the second writer has actually queued before letting
+    // the first one proceed. Merely spawning both leaves this up to chance.
+    let pid = next.id().to_string();
+    wait_for(&mut next, "the lock on this checkout", |_| {
+        fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .any(|row| {
+                let mut fields = row.split_whitespace().skip(1);
+                fields.next() == Some("->")
+                    && fields.next() == Some("FLOCK")
+                    && fields.nth(2) == Some(pid.as_str())
+            })
+    });
+
+    let sibling = build(&other, "other").process_group(0).spawn().unwrap();
+    finish(sibling);
+    assert!(next.try_wait().unwrap().is_none());
+    drop(gate);
+    finish(first);
+    finish(next);
+    assert_ne!(target(&root), target(&other));
+    check(&target(&root), "next");
+    check(&target(&other), "other");
+}
+
+#[test]
+fn managed_builds_leave_ordinary_targets_and_unmanaged_files_alone() {
+    let temp = project();
+    let root = temp.path().join("project");
+    let ordinary = root.join("target");
+    success(
+        command(&root, env!("CARGO"))
+            .env("CARGO_TARGET_DIR", &ordinary)
+            .env("REVISION", "ordinary")
+            .args(["build", "-q"]),
+    );
+    let mine = ordinary.join("debug/mine");
+    fs::write(&mine, "keep me").unwrap();
+    let managed = target(&root);
+    assert!(!managed.starts_with(&ordinary));
+    success(&mut build(&root, "managed"));
+    assert_eq!(target(&root), managed);
+    assert!(!managed.join("debug/mine").exists());
+    check(&managed, "managed");
+
+    // Even names in the disposable target may point at people's files.
+    let foreign = managed.join("debug/foreign");
+    symlink(&ordinary, &foreign).unwrap();
+    success(
+        jato(&root)
+            .env("JATO_MANAGED", "1")
+            .env("REVISION", "second")
+            .args(["build", "-q"]),
+    );
+    assert_eq!(target(&root), managed);
+    assert_eq!(
+        fs::symlink_metadata(foreign).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    check(&managed, "second");
+    success(jato(&root).args(["managed", "clean"]));
+    assert!(!managed.join("debug/app").exists());
+    check(&ordinary, "ordinary");
+    assert_eq!(fs::read_to_string(mine).unwrap(), "keep me");
+}
+
+#[test]
+fn neither_build_nor_clean_adopts_an_unmarked_or_substituted_directory() {
+    let temp = project();
+    let root = temp.path().join("project");
+    let managed = target(&root);
+    let private = managed.parent().unwrap().parent().unwrap();
+    assert_eq!(
+        private.parent().unwrap(),
+        temp.path().canonicalize().unwrap()
+    );
+    assert_eq!(private.join("current/target"), managed);
+    let reject = || {
+        fs::create_dir_all(&managed).unwrap();
+        let mine = managed.join("mine");
+        fs::write(&mine, "keep me").unwrap();
+        let mut clean = jato(&root);
+        clean.args(["managed", "clean"]);
+        for mut cmd in [build(&root, "new"), clean] {
+            let out = cmd.output().unwrap();
+            assert!(!out.status.success(), "{cmd:?}: {out:?}");
+            assert_eq!(fs::read_to_string(&mine).unwrap(), "keep me");
+        }
+    };
+    let saved = temp.path().join("saved");
+    fs::rename(private, &saved).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(private).unwrap();
+    reject();
+    // The substitute below even has a valid owner file.
+    fs::rename(private, temp.path().join("unmarked")).unwrap();
+    symlink(saved, private).unwrap();
+    reject();
+}
+
+#[test]
+fn damage_to_a_restored_program_does_not_reach_the_record() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { print!("intact"); }"#,
+    )
+    .unwrap();
+    success(
+        command(&root, env!("CARGO"))
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .arg("generate-lockfile"),
+    );
+    let hits = || {
+        let stats = success(jato(&root).args(["stats", "--json"]));
+        let data: serde_json::Value = serde_json::from_slice(&stats.stdout).unwrap();
+        data["counters"]["build_hit"].as_u64().unwrap_or(0)
+    };
+    let compile = || success(build(&root, "one").env("JATO_LOG", "debug"));
+    let restore = || {
+        let before = hits();
+        let out = compile();
+        assert_eq!(
+            hits(),
+            before + 1,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    compile();
+    let program = target(&root).join("debug/app");
+    let digest = || blake3::hash(&fs::read(&program).unwrap());
+    let original = digest();
+    restore();
+    // Overwrite the inode itself. Replacing the directory entry could
+    // conceal a hard link from a restored program back to the cache.
+    let file = File::options().write(true).open(&program).unwrap();
+    let date = file.metadata().unwrap().modified().unwrap();
+    file.write_all_at(b"oops", 0).unwrap();
+    file.set_modified(date).unwrap();
+    drop(file);
+    assert_ne!(digest(), original);
+    restore();
+    assert_eq!(digest(), original);
+    assert_eq!(success(&mut Command::new(program)).stdout, b"intact");
+}

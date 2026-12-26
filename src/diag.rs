@@ -20,7 +20,7 @@
 //!   sub-second direct path.
 
 use crate::cas::{Store, cache_dir};
-use crate::command::{Job, Scope};
+use crate::command::{Job, Scope, program_stamp, try_digest_stamped_file};
 use crate::discovery::WorkspaceDiscovery;
 use crate::manifest::{Manifest, State};
 use crate::observe::{Kind, Report, Stamp};
@@ -387,7 +387,7 @@ struct CheckPlan {
     /// Profile deps relative directory inside `TARGET` (e.g. `debug/deps`).
     profile_deps_rel: PathBuf,
     program: PathBuf,
-    rustc_stamp: [u64; 4],
+    rustc_stamp: Digest,
     /// Original `rustc` args with `WORK`/`TARGET` marked via `Roots::mark` and
     /// `--out-dir`/`-o`/`--emit`/`-C incremental=`/`--error-format`/`--json`/
     /// `--diagnostic-width`/`--color` stripped.
@@ -901,9 +901,7 @@ impl CheckPlan {
         }
         push_path(&mut buf, &self.profile_deps_rel);
         push_path(&mut buf, &self.program);
-        for w in self.rustc_stamp {
-            buf.extend_from_slice(&w.to_le_bytes());
-        }
+        buf.extend_from_slice(&self.rustc_stamp);
         buf.extend_from_slice(&(self.args.len() as u32).to_le_bytes());
         for a in &self.args {
             push_bytes(&mut buf, a);
@@ -1080,12 +1078,7 @@ impl CheckPlan {
         }
         let profile_deps_rel = path_v(&mut cur)?;
         let program = path_v(&mut cur)?;
-        let rustc_stamp = [
-            u64_v(&mut cur)?,
-            u64_v(&mut cur)?,
-            u64_v(&mut cur)?,
-            u64_v(&mut cur)?,
-        ];
+        let rustc_stamp = digest_v(&mut cur)?;
         let n_args = u32_v(&mut cur)? as usize;
         let mut args = Vec::with_capacity(n_args.min(4096));
         for _ in 0..n_args {
@@ -1382,8 +1375,10 @@ pub(crate) fn plan_made_at(stored: &[u8]) -> Option<u64> {
         .then(|| u64::from_le_bytes(head[8..16].try_into().unwrap()))
 }
 
-fn root_hash(ctx: &str, root: &Path) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key(ctx);
+/// Keep every plan index, including the legacy migration and metadata
+/// lookup paths, in the generation that observed the plan's inputs.
+pub(crate) fn root_hash(ctx: &str, root: &Path) -> Digest {
+    let mut h = crate::command::observed_hasher(ctx);
     h.update(root.as_os_str().as_bytes());
     *h.finalize().as_bytes()
 }
@@ -2091,16 +2086,6 @@ fn prepare_check_plan(
         write.deletes = deletes;
         write.encoded = encoded;
     }
-}
-
-pub(crate) fn program_stamp(path: &Path) -> Option<[u64; 4]> {
-    let m = fs::metadata(path).ok()?;
-    Some([
-        m.dev(),
-        m.ino(),
-        m.size(),
-        ((m.mtime() as u64) << 20) ^ (m.mtime_nsec() as u64),
-    ])
 }
 
 pub(crate) fn resolve_program_path(
@@ -3293,7 +3278,7 @@ pub fn prepare_unit_plan(
     }
 
     let program = resolve_program_path(&job.request.program, &job.request.cwd, &job.request.env);
-    let Some(rustc_stamp) = program_stamp(&program) else {
+    let Some(rustc_stamp) = program_stamp(&program, store.stamps()) else {
         crate::command::log(
             "diag-rec",
             format_args!("skip: program_stamp failed for {}", program.display()),
@@ -3967,24 +3952,6 @@ pub(crate) fn digest_stamped_file(
     stamps: &crate::stamps::StampCache,
 ) -> Option<Digest> {
     try_digest_stamped_file(path, stamp, stamps).ok()
-}
-
-fn try_digest_stamped_file(
-    path: &Path,
-    stamp: Stamp,
-    stamps: &crate::stamps::StampCache,
-) -> io::Result<Digest> {
-    if let Some(d) = stamps.get(&stamp) {
-        return Ok(d);
-    }
-    let (digest, read, _) = scan::digest_file(path, &[])?;
-    if stamp != read {
-        return Err(io::Error::other(
-            "file changed while hashing a diagnostic input",
-        ));
-    }
-    stamps.put(&read, digest);
-    Ok(digest)
 }
 
 // ---- structured output types -----------------------------------------------
@@ -4822,15 +4789,13 @@ fn diag_inc_mark_key_prefixed(
     probe_argv: &[OsString],
     workspace_root: &Path,
 ) -> String {
-    let mut h = blake3::Hasher::new_derive_key("jato diag inc mark v1");
+    let mut h = crate::command::observed_hasher("jato diag inc mark v1");
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
         h.update(b);
     };
     feed(&mut h, plan.program.as_os_str().as_bytes());
-    for word in plan.rustc_stamp {
-        h.update(&word.to_le_bytes());
-    }
+    h.update(&plan.rustc_stamp);
     h.update(&[u8::from(plan.is_clippy)]);
     feed(&mut h, workspace_root.as_os_str().as_bytes());
     feed(&mut h, plan.cwd.as_os_str().as_bytes());
@@ -5256,7 +5221,7 @@ fn crash_report_dir(overlay: &Path, said: impl Fn(&str) -> bool) -> Option<PathB
 /// compiler expands every macro anew, whatever state it starts from, and a
 /// digest that a build script puts there is another in every checkout.
 fn diag_inc_opts_hash(plan: &CheckPlan, extra_args: &[OsString]) -> Digest {
-    let mut h = blake3::Hasher::new_derive_key("jato diag inc opts v2");
+    let mut h = crate::command::observed_hasher("jato diag inc opts v2");
     feed_inc_opts(&mut h, plan, extra_args);
     // Whether a clippy-driver lints is all it takes from the marker.
     let lints = plan.is_clippy.then(|| plan.lints_in_force()).flatten();
@@ -5276,7 +5241,7 @@ fn diag_inc_opts_hash(plan: &CheckPlan, extra_args: &[OsString]) -> Digest {
 
 /// What a Jato before 0.22.334 knew the same options by.
 fn diag_inc_opts_hash_before(plan: &CheckPlan, extra_args: &[OsString]) -> Digest {
-    let mut h = blake3::Hasher::new_derive_key("jato diag inc opts v1");
+    let mut h = crate::command::observed_hasher("jato diag inc opts v1");
     feed_inc_opts(&mut h, plan, extra_args);
     feed_inc_env(&mut h, plan, |_| true);
     *h.finalize().as_bytes()
@@ -5302,9 +5267,7 @@ fn feed_inc_env(h: &mut blake3::Hasher, plan: &CheckPlan, counts: impl Fn(&[u8])
 fn feed_inc_opts(h: &mut blake3::Hasher, plan: &CheckPlan, extra_args: &[OsString]) {
     use crate::command::field as feed;
     feed(h, plan.program.as_os_str().as_bytes());
-    for word in plan.rustc_stamp {
-        h.update(&word.to_le_bytes());
-    }
+    h.update(&plan.rustc_stamp);
     h.update(&[u8::from(plan.is_clippy), u8::from(plan.test_harness)]);
     feed(h, plan.crate_name.as_bytes());
     feed(h, plan.target_kind.as_bytes());
@@ -6290,9 +6253,7 @@ fn diag_unit_fingerprint<'a>(
         0
     }]);
     feed(&mut h, plan.program.as_os_str().as_bytes());
-    for word in plan.rustc_stamp {
-        h.update(&word.to_le_bytes());
-    }
+    h.update(&plan.rustc_stamp);
     h.update(&(plan.args.len() as u64).to_le_bytes());
     for arg in &plan.args {
         feed(&mut h, arg);
@@ -8487,7 +8448,7 @@ pub(crate) struct SharedGuards<'a> {
     cache_source_stamps: bool,
     sources: SourceDigests,
     search: Option<SearchPaths>,
-    compiler: Option<(OsString, Option<[u64; 4]>)>,
+    compiler: Option<(OsString, Option<Digest>)>,
     contents: HashMap<OsString, Option<Digest>>,
     observed: HashMap<OsString, Option<Digest>>,
     observed_files: HashMap<OsString, Option<Digest>>,
@@ -8687,13 +8648,17 @@ impl SharedGuards<'_> {
         }
     }
 
-    pub(crate) fn compiler_stamp(&mut self, path: &Path) -> Option<[u64; 4]> {
+    pub(crate) fn compiler_stamp(
+        &mut self,
+        path: &Path,
+        stamps: &crate::stamps::StampCache,
+    ) -> Option<Digest> {
         if let Some((name, stamp)) = &self.compiler
             && name == path.as_os_str()
         {
             return *stamp;
         }
-        let stamp = program_stamp(path);
+        let stamp = program_stamp(path, stamps);
         self.compiler = Some((path.as_os_str().to_owned(), stamp));
         stamp
     }
@@ -9021,7 +8986,7 @@ fn plan_guard_failure(
     relocated: bool,
     shared: &mut SharedGuards,
 ) -> Option<GuardFailure> {
-    if shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp) {
+    if shared.compiler_stamp(&plan.program, store.stamps()) != Some(plan.rustc_stamp) {
         return Some(GuardFailure::Compiler);
     }
     if !shared.search().admits(plan) {
@@ -9276,7 +9241,7 @@ fn refresh_fresh_plans(
             || live_digest != Some(expected_digest)
             || &plan.package_manifest != manifest
             || plan.artifact_path() != rel
-            || shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp)
+            || shared.compiler_stamp(&plan.program, stamps) != Some(plan.rustc_stamp)
             || !shared.search().admits(&updated)
             || !crate::overlay::has_overrides(&plan.required_overrides)
             || !watched_env_valid(&plan.watched_env, &plan.env)
@@ -13838,7 +13803,7 @@ fn verified_inventory(
         return live();
     }
     let Some(command) =
-        config.and_then(|cfg| WorkspaceDiscovery::identity(workspace, workspace, None, cfg))
+        config.and_then(|cfg| WorkspaceDiscovery::identity(workspace, workspace, None, cfg, store))
     else {
         return live();
     };
@@ -15881,7 +15846,7 @@ mod tests {
             produced_rlib_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: PathBuf::from("/usr/bin/rustc"),
-            rustc_stamp: [1, 2, 3, 4],
+            rustc_stamp: [1; 32],
             args: vec![b"--crate-name".to_vec(), b"demo".to_vec()],
             cwd: PathBuf::new(),
             env: vec![(b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec())],
@@ -15903,6 +15868,63 @@ mod tests {
             captured_inc_mark: Some(*b"12345678"),
             pinned: false,
             marker: Default::default(),
+        }
+    }
+
+    #[test]
+    fn direct_plans_notice_a_compiler_replaced_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let compiler = tmp.path().join("rustc");
+        let install = |text: &str| {
+            fs::write(&compiler, text).unwrap();
+            let file = File::open(&compiler).unwrap();
+            file.set_modified(UNIX_EPOCH).unwrap();
+            let meta = file.metadata().unwrap();
+            (meta.ino(), meta.len(), meta.modified().unwrap())
+        };
+        let stamps = crate::stamps::StampCache::open(tmp.path()).unwrap();
+        crate::stamps::COARSE_TEST.set(true);
+        let before = install("first");
+        let first = program_stamp(&compiler, &stamps).unwrap();
+        crate::stamps::wait_for_stable_stamp(&compiler);
+        assert_eq!(program_stamp(&compiler, &stamps), Some(first));
+        assert_eq!(install("other"), before);
+        let other = program_stamp(&compiler, &stamps).unwrap();
+        assert_ne!(first, other);
+        assert_eq!(install("third"), before);
+        let third = program_stamp(&compiler, &stamps).unwrap();
+        assert_ne!(other, third);
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(program_stamp(&compiler, &stamps), Some(third));
+        crate::stamps::COARSE_TEST.set(false);
+    }
+
+    #[test]
+    fn earlier_plans_are_not_migrated_into_a_new_observation_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let work = tmp.path().join("work");
+        let git = work.join(".git");
+        let plan = example_plan(&work);
+        let payload = plan.encode().unwrap();
+        let id = plan.plan_key_hash();
+        let mut old = Vec::new();
+        for (root, context, scope) in [
+            (&work, "jato check_plan ws v1", SCOPE_WORKSPACE),
+            (&git, "jato check_plan repo v1", SCOPE_REPO),
+        ] {
+            let mut key = plan_db_key(scope, root, &id);
+            key[1..33].copy_from_slice(&blake3::derive_key(context, root.as_os_str().as_bytes()));
+            store.put_check_plans(&[(&key, &payload)]);
+            old.push(key);
+        }
+        ensure_plans_migrated(&store, &work, Some(&git));
+        assert!(!store.has_check_plan_prefix(&plan_ws_prefix_v2(&work, false)));
+        assert!(!store.has_check_plan_prefix(&plan_repo_mode_prefix_v2(&git, false)));
+        for key in old {
+            assert_eq!(store.get_check_plan(&key).as_ref(), Some(&payload));
         }
     }
 
@@ -16687,7 +16709,7 @@ name = "unrelated"
 
         let mut producer = example_plan(&work);
         producer.program = env::current_exe().unwrap();
-        producer.rustc_stamp = program_stamp(&producer.program).unwrap();
+        producer.rustc_stamp = program_stamp(&producer.program, store.stamps()).unwrap();
         if let Some(value) = env::var_os("CARGO_INCREMENTAL") {
             producer
                 .env
@@ -17445,7 +17467,7 @@ name = "unrelated"
                 .push((b"CARGO_INCREMENTAL".to_vec(), value.as_bytes().to_vec()));
         }
         plan.program = std::env::current_exe().unwrap();
-        plan.rustc_stamp = program_stamp(&plan.program).unwrap();
+        plan.rustc_stamp = program_stamp(&plan.program, stamps).unwrap();
         let source = root.join(&plan.crate_root);
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, "first").unwrap();
@@ -17653,9 +17675,15 @@ name = "unrelated"
         assert_eq!(cache.current(&guard, root, stamps).unwrap(), None);
         assert_eq!(cache.contents.len(), 2);
 
-        assert_eq!(cache.compiler_stamp(&manifest), program_stamp(&manifest));
-        assert_eq!(cache.compiler_stamp(&root.join("missing")), None);
-        assert_eq!(cache.compiler_stamp(&manifest), program_stamp(&manifest));
+        assert_eq!(
+            cache.compiler_stamp(&manifest, stamps),
+            program_stamp(&manifest, stamps)
+        );
+        assert_eq!(cache.compiler_stamp(&root.join("missing"), stamps), None);
+        assert_eq!(
+            cache.compiler_stamp(&manifest, stamps),
+            program_stamp(&manifest, stamps)
+        );
     }
 
     #[test]
@@ -17904,6 +17932,7 @@ name = "unrelated"
         // then emit a rustc-env directive using the same name.
         let fake_bin = ws.join("rustc-bin");
         fs::write(&fake_bin, b"bin").unwrap();
+        let store = Store::at(ws.join("cache")).unwrap();
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
@@ -17924,7 +17953,7 @@ name = "unrelated"
             produced_rlib_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: fake_bin.clone(),
-            rustc_stamp: program_stamp(&fake_bin).unwrap(),
+            rustc_stamp: program_stamp(&fake_bin, store.stamps()).unwrap(),
             args: Vec::new(),
             cwd: PathBuf::new(),
             env: vec![(b"APP_RULES".to_vec(), b"deadbeef".to_vec())],
@@ -17944,7 +17973,6 @@ name = "unrelated"
             pinned: false,
             marker: Default::default(),
         };
-        let store = Store::at(ws.join("cache")).unwrap();
         assert_eq!(
             plan_guard_failure(&plan, &ws, &store, false, &mut Default::default()),
             Some(GuardFailure::Environment)
@@ -18283,7 +18311,7 @@ name = "unrelated"
         let lock_digest = digest_file_fast(&ws.join("Cargo.lock"), store.stamps());
         let src_digest = digest_file_fast(&ws.join("src/lib.rs"), store.stamps()).unwrap();
         let exe = env::current_exe().unwrap();
-        let exe_stamp = program_stamp(&exe).unwrap();
+        let exe_stamp = program_stamp(&exe, store.stamps()).unwrap();
         // The fixture stands in for a compiler launched by this Cargo.
         // A plan without the inherited incremental setting must fail validation.
         let mut compiler_env = vec![(b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec())];
@@ -18972,7 +19000,7 @@ exclude = ["crates/skipped"]
             produced_rlib_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: PathBuf::from("clippy-driver"),
-            rustc_stamp: [0; 4],
+            rustc_stamp: [0; 32],
             args: vec![
                 b"--crate-name".to_vec(),
                 b"app".to_vec(),
@@ -19459,8 +19487,8 @@ exclude = ["crates/skipped"]
 
         let fake_rustc = ws.join("fake-rustc");
         fs::write(&fake_rustc, b"#!/bin/sh\nexit 0\n").unwrap();
-        let stamp = program_stamp(&fake_rustc).unwrap();
         let mut store = Store::at(ws.join("cache")).unwrap();
+        let stamp = program_stamp(&fake_rustc, store.stamps()).unwrap();
         let vdep_src_digest =
             digest_file_fast(&ws.join("vdep/src/lib.rs"), store.stamps()).unwrap();
         let app_src_digest = digest_file_fast(&ws.join("app/src/lib.rs"), store.stamps()).unwrap();

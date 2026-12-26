@@ -3,9 +3,8 @@
 //! package and all its dependencies are unchanged.
 
 use crate::cas::Store;
-use crate::diag::{
-    GuardCheck, GuardFile, digest_stamped_file, program_stamp, resolve_program_path,
-};
+use crate::command::program_stamp;
+use crate::diag::{GuardCheck, GuardFile, digest_stamped_file, resolve_program_path};
 use crate::observe::{self, Kind, Report};
 use crate::roots::{Root, Roots};
 use crate::scan::Digest;
@@ -41,6 +40,7 @@ impl WorkspaceDiscovery {
         cwd: &Path,
         toolchain: Option<&str>,
         config: &crate::overlay::CargoConfig,
+        store: &Store,
     ) -> Option<Digest> {
         let mut hash = blake3::Hasher::new_derive_key(crate::command::DISCOVERY_EPOCH);
         let (program, _) = crate::cargo_program().ok()?;
@@ -54,9 +54,7 @@ impl WorkspaceDiscovery {
             cwd.strip_prefix(work).ok()?.as_os_str().as_bytes(),
         );
         crate::command::field(&mut hash, exe.as_os_str().as_bytes());
-        for part in program_stamp(&exe)? {
-            hash.update(&part.to_le_bytes());
-        }
+        hash.update(&program_stamp(&exe, store.stamps())?);
         crate::command::field(&mut hash, toolchain.unwrap_or("").as_bytes());
         hash.update(&config.digest);
         // Cargo starts nothing but a toolchain's programs for this.

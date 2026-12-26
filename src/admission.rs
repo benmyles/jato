@@ -1,0 +1,225 @@
+//! Managed commands can use an exact result or run under Cargo. The normal
+//! wrapper also supports portable recipes, partial builds and direct plans.
+//! None of those describe the complete invocation being admitted here.
+
+use crate::command::{self, Job, Request, Scope, field};
+use crate::manifest;
+use crate::observe::Stamp;
+use crate::scan::{self, Digest};
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn exact_only() -> bool {
+    crate::managed::active()
+}
+
+/// On a managed miss, Cargo sees a clean target. There is no partial
+/// restore, even for a previous run of the same command in that target.
+pub(crate) fn allow_start() -> bool {
+    !exact_only() && std::env::var_os("JATO_NEAR").is_none_or(|v| v != "0")
+}
+
+pub(crate) fn process_umask(status: &str) -> Option<u32> {
+    let status = fs::read_to_string(status).ok()?;
+    let mask = status.lines().find_map(|l| l.strip_prefix("Umask:"))?;
+    u32::from_str_radix(mask.trim(), 8).ok()
+}
+
+/// A build script can change the mask before it starts another compiler.
+/// Only the wrapper knows which mask the compiler will actually inherit.
+#[cfg(target_os = "linux")]
+pub(crate) fn same_umask(pid: u32) -> bool {
+    process_umask(&format!("/proc/{pid}/status")) == Some(command::umask())
+}
+
+/// Bind the program file as well as its name. In particular a wrapper can
+/// be edited in place, with its length and modification time preserved.
+/// Its interpreter and any other programs it runs are observed as usual.
+pub(crate) fn executable(path: &Path) -> Option<Digest> {
+    if !manifest::executable(path) {
+        return None;
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = Stamp::of(&meta);
+    let (contents, len, _) = scan::digest_open(&mut file, &[]).ok()?;
+    let resolved = fs::canonicalize(path).ok()?;
+    if len != stamp.size
+        || Stamp::of(&file.metadata().ok()?) != stamp
+        || Stamp::of(&fs::metadata(path).ok()?) != stamp
+    {
+        return None;
+    }
+    let mut hash = blake3::Hasher::new_derive_key("jato executable v1");
+    field(&mut hash, path.as_os_str().as_bytes());
+    field(&mut hash, resolved.as_os_str().as_bytes());
+    command::hash_program_stamp(&mut hash, &meta);
+    hash.update(&contents);
+    Some(*hash.finalize().as_bytes())
+}
+
+fn program(request: &Request) -> Option<PathBuf> {
+    if request.program.as_bytes().contains(&b'/') {
+        return Some(request.cwd.join(&request.program));
+    }
+    let path = request.env.get(OsStr::new("PATH"))?;
+    let dirs = std::env::split_paths(path)
+        .map(|dir| request.cwd.join(dir))
+        .collect::<Vec<_>>();
+    manifest::which(&request.program, &dirs)
+}
+
+/// Hash the command as supplied, including byte strings a macro can inspect
+/// without asking rustc to record an environment dependency. The wrapper's
+/// transport has already been removed where it is removed before exec.
+/// No variable names or values need to be added to the recipe log.
+pub(crate) fn recipe(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8]) -> Option<Digest> {
+    let request = &job.request;
+    let mut hash = blake3::Hasher::new_derive_key("jato managed command v1");
+    field(&mut hash, epoch.as_bytes());
+    hash.update(&[
+        u8::from(job.scope == Scope::Build),
+        u8::from(job.tool),
+        u8::from(job.mixed_target.is_some()),
+    ]);
+    hash.update(&mask.to_le_bytes());
+    field(&mut hash, salt);
+    field(&mut hash, cpu);
+    field(&mut hash, request.program.as_bytes());
+    hash.update(&executable(&program(request)?)?);
+    field(&mut hash, request.cwd.as_os_str().as_bytes());
+    for root in [&job.roots.work, &job.roots.target] {
+        hash.update(&[u8::from(root.is_some())]);
+        if let Some(root) = root {
+            field(&mut hash, root.path.as_os_str().as_bytes());
+            field(&mut hash, root.resolved().as_os_str().as_bytes());
+        }
+    }
+    hash.update(&(request.args.len() as u64).to_le_bytes());
+    for arg in &request.args {
+        field(&mut hash, arg.as_bytes());
+    }
+    hash.update(&(request.env.len() as u64).to_le_bytes());
+    for (name, value) in &request.env {
+        field(&mut hash, name.as_bytes());
+        field(&mut hash, value.as_bytes());
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::roots::{Root, Roots};
+    use std::ffi::OsString;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn command(root: &Path) -> Job {
+        let file = root.join("driver");
+        fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        let request = Request {
+            program: "driver".into(),
+            args: vec!["--quiet".into()],
+            cwd: root.into(),
+            env: [(OsString::from("PATH"), root.as_os_str().to_owned())].into(),
+            spare: false,
+        };
+        Job::build(request, "cargo", Roots::default(), vec![])
+    }
+
+    fn key(job: &Job) -> Digest {
+        recipe(job, "epoch", 0o022, &[], &[]).unwrap()
+    }
+
+    #[test]
+    fn every_variable_counts_even_when_the_compiler_never_reports_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = command(temp.path());
+        for scope in [Scope::Unit, Scope::Build] {
+            job.scope = scope;
+            let initial = key(&job);
+            for name in [
+                "CUSTOM_MACRO_INPUT",
+                "CARGO_PRIMARY_PACKAGE",
+                "CARGO_SBOM_PATH",
+                "CARGO_TARGET_DIR",
+                "CLIPPY_ARGS",
+                "LD_LIBRARY_PATH",
+                "LD_PRELOAD",
+                "RUSTUP_TOOLCHAIN_SOURCE",
+                "JATO_USER_SETTING",
+            ] {
+                job.request.env.insert(name.into(), OsString::new());
+                let empty = key(&job);
+                assert_ne!(empty, initial, "{name}");
+                let set = |job: &mut Job, bytes| {
+                    job.request
+                        .env
+                        .insert(name.into(), OsStr::from_bytes(bytes).into());
+                    key(job)
+                };
+                assert_ne!(empty, set(&mut job, b"1"), "{name}");
+                assert_ne!(set(&mut job, b"\xfe"), set(&mut job, b"\xff"), "{name}");
+                job.request.env.remove(OsStr::new(name));
+                assert_eq!(key(&job), initial, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_recipes_bind_scope_location_arguments_and_mask() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = command(temp.path());
+        job.facts.skipped.push(0);
+        let build = key(&job);
+        assert_ne!(recipe(&job, "epoch", 0o077, &[], &[]), Some(build));
+        assert_ne!(recipe(&job, "earlier", 0o022, &[], &[]), Some(build));
+        job.request.args[0] = "-q".into();
+        assert_ne!(key(&job), build);
+        job.request.args[0] = "--quiet".into();
+        job.scope = Scope::Unit;
+        let unit = key(&job);
+        assert_ne!(unit, build);
+        job.request.cwd.push("subdir");
+        assert_ne!(key(&job), unit);
+        job.request.cwd.pop();
+        job.roots.target = Root::target(Path::new("/one"));
+        let one = key(&job);
+        job.roots.target = Root::target(Path::new("/two"));
+        assert_ne!(key(&job), one);
+    }
+
+    #[test]
+    fn a_program_rewritten_in_place_needs_a_new_recipe() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = command(temp.path());
+        let path = temp.path().join("driver");
+        let first = key(&job);
+        let old = path.metadata().unwrap();
+        fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(old.modified().unwrap())
+            .unwrap();
+        let new = path.metadata().unwrap();
+        assert_eq!(old.ino(), new.ino());
+        assert_eq!(old.len(), new.len());
+        assert_eq!(old.modified().unwrap(), new.modified().unwrap());
+        assert_ne!(key(&job), first);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(recipe(&job, "epoch", 0o022, &[], &[]).is_none());
+        fs::remove_file(path).unwrap();
+        assert!(recipe(&job, "epoch", 0o022, &[], &[]).is_none());
+    }
+}

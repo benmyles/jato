@@ -4,31 +4,43 @@ Make the result of a Cargo command dependable across edits, failures and
 worktrees. Put the fastest reuse in build directories Jato owns. Keep an
 ordinary Cargo project usable with existing targets and settings.
 
+Cargo owns selection, resolution, script execution and the final verdict.
+In managed mode every invocation starts with a fresh private target. Only a
+complete matching observation may populate it. A failed build restores the
+previous generation. An interrupted build recovers before its next use.
+A shared namespace gives self-contained worktrees a common location on
+Linux. It changes the paths visible to the build and requires explicit opt-in.
+Run and test always execute live. Arbitrary programs that depend on clocks,
+chance or external services need live execution without caching.
+
 ## 1. Establish the boundaries
 
 - [x] Trace false passes, misplaced files and stale records through the history.
 - [x] Separate exact replay, a possible starting point, and a live execution.
-- [ ] Map the build server, available filesystems, compilers and test fixtures.
-- [ ] Define what a managed build can guarantee and what forces live Cargo.
+- [x] Map the build server, available filesystems, compilers and test fixtures.
+- [x] Define what a managed build can guarantee and what forces live Cargo.
 
 ## 2. Build in an isolated target
 
-- [ ] Select managed operation explicitly and preserve Cargo selections.
-- [ ] Give each checkout a private working directory and serialize its writers.
-- [ ] Publish a complete generation only after success. Preserve its predecessor on interruption.
-- [ ] Restore from an immutable record into independent writable files.
-- [ ] Prevent an existing target, earlier failure or different selection from lending unverified freshness.
-- [ ] Exercise empty, edited, failed, interrupted and concurrent builds on real projects.
+- [x] Select managed operation explicitly and preserve Cargo selections.
+- [x] Give each checkout a private working directory and serialize its writers.
+- [x] Publish a complete generation only after success. Preserve its predecessor on interruption.
+- [x] Restore from an immutable record into independent writable files.
+- [x] Prevent an existing target, earlier failure or different selection from lending unverified freshness.
+- [x] Exercise empty, edited, failed, interrupted and concurrent builds on real projects.
+
+- [ ] Give self-contained worktrees a common view while keeping their output directories physically separate.
+- [ ] Prove sharing with a second checkout and a divergent backdated edit.
 
 ## 3. Decide what can be reused
 
-- [ ] Centralize admission for exact hits, continuations and direct execution.
-- [ ] Keep Cargo in charge of changed selections and uncertain plans.
-- [ ] Record the environment that a process sees. Remove speculative reuse from the trusted path.
-- [ ] Invalidate old observations and all records that could depend on them.
-- [ ] Keep test execution live by default. Require an explicit contract for cached passes.
-- [ ] Check compiler identity even after an in-place replacement preserving dates.
-- [ ] Observe changes to file mode and refuse to lose a persistent effect.
+- [x] Centralize admission for exact hits, continuations and direct execution.
+- [x] Keep Cargo in charge of changed selections and uncertain plans.
+- [x] Record the environment that a process sees. Remove speculative reuse from the trusted path.
+- [x] Invalidate old observations and all records that could depend on them.
+- [x] Keep test execution live by default. Require an explicit contract for cached passes.
+- [x] Check compiler identity even after an in-place replacement preserving dates.
+- [x] Observe changes to file mode and refuse to lose a persistent effect.
 
 ## 4. Test sequences and failure recovery
 

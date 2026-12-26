@@ -2,7 +2,7 @@
 //! Descendants can inherit either pipe, even after reparenting or setsid.
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -13,20 +13,48 @@ const EXIT_GRACE: Duration = Duration::from_millis(100);
 
 pub struct Output {
     pub status: ExitStatus,
-    pub stdout: Option<Vec<u8>>,
-    pub stderr: Option<Vec<u8>>,
+    pub stdout: Printed,
+    pub stderr: Printed,
     pub inherited: bool,
+}
+
+/// Only a complete in-memory copy can go into a cache entry. Parallel
+/// workers must still deliver larger streams when their turn comes.
+pub struct Printed {
+    pub bytes: Option<Vec<u8>>,
+    spill: Option<File>,
+}
+
+impl From<Vec<u8>> for Printed {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: Some(bytes),
+            spill: None,
+        }
+    }
+}
+
+impl Printed {
+    pub fn write_to(self, mut out: impl Write) -> io::Result<()> {
+        if let Some(mut file) = self.spill {
+            file.rewind()?;
+            io::copy(&mut file, &mut out)?;
+        } else if let Some(bytes) = self.bytes {
+            out.write_all(&bytes)?;
+        }
+        out.flush()
+    }
 }
 
 struct Pipe {
     file: File,
-    copy: Box<dyn Write>,
-    kept: Option<Vec<u8>>,
+    copy: Option<Box<dyn Write>>,
+    printed: Printed,
     eof: bool,
 }
 
 impl Pipe {
-    fn new(input: impl Into<OwnedFd>, copy: Box<dyn Write>) -> io::Result<Self> {
+    fn new(input: impl Into<OwnedFd>, copy: Option<Box<dyn Write>>) -> io::Result<Self> {
         let file = File::from(input.into());
         let fd = file.as_raw_fd();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -36,7 +64,7 @@ impl Pipe {
         Ok(Self {
             file,
             copy,
-            kept: Some(Vec::new()),
+            printed: Vec::new().into(),
             eof: false,
         })
     }
@@ -51,9 +79,21 @@ impl Pipe {
                     break;
                 }
                 Ok(n) => {
-                    self.copy.write_all(&buf[..n])?;
-                    self.copy.flush()?;
-                    crate::command::keep_bytes(&mut self.kept, &buf[..n], limit);
+                    let chunk = &buf[..n];
+                    if let Some(copy) = &mut self.copy {
+                        copy.write_all(chunk)?;
+                        copy.flush()?;
+                    } else if let Some(file) = &mut self.printed.spill {
+                        file.write_all(chunk)?;
+                    } else if let Some(bytes) = &self.printed.bytes
+                        && n > limit.saturating_sub(bytes.len())
+                    {
+                        let mut file = tempfile::tempfile()?;
+                        file.write_all(bytes)?;
+                        file.write_all(chunk)?;
+                        self.printed.spill = Some(file);
+                    }
+                    crate::command::keep_bytes(&mut self.printed.bytes, chunk, limit);
                     count -= n;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -113,19 +153,11 @@ pub fn capture(
         let mut pipes = [
             Pipe::new(
                 child.stdout.take().unwrap(),
-                if stream {
-                    Box::new(io::stdout())
-                } else {
-                    Box::new(io::sink())
-                },
+                stream.then(|| Box::new(io::stdout()) as Box<dyn Write>),
             )?,
             Pipe::new(
                 child.stderr.take().unwrap(),
-                if stream {
-                    Box::new(io::stderr())
-                } else {
-                    Box::new(io::sink())
-                },
+                stream.then(|| Box::new(io::stderr()) as Box<dyn Write>),
             )?,
         ];
         let process = crate::command::child_exit_fd(&child);
@@ -194,8 +226,8 @@ pub fn capture(
         let [out, err] = pipes;
         Ok(Output {
             status: status.expect("capture ends after child exit"),
-            stdout: out.kept,
-            stderr: err.kept,
+            stdout: out.printed,
+            stderr: err.printed,
             inherited,
         })
     })();

@@ -233,7 +233,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                     None,
                     held.as_deref(),
                     mounted,
-                    false,
+                    crate::managed::active(),
                     place.as_ref(),
                     state_dir.as_deref(),
                 ) {
@@ -1447,6 +1447,15 @@ impl Server {
         for _ in 0..r.count()? {
             let name = os(r.bytes()?);
             env.insert(name, os(r.bytes()?));
+        }
+        if crate::managed::active() {
+            if !crate::admission::same_umask(pid)
+                || !observe::runs_this_jato(pid)
+                || env.get(OsStr::new("JATO_MANAGED")).is_none_or(|v| v != "1")
+            {
+                return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
+            }
+            env.remove(OsStr::new("JATO_SESSION"));
         }
         // What a compiler starts is part of that compiler's work, and is
         // already being recorded as such. A build-script scope still allows
@@ -3252,6 +3261,7 @@ fn prepare_session(
     // their fingerprints checked even in the original workspace.
     if only_if_verification_required
         && !command::declares_env(&request.env)
+        && !crate::toolchain::verify_units(&request)
         && (dirs.target.is_none() || roots.target.is_some())
         && !dirs.target.as_deref().is_some_and(|target| {
             let dir = canonical_target(target);
@@ -3554,6 +3564,92 @@ fn finish_hit(
     );
 }
 
+fn display_build(
+    job: &Job,
+    outcome: &Outcome,
+    manifest: &Manifest,
+    display: CargoDisplay,
+    begun: Instant,
+) -> Result<()> {
+    // Cargo reports each artifact it did not have to rebuild.
+    let fresh =
+        String::from_utf8_lossy(&outcome.stdout).replace("\"fresh\":false", "\"fresh\":true");
+    io::stdout().write_all(fresh.as_bytes())?;
+    let elapsed = begun.elapsed().as_secs_f64();
+    let target_ctx = job
+        .roots
+        .path(crate::roots::TARGET)
+        .map(|target| (target, job.request.cwd.as_path(), manifest));
+    io::stderr().write_all(&replayed_for(
+        &outcome.stderr,
+        elapsed,
+        display.quiet,
+        display.colour,
+        target_ctx,
+    ))?;
+    Ok(())
+}
+
+/// A managed execution cannot exec over its parent. The owner must wait
+/// for the result before it can commit or roll back its generation.
+pub(crate) fn managed(
+    mut cmd: Command,
+    checkout: &crate::managed::Checkout,
+    exact: bool,
+) -> Result<i32> {
+    let live = |mut cmd: Command| -> Result<i32> {
+        checkout.attach(&mut cmd);
+        let mut child = cmd.spawn().context("starting managed Cargo")?;
+        let stops = pass_stops_to(child.id());
+        Ok(command::exit_code(wait_for(&mut child, stops)?))
+    };
+    if !exact {
+        return live(cmd);
+    }
+    let begun = Instant::now();
+    let Some(mut prepared) = prepare(&cmd, "cargo")? else {
+        return live(cmd);
+    };
+    let lock = lock_target(&mut prepared, "cargo", begun)?;
+    let Some(target) = lock.as_ref().filter(|t| !t.unmarked) else {
+        return live(cmd);
+    };
+    let Prepared {
+        job, store, recipe, ..
+    } = &mut prepared;
+    anyhow::ensure!(
+        target.canonical == checkout.target(),
+        "Cargo resolved a different managed target"
+    );
+    // A miss at any stage, including a missing CAS object, gets the same
+    // empty target as the first invocation. Never borrow parts of another
+    // command or ask Cargo to trust a restored timestamp on an edit.
+    let mut lookup = LookupCache::new(&job.roots);
+    match command::reuse_cached(job, store, recipe, &mut lookup) {
+        Ok(Some((outcome, manifest))) => {
+            if let Some(display) = replay_display(job, &outcome.stderr) {
+                let found = Instant::now();
+                display_build(job, &outcome, &manifest, display, begun)?;
+                finish_hit(job, store, Some(target), begun, found);
+                return Ok(outcome.code);
+            }
+        }
+        Ok(None) => (),
+        Err(e) => log("managed", format_args!("snapshot declined: {e:#}")),
+    }
+    checkout.reset()?;
+    crate::why::build_event("managed", "Cargo is planning in an empty private target");
+    checkout.attach(&mut cmd);
+    match supervise_once(cmd, prepared, "cargo", begun, true, None, Some(target))? {
+        Supervised::Ran(code, _) => Ok(code),
+        Supervised::Unwatched(cmd) => {
+            checkout.reset()?;
+            live(cmd)
+        }
+        Supervised::Doubted(_) => bail!("could not verify a build from an empty target"),
+    }
+}
+
 /// Run a Cargo command that only builds, or fill in what it would build.
 pub fn build(cmd: Command, name: &str) -> Result<i32> {
     let begun = Instant::now();
@@ -3645,22 +3741,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                     None,
                 );
             };
-            // Cargo reports each artifact it did not have to rebuild.
-            let fresh = String::from_utf8_lossy(&outcome.stdout)
-                .replace("\"fresh\":false", "\"fresh\":true");
-            io::stdout().write_all(fresh.as_bytes())?;
-            let elapsed = begun.elapsed().as_secs_f64();
-            let target_ctx = job
-                .roots
-                .path(crate::roots::TARGET)
-                .map(|target| (target, job.request.cwd.as_path(), &manifest));
-            io::stderr().write_all(&replayed_for(
-                &outcome.stderr,
-                elapsed,
-                display.quiet,
-                display.colour,
-                target_ctx,
-            ))?;
+            display_build(job, &outcome, &manifest, display, begun)?;
             finish_hit(job, store, target_lock.as_ref(), begun, lookup_done);
             return Ok(outcome.code);
         }

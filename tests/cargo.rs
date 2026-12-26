@@ -16,6 +16,7 @@ struct Project {
     /// are about single compilations and say how many they expect.
     whole: bool,
     one_tree: bool,
+    cache_tests: bool,
 }
 
 fn write(path: impl AsRef<Path>, data: &str) {
@@ -75,6 +76,7 @@ impl Project {
             temp,
             whole: false,
             one_tree: false,
+            cache_tests: false,
         }
     }
 
@@ -94,6 +96,14 @@ impl Project {
         Self {
             whole: true,
             ..Self::new()
+        }
+    }
+
+    /// Only scenarios exercising replay or test observation opt in.
+    fn with_test_cache(self) -> Self {
+        Self {
+            cache_tests: true,
+            ..self
         }
     }
 
@@ -221,6 +231,9 @@ impl Project {
         }
         if !self.whole {
             cmd.env("JATO_WHOLE_BUILDS", "0");
+        }
+        if self.cache_tests {
+            cmd.env("JATO_CACHE_TESTS", "1");
         }
         if self.one_tree {
             cmd.env("JATO_SUBVOLUME", "0");
@@ -3048,12 +3061,25 @@ fn compilers_share_results_across_process_umasks() {
         assert!(saw_rlib && saw_obj, "{label}: missing rlib or .o");
     };
 
-    // Direction 1: 0022 -> 0077, 0002, 0027 (all units including cc hit, whole builds record).
+    // Some linkers create an executable with its final permissions.
+    // Others issue chmod. Only the latter have to run under each mask.
+    let relinks = |first: &str, next: &str| {
+        let mut count = 0;
+        for name in ["build_script_build", "app"] {
+            let explicit = format!("[{name}] keeping this umask because the command used chmod");
+            if first.contains(&explicit) {
+                assert!(next.contains(&explicit), "{next}");
+                count += 1;
+            }
+        }
+        count
+    };
+    // Direction 1: 0022 -> 0077, 0002, 0027 (ordinary outputs including cc hit, whole builds record).
     let p = Project::whole();
     let root = p.temp.path().join("dir1/checkout");
     make_checkout(&root);
     let t022 = p.temp.path().join("dir1/t-022");
-    let _ = run_with_mask(&p, &root, &t022, 0o022, &["build", "-q"], &[]);
+    let first = run_with_mask(&p, &root, &t022, 0o022, &["build", "-q"], &[]);
     assert_target_modes(&t022, 0o022, "0022 build");
     for (mask, name) in [(0o077, "0077"), (0o002, "0002"), (0o027, "0027")] {
         let target = p.temp.path().join(format!("dir1/t-{name}"));
@@ -3064,7 +3090,7 @@ fn compilers_share_results_across_process_umasks() {
         let said = run_with_mask(&p, &root, &target, mask, &["build", "-q"], &[]);
         assert_eq!(
             p.count("miss"),
-            misses_before,
+            misses_before + relinks(&first, &said),
             "{name} rustc missed:\n{said}\n{}",
             p.stats()
         );
@@ -3109,14 +3135,18 @@ fn compilers_share_results_across_process_umasks() {
     let root2 = p2.temp.path().join("dir2/checkout");
     make_checkout(&root2);
     let t2_077 = p2.temp.path().join("dir2/t-077");
-    let _ = run_with_mask(&p2, &root2, &t2_077, 0o077, &["build", "-q"], &[]);
+    let first = run_with_mask(&p2, &root2, &t2_077, 0o077, &["build", "-q"], &[]);
     assert_target_modes(&t2_077, 0o077, "0077 first");
     let t2_022 = p2.temp.path().join("dir2/t-022");
     let misses_before = p2.count("miss");
     let tool_misses_before = p2.count("tool_miss");
     let stored_before = p2.count("build_stored");
     let said = run_with_mask(&p2, &root2, &t2_022, 0o022, &["build", "-q"], &[]);
-    assert_eq!(p2.count("miss"), misses_before, "0077->0022:\n{said}");
+    assert_eq!(
+        p2.count("miss"),
+        misses_before + relinks(&first, &said),
+        "0077->0022:\n{said}"
+    );
     assert_eq!(
         p2.count("tool_miss"),
         tool_misses_before,
@@ -3136,13 +3166,17 @@ fn compilers_share_results_across_process_umasks() {
     let root3 = p3.temp.path().join("dir3/checkout");
     make_checkout(&root3);
     let t3_007 = p3.temp.path().join("dir3/t-007");
-    let _ = run_with_mask(&p3, &root3, &t3_007, 0o007, &["build", "-q"], &[]);
+    let first = run_with_mask(&p3, &root3, &t3_007, 0o007, &["build", "-q"], &[]);
     assert_target_modes(&t3_007, 0o007, "0007 first");
     let t3_022 = p3.temp.path().join("dir3/t-022");
     let misses_before = p3.count("miss");
     let tool_misses_before = p3.count("tool_miss");
     let said = run_with_mask(&p3, &root3, &t3_022, 0o022, &["build", "-q"], &[]);
-    assert_eq!(p3.count("miss"), misses_before, "0007->0022:\n{said}");
+    assert_eq!(
+        p3.count("miss"),
+        misses_before + relinks(&first, &said),
+        "0007->0022:\n{said}"
+    );
     assert_eq!(
         p3.count("tool_miss"),
         tool_misses_before,
@@ -9258,7 +9292,7 @@ fn adjacent_binary_strings_do_not_hide_checkout_paths_from_test_builds() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     // Rust strings have explicit lengths. Simulate a linker placing another
     // string immediately after the checkout name, without a NUL in between.
     let test = r#"
@@ -11710,7 +11744,7 @@ fn a_cached_test_needs_the_same_socket_names_to_be_free() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     let name = format!(
         "reserve-{}",
         p.temp.path().file_name().unwrap().to_string_lossy()
@@ -11759,7 +11793,7 @@ fn a_test_must_resend_datagrams_and_messages_to_a_jato_named_service() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     write(
         p.root.join("src/lib.rs"),
         r#"use std::os::linux::net::SocketAddrExt;
@@ -11837,7 +11871,7 @@ fn binding_a_udp_port_without_connecting_is_still_network_use() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     write(
         p.root.join("src/lib.rs"),
         r#"#[test] fn send() {
@@ -37111,7 +37145,7 @@ fn only_reading_directory_entries_makes_their_names_test_inputs() {
     if !observes() {
         return;
     }
-    let p = Project::new();
+    let p = Project::new().with_test_cache();
     let dir = p.root.join("fixtures");
     fs::create_dir(&dir).unwrap();
     write(
@@ -37162,7 +37196,7 @@ fn changing_only_the_elf_loader_invalidates_scripts_builds_and_test_passes() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     let headers = success(
         Command::new("readelf")
             .args(["-lW", "/bin/sh"])
@@ -37282,7 +37316,7 @@ fn a_test_can_use_its_location_without_opening_a_file() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     let source = r#"
         #[test]
         fn runtime_directory() {
@@ -37317,7 +37351,7 @@ fn test_runs_are_cached_per_checkout_and_invalidated_by_fixtures_and_env() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     add_side(&p.root);
     let setup = |root: &Path| {
         write(
@@ -37468,7 +37502,7 @@ fn uncacheable_tests_are_never_cached_and_parallel_tests_execute_concurrently() 
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     // 1. Network-using test must NOT be cached.
     write(
         p.root.join("tests/net_test.rs"),
@@ -37592,7 +37626,7 @@ fn a_whole_test_backoff_leaves_positional_filters_independent() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     let source = p.root.join("tests/mixed.rs");
     let fixture = p.root.join("fixture");
     let trace = p.temp.path().join("trace");
@@ -37677,7 +37711,7 @@ fn expensive_tests_run_once_and_an_unobserved_repeat_still_reports_failure() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     write(
         p.root.join("tests/prefix.rs"),
         r#"#[test]
@@ -37970,7 +38004,7 @@ fn cargo_test_dispatch_restores_the_callers_wrapper_before_lookup_and_launch() {
     if !observes() {
         return;
     }
-    let p = Project::new();
+    let p = Project::new().with_test_cache();
     write(
         p.root.join("tests/wrapper.rs"),
         r#"#[test] fn pass() {
@@ -38006,7 +38040,7 @@ fn a_test_can_read_shell_and_build_values_without_opening_a_file() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     write(
         p.root.join("tests/shell.rs"),
         r#"
@@ -38071,7 +38105,7 @@ fn a_forced_test_pass_cannot_answer_an_ordinary_run() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     write(
         p.root.join("tests/settings.rs"),
         r#"
@@ -38116,7 +38150,7 @@ fn cargo_env_cannot_enable_test_replay_for_a_forced_caller() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     write(
         p.root.join(".cargo/config.toml"),
         "[env]\nJATO_CACHE_TESTS={value='1',force=true}\n",
@@ -38156,7 +38190,7 @@ fn forcing_a_test_run_replays_nothing_and_keeps_the_parallel_runner() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     for i in 1..=3 {
         write(
             p.root.join(format!("tests/forced_{i}.rs")),
@@ -39175,7 +39209,7 @@ fn a_custom_cargo_runner_can_reject_warm_tests_and_programs() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     for name in ["one", "two"] {
         write(
             p.root.join(format!("tests/{name}.rs")),
@@ -39224,7 +39258,7 @@ fn parallel_test_binaries_share_cpus_unless_cargo_sets_threads() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     let source = r#"#[test]
 fn threads() {
     println!("threads={}", std::env::var("RUST_TEST_THREADS").unwrap_or_else(|_| "unset".into()));
@@ -39449,9 +39483,17 @@ fn hermetic_ok() {
     // 7. Hermetic tests still cache cleanly under project concurrency metadata.
     let m0 = p.count("test_miss");
     let h0 = p.count("test_hit");
-    success(p.command().args(["test", "--test", "hermetic"]));
+    success(
+        p.command()
+            .env("JATO_CACHE_TESTS", "1")
+            .args(["test", "--test", "hermetic"]),
+    );
     assert_eq!(p.count("test_miss"), m0 + 1, "{}", p.stats());
-    success(p.command().args(["test", "--test", "hermetic"]));
+    success(
+        p.command()
+            .env("JATO_CACHE_TESTS", "1")
+            .args(["test", "--test", "hermetic"]),
+    );
     assert_eq!(p.count("test_hit"), h0 + 1, "{}", p.stats());
     assert_eq!(p.count("test_miss"), m0 + 1, "{}", p.stats());
 }
@@ -41523,6 +41565,7 @@ fn a_queued_test_survives_replacing_the_installed_wrapper() {
     let log = dir.join("test.log");
     let mut test_cmd = p.command_with(&installed, &p.root);
     test_cmd
+        .env("JATO_CACHE_TESTS", "1")
         .env_remove("CHECK_GATE")
         .env("JATO_LOG", "debug")
         .args(["test", "--test", "bdd"])
@@ -42392,7 +42435,7 @@ fn a_passing_test_replays_after_removing_jatos_own_compiler_directory_from_path(
     if !observes() {
         return;
     }
-    let p = Project::new();
+    let p = Project::new().with_test_cache();
     write(
         p.root.join("tests/env.rs"),
         r#"#[test] fn pass() {
@@ -42572,7 +42615,11 @@ fn storage_admissions_charge_new_content_once_and_survive_eviction() {
         copy.join("tests/current.rs"),
         "#[test] fn current() { assert!(leaf::value().starts_with(\"one\")); }",
     );
-    success(p.command_in(&copy).args(["test", "--test", "current"]));
+    success(
+        p.command_in(&copy)
+            .env("JATO_CACHE_TESTS", "1")
+            .args(["test", "--test", "current"]),
+    );
     let second = breakdown();
     let added: Vec<_> = second["recent_storage"]["admissions"]
         .as_array()
@@ -46412,10 +46459,12 @@ fn other_case() {
     assert_eq!(p.count("direct_exec"), 4, "{}", p.stats());
 
     // 5. Single-target `jato test --test it` skips 2nd Cargo and caches via tests_cache!
-    let t1 = success(
-        p.command()
-            .args(["test", "--test", "it", "env_and_bin_work"]),
-    );
+    let t1 = success(p.command().env("JATO_CACHE_TESTS", "1").args([
+        "test",
+        "--test",
+        "it",
+        "env_and_bin_work",
+    ]));
     let t1_out = String::from_utf8_lossy(&t1.stdout);
     let t1_err = String::from_utf8_lossy(&t1.stderr);
     assert!(t1_out.contains("test env_and_bin_work ... ok"), "{t1_out}");
@@ -46424,10 +46473,12 @@ fn other_case() {
     assert_eq!(p.count("test_miss"), 1, "{}", p.stats());
 
     // 6. Repeat `jato test --test it` hits BOTH whole-build cache AND test cache with 0 Cargo!
-    let t2 = success(
-        p.command()
-            .args(["test", "--test", "it", "env_and_bin_work"]),
-    );
+    let t2 = success(p.command().env("JATO_CACHE_TESTS", "1").args([
+        "test",
+        "--test",
+        "it",
+        "env_and_bin_work",
+    ]));
     assert!(
         String::from_utf8_lossy(&t2.stdout).contains("test env_and_bin_work ... ok"),
         "{}",
@@ -46437,10 +46488,12 @@ fn other_case() {
     assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
 
     // 7. Relocated single-target `jato test --test it` in copied checkout works with CARGO_BIN_EXE_app!
-    let t3 = success(
-        p.command_in(&copy)
-            .args(["test", "--test", "it", "env_and_bin_work"]),
-    );
+    let t3 = success(p.command_in(&copy).env("JATO_CACHE_TESTS", "1").args([
+        "test",
+        "--test",
+        "it",
+        "env_and_bin_work",
+    ]));
     assert!(
         String::from_utf8_lossy(&t3.stdout).contains("test env_and_bin_work ... ok"),
         "{}",
@@ -51625,6 +51678,7 @@ fn direct_diagnostics_repair_unusable_shared_metadata_and_verdicts() {
         temp,
         whole: false,
         one_tree: false,
+        cache_tests: false,
     };
     write(
         p.root.join("Cargo.toml"),
@@ -55767,11 +55821,11 @@ fn diag_caches_verified_verdicts_and_invalidates_on_any_change() {
 }
 
 #[test]
-fn test_binary_stem_backoff_and_rex_env_exclusion() {
+fn test_binary_stem_backoff_and_session_environment_changes() {
     if !observes() {
         return;
     }
-    let p = Project::whole();
+    let p = Project::whole().with_test_cache();
     write(
         p.root.join("tests/pure_rex.rs"),
         "#[test] fn pure_ok() { assert_eq!(2 + 2, 4); }\n",
@@ -55787,7 +55841,7 @@ fn bdd_connect() {
 "#,
     );
 
-    // 1. Ephemeral Rex / Claude / GPG vars must NOT fragment test cache keys!
+    // A test can read terminal and session variables like any other input.
     success(
         p.command()
             .env("REX_BLOCK", "block-aaa")
@@ -55805,8 +55859,8 @@ fn bdd_connect() {
     );
     assert_eq!(
         p.count("test_hit"),
-        hits_before + 1,
-        "changing REX_BLOCK / CLAUDE_CODE_TMPDIR / GPG_TTY must still hit test cache: {}",
+        hits_before,
+        "changing a visible session variable reused a test pass: {}",
         p.stats()
     );
 
@@ -56713,7 +56767,7 @@ fn test_cache_allows_created_dir_cleanup_and_self_bound_unix_sockets() {
     if !observes() {
         return;
     }
-    let p = Project::new();
+    let p = Project::new().with_test_cache();
     write(
         p.root.join("tests/hermetic_ipc.rs"),
         r#"
@@ -59792,6 +59846,7 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
         c.current_dir(root)
             .env("CARGO_HOME", &cargo_home)
             .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("JATO_CACHE_TESTS", "1")
             .env("JATO_CACHE_DIR", &cache)
             .env("CARGO_NET_OFFLINE", "true")
             .env("CARGO_INCREMENTAL", "1")

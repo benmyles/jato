@@ -1,5 +1,20 @@
 # Work journal
 
+## 2026-12-26 · Managed builds
+
+An earlier Jato let an in-place compiler change give a script one answer
+and the crate another. All four initial reproductions failed on 0.22.339.
+The new compiler checks passed them and the PATH and run cases. Both
+upgrade tests changed a source formerly mistaken for a lock or cache.
+Generation 62 leaves the old results for eviction. Tests run live unless
+the caller asks for replay.
+
+The first managed build passed all six tests of ownership, damage, failure,
+interruption and concurrent writers on the build server. A 39-command
+history (seed 211) agreed with fresh Cargo. In a separate 15-command trial
+the six repeats and undos hit whole builds. Two backdated edits reused the
+procedural macro and recompiled the program.
+
 ## 2026-12-26 · Jato 0.22.341
 
 A direct test or a quick check could go by a build script that was no longer the one in the sources. That fault is why this version comes the same day as the last. The entries below say what else is in it.

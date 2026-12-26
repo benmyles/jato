@@ -4,6 +4,7 @@
 //! command wrote and what it printed, and it may stand in for a later run of
 //! the same command line when everything the earlier run looked at is as it
 //! was. What it looked at is observed, not inferred from its arguments.
+use crate::admission;
 use crate::cas::{RecordIndex, Staged, Store, TestSelection, UpdateScope};
 use crate::facts::{Facts, keyed};
 use crate::manifest::{
@@ -95,8 +96,12 @@ pub(crate) fn cargo_lock_or_cache(
     }
 }
 
-/// An earlier command can supply the starting build by its own recipe
-/// in the target list. Retire that list whenever whole records change.
+/// Change this generation whenever an observation could have been lost.
+/// The same observation can reach a compilation, a script, a whole build,
+/// a direct compiler plan and a test result. A target directory can even
+/// supply another command's recipe, so retire its history at the same time.
+/// The content store and its size limits are common to all generations.
+///
 /// A compiler that lost a scratch directory race depends on the
 /// compiler that created and removed it in the same build.
 /// What Cargo keeps of a unit stays with what the unit's compiler wrote:
@@ -120,21 +125,39 @@ pub(crate) fn cargo_lock_or_cache(
 /// From v61 a record says what its command line said of the packages
 /// Cargo makes primary, and what each compiler that saw the selection
 /// was told. Another command that says the same keeps those compilers.
-macro_rules! whole_build_version {
+/// Before v62 a source could be mistaken for a Cargo lock or cache.
+macro_rules! observation_epoch {
     () => {
-        "v61"
+        "v62"
+    };
+    ($kind:literal) => {
+        if cfg!(target_arch = "aarch64") {
+            concat!(
+                "jato ",
+                $kind,
+                " ",
+                observation_epoch!(),
+                " arm64 open flags"
+            )
+        } else {
+            concat!("jato ", $kind, " ", observation_epoch!())
+        }
     };
 }
 
-const EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    concat!(
-        "jato whole build ",
-        whole_build_version!(),
-        " arm64 open flags"
-    )
-} else {
-    concat!("jato whole build ", whole_build_version!())
-};
+const EPOCH: &str = observation_epoch!("whole build");
+const TEST_BUILD_EPOCH: &str = observation_epoch!("whole test build");
+const UNIT_EPOCH: &str = observation_epoch!("command");
+pub(crate) const SCRIPT_EPOCH: &str = observation_epoch!("build script");
+pub(crate) const TEST_EPOCH: &str = observation_epoch!("test result");
+
+/// Side tables whose keys do not already contain a recipe or a build key.
+pub(crate) fn observed_hasher(context: &str) -> blake3::Hasher {
+    let mut hash = blake3::Hasher::new_derive_key(context);
+    field(&mut hash, EPOCH.as_bytes());
+    hash
+}
+
 /// Earlier Clippy recipes could answer a primary package from a
 /// dependency-only run. Leave other build and unit epochs intact.
 const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
@@ -142,7 +165,8 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v15";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] =
+    observation_epoch!("direct compiler package role").as_bytes();
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests, workspace
@@ -151,7 +175,7 @@ pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v1
 pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v21";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
-pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v10";
+pub(crate) const EXEC_ENV_EPOCH: &str = observation_epoch!("ready exec");
 // Relearn the compiler's location checks in every kind of direct plan.
 pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 74;
 // A checksummed selection summary precedes the same compressed plan.
@@ -175,7 +199,7 @@ pub(crate) const SCRIPT_PLAN: u32 = 1 << 8;
 pub(crate) const UNCHECKED_TARGET_READ: u32 = 1 << 9;
 // Direct compiler plans include the manifest at each declared path
 // even when the dependency has changed its library name.
-pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
+pub(crate) const DISCOVERY_EPOCH: &str = observation_epoch!("workspace discovery");
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
 /// The same with a search path known by the programs it finds.
@@ -208,23 +232,6 @@ pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
 pub(crate) const EXEC_APPLIED_EPOCH: &[u8; 4] = b"JEX5";
 /// The same, with what scripts left of files they had looked at and replaced.
 pub(crate) const EXEC_LEFT_EPOCH: &[u8; 4] = b"JEX6";
-// Test results include conditional writes, temporary path probes and
-// the names of abstract sockets that must still be available.
-pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v20 arm64 open flags"
-} else {
-    "jato test result v20"
-};
-// Both kinds of whole build can contain a script's verified inputs.
-const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    concat!(
-        "jato whole test build ",
-        whole_build_version!(),
-        " arm64 open flags"
-    )
-} else {
-    concat!("jato whole test build ", whole_build_version!())
-};
 /// Older manifests could rebase an absolute input onto a new root.
 /// Keep results with no inputs relative to either root. As with the
 /// dep-info tag below, a bounded input count cannot start this way.
@@ -242,12 +249,6 @@ pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state var
 /// Earlier direct checks and tests could expose the private path of a restored
 /// OUT_DIR. Keep native OUT_DIR fingerprints and Cargo recipes unchanged.
 pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 3;
-/// A compiler or macro can observe missing files and socket availability.
-const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato command v24 arm64 open flags"
-} else {
-    "jato command v24"
-};
 const MAKE_RULE_EPOCH: &[u8] = b"jato rustc output names v1";
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
@@ -334,13 +335,7 @@ pub fn started() -> Instant {
 pub fn umask() -> u32 {
     static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MASK.get_or_init(|| {
-        let listed = fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| {
-                let line = status.lines().find_map(|l| l.strip_prefix("Umask:"))?;
-                u32::from_str_radix(line.trim(), 8).ok()
-            });
-        listed.unwrap_or_else(|| unsafe {
+        admission::process_umask("/proc/self/status").unwrap_or_else(|| unsafe {
             let mask = libc::umask(0o077);
             libc::umask(mask);
             mask as u32
@@ -638,7 +633,13 @@ impl Request {
 /// watched programs load and the socket that library writes to. A command
 /// is the same command watched or not.
 pub fn own_environment() -> impl Iterator<Item = (OsString, OsString)> {
-    env::vars_os().filter_map(|(name, value)| {
+    let literal = admission::exact_only();
+    env::vars_os().filter_map(move |(name, value)| {
+        // Managed wrappers preserve the caller's exact LD_PRELOAD, including
+        // empty entries and libraries whose names resemble our own.
+        if literal {
+            return Some((name, value));
+        }
         if name == "JATO_NOTES_TO"
             || name == "JATO_SCRIPT_BIN"
             || name == "JATO_SCRIPT_TARGET"
@@ -662,40 +663,83 @@ pub fn own_environment() -> impl Iterator<Item = (OsString, OsString)> {
     })
 }
 
-/// The probe runs in the requesting command's directory and environment.
-/// Keep its answer tied to those programs, including an in-place wrapper
-/// replacement that preserved length and modification time.
-fn probe_key(
-    request: &Request,
-    question: &str,
-    programs: &[&OsStr],
-    more: &[u8],
-) -> Option<blake3::Hash> {
+/// Direct plans and probes must notice an in-place replacement even if
+/// the installer preserved the executable's length and modification time.
+pub(crate) fn hash_program_stamp(hash: &mut blake3::Hasher, meta: &fs::Metadata) {
     use std::os::unix::fs::MetadataExt;
-    let mut hash = blake3::Hasher::new_derive_key("jato learned about a program v2");
-    field(&mut hash, question.as_bytes());
+    let stamp = Stamp::of(meta);
+    hash.update(&stamp.dev.to_le_bytes());
+    hash.update(&stamp.ino.to_le_bytes());
+    hash.update(&stamp.size.to_le_bytes());
+    hash.update(&stamp.mtime.to_le_bytes());
+    hash.update(&stamp.ctime.to_le_bytes());
+    hash.update(&meta.mode().to_le_bytes());
+}
+
+pub(crate) fn try_digest_stamped_file(
+    path: &Path,
+    stamp: Stamp,
+    stamps: &crate::stamps::StampCache,
+) -> io::Result<Digest> {
+    if let Some(d) = stamps.get(&stamp) {
+        return Ok(d);
+    }
+    let (digest, read, _) = crate::scan::digest_file(path, &[])?;
+    if stamp != read {
+        return Err(io::Error::other("file changed while hashing an input"));
+    }
+    stamps.put(&read, digest);
+    Ok(digest)
+}
+
+/// Two installations in one clock tick can even have the same ctime.
+/// The stamp cache only remembers a digest once the clock permits it.
+/// Include it in both cases so the key stays the same as the file ages.
+pub(crate) fn program_stamp(path: &Path, stamps: &crate::stamps::StampCache) -> Option<Digest> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let digest = try_digest_stamped_file(path, Stamp::of(&meta), stamps).ok()?;
+    let mut hash = blake3::Hasher::new_derive_key("jato program stamp v1");
+    hash_program_stamp(&mut hash, &meta);
+    hash.update(&digest);
+    Some(*hash.finalize().as_bytes())
+}
+
+/// Both kinds of probe run in the requesting command's directory and
+/// environment. A wrapper or compiler can have a relative name.
+fn hash_programs<'a>(
+    hash: &mut blake3::Hasher,
+    request: &Request,
+    programs: impl IntoIterator<Item = &'a OsStr>,
+    stamps: &crate::stamps::StampCache,
+) -> Option<()> {
     let mut dirs = None;
-    for &program in programs {
-        field(&mut hash, program.as_bytes());
+    for program in programs {
+        field(hash, program.as_bytes());
         let path = if program.as_bytes().contains(&b'/') {
             request.cwd.join(program)
         } else {
             let dirs = dirs.get_or_insert_with(|| path_dirs(&request.cwd, &request.env));
             which(program, dirs)?
         };
-        field(&mut hash, path.as_os_str().as_bytes());
-        let meta = fs::metadata(path).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let stamp = Stamp::of(&meta);
-        hash.update(&stamp.dev.to_le_bytes());
-        hash.update(&stamp.ino.to_le_bytes());
-        hash.update(&stamp.size.to_le_bytes());
-        hash.update(&stamp.mtime.to_le_bytes());
-        hash.update(&stamp.ctime.to_le_bytes());
-        hash.update(&meta.mode().to_le_bytes());
+        field(hash, path.as_os_str().as_bytes());
+        hash.update(&program_stamp(&path, stamps)?);
     }
+    Some(())
+}
+
+fn probe_key(
+    request: &Request,
+    question: &str,
+    programs: &[&OsStr],
+    more: &[u8],
+    stamps: &crate::stamps::StampCache,
+) -> Option<blake3::Hash> {
+    let mut hash = observed_hasher("jato learned about a program v2");
+    field(&mut hash, question.as_bytes());
+    hash_programs(&mut hash, request, programs.iter().copied(), stamps)?;
     field(&mut hash, more);
     Some(hash.finalize())
 }
@@ -716,11 +760,11 @@ fn learned(
     let Ok(cache) = crate::cas::cache_dir() else {
         return false;
     };
-    let key = || probe_key(request, question, programs, more);
-    let Some(name) = key() else {
+    let Ok(store) = crate::cas::Store::open_at(cache) else {
         return false;
     };
-    let Ok(store) = crate::cas::Store::open_at(cache) else {
+    let key = || probe_key(request, question, programs, more, store.stamps());
+    let Some(name) = key() else {
         return false;
     };
     let aux_key = format!("{question}-{}", name.to_hex());
@@ -1469,6 +1513,14 @@ enum HidePlan {
     ProveWork(PathBuf),
 }
 
+/// A nested Cargo can set CARGO_TARGET_DIR and supply CACHEDIR.TAG at
+/// any location. Only the target held by the supervisor is ours to fill.
+fn use_managed_target(roots: &mut Roots, held: Option<&Path>) {
+    roots.target = held
+        .and_then(roots::Root::target)
+        .filter(|target| Some(target.resolved()) == held);
+}
+
 impl Job {
     fn producer(&self) -> &'static str {
         match (self.scope, self.tool, self.facts.compiles()) {
@@ -1517,8 +1569,12 @@ impl Job {
             crate::mount::names_root(ld.as_bytes(), target.as_os_str().as_bytes())
                 .then(|| target.to_path_buf())
         });
-        let roots = Roots::detect(&request.cwd, hint.as_deref(), known_target);
-        let aliases = facts.compiles()
+        let mut roots = Roots::detect(&request.cwd, hint.as_deref(), known_target);
+        if admission::exact_only() {
+            use_managed_target(&mut roots, target);
+        }
+        let aliases = !admission::exact_only()
+            && facts.compiles()
             && !facts.keeps_real_paths
             && cfg!(target_os = "linux")
             && env::var_os("JATO_REMAP").is_none_or(|v| v != "0")
@@ -1579,7 +1635,9 @@ impl Job {
             tool: false,
             salt: Vec::new(),
         };
-        job.host_search = HostSearch::of(&job);
+        if !admission::exact_only() {
+            job.host_search = HostSearch::of(&job);
+        }
         // Asked only of a compilation that would be given one.
         job.descriptor = job.held().is_some()
             && job.request.spare
@@ -1618,6 +1676,9 @@ impl Job {
             out.as_deref(),
             target,
         );
+        if admission::exact_only() {
+            use_managed_target(&mut roots, target);
+        }
         // A tool can run inside its script's output directory. The
         // fallback working root would hide that this is a target file
         // when merging the tool's observations with its caller's.
@@ -1635,7 +1696,8 @@ impl Job {
             .args
             .first()
             .is_some_and(|arg| arg.as_bytes().starts_with(b"-cc1"));
-        let remap = crate::tools::c_family(&program)
+        let remap = !admission::exact_only()
+            && crate::tools::c_family(&program)
             && !front_end
             && env::var_os("JATO_REMAP").is_none_or(|v| v != "0")
             && (roots.work.is_some() || roots.target.is_some())
@@ -2002,6 +2064,7 @@ impl Job {
     pub fn verify_target_units(&self) -> bool {
         self.test_build()
             || self.declares_env()
+            || crate::toolchain::verify_units(&self.request)
             || self.mixed_target.is_some()
             || self.roots.path(roots::TARGET).is_some_and(legacy_target)
     }
@@ -2027,7 +2090,7 @@ impl Job {
     /// so upgrading keeps existing cached units reachable without a cold cliff
     /// and Clippy runs can immediately reuse prior check/build/test dep entries.
     fn legacy_unit_recipes(&self, own_mask: u32, other_masks: &[u32]) -> Vec<(u32, Digest)> {
-        if self.scope != Scope::Unit {
+        if admission::exact_only() || self.scope != Scope::Unit {
             return Vec::new();
         }
         let clippy = is_clippy_program(Path::new(&self.request.program));
@@ -2092,29 +2155,58 @@ impl Job {
     /// compiler asked for custom permissions; archivers can preserve member
     /// modes and are excluded, as are masks that clear owner bits.
     pub(crate) fn shares_umask(&self) -> bool {
-        self.scope == Scope::Unit
+        !admission::exact_only()
+            && self.scope == Scope::Unit
             && valid_shared_umask(umask())
             && !self.is_archiver()
             && env::var_os("JATO_SHARE_UMASK").is_none_or(|v| v != "0")
     }
 
-    /// Everything the recipe is made of, a line for each thing, with the
-    /// roots as their marks: for a person comparing two commands that
-    /// should have been one.
+    /// Compare two recipes. A managed command takes the whole environment,
+    /// so only its digest can be printed safely.
     pub fn recipe_said(&self) -> Vec<u8> {
         let mut said = Vec::new();
         self.recipe_and(umask(), RecipeEnv::Canonical, Some(&mut said));
         said
     }
 
-    fn recipe_and(&self, mask: u32, env_mode: RecipeEnv, mut said: Option<&mut Vec<u8>>) -> Digest {
-        let mut hash = blake3::Hasher::new_derive_key(if self.test_build() {
+    fn epoch(&self) -> &'static str {
+        if self.test_build() {
             TEST_BUILD_EPOCH
         } else if self.scope == Scope::Build {
             EPOCH
         } else {
             UNIT_EPOCH
-        });
+        }
+    }
+
+    fn exact_recipe(&self, mask: u32) -> Option<Digest> {
+        let native = (self.facts.native_cpu || self.scope == Scope::Build).then(cpu);
+        admission::recipe(
+            self,
+            self.epoch(),
+            mask,
+            &self.salt,
+            native.as_deref().unwrap_or_default(),
+        )
+    }
+
+    /// Recheck the requested executable on lookup and again after execution.
+    /// An unresolved executable may run, but cannot give or take a result.
+    fn admits(&self, recipe: &Digest) -> bool {
+        !admission::exact_only() || self.exact_recipe(umask()).as_ref() == Some(recipe)
+    }
+
+    fn recipe_and(&self, mask: u32, env_mode: RecipeEnv, mut said: Option<&mut Vec<u8>>) -> Digest {
+        if admission::exact_only() {
+            // An unavailable identity is rejected by admits() at both gates.
+            let recipe = self.exact_recipe(mask).unwrap_or_default();
+            if let Some(said) = said {
+                let _ = writeln!(said, "managed {}", blake3::Hash::from(recipe));
+            }
+            return recipe;
+        }
+        let mut hash = blake3::Hasher::new_derive_key(self.epoch());
         let roots = &self.roots;
         let mut field = |hash: &mut blake3::Hasher, bytes: &[u8]| {
             field(hash, bytes);
@@ -2432,6 +2524,9 @@ impl Job {
     }
 
     pub fn enable_mount(&mut self, cache: &Path) {
+        if admission::exact_only() {
+            return;
+        }
         if self.tool {
             if let Some(mp) = crate::mount::available(cache)
                 && self.can_mount_tool(&mp)
@@ -3040,7 +3135,7 @@ impl Job {
     /// directory Cargo uses. Relative spellings require `cwd == WORK` so
     /// workspace compilers and Cargo resolve the relative path identically.
     pub fn build_target_dir_said(&self) -> Option<(Option<Vec<u8>>, bool)> {
-        if self.scope != Scope::Build || !says_alike() {
+        if admission::exact_only() || self.scope != Scope::Build || !says_alike() {
             return None;
         }
         let target = self.roots.path(roots::TARGET)?;
@@ -3095,7 +3190,8 @@ impl Job {
     /// Whether this plain rustc compilation may share or prove results across
     /// standard `CARGO_PRIMARY_PACKAGE` values (`"1"` vs unset).
     pub(crate) fn primary_alike_enabled(&self) -> bool {
-        self.scope == Scope::Unit
+        !admission::exact_only()
+            && self.scope == Scope::Unit
             && !self.tool
             && self.facts.compiles()
             && !is_clippy_program(Path::new(&self.request.program))
@@ -3125,7 +3221,8 @@ impl Job {
     /// by it, and it is the compiler that is started. The tests have results
     /// recorded as they were up to 0.22.338.
     fn primary_is_cargos(&self) -> bool {
-        self.scope == Scope::Unit
+        !admission::exact_only()
+            && self.scope == Scope::Unit
             && !self.tool
             && self.facts.compiles()
             && !self.lints_primary_only()
@@ -3478,7 +3575,7 @@ impl Job {
     /// unproven, library-restricted, or incompatible with this checkout's
     /// paths, settings, or environment.
     pub fn build_work_at(&self, cache: &Path) -> Option<PathBuf> {
-        if self.scope != Scope::Build {
+        if admission::exact_only() || self.scope != Scope::Build {
             return None;
         }
         let wanted = env::var_os("JATO_HIDE");
@@ -4491,6 +4588,7 @@ pub fn reuse_unit(
     if let Some((_, manifest)) = &found
         && job.scope == Scope::Unit
         && job.selected_by_caller
+        && !admission::exact_only()
     {
         let plans = prepare_unit_plans(job, store, manifest, None, recipe);
         if let Some(output) = pending {
@@ -4855,6 +4953,13 @@ fn lookup(
     recipe: &Digest,
     mut lookup: Lookup<'_>,
 ) -> Result<Option<(Outcome, Manifest)>> {
+    if !job.admits(recipe) {
+        log(
+            job.name(),
+            "miss: the program changed or could not be verified",
+        );
+        return Ok(None);
+    }
     let lookup_start = Instant::now();
     let mut forget = Vec::new();
     let mut found = store.read(|s| search(job, s, recipe, &mut lookup, &mut forget, lookup_start));
@@ -5487,6 +5592,17 @@ fn search(
                 }
             }
         };
+        if admission::exact_only()
+            && let Some(path) = crate::cas::invalid_destination(&manifest, true)
+        {
+            nearest.get_or_insert_with(|| {
+                format!(
+                    "a recorded effect lies outside the managed target at {}",
+                    path.display()
+                )
+            });
+            continue;
+        }
         if from_mask != own_mask && !manifest.remap_outputs_for_umask(from_mask, own_mask) {
             nearest.get_or_insert_with(|| {
                 format!(
@@ -5512,7 +5628,7 @@ fn search(
         // for an empty target will usually fail after reading the whole
         // workspace. Try the locked check first for this checkout's
         // current result. A failed attempt restores the original probes.
-        let current = tree && idx == 0;
+        let current = tree && idx == 0 && !admission::exact_only();
         // Its compiler was told the other thing about its package. That is
         // nothing to a result nobody asked for it, which takes a look at the
         // files its compiler read, once they are known to be these.
@@ -5956,7 +6072,9 @@ fn search(
         store.count("restored_bytes", restored.bytes);
         if tree {
             #[cfg(target_os = "linux")]
-            crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, None);
+            if !admission::exact_only() {
+                crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, None);
+            }
             job.explain("restored the complete build");
             explain_kept(job, candidate);
             store.keep_here(&candidate.key);
@@ -6300,7 +6418,7 @@ pub fn mostly_built_cached(
     recipe: &Digest,
     mut cache: Option<&mut LookupCache>,
 ) -> bool {
-    if job.roots.path(roots::TARGET).is_some_and(|t| !t.is_dir()) {
+    if admission::exact_only() || job.roots.path(roots::TARGET).is_some_and(|t| !t.is_dir()) {
         return false;
     }
     let first = if let Some(cached) = cache.as_ref().and_then(|c| c.candidates.as_deref()) {
@@ -12080,7 +12198,7 @@ pub(crate) fn verified_script_markers(
     store: &mut Store,
     recipe: &Digest,
 ) -> Option<HashSet<PathBuf>> {
-    if env::var_os("JATO_NEAR").is_some_and(|v| v == "0")
+    if !admission::allow_start()
         || !matches!(
             crate::subcommand(&job.request.args),
             Some((_, "build" | "b" | "check" | "c" | "test" | "t"))
@@ -13165,7 +13283,7 @@ pub fn start_from_cached(
     recipe: &Digest,
     cache: Option<&mut LookupCache>,
 ) -> Option<Start> {
-    if env::var_os("JATO_NEAR").is_some_and(|v| v == "0") {
+    if !admission::allow_start() {
         return None;
     }
     let begun = Instant::now();
@@ -14267,9 +14385,7 @@ pub fn continue_from_cached(
     recipe: &Digest,
     mut cache: Option<&mut LookupCache>,
 ) -> std::result::Result<Start, ContinuationMiss> {
-    if env::var_os("JATO_NEAR").is_some_and(|v| v == "0")
-        || env::var_os("JATO_RECORD_EDITS").is_some_and(|v| v == "0")
-    {
+    if !admission::allow_start() || env::var_os("JATO_RECORD_EDITS").is_some_and(|v| v == "0") {
         return Err(ContinuationMiss::new("left_to_cargo_disabled", "disabled"));
     }
     let Some(target) = job.roots.path(roots::TARGET) else {
@@ -16523,9 +16639,9 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
 const BUILDS: &str = if cfg!(target_arch = "aarch64") {
-    concat!(".jato-builds-", whole_build_version!(), "-arm64")
+    concat!(".jato-builds-", observation_epoch!(), "-arm64")
 } else {
-    concat!(".jato-builds-", whole_build_version!())
+    concat!(".jato-builds-", observation_epoch!())
 };
 
 const RECENT_BUILDS: usize = 16;
@@ -17720,7 +17836,7 @@ fn asked_and_kept_after(
 
 fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> Option<Start> {
     let require_complete = other_than.is_none() || job.verify_target_units();
-    if env::var_os("JATO_NEAR").is_some_and(|v| v == "0") {
+    if !admission::allow_start() {
         return None;
     }
     let begun = Instant::now();
@@ -18202,7 +18318,7 @@ impl<'a> SeedCoverage<'a> {
 /// Unused parts are pruned after Cargo finishes so the resulting target
 /// directory and recorded manifest match a build from nothing.
 pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
-    if env::var_os("JATO_NEAR").is_some_and(|v| v == "0")
+    if !admission::allow_start()
         || env::var_os("JATO_SEED").is_some_and(|v| v == "0")
         || !target_is_empty(&job.roots)
     {
@@ -18512,7 +18628,7 @@ pub fn seed_target_for_workspace(
     if cancelled.load(Ordering::Acquire)
         || env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
         || env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0")
-        || env::var_os("JATO_NEAR").is_some_and(|v| v == "0")
+        || !admission::allow_start()
         || env::var_os("JATO_SEED").is_some_and(|v| v == "0")
         || env::var_os("JATO_RELOCATE").is_some_and(|v| v == "0")
     {
@@ -19638,6 +19754,16 @@ fn record(
         timing.tool_decline = crate::stamps::Counter::tool_declined_incomplete;
         return Err(why.clone());
     }
+    if !job.admits(recipe) {
+        return Err(format!(
+            "could not verify the program {} was unchanged",
+            Path::new(&job.request.program).display()
+        ));
+    }
+    let managed = admission::exact_only();
+    if managed && report.survivors {
+        return Err("a child process was still running when observation ended".into());
+    }
     if parts.is_some() && timing.enabled {
         timing.inputs = Some(Box::new(input_time::Inputs::new(timing.since)));
     }
@@ -20543,6 +20669,24 @@ fn record(
             Some(p) => (p.now, p.file_digest, Some(p.watched), p.dep_error),
             None => (fs::symlink_metadata(path), None, None, None),
         };
+        // Only a name that was free and is free again can be scratch
+        // space outside the managed target. This includes directories,
+        // whose creation need not produce a file in the manifest.
+        if managed
+            && (access.written || access.removed)
+            && (root != roots::TARGET || crate::mount::has_parent(rel))
+            && (access.kind != Kind::Absent
+                || access.link.is_some()
+                || !now
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+        {
+            return Err(format!(
+                "{} changed a path outside the managed target at {}",
+                named(access.writer.as_deref()),
+                path.display()
+            ));
+        }
         if access.executed && root == roots::TARGET && start.is_some() {
             started.push(((root, rel.to_owned()), path.clone()));
         }
@@ -23935,6 +24079,18 @@ fn record(
         });
         staged.push(output);
     }
+    // An explicit chmod can happen under a temporary name before a
+    // linker moves its output into place. Even when those permissions
+    // happen to match the mask here, keep the unit under this mask.
+    if job.scope == Scope::Unit && report.changed_modes() {
+        log(
+            job.name(),
+            "keeping this umask because the command used chmod",
+        );
+        for out in &mut manifest.outputs {
+            out.keep_umask();
+        }
+    }
     // A compiler can give an output a second name in private state.
     // Preserve this observation even when the state itself is too small
     // to keep. Never infer the link from equal bytes or a file suffix.
@@ -24633,6 +24789,14 @@ fn record(
     if !manifest.scripts.is_empty() {
         record_created_directories(&mut manifest, report);
     }
+    // A child can use a target of its own. Check its outputs again
+    // after mapping them into the enclosing build's roots.
+    if managed && let Some(path) = crate::cas::invalid_destination(&manifest, true) {
+        return Err(format!(
+            "an output lies outside the managed target at {}",
+            path.display()
+        ));
+    }
     let left = if job.scope == Scope::Build {
         left_by_scripts(job, store, &manifest, &replaced_by_cargo, start)
     } else {
@@ -24672,7 +24836,7 @@ fn record(
     // same plans can accompany a retry because re-staging verifies each
     // output against this manifest before publishing anything.
     #[cfg(target_os = "linux")]
-    let unit_plans = (job.scope == Scope::Unit && job.selected_by_caller)
+    let unit_plans = (job.scope == Scope::Unit && job.selected_by_caller && !managed)
         .then(|| prepare_unit_plans(job, store, &manifest, Some(report), recipe));
     #[cfg(target_os = "linux")]
     let plans = unit_plans
@@ -24683,7 +24847,13 @@ fn record(
     let (selected, exec);
     let requirements = (job.scope == Scope::Build).then(|| BuildRequirements::new(&manifest));
     let secondary = if let Some(requirements) = &requirements {
-        let (env_tag, kind) = build_profile_tag(job);
+        // Keep a managed build out of the index used to seed ordinary
+        // builds across Cargo selections and checkouts.
+        let (env_tag, kind) = if managed {
+            (*recipe, 0)
+        } else {
+            build_profile_tag(job)
+        };
         selected = if job.verify_target_units() {
             roots
                 .path(roots::TARGET)
@@ -25687,35 +25857,28 @@ pub(crate) fn state_header(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Key for caching `options_mark` results on disk so repeated cross-checkout
 /// builds reuse the probed option mark without re-spawning two rustc probes.
-fn options_mark_key(job: &Job) -> Option<String> {
-    options_mark_key_as(job, job.shows_work_now())
+fn options_mark_key(job: &Job, store: &Store) -> Option<String> {
+    options_mark_key_as(job, store, job.shows_work_now())
 }
 
-fn options_mark_key_as(job: &Job, shown: bool) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
+fn options_mark_key_as(job: &Job, store: &Store, shown: bool) -> Option<String> {
     let probe_argv = job.probe_as(
         Path::new("/jato/probe.rs"),
         Path::new("/jato/probe"),
         false,
         shown,
     )?;
-    let mut hash = blake3::Hasher::new_derive_key("jato options mark v1");
+    let mut hash = observed_hasher("jato options mark v1");
     let options = job
         .request
         .args
         .iter()
         .position(|a| a.as_bytes().starts_with(b"-"))
         .unwrap_or(0);
-    for prog in std::iter::once(&job.request.program).chain(&job.request.args[..options]) {
-        field(&mut hash, prog.as_bytes());
-        if let Ok(meta) = fs::metadata(prog) {
-            for number in [meta.dev(), meta.ino(), meta.size()] {
-                hash.update(&number.to_le_bytes());
-            }
-            hash.update(&meta.mtime().to_le_bytes());
-            hash.update(&meta.mtime_nsec().to_le_bytes());
-        }
-    }
+    let programs = std::iter::once(&job.request.program)
+        .chain(&job.request.args[..options])
+        .map(OsString::as_os_str);
+    hash_programs(&mut hash, &job.request, programs, store.stamps())?;
     field(&mut hash, job.request.cwd.as_os_str().as_bytes());
     field(&mut hash, &(probe_argv.len() as u64).to_le_bytes());
     for arg in &probe_argv {
@@ -25879,7 +26042,7 @@ fn options_mark_as(job: &Job, cache_dir: &Path, shown: bool) -> Option<(Vec<u8>,
 /// compiler is shown its workspace elsewhere, or as it is where it is
 /// told: remembered, or learned from the compiler.
 fn mark_as(job: &Job, store: &Store, shown: bool) -> Option<(Vec<u8>, [u8; 8])> {
-    let key = options_mark_key_as(job, shown);
+    let key = options_mark_key_as(job, store, shown);
     if let Some(known) = key
         .as_deref()
         .and_then(|key| read_options_mark_cache(store, key))
@@ -26240,7 +26403,7 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
             )
         };
         let (placed, mark) = if need_mark {
-            let key = options_mark_key(job);
+            let key = options_mark_key(job, store);
             let cached = key
                 .as_deref()
                 .and_then(|k| read_options_mark_cache(store, k));
@@ -26740,7 +26903,7 @@ pub fn choose(
     let Some(directory) = job.facts.incremental.as_ref() else {
         return Run::Recorded;
     };
-    if job.scope != Scope::Unit {
+    if admission::exact_only() || job.scope != Scope::Unit {
         return Run::Recorded;
     }
     let has_state = if saved_state_wanted() {
@@ -27063,6 +27226,13 @@ fn wrap_alone(program: &OsStr, args: &[OsString]) -> Result<i32> {
 
 /// Look up, run and record a command that nothing else is watching.
 fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
+    // If the supervisor declined or went away, a separate cache hit
+    // could hide every input of this command from the enclosing build.
+    if admission::exact_only() {
+        let mut cmd = original(program, args);
+        cmd.env_remove("JATO_SESSION");
+        return passthrough(cmd);
+    }
     let mut store = match Store::open() {
         Ok(store) => store,
         Err(e) => {
@@ -27325,7 +27495,8 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
         // Debug paths can still travel with the enclosing build script.
         let mut cmd = Command::new(program);
         const DEBUG_MAP: &str = "-fdebug-prefix-map=";
-        if name.is_some_and(crate::tools::c_family)
+        if !admission::exact_only()
+            && name.is_some_and(crate::tools::c_family)
             && !args
                 .first()
                 .is_some_and(|a| a.as_bytes().starts_with(b"-cc1"))
@@ -27372,6 +27543,28 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_managed_compiler_can_only_restore_into_its_supervisors_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let held = base.join("managed");
+        let other = base.join("other");
+        fs::create_dir(&held).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join(TARGET_TAG), "").unwrap();
+        let mut roots = Roots::detect(&base, Some(&other.join("debug/deps")), Some(&other));
+        assert_eq!(roots.path(roots::TARGET), Some(other.as_path()));
+        use_managed_target(&mut roots, Some(&held));
+        assert_ne!(roots.split(&other.join("debug/app")).0, roots::TARGET);
+        assert_eq!(roots.split(&held.join("triple/debug/app")).0, roots::TARGET);
+        use_managed_target(&mut roots, None);
+        assert!(roots.target.is_none());
+        let link = base.join("redirected");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        use_managed_target(&mut roots, Some(&link));
+        assert!(roots.target.is_none());
+    }
 
     #[test]
     fn capture_limits_both_streams_together_but_forwards_every_byte() {
@@ -30342,7 +30535,8 @@ mod tests {
             fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let key = |r: &Request, name: &str| probe_key(r, "held", &[OsStr::new(name)], b"");
+        let stamps = crate::stamps::StampCache::open(tmp.path()).unwrap();
+        let key = |r: &Request, name: &str| probe_key(r, "held", &[OsStr::new(name)], b"", &stamps);
         req.env.insert("PATH".into(), "a:b".into());
         let first = key(&req, "local-driver").unwrap();
         let direct = key(&req, "./a/local-driver").unwrap();
