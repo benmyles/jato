@@ -16941,6 +16941,52 @@ fn main() {
     );
 }
 
+/// Cargo dates a script's result at the start of the run, by a file it
+/// writes just before. A script that gives what it writes the same date
+/// has looked at that file, and nothing about it is in doubt.
+#[test]
+fn a_script_can_date_its_output_by_cargos_note_of_when_it_ran() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, fs, io::Write, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("carried");
+    let mut file = fs::File::create(&out).unwrap();
+    file.write_all(fs::read_to_string("asked").unwrap().as_bytes()).unwrap();
+    let dated = ["../run/invoked.timestamp", "../invoked.timestamp"]
+        .iter()
+        .find_map(|name| out.with_file_name(name).metadata().ok())
+        .expect("Cargo's note is there");
+    file.set_modified(dated.modified().unwrap()).unwrap();
+    println!("cargo:rerun-if-changed=asked");
+    println!("cargo:rerun-if-changed={}", out.display());
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}", include_str!(concat!(env!("OUT_DIR"), "/carried"))); }"#,
+    );
+    let mut stored = 0;
+    for asked in ["one", "two", "three"] {
+        write(p.root.join("asked"), asked);
+        let out = p.run(&["build"]);
+        let why = String::from_utf8_lossy(&p.run(&["why"]).stdout).into_owned();
+        stored += 1;
+        assert_eq!(p.count("build_stored"), stored, "{why}\n{out:?}");
+        let said = success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+        assert_eq!(String::from_utf8_lossy(&said), asked, "{why}");
+        // Nothing changed: the build stands as it is.
+        let hits = p.count("build_hit");
+        p.run(&["build"]);
+        assert_eq!(p.count("build_hit"), hits + 1, "{why}");
+    }
+    assert_as_from_nothing(&p, &p.root.join("target"), "fresh");
+}
+
 #[test]
 fn a_nested_cargo_that_renews_its_compiler_cache_leaves_the_build_recorded() {
     if !observes() {

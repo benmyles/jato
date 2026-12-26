@@ -11511,6 +11511,10 @@ fn shared_cargo_files(roots: &Roots, report: &Report, parts: &Parts) -> HashSet<
         .chain(written.map(|(path, _)| path.as_path()))
         .filter(|path| in_fingerprint_dir(path) || script_transcript(path).is_some())
         .filter_map(Path::file_name)
+        // Cargo's note of when it started a compiler or a script says the
+        // same each time. Its date is all that changes, and dates play no
+        // part. Some scripts give what they write the same date.
+        .filter(|name| *name != "invoked.timestamp")
         .collect();
     if names.is_empty() {
         return HashSet::new();
