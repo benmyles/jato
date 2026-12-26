@@ -17431,6 +17431,15 @@ fn main() {
 /// they go with it, and the record says nothing of the kind any more.
 #[test]
 fn a_scripts_cargo_keeps_the_lines_a_script_of_its_own_printed_until_it_starts_over() {
+    keeps_nested_transcript(false);
+}
+
+#[test]
+fn a_scripts_cargo_in_out_dir_keeps_the_transcript_of_an_unchanged_unit() {
+    keeps_nested_transcript(true);
+}
+
+fn keeps_nested_transcript(in_out_dir: bool) {
     if !observes() {
         return;
     }
@@ -17438,9 +17447,10 @@ fn a_scripts_cargo_keeps_the_lines_a_script_of_its_own_printed_until_it_starts_o
     nested_project(
         &p,
         &p.root,
-        r#"use std::{fs, process::Command};
+        &r#"use std::{fs, process::Command};
 fn main() {
-    let dir = "target/carried/host";
+    let base = if IN_OUT_DIR { std::env::var("OUT_DIR").unwrap() } else { "target".into() };
+    let dir = &format!("{base}/carried/host");
     assert!(!fs::read_to_string("asked").unwrap().is_empty());
     fs::create_dir_all(dir).unwrap();
     let status = Command::new(std::env::var_os("CARGO").unwrap())
@@ -17453,7 +17463,8 @@ fn main() {
     println!("cargo:rerun-if-changed=inner");
     println!("cargo:rerun-if-changed=part");
     println!("cargo:rerun-if-changed=asked");
-}"#,
+}"#
+        .replace("IN_OUT_DIR", &in_out_dir.to_string()),
         &[("src/main.rs", r#"fn main(){print!("{}",part::part());}"#)],
     );
     write(
@@ -17499,19 +17510,15 @@ fn main() {
         trace
     };
     let printed = || {
-        let mut dirs = vec![p.root.join("target/carried/host/release/build")];
-        let mut lines = Vec::new();
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if fs::read_to_string(&path).is_ok_and(|text| text.starts_with("took ")) {
-                    lines.push(fs::read_to_string(&path).unwrap());
-                }
-            }
-        }
-        lines
+        let target = p.root.join("target");
+        let mut lines = files_of(&target)
+            .into_iter()
+            .filter(|path| path.ends_with("run/stdout") || path.ends_with("output"))
+            .filter_map(|path| fs::read_to_string(target.join(path)).ok())
+            .filter(|text| text.starts_with("took "));
+        let transcript = lines.next().unwrap();
+        assert!(lines.next().is_none());
+        transcript
     };
     write(p.root.join("asked"), "one");
     run("earlier", "false false");

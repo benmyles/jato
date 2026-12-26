@@ -11466,28 +11466,34 @@ fn units_named<'a>(path: &'a Path, mut found: impl FnMut((&'a Path, &'a [u8]))) 
 }
 
 /// The units a file names that a compiler wrote for a Cargo at whatever
-/// depth below the target, as a build script's own is: each with the
-/// profile directory above `build`, `deps` or `examples`.
+/// depth below the target. Take the innermost unit: a Cargo building
+/// below OUT_DIR doesn't write for the enclosing script's unit.
 pub(crate) fn units_at_any_depth<'a>(path: &'a Path, mut found: impl FnMut(&'a Path, &'a [u8])) {
     for dir in path.ancestors().skip(1) {
-        if !dir
-            .file_name()
-            .is_some_and(|name| name == "build" || name == "deps" || name == "examples")
-        {
+        let Some(kind @ ("build" | "deps" | "examples" | ".fingerprint")) =
+            dir.file_name().and_then(OsStr::to_str)
+        else {
             continue;
-        }
+        };
         let (Some(profile), Ok(below)) = (dir.parent(), path.strip_prefix(dir)) else {
             continue;
         };
-        for name in below.components() {
-            let name = name.as_os_str().as_bytes();
-            let stem = name.split(|c| *c == b'.').next().unwrap_or(name);
-            if let Some(at) = stem.len().checked_sub(16)
-                && unit_hash(&stem[at..])
-                && (at == 0 || stem[at - 1] == b'-')
-            {
-                found(profile, &stem[at..]);
-            }
+        let mut names = below.iter().map(OsStr::as_bytes);
+        let Some(name) = names.next() else { continue };
+        // build/pkg/hash/... or pkg-hash, including deps/pkg-hash.ext.
+        if kind == "build"
+            && let Some(hash) = names.next().filter(|hash| unit_hash(hash))
+        {
+            found(profile, hash);
+            return;
+        }
+        let stem = name.split(|c| *c == b'.').next().unwrap_or(name);
+        if let Some(at) = stem.len().checked_sub(17)
+            && stem[at] == b'-'
+            && unit_hash(&stem[at + 1..])
+        {
+            found(profile, &stem[at + 1..]);
+            return;
         }
     }
 }
@@ -27388,6 +27394,14 @@ mod tests {
         };
         let hash = &b"0123abcd4567ef89"[..];
         let inside = Path::new("carried/musl/x86_64-unknown-linux-musl/release");
+        let nested = Path::new("debug/build/app/9988776655443322/out/host/release");
+        for file in [
+            "debug/build/app/9988776655443322/out/host/release/build/build/0123abcd4567ef89/run/stdout",
+            "debug/build/app/9988776655443322/out/host/release/.fingerprint/leaf-0123abcd4567ef89/dep-lib-leaf",
+            "debug/build/app/9988776655443322/out/host/release/deps/libleaf-0123abcd4567ef89.rmeta",
+        ] {
+            assert_eq!(named(file), [(nested, hash)], "{file}");
+        }
         for file in [
             "carried/musl/x86_64-unknown-linux-musl/release/build/leaf/0123abcd4567ef89/out/libleaf-0123abcd4567ef89.rlib",
             "carried/musl/x86_64-unknown-linux-musl/release/build/leaf/0123abcd4567ef89/out/build_script_build",

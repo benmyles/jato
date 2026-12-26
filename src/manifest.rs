@@ -302,6 +302,9 @@ impl State {
                     || access.tried_removal
                     || (root == crate::roots::TARGET
                         && Manifest::is_build_script_out_path(rel)
+                        // A nested Cargo can find what it wrote last
+                        // time even when its target is under OUT_DIR.
+                        && !access.nested_cargo
                         && (access.probed_before_creation() || access.removed))
                 {
                     Self::RequiresAbsence
