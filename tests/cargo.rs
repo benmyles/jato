@@ -62850,6 +62850,52 @@ fn main() { old(); print!("{}", leaf::value()); }"#;
     assert_eq!(verdicts.map(|v| v.0), verdicts.map(|v| v.1));
 }
 
+/// Both programs get what the script printed. Building only warm changes
+/// the transcript while leaving even the program that uses it in place.
+#[test]
+fn another_command_cannot_vouch_for_a_replaced_script_transcript() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=word");
+            let word = std::fs::read_to_string("word").unwrap();
+            println!("cargo:rustc-env=SAID={word}");
+        }"#,
+    );
+    write(p.root.join("src/bin/warm.rs"), "fn main() {}");
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}", env!("SAID")); }"#,
+    );
+    let word = p.root.join("word");
+    let args = ["build", "-p", "app"];
+    let build = |program: &Path| {
+        let mut cmd = p.command_with(program, &p.root);
+        cmd.args(args)
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .env("CARGO_INCREMENTAL", "0");
+        cmd
+    };
+    let jato = || build(Path::new(env!("CARGO_BIN_EXE_jato")));
+    let cargo = || build(Path::new(env!("CARGO")));
+    write(&word, "one");
+    success(jato().arg("--offline"));
+    assert_eq!(app_says(&p.root), b"one");
+    write(&word, "other");
+    success(cargo().args(["--bin", "warm"]));
+    assert_eq!(app_says(&p.root), b"one");
+    write(&word, "one");
+    make_old(&word);
+    success(&mut jato());
+    assert_eq!(app_says(&p.root), b"one");
+    success(&mut jato());
+    assert_eq!(app_says(&p.root), b"one");
+}
+
 #[test]
 fn a_build_goes_on_in_place_where_another_command_replaced_a_library() {
     if !observes() {
