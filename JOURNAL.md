@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341 · Temporary files of a whole build
+
+Keep the private names through the last publication attempt. Outside the index writer, up to four workers remove them together, as they do for saved compiler state. The recording line gives the calls and their share of `cleanup_ms` as `temp_unlinks` and `temp_unlink_ms`.
+
+On a busy Btrfs filesystem, a build script left 2,048 different 1 KiB files. In a plain cache directory, cleanup took 3.99 and 7.25 seconds with one worker, 3.62 and 6.42 with four. Four workers won 11 of 16 adjacent pairs of 128 unlinks in isolation. A filesystem commit overlapped one parallel batch for over seven seconds. On a cache in its own subvolume, cleanup of 4,112 private names took a median 102 and 118 ms respectively. Neither trial showed a gain in total recording time.
+
+Moving each file with `RENAME_NOREPLACE` would save one name change per new object. In the plain directory the two recordings then took 69 and 48 seconds against 18 and 14 with hard links. A hard link also leaves the private copy available if an eviction forces a retry.
+
 ## 2026-12-26 · Jato 0.22.341 · Index sync after Cargo
 
 When a compiler result commits after Cargo exits, the next ordinary writer can take its scheduled sync. Its sweep of stray files follows the same rule. The cache syncs on the 512th commit or the first commit after a minute, even during a flush. A failed sync stays due.

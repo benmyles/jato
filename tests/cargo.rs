@@ -1577,6 +1577,58 @@ fn why_reads_build_history_without_waiting_for_a_place() {
 }
 
 #[test]
+fn a_whole_build_discards_its_private_names_in_one_batch() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            for i in 0..64 {
+                std::fs::write(out.join(format!("item-{i}")), format!("content-{i}")).unwrap();
+            }
+        }"#,
+    );
+    // Leave the script's outputs for the whole build to publish.
+    let build = || {
+        run_as_asked(
+            &p,
+            &p.root,
+            &["build", "-q"],
+            &[("JATO_CACHE_SCRIPTS", "0")],
+        )
+    };
+    let (_, log) = build();
+    let line = log
+        .lines()
+        .find(|line| line.contains("whole-build recording "))
+        .unwrap_or_else(|| panic!("{log}"));
+    let temps = recording_field(line, "temps=");
+    assert!(temps >= 64, "{line}");
+    assert_eq!(recording_field(line, "temp_unlinks="), temps, "{line}");
+    assert!(line.contains(" temp_unlink_ms="), "{line}");
+    for path in files_of(&p.temp.path().join("cache/objects")) {
+        assert!(
+            !path
+                .file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b"tmp-unit-"),
+            "{path:?}"
+        );
+    }
+    let target = p.root.join("target");
+    let made = files_in(&target);
+    p.clean();
+    build();
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    assert_same_files(&made, &files_in(&target), |_| false, "after cleanup");
+}
+
+#[test]
 fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     if !observes() {
         return;

@@ -24539,6 +24539,19 @@ fn record(
         }
     }
     timing.next("cleanup");
+    if job.scope == Scope::Build {
+        // A retry needs the private names even if every hard link succeeded.
+        // Once the last attempt is over, remove them as one batch.
+        let unlinks = Staged::discard_temps(&mut staged);
+        if timing.enabled && unlinks != 0 {
+            use std::fmt::Write;
+            let _ = write!(
+                timing.fields,
+                " temp_unlinks={unlinks} temp_unlink_ms={}",
+                timing.since.elapsed().as_millis()
+            );
+        }
+    }
     // The files are in this target directory, whatever the cache does with
     // the record: the next command here can go on from them.
     if let Some(encoded) = &encoded {
@@ -25258,7 +25271,7 @@ pub fn keep_state(
         // lease to adopt the names or clean up our own files.
         if optional && defer_renewal(store, job.name()) {
             timing.next("cleanup");
-            Staged::discard_state_temps(&mut staged);
+            Staged::discard_temps(&mut staged);
             return Ok(false);
         }
         timing.next("publish");
@@ -25280,7 +25293,7 @@ pub fn keep_state(
             )
             .map_err(|e| format!("commit: {e:#}"));
         timing.next("cleanup");
-        Staged::discard_state_temps(&mut staged);
+        Staged::discard_temps(&mut staged);
         match outcome? {
             crate::cas::CommitOutcome::Stored(_) => {}
             crate::cas::CommitOutcome::TooLarge => {
@@ -29794,7 +29807,7 @@ mod tests {
         // One borrowed object has no staged slot. Two slots share
         // another digest. A private copy of the kept object stays put.
         staged.remove(2);
-        Staged::discard_state_temps(&mut staged[1..]);
+        Staged::discard_temps(&mut staged[1..]);
         fs::remove_file(&outputs[3].path).unwrap();
         assert!(restage_evicted(
             &mut store,
@@ -29851,7 +29864,7 @@ mod tests {
             });
             staged.push(file);
         }
-        Staged::discard_state_temps(&mut staged);
+        Staged::discard_temps(&mut staged);
         staged.reverse();
         // Repeated outputs, reverse request order and one borrowed file.
         let missing: Vec<_> = outputs.iter().rev().step_by(2).map(|o| o.digest).collect();

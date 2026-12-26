@@ -745,7 +745,7 @@ pub enum CommitOutcome {
     Missing(Vec<Digest>),
 }
 
-// Incremental recording and retry cleanup have many independent files.
+// Recording and retry cleanup have many independent files.
 // Allow only one batch per process to recruit helpers at a time. Other
 // batches and small jobs do the work inline without waiting. The
 // caller drains the same queue, including if no thread could be started.
@@ -1375,9 +1375,9 @@ impl Staged {
         }
     }
 
-    /// After the last commit attempt and outside the writer. Only private
-    /// names still owned by this session can be removed here.
-    pub fn discard_state_temps(files: &mut [Self]) {
+    /// After the last commit attempt and outside the writer. Count only
+    /// unlink calls for private names still owned by this batch.
+    pub fn discard_temps(files: &mut [Self]) -> usize {
         let names: Vec<_> = files
             .iter_mut()
             .filter_map(|file| file.temp.take())
@@ -1385,6 +1385,7 @@ impl Staged {
         process_files(names.len(), |i| {
             let _ = fs::remove_file(&names[i]);
         });
+        names.len()
     }
 
     pub fn has_temp(&self) -> bool {
@@ -16443,7 +16444,8 @@ mod tests {
             assert!(!path.exists());
         }
         assert!(matches!(publish(&mut staged), CommitOutcome::Stored(_)));
-        Staged::discard_state_temps(&mut staged);
+        assert_eq!(Staged::discard_temps(&mut staged), names.len());
+        assert_eq!(Staged::discard_temps(&mut staged), 0);
         assert!(staged.iter().all(|file| !file.has_temp()));
         for (temp, path, bytes) in names {
             assert!(!temp.exists());
