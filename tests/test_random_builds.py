@@ -45,6 +45,23 @@ class Histories(unittest.TestCase):
         self.assertIsNone(self.bench.judge(0, step, 101, "", warning))
         self.assertIsNotNone(self.bench.judge(0, step, 101, "", "error: unrelated"))
 
+    def test_json_build_checks_both_the_warning_and_cargos_format_specific_verdict(self):
+        step = {"command": "build -p app", "how": "dev", "implicit": True, "deny": True}
+        self.bench.states[0]["plain"]["warn"] = 1
+        app = Path(self.bench.where, "app")
+        app.write_text(f"#!/bin/sh\necho 'app=0 {says(self.bench.states[0], False)}'\n")
+        app.chmod(0o755)
+        artifact = json.dumps({"reason": "compiler-artifact", "target": {"name": "app"}, "executable": str(app)})
+        warning = json.dumps({"reason": "compiler-message", "message": {"rendered": "warning: unused `unused_plain`"}})
+        self.bench.deny_formats = {"text"}
+        self.assertEqual(self.bench.environment(0, step)["CARGO_BUILD_WARNINGS"], "deny")
+        self.assertIsNone(self.bench.judge(0, step, 0, warning + "\n" + artifact, ""))
+        self.assertIsNotNone(self.bench.judge(0, step, 0, artifact, ""))
+        self.assertIsNotNone(self.bench.judge(0, step, 101, warning, ""))
+        self.bench.deny_formats.add("json")
+        self.assertIsNone(self.bench.judge(0, step, 101, warning, ""))
+        self.assertIsNotNone(self.bench.judge(0, step, 0, warning + "\n" + artifact, ""))
+
     def test_failures_and_backdated_repairs_are_always_judged(self):
         steps = generate(39, 6, 1, 0, False)
         self.assertEqual(steps, generate(39, 6, 1, 0, False))

@@ -264,6 +264,13 @@ def selected(command):
     return BELOW[match.group(1)] if match else CRATES
 
 
+def message_format(step):
+    command = step["command"]
+    if step["how"] == "dev" and command.startswith("build") and "app" in selected(command):
+        return "json"
+    return "text"
+
+
 def invocation(jato, step):
     words = step["command"].split()
     mode = step["how"]
@@ -272,7 +279,7 @@ def invocation(jato, step):
     if mode == "dev" and words[0] == "build":
         # Ask Cargo where it wrote this executable. Running another build to
         # find it could repair the very result the history is meant to check.
-        if "app" in selected(step["command"]):
+        if message_format(step) == "json":
             words.append("--message-format=json")
         if step.get("implicit"):
             words.pop(0)
@@ -288,8 +295,9 @@ def clean_environment():
 
 
 class Bench:
-    def __init__(self, where, jato, env, places, locks=True):
+    def __init__(self, where, jato, env, places, locks=True, deny_formats=("text", "json")):
         self.where, self.jato, self.extra = where, jato, env
+        self.deny_formats = deny_formats
         self.places = places
         for at in range(len(places)):
             # Without them the first Cargo to come writes them.
@@ -428,7 +436,7 @@ class Bench:
         state, command = self.states[at], step["command"]
         names = selected(command)
         binary = os.path.join(self.target(at), "debug/app")
-        if command.startswith("build") and "app" in names and step["how"] == "dev":
+        if message_format(step) == "json":
             binary = None
             diagnostics = []
             for line in out.splitlines():
@@ -453,13 +461,13 @@ class Bench:
             return "something panicked"
         shown = set(re.findall(r"\bunused_\w+(?=`)", text))
         places = set()
+        denies = step.get("deny") and message_format(step) in self.deny_formats
         if clippy and not bad:
             # Clippy shows the line in the function and names the file.
             places = re.findall(r"unneeded `return` statement\n\s*--> (\w+)/", text)
             places = {f"lint_{name}" for name in places}
-            if places - linted or (linted - places and not step.get("deny")):
+            if places - linted or (linted - places and not denies):
                 return f"lints shown for {sorted(places)} and wanted for {sorted(linted)}"
-        denies = step.get("deny")
         denied = denies and (warned or linted)
         fails = bool(bad) or bool(denied)
         if code != (101 if fails else 0):
@@ -583,7 +591,7 @@ def play(steps, where, args, env, loud):
     shutil.rmtree(where, ignore_errors=True)
     os.makedirs(os.path.join(where, "tmp"))
     os.makedirs(os.path.join(where, "cache-home"))
-    bench = Bench(where, args.jato, env, PLACES[: args.checkouts], args.locks)
+    bench = Bench(where, args.jato, env, PLACES[: args.checkouts], args.locks, args.deny_formats)
     for number, step in enumerate(steps):
         wrong = bench.take(step)
         if loud and step["do"] == "run":
@@ -618,8 +626,8 @@ def shrink(steps, args, env, where):
     return steps
 
 
-def knows_denied_warnings(where, env):
-    """Whether this Cargo follows `build.warnings`. An older one builds on."""
+def denied_warning_formats(where, env):
+    """Probe Cargo itself. Some versions deny warnings only in text output."""
     os.makedirs(os.path.join(where, "src"), exist_ok=True)
     for name, text in {"Cargo.toml": package("probe") + "[workspace]\n", "src/lib.rs": "fn unused() {}\n"}.items():
         with open(os.path.join(where, name), "w") as file:
@@ -628,13 +636,19 @@ def knows_denied_warnings(where, env):
     env.update(
         CARGO_HOME=os.path.join(where, "cargo-home"),
         CARGO_BUILD_WARNINGS="deny",
-        CARGO_TARGET_DIR=os.path.join(where, "target"),
     )
-    done = subprocess.run(["cargo", "check", "-q", "--offline"], cwd=where, env=env, capture_output=True, text=True)
+    formats = set()
+    for kind, flags in (("text", []), ("json", ["--message-format=json"])):
+        env["CARGO_TARGET_DIR"] = os.path.join(where, kind)
+        done = subprocess.run(["cargo", "build", "--offline", *flags], cwd=where, env=env,
+                              capture_output=True, text=True)
+        diagnostics = done.stdout if kind == "json" else done.stderr
+        if "unused" not in diagnostics or done.returncode not in (0, 101):
+            sys.exit(f"could not probe Cargo {kind} warnings:\n{done.stderr}")
+        if done.returncode:
+            formats.add(kind)
     shutil.rmtree(where, ignore_errors=True)
-    if "unused" not in done.stderr:
-        sys.exit(f"no Cargo to try this with:\n{done.stderr}")
-    return done.returncode != 0
+    return formats
 
 
 def main():
@@ -657,14 +671,14 @@ def main():
     env = {"JATO_BUSY": "0", "JATO_STAMPS_MB": "4"}
     env.update(pair.split("=", 1) for pair in args.env)
     where = os.path.abspath(args.dir or tempfile.mkdtemp(prefix="jato-random-"))
-    denies = knows_denied_warnings(os.path.join(where, "probe"), env)
+    args.deny_formats = denied_warning_formats(os.path.join(where, "probe"), env)
     listed = args.play or args.shrink
     if listed:
         kept = json.load(open(listed))
         steps, args.checkouts, args.locks = kept["steps"], kept["checkouts"], kept.get("locks", True)
     else:
         steps = generate(args.seed, args.steps, args.checkouts, args.plain, args.stops)
-    if not denies:
+    if not args.deny_formats:
         steps = [{name: step[name] for name in step if name != "deny"} for step in steps]
     os.makedirs(where, exist_ok=True)
     work = os.path.join(where, "work")

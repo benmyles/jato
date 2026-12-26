@@ -112,3 +112,20 @@ the selected Cargo, including the one found on PATH. A failure to read
 a configuration file goes to Cargo for diagnosis. The cloning warning
 belongs to the filesystem check. In the secondary storage tests, wait
 for the lock after a child inherits its descriptor during a fork.
+
+## 2026-12-26 · Output formats in random histories
+
+Another 153 commands matched fresh Cargo on stable, 1.89 and the pinned
+nightly (seeds 7795288200798, 29980400460881 and 37372307072895). Nine
+more 45-step histories passed, one on replay after correcting the
+harness. At step 15 of 67267911326424, both plain Cargo and Jato
+reported two warnings and succeeded with JSON output. With text output
+and the same warning policy, Cargo returned 101. The harness now asks
+each toolchain how it handles each format. It still checks the warning
+messages, exit code and program output.
+
+| Toolchain | Stops | No locks | Stops, no locks and `--plain 5` |
+| --- | --- | --- | --- |
+| Stable | 56133001924595 | 67267911326424 | 20874198371961 |
+| 1.89 | 42295685511286 | 53573733968637 | 2791136507966 |
+| Nightly | 69555584020363 | 4662208608676 | 46514683393734 |
