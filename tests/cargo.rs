@@ -22892,6 +22892,52 @@ fn a_build_script_can_supply_the_directory_a_compiler_lists() {
     assert!(build().ends_with(b" later"));
 }
 
+fn leaf_search_directory() -> Project {
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"fn main() {
+            let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("search");
+            let created = std::fs::create_dir(&dir).is_ok();
+            std::fs::write(dir.join("one"), "one").unwrap();
+            println!("cargo:rustc-env=CREATED={created}");
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub fn value() -> &'static str { env!("CREATED") }"#,
+    );
+    p
+}
+
+#[test]
+fn a_cached_script_can_supply_the_directory_a_compiler_lists() {
+    if !observes() {
+        return;
+    }
+    let p = leaf_search_directory();
+    let target = p.root.join("target");
+    p.run(&["build", "-p", "app"]);
+    p.clean();
+    p.run(&["build"]);
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert_eq!(p.count("script_hit"), 1, "{why}");
+    assert_eq!(p.count("build_stored"), 2, "{why}");
+    assert_as_from_nothing(&p, &target, "another");
+    let dir = script_search_dir(&target, "one");
+    p.clean();
+    write(dir.join("one"), "one");
+    let hits = p.count("build_hit");
+    p.run(&["build"]);
+    assert_eq!(p.count("build_hit"), hits);
+    assert_eq!(
+        success(&mut Command::new(target.join("debug/app"))).stdout,
+        b"false\n"
+    );
+}
+
 #[test]
 fn a_compiler_sees_only_a_scripts_new_files_in_an_existing_search_directory() {
     if !observes() {

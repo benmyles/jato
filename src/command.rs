@@ -9120,6 +9120,8 @@ struct FirstRead {
     read: ChildRead,
     under: u16,
     contributor: usize,
+    /// A script hit checked this name was free before restoring its outputs.
+    restored_absence: bool,
 }
 
 impl FirstRead {
@@ -10045,6 +10047,52 @@ impl Parts {
         Some((number, (place.0, place.1.join(name))))
     }
 
+    /// A script hit restored files into a directory it had to find absent.
+    /// Account for every observation of the directory, in either recorder
+    /// order. listing_dependencies checks the writers of the files themselves.
+    fn restored_directory(
+        &self,
+        place: &Place,
+        roots: &Roots,
+        report: &Report,
+    ) -> Option<(u32, Digest, u16)> {
+        let first = self.script_reads.get(place)?;
+        if !first.restored_absence {
+            return None;
+        }
+        let &(digest, dir, before) = self.compiler_script_listings.get(place)?.as_ref().ok()?;
+        let &number = self.numbers.get(place)?;
+        let readers = self.directory_readers.get(&number)?;
+        let mut scripts = self.scripted.iter().filter(|s| s.numbers.contains(&number));
+        let script = scripts.next()?;
+        if scripts.next().is_some()
+            || first.contributor != script.contributor
+            || script.window.before > script.window.after
+            || script.window.after >= before
+            || u32::from(dir.mode) != 0o777 & !umask()
+            || self.removed.contains(place)
+            || self.strayed.contains(&number)
+            || self.other_listings.contains(&number)
+            || report.paths.contains_key(&roots.join(place.0, &place.1)?)
+            || self.units.iter().enumerate().any(|(i, unit)| {
+                readers.binary_search(&i).is_err() && unit.examined.contains(&number)
+            })
+        {
+            return None;
+        }
+        let mut entries = Vec::new();
+        for (root, file) in &script.wrote {
+            if *root == place.0 && file.parent() == Some(&place.1) {
+                entries.push(observe::ListedEntry {
+                    name: file.file_name()?.to_owned(),
+                    kind: libc::DT_REG,
+                });
+            }
+        }
+        (!entries.is_empty() && observe::listing_digest(entries) == digest)
+            .then_some((number, digest, dir.mode))
+    }
+
     fn script_listing_holds(&self, place: &Place, names: &HashSet<&OsStr>) -> bool {
         let Some(Some(script)) = self.script_listings.get(place) else {
             return false;
@@ -10523,6 +10571,11 @@ impl Parts {
                     read: ChildRead::at(child, window, index),
                     under,
                     contributor,
+                    restored_absence: child.is_none()
+                        && input.root == at.0
+                        && input.path == at.1
+                        && input.link.is_none()
+                        && input.state == State::RequiresAbsence,
                 };
                 let first = self.script_reads.entry(at.clone()).or_insert_with(read);
                 if window.before < first.read.window.before {
@@ -19143,6 +19196,7 @@ fn record(
         return Err(why.clone());
     }
     let mut temporary = HashMap::new();
+    let mut restored_directories = HashMap::new();
     if let Some(parts) = parts {
         for (place, disagreement) in &parts.differing {
             let made_by_build = parts.outputs.contains_key(place)
@@ -19152,6 +19206,10 @@ fn record(
                     })
                 });
             if made_by_build {
+                continue;
+            }
+            if let Some(listing) = parts.restored_directory(place, &job.roots, report) {
+                restored_directories.insert(place, listing);
                 continue;
             }
             if temporary.len() < 16
@@ -21596,6 +21654,19 @@ fn record(
             }
         }
         for (place, (link, state)) in &parts.inputs {
+            if let Some(&(number, digest, mode)) = restored_directories.get(place) {
+                compiler_listings.insert(place, (number, digest));
+                merge(
+                    &mut manifest.inputs,
+                    Input {
+                        root: place.0,
+                        path: place.1.clone(),
+                        link: None,
+                        state: State::SuppliedDirectory(mode),
+                    },
+                )?;
+                continue;
+            }
             if repopulated.contains_key(place) {
                 if link.is_none()
                     && state.absent()
@@ -22847,6 +22918,7 @@ fn record(
     for place in script_compiler_listings
         .iter()
         .chain(&recreated_compiler_listings)
+        .chain(restored_directories.keys().copied())
     {
         if found_listings.contains_key(place) {
             return Err(format!(
@@ -28153,6 +28225,7 @@ mod tests {
         let file = dir.join("liblua.a");
         let place = (roots::TARGET, dir.clone());
         let empty = observe::listing_digest(Vec::new());
+        let mode = (0o777 & !umask()) as u16;
         let filled = observe::listing_digest(vec![observe::ListedEntry {
             name: "liblua.a".into(),
             kind: libc::DT_REG,
@@ -28168,7 +28241,7 @@ mod tests {
                 root: roots::TARGET,
                 path: dir.clone(),
                 link: None,
-                state: State::directory(Some(empty), 0o755),
+                state: State::directory(Some(empty), mode),
             });
             m.inputs.push(Input {
                 root: roots::TARGET,
@@ -28194,7 +28267,7 @@ mod tests {
                 root: roots::TARGET,
                 path: dir.clone(),
                 link: None,
-                state: State::directory(Some(digest), 0o755),
+                state: State::directory(Some(digest), mode),
             });
             m.outputs.push(Output {
                 root: roots::TARGET,
@@ -28206,9 +28279,9 @@ mod tests {
             });
             m
         };
-        let add_script = |parts: &mut Parts, window| {
+        let restore = |parts: &mut Parts, script: &Manifest, window| {
             parts.add(
-                &script_manifest(),
+                script,
                 &roots,
                 &roots,
                 Contributor {
@@ -28223,6 +28296,7 @@ mod tests {
                 },
             );
         };
+        let add_script = |parts: &mut Parts, window| restore(parts, &script_manifest(), window);
         let add_compiler = |parts: &mut Parts, digest, out, window| {
             parts.add(
                 &compiler_manifest(digest, out),
@@ -28242,6 +28316,65 @@ mod tests {
         };
 
         let expected: HashSet<&OsStr> = [OsStr::new("liblua.a")].into_iter().collect();
+
+        // A hit can also restore the same archive into a directory the
+        // script had to create. Then only the compiler saw a listing.
+        let absent = |parts: &mut Parts| {
+            let mut script = script_manifest();
+            script.inputs[0].state = State::RequiresAbsence;
+            script.inputs.truncate(1);
+            restore(
+                parts,
+                &script,
+                observe::ToolWindow {
+                    before: 10,
+                    after: 20,
+                },
+            );
+        };
+        let restored = |parts: &Parts| parts.restored_directory(&place, &roots, &Report::default());
+        for compiler_first in [false, true] {
+            let mut parts = Parts::default();
+            let after = observe::ToolWindow {
+                before: 21,
+                after: 30,
+            };
+            if compiler_first {
+                add_compiler(&mut parts, filled, "debug/libmlua.rlib", after);
+                absent(&mut parts);
+            } else {
+                absent(&mut parts);
+                add_compiler(&mut parts, filled, "debug/libmlua.rlib", after);
+            }
+            assert!(restored(&parts).is_some());
+            add_compiler(&mut parts, other, "debug/app", after);
+            assert!(restored(&parts).is_none());
+        }
+        let mut early = Parts::default();
+        absent(&mut early);
+        add_compiler(
+            &mut early,
+            filled,
+            "debug/app",
+            observe::ToolWindow {
+                before: 20,
+                after: 30,
+            },
+        );
+        assert!(restored(&early).is_none());
+        let mut twice = Parts::default();
+        absent(&mut twice);
+        absent(&mut twice);
+        add_compiler(
+            &mut twice,
+            filled,
+            "debug/app",
+            observe::ToolWindow {
+                before: 21,
+                after: 30,
+            },
+        );
+        assert!(restored(&twice).is_none());
 
         // Both recorder finish orders (script first, or compiler first) keep the
         // script's empty listing without disagreement when compiler ran after script.
@@ -28264,7 +28397,7 @@ mod tests {
             }
             assert!(parts.differing.is_empty(), "order={compiler_first}");
             assert!(parts.script_listing_holds(&place, &expected));
-            assert_eq!(parts.inputs[&place].1, State::directory(Some(empty), 0o755));
+            assert_eq!(parts.inputs[&place].1, State::directory(Some(empty), mode));
             assert!(matches!(
                 parts.compiler_script_listings.get(&place),
                 Some(Ok((d, _, 30))) if *d == filled
@@ -29063,6 +29196,7 @@ mod tests {
             read: ChildRead::at(Some(&child), window, 2),
             under: 1,
             contributor: 3,
+            restored_absence: false,
         };
         let mut writer = Scripted {
             window,
