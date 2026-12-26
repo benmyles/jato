@@ -3453,7 +3453,11 @@ mod imp {
             access.link_only &= matches!(how, Use::ReadLink);
             access.others |= others;
             access.listed_by_others |= others && matches!(how, Use::List);
-            if others {
+            // A script's Cargo can ask about a workspace file without
+            // reading it. If it was missing, no compiler will read it
+            // and tell us to run the script when it appears. Keep the
+            // script among its readers as Report::absorb does.
+            if others || (under != 0 && access.kind.missing() && !access.created) {
                 match under {
                     0 => access.stray = true,
                     under if !access.by.contains(&under) => access.by.push(under),
@@ -6665,7 +6669,11 @@ mod tests {
         };
         let path = Path::new(".package-cache");
         assert!(crate::command::cargo_lock_or_cache(path, &lock));
-        for name in [".cargo-my-lock", ".package-cache-data", ".global-cache-list"] {
+        for name in [
+            ".cargo-my-lock",
+            ".package-cache-data",
+            ".global-cache-list",
+        ] {
             assert!(!crate::command::cargo_lock_or_cache(Path::new(name), &lock));
         }
         for first in [0, 2] {

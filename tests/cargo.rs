@@ -11979,17 +11979,67 @@ fn main() {
 }
 
 #[test]
+fn a_scripts_cargo_can_find_a_new_build_script_in_its_metadata() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("inner/Cargo.toml"),
+        "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    );
+    write(p.root.join("inner/src/lib.rs"), "");
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+    let out = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+        .current_dir("inner")
+        .args(["metadata", "--format-version=1", "--no-deps", "--offline"])
+        .output().unwrap();
+    assert!(out.status.success());
+    let metadata = String::from_utf8(out.stdout).unwrap();
+    println!("cargo:rustc-env=SCRIPT={}", metadata.contains("custom-build"));
+    println!("cargo:rerun-if-changed=inner");
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("SCRIPT"));}"#,
+    );
+    let build = || {
+        success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .args(["build", "-q"]),
+        );
+        app_says(&p.root)
+    };
+    assert_eq!(build(), b"false");
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    p.clean();
+    write(p.root.join("inner/build.rs"), "fn main() {}");
+    assert_eq!(build(), b"true");
+}
+
+#[test]
 fn a_settings_file_a_scripts_cargo_asked_for_can_appear() {
     if !observes() {
         return;
     }
     for name in [
+        "extra",
         "target/generated/incremental/config.toml",
         ".cargo-my-lock",
         ".git/ours/config",
         "target/generated/incremental/config",
     ] {
         let p = Project::whole();
+        if name == "extra" {
+            write(
+                p.root.join(".cargo/config.toml"),
+                "[alias]\nquery = 'metadata --config extra'\n",
+            );
+        }
         write(
             p.root.join("build.rs"),
             &r#"use std::{env, path::Path, process::Command};
@@ -12000,6 +12050,8 @@ fn main() {
         cmd.env("CARGO_HOME", Path::new("FILE").parent().unwrap()).arg("metadata");
     } else if "FILE" == ".cargo-my-lock" {
         cmd.env("CARGO_ALIAS_QUERY", "metadata --config FILE").arg("query");
+    } else if "FILE" == "extra" {
+        cmd.arg("query");
     } else {
         cmd.args(["metadata", "--config=FILE"]);
     }
