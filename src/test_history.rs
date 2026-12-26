@@ -45,7 +45,6 @@ pub(crate) fn offer(cmd: &mut Command, args: &[OsString], program: &Path) {
                         | b"--target"
                         | b"--config"
                         | b"--doc"
-                        | b"--no-run"
                 )
             )
         })
@@ -187,13 +186,37 @@ impl Invocation {
             "external service or surviving process"
         );
         ensure!(self.unchanged(), "test executable changed");
-        // A history entry has no outputs. Even a successful test that
-        // writes a file must run again to produce that effect.
+        // An exclusively created name that is gone at exit has only one
+        // external condition, its initial absence. Keep that condition.
+        // Files the test made below it after creation are internal to the
+        // run. Never infer this from a directory name or a temp prefix.
+        let transient: std::collections::HashMap<_, _> = report
+            .paths
+            .iter()
+            .filter(|(path, a)| {
+                a.kind == Kind::Absent
+                    && a.created && a.exclusive_create && a.removed && a.made != 0
+                    && !a.appeared && a.link.is_none() && a.origin.is_none()
+                    && matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            })
+            .map(|(path, a)| (path.clone(), a.made))
+            .collect();
         let roots = Roots::default();
         let mut pass = Manifest::default();
         for (path, access) in report.paths {
+            if path.ancestors().skip(1).any(|dir| {
+                transient.get(dir).is_some_and(|&made| made < access.first)
+                    && access.link.is_none()
+                    && access
+                        .origin
+                        .as_ref()
+                        .is_none_or(|origin| origin.starts_with(dir))
+            }) {
+                continue;
+            }
             ensure!(
-                !access.written && !access.created && !access.removed && !access.updated,
+                transient.contains_key(&path)
+                    || (!access.written && !access.created && !access.removed && !access.updated),
                 "wrote {}",
                 path.display()
             );

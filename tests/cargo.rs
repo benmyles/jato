@@ -9062,10 +9062,7 @@ fn settings_above_a_checkout_are_looked_for_above_each_checkout() {
         return;
     }
     let p = Project::whole();
-    assert_eq!(
-        built_app(p.command().args(["build", "-q"])).stdout,
-        b"one:none\n"
-    );
+    assert_eq!(built_app(p.command().arg("build")).stdout, b"one:none\n");
     let copy = |root: &Path| {
         populate(root);
         fs::copy(p.root.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
@@ -9084,7 +9081,7 @@ fn settings_above_a_checkout_are_looked_for_above_each_checkout() {
         "[env]\nLEAF_ENV = \"from above\"\n",
     );
     assert_eq!(
-        built_app(p.command_in(&set).args(["build", "-q"])).stdout,
+        built_app(p.command_in(&set).arg("build")).stdout,
         b"one:from above\n"
     );
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
@@ -20769,7 +20766,7 @@ fn what_a_build_script_reads_has_it_run_again_and_settings_leave_nothing_to_star
     };
     ready(&p.root, "1");
     assert_eq!(
-        built_app(p.command().args(["build", "-q"])).stdout,
+        built_app(p.command().arg("build")).stdout,
         b"1 one:none 5\n"
     );
     let copy = |name: &str, number: &str| {
@@ -20782,7 +20779,7 @@ fn what_a_build_script_reads_has_it_run_again_and_settings_leave_nothing_to_star
     // same, for the compiler that made it does.
     let second = copy("second", "2");
     make_old(&second.join("number.txt"));
-    let out = built_app(p.command_in(&second).args(["build", "-q"]));
+    let out = built_app(p.command_in(&second).arg("build"));
     assert_eq!(out.stdout, b"2 one:none 5\n");
     assert_eq!(p.count("build_near"), 1, "{}", p.stats());
     assert_eq!(p.stale_for_cargo(&second, &second.join("target")), 0);
@@ -20794,7 +20791,7 @@ fn what_a_build_script_reads_has_it_run_again_and_settings_leave_nothing_to_star
         &manifest.replace("0.1.0", "0.1.1"),
     );
     fs::remove_file(third.join("Cargo.lock")).unwrap();
-    let out = built_app(p.command_in(&third).args(["build", "-q"]));
+    let out = built_app(p.command_in(&third).arg("build"));
     assert_eq!(out.stdout, b"1 one:none 5\n");
     // That is Cargo's own to plan the build with again, and the build
     // starts from the first: see the test of manifests that differ.
@@ -20814,7 +20811,7 @@ fn what_a_build_script_reads_has_it_run_again_and_settings_leave_nothing_to_star
         sixth.join(".cargo/config.toml"),
         "[env]\nLEAF_ENV = \"set\"\n",
     );
-    let out = built_app(p.command_in(&sixth).args(["build", "-q"]));
+    let out = built_app(p.command_in(&sixth).arg("build"));
     assert_eq!(out.stdout, b"1 one:set 5\n");
     assert_eq!(p.count("build_near"), 3, "{}", p.stats());
     // The build script itself differs. Its compiler is one of Cargo's, so
@@ -20829,7 +20826,7 @@ fn what_a_build_script_reads_has_it_run_again_and_settings_leave_nothing_to_star
     );
     make_old(&fifth.join("build.rs"));
     let stored = p.count("build_stored");
-    let out = built_app(p.command_in(&fifth).args(["build", "-q"]));
+    let out = built_app(p.command_in(&fifth).arg("build"));
     assert_eq!(out.stdout, b"11 one:none 5\n");
     assert_eq!(p.count("build_near"), 4, "{}", p.stats());
     assert_eq!(p.count("build_stored"), stored + 1, "{}", p.stats());
@@ -20841,11 +20838,11 @@ fn what_a_build_script_reads_has_it_run_again_and_settings_leave_nothing_to_star
         &script.replace("number.trim()", "number.trim().repeat(2)"),
     );
     let hits = p.count("build_hit");
-    let out = built_app(p.command_in(&seventh).args(["build", "-q"]));
+    let out = built_app(p.command_in(&seventh).arg("build"));
     assert_eq!(out.stdout, b"11 one:none 5\n");
     assert_eq!(p.count("build_near"), 5);
     assert_eq!(
-        built_app(p.command_in(&seventh).args(["build", "-q"])).stdout,
+        built_app(p.command_in(&seventh).arg("build")).stdout,
         b"11 one:none 5\n"
     );
     assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
@@ -21559,11 +21556,7 @@ fn an_edit_right_after_a_build_is_put_back_is_compiled() {
         assert_eq!(p.count("build_hit"), round + 1, "{}", p.stats());
         let text = format!("round {round}");
         edit_leaf(&p.root, &text);
-        let out = built_app(
-            p.command()
-                .env("JATO_EDIT_WINDOW", "600")
-                .args(["build", "-q"]),
-        );
+        let out = built_app(p.command().env("JATO_EDIT_WINDOW", "600").arg("build"));
         assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{text}\n"));
         // Back to the build that is recorded.
         write(
@@ -21654,10 +21647,7 @@ fn a_build_recorded_once_is_filled_in_without_running_cargo() {
     assert_eq!(p.count("build_hit"), 2);
     assert_eq!(fs::read(p.root.join("target/debug/app")).unwrap(), original);
     assert_eq!(p.stale_for_cargo(&p.root, &p.root.join("target")), 0);
-    assert_eq!(
-        built_app(p.command().args(["build", "-q"])).stdout,
-        b"one:none\n"
-    );
+    assert_eq!(built_app(p.command().arg("build")).stdout, b"one:none\n");
 
     // Another target directory, and the same sources somewhere else.
     let elsewhere = p.temp.path().join("other/target");
@@ -21679,7 +21669,7 @@ fn a_build_recorded_once_is_filled_in_without_running_cargo() {
     assert_eq!(fs::read(copy.join("target/debug/app")).unwrap(), original);
     assert_eq!(p.stale_for_cargo(&copy, &copy.join("target")), 0);
     assert_eq!(
-        built_app(p.command_in(&copy).args(["build", "-q"])).stdout,
+        built_app(p.command_in(&copy).arg("build")).stdout,
         b"one:none\n"
     );
 }
@@ -21938,24 +21928,18 @@ fn a_recorded_build_gives_way_to_anything_that_changed() {
 
     // An edit, and its undoing.
     write(p.root.join("leaf/src/text file"), "two");
-    assert_eq!(
-        built_app(p.command().args(["build", "-q"])).stdout,
-        b"two:none\n"
-    );
+    assert_eq!(built_app(p.command().arg("build")).stdout, b"two:none\n");
     p.run(&["build"]);
     write(p.root.join("leaf/src/text file"), "one");
     p.run(&["build"]);
-    assert_eq!(
-        built_app(p.command().args(["build", "-q"])).stdout,
-        b"one:none\n"
-    );
+    assert_eq!(built_app(p.command().arg("build")).stdout, b"one:none\n");
 
     // A variable the code reads at compile time.
     let before = builds();
     success(p.command().env("LEAF_ENV", "set").args(["build"]));
     assert_eq!(builds().1, before.1 + 1, "{}", p.stats());
     assert_eq!(
-        built_app(p.command().env("LEAF_ENV", "set").args(["build", "-q"])).stdout,
+        built_app(p.command().env("LEAF_ENV", "set").arg("build")).stdout,
         b"one:set\n"
     );
     // One it does not read.
@@ -21997,10 +21981,7 @@ fn a_recorded_build_gives_way_to_anything_that_changed() {
     }
     fs::remove_dir_all(p.root.join("leaf/src/value")).unwrap();
     p.run(&["build"]);
-    assert_eq!(
-        built_app(p.command().args(["build", "-q"])).stdout,
-        b"one:none\n"
-    );
+    assert_eq!(built_app(p.command().arg("build")).stdout, b"one:none\n");
 
     // Without whole builds, every command goes to Cargo.
     let before = builds();
@@ -22039,7 +22020,7 @@ fn a_package_cargo_walks_is_recorded_with_its_target_inside_it() {
     assert_eq!(p.count("build_near"), 1, "{}", p.stats());
     assert_eq!(p.count("build_miss"), 2, "{}", p.stats());
     assert_eq!(
-        built_app(p.command_in(&copy).args(["build", "-q"])).stdout,
+        built_app(p.command_in(&copy).arg("build")).stdout,
         b"one:none\n"
     );
     // A file added to the package is nothing this build examined. Cargo
@@ -22068,13 +22049,13 @@ fn a_package_cargo_walks_is_recorded_with_its_target_inside_it() {
         "include!(concat!(env!(\"OUT_DIR\"), \"/count.rs\"));\nfn main() { println!(\"{COUNT}\"); }",
     );
     p.clean();
-    assert_eq!(built_app(p.command().args(["build", "-q"])).stdout, b"2\n");
+    assert_eq!(built_app(p.command().arg("build")).stdout, b"2\n");
     p.clean();
-    assert_eq!(built_app(p.command().args(["build", "-q"])).stdout, b"2\n");
+    assert_eq!(built_app(p.command().arg("build")).stdout, b"2\n");
     let before = p.count("build_hit");
     write(p.root.join("notes/third.txt"), "more");
     p.clean();
-    assert_eq!(built_app(p.command().args(["build", "-q"])).stdout, b"3\n");
+    assert_eq!(built_app(p.command().arg("build")).stdout, b"3\n");
     assert_eq!(p.count("build_hit"), before, "{}", p.stats());
 }
 
@@ -22159,7 +22140,7 @@ fn on_a_busy_machine_compilations_in_a_built_target_are_not_watched() {
     success(busy().args(["build"]));
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
     edit_leaf(&p.root, "in a hurry");
-    let out = built_app(busy().args(["build", "-q"]));
+    let out = built_app(busy().arg("build"));
     assert_eq!(out.stdout, b"in a hurry\n");
     assert_eq!(p.count("stored"), 2, "{}", p.stats());
     assert_eq!(p.count("continued"), 2, "{}", p.stats());
@@ -22170,7 +22151,7 @@ fn on_a_busy_machine_compilations_in_a_built_target_are_not_watched() {
         p.root.join("src/main.rs"),
         "fn main() { println!(\"{}!\", leaf::value()); }",
     );
-    let out = built_app(busy().env("JATO_BUSY", "0").args(["build", "-q"]));
+    let out = built_app(busy().env("JATO_BUSY", "0").arg("build"));
     assert_eq!(out.stdout, b"in a hurry!\n");
     assert_eq!(p.count("stored"), 2, "{}", p.stats());
     assert_eq!(p.count("continued"), 3, "{}", p.stats());
@@ -26586,8 +26567,7 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
             .env("JATO_STATE_FROM_CHECKOUTS", "0");
         cmd
     };
-    let run =
-        |root: &Path| String::from_utf8(built_app(command(root).args(["build", "-q"])).stdout);
+    let run = |root: &Path| String::from_utf8(built_app(command(root).arg("build")).stdout);
     let sessions = |root: &Path| {
         fs::read_dir(root.join("target/debug/incremental"))
             .map(|crates| {
@@ -26649,7 +26629,7 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
         command(&third)
             .env("JATO_LOG", &trace)
             .env("JATO_KEEP_FOR", "0")
-            .args(["build", "-q"]),
+            .arg("build"),
     );
     assert_eq!(out.stdout, b"renewed\n");
     assert_eq!(p.count("state_given"), 6, "{}", p.stats());
@@ -26736,11 +26716,7 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
     // Asked not to, Jato leaves rustc to start from nothing.
     p.clean();
     edit_leaf(&p.root, "from nothing");
-    let out = built_app(
-        command(&p.root)
-            .env("JATO_SAVED_STATE", "0")
-            .args(["build", "-q"]),
-    );
+    let out = built_app(command(&p.root).env("JATO_SAVED_STATE", "0").arg("build"));
     assert_eq!(out.stdout, b"from nothing\n");
     assert_eq!(p.count("state_given"), 8, "{}", p.stats());
 }
@@ -26775,7 +26751,7 @@ fn saved_state_follows_a_library_into_a_target_directory_elsewhere() {
     success(command(&copy, &second).args(["build"]));
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
     edit_leaf(&copy, "edited elsewhere");
-    let out = built_app(command(&copy, &second).args(["build", "-q"]));
+    let out = built_app(command(&copy, &second).arg("build"));
     assert_eq!(out.stdout, b"edited elsewhere\n");
     assert_eq!(p.count("state_given"), 1, "{}", p.stats());
     assert_eq!(p.count("uncacheable"), 0, "{}", p.stats());
@@ -26783,7 +26759,7 @@ fn saved_state_follows_a_library_into_a_target_directory_elsewhere() {
     fs::remove_dir_all(&second).unwrap();
     let hits_before = p.count("build_hit");
     let (hits, misses) = p.during(|| {
-        let out = built_app(command(&copy, &second).args(["build", "-q"]));
+        let out = built_app(command(&copy, &second).arg("build"));
         assert_eq!(out.stdout, b"edited elsewhere\n");
     });
     assert_eq!((hits, misses), (0, 0), "{}", p.stats());
@@ -26863,7 +26839,7 @@ fn a_compiler_that_gives_up_what_it_inherits_is_told_its_real_directory() {
         cmd
     };
     let first = p.temp.path().join("scratch/first");
-    let out = built_app(command(&p.root, &first).args(["build", "-q"]));
+    let out = built_app(command(&p.root, &first).arg("build"));
     assert_eq!(out.stdout, b"one:none\n");
     // Jato found that out before any crate was compiled, remembered the
     // answer in index-v3.mdbx without creating a lock file, and what the
@@ -26892,7 +26868,7 @@ fn a_compiler_that_gives_up_what_it_inherits_is_told_its_real_directory() {
     success(command(&copy, &second).args(["build"]));
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
     edit_leaf(&copy, "edited elsewhere");
-    let out = built_app(command(&copy, &second).args(["build", "-q"]));
+    let out = built_app(command(&copy, &second).arg("build"));
     assert_eq!(out.stdout, b"edited elsewhere\n");
     assert_eq!(
         fs::read_to_string(&probes)
@@ -27927,7 +27903,7 @@ fn verify_state_from_another_checkout(checkouts: &str) {
     assert!(said.contains("[incremental]"), "{said}");
     assert!(!said.contains("ignoring cache"), "{said}");
     assert_eq!(
-        built_app(command(&second).args(["build", "-q"])).stdout,
+        built_app(command(&second).arg("build")).stdout,
         b"<one:none>!\n"
     );
     // For a program rustc takes its analysis from the state and generates
@@ -30121,7 +30097,7 @@ fn compilations_finishing_together_in_one_build_are_all_stored() {
         let out = built_app(
             p.command()
                 .env("JATO_WHOLE_BUILDS", "0")
-                .args(["build", "-q", "-j", "12"]),
+                .args(["build", "-j", "12"]),
         );
         assert_eq!(out.stdout, b"66\n");
     });
@@ -35452,34 +35428,42 @@ fn changed_cargo_verbosity(command: &[&str], quiet_first: bool, with_compiler_wa
             "fn main() {{let {var}=1;println!(\"hello\");}}\n#[test] fn check() {{main();}}\n"
         ),
     );
+    let reference = p.temp.path().join("plain");
     for quiet in [quiet_first, !quiet_first, quiet_first, !quiet_first] {
-        let mut cmd = p.command();
-        cmd.args(command);
-        if quiet {
-            cmd.arg("--quiet");
-        }
-        let result = success(&mut cmd);
-        let text = String::from_utf8_lossy(&result.stderr);
-        let expected = usize::from(with_compiler_warning);
+        let run = |cmd: &mut Command| {
+            cmd.args(command);
+            if quiet {
+                cmd.arg("--quiet");
+            }
+            success(cmd)
+        };
+        let result = run(&mut p.command());
+        let plain = run(p.plain_cargo(&p.root).env("CARGO_TARGET_DIR", &reference));
+        let shown = |output: &Output| {
+            let text = String::from_utf8_lossy(&output.stderr);
+            [
+                "warning: unused variable:",
+                "check-script-warning",
+                "generated 1 warning",
+                "  Executable ",
+            ]
+            .map(|message| text.matches(message).count())
+        };
+        let warning = usize::from(with_compiler_warning);
         assert_eq!(
-            text.matches("warning: unused variable:").count(),
-            expected,
-            "{command:?} quiet={quiet} {text}"
+            shown(&plain),
+            [
+                warning,
+                usize::from(!quiet),
+                usize::from(!quiet) * warning,
+                usize::from(!quiet && command.contains(&"--no-run")),
+            ],
+            "{command:?} quiet={quiet} {plain:?}"
         );
         assert_eq!(
-            text.matches("check-script-warning").count(),
-            usize::from(!quiet),
-            "{command:?} quiet={quiet} {text}"
-        );
-        assert_eq!(
-            text.matches("generated 1 warning").count(),
-            usize::from(!quiet) * expected,
-            "{command:?} quiet={quiet} {text}"
-        );
-        assert_eq!(
-            text.matches("  Executable ").count(),
-            usize::from(!quiet && command.contains(&"--no-run")),
-            "{command:?} quiet={quiet} {text}"
+            shown(&result),
+            shown(&plain),
+            "{command:?} quiet={quiet} {result:?}"
         );
         if command[0] == "run" {
             assert_eq!(result.stdout, b"hello\n");
@@ -46470,7 +46454,7 @@ fn main() {
     // 1. Cold build in an empty target records the initial whole build.
     let mut cmd = p.command();
     cmd.env("JATO_WHOLE_BUILDS", "1");
-    let out = built_program(cmd.args(["build", "--quiet"]), "native_demo");
+    let out = built_program(cmd.arg("build"), "native_demo");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "val=42");
     assert_eq!(
         p.count("build_stored"),
@@ -46484,7 +46468,7 @@ fn main() {
     write(p.root.join("lua_ver.txt"), "77\n");
     let mut cmd = p.command();
     cmd.env("JATO_WHOLE_BUILDS", "1");
-    let out = built_program(cmd.args(["build", "--quiet"]), "native_demo");
+    let out = built_program(cmd.arg("build"), "native_demo");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "val=77");
     assert_eq!(
         p.count("build_stored"),
@@ -46502,7 +46486,7 @@ fn main() {
     write(p.root.join("lua_ver.txt"), "42\n");
     let mut cmd = p.command();
     cmd.env("JATO_WHOLE_BUILDS", "0");
-    let out = built_program(cmd.args(["build", "--quiet"]), "native_demo");
+    let out = built_program(cmd.arg("build"), "native_demo");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "val=42");
 
     write(p.root.join("lua_ver.txt"), "77\n");
@@ -46514,7 +46498,7 @@ fn main() {
     let script_hits_before = p.count("script_hit");
     let mut cmd = p.command();
     cmd.env("JATO_WHOLE_BUILDS", "1");
-    let out = built_program(cmd.args(["build", "--quiet"]), "native_demo");
+    let out = built_program(cmd.arg("build"), "native_demo");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cached=77");
     assert!(
         p.count("script_hit") > script_hits_before,
@@ -46579,7 +46563,7 @@ fn main() {
     write(p.root.join("lua_ver.txt"), "99\n");
     let mut cmd = p.command();
     cmd.env("JATO_WHOLE_BUILDS", "1");
-    let out = built_program(cmd.args(["build", "--quiet"]), "native_demo");
+    let out = built_program(cmd.arg("build"), "native_demo");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cached=99");
 }
 

@@ -278,3 +278,58 @@ runner = ["sh", "-c", "echo rejected-by-runner >&2; exit 42"]
     );
     assert!(!stderr.contains("previously passed"), "{out:?}");
 }
+
+#[test]
+fn removed_scratch_tree_keeps_its_absence_condition() {
+    let temp = workspace();
+    let base = temp.path();
+    let north = base.join("work/north");
+    fs::write(
+        north.join("src/lib.rs"),
+        r#"
+#[test]
+fn scratch() {
+    use std::fs;
+    fs::create_dir("exclusive").unwrap();
+    fs::create_dir("exclusive/nested").unwrap();
+    fs::write("exclusive/nested/file", "temporary").unwrap();
+    assert_eq!(fs::read("exclusive/nested/file").unwrap(), b"temporary");
+    fs::remove_dir_all("exclusive").unwrap();
+}
+"#,
+    )
+    .unwrap();
+    let run = || {
+        let mut cmd = test(base, "dev");
+        cmd.args(["-p", "north"]).env("JATO_LOG", "debug");
+        cmd
+    };
+    let first = check(&mut run(), &["scratch"], &[]);
+    check(&mut run(), &[], &[executable(&first, "north")]);
+    fs::create_dir(north.join("exclusive")).unwrap();
+    let failed = run().output().unwrap();
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+    assert!(north.join("exclusive").is_dir());
+}
+
+#[test]
+fn replacing_an_existing_file_is_always_live() {
+    let temp = workspace();
+    let base = temp.path();
+    let north = base.join("work/north");
+    fs::write(
+        north.join("src/lib.rs"),
+        r#"
+#[test]
+fn change() {
+    std::fs::write("color","blue").unwrap();
+}
+"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        fs::write(north.join("color"), "pink").unwrap();
+        check(test(base, "dev").args(["-p", "north"]), &["change"], &[]);
+        assert_eq!(fs::read(north.join("color")).unwrap(), b"blue");
+    }
+}

@@ -28,6 +28,12 @@ view in that case. The first CLI preview passed the 51-command comparison
 with fresh Cargo (seed 810811). The first suite on the new CLI also found
 old command expectations and missing pre-execution checks in warm targets.
 
+On the same two Olo crates, the new dev test mode ran 21 tests in 24.02 s.
+Unchanged repeats took 3.25 and 4.92 s. Each had 16 compiler hits and
+skipped two previously passing executables. One suite creates scratch
+directories and removes them before it exits. Their absence remains a
+condition of a skip. Replacing an existing file still requires a live run.
+
 ## 2026-12-26 · Managed builds
 
 An earlier Jato let an in-place compiler change give a script one answer

@@ -70,8 +70,10 @@ can rerun every test in that library's harness. A filtered pass covers
 only that filter. A compile-only run with `--no-run` records no passes.
 A changed runtime fixture can force a rerun even if the binary was reused.
 
-Failed runs, incomplete observations, file writes, network activity and
-advisory locks prevent recording. Jato leaves custom runners to Cargo.
+Failed runs, incomplete observations, persistent writes, network activity
+and advisory locks prevent recording. A temporary directory created by a
+test and removed before exit can be internal to the run. Jato checks that
+the original name is still absent. Jato leaves custom runners to Cargo.
 Use `jato dev test -- --nocapture` when you need fresh output. A previous
 pass is historical evidence. Tests can depend on time, randomness, races
 and resources Jato cannot see. Use the live command for a fresh verdict.

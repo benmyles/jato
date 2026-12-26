@@ -101,6 +101,7 @@ Jato caches Rust compilations across checkouts.
 
 Use dev while editing. It favors compile speed, uses a private target in
 each checkout and shares verified results. Bare jato dev means dev build.
+On a dev action, --cargo-profile keeps Cargo's usual profile.
 Use cargo for the project's own profiles, target and Cargo settings.
 Dev test skips previous passes with matching code, arguments and observed
 inputs. Cargo test runs every selected test. Programs and benchmarks run live.
@@ -112,7 +113,11 @@ inputs. Cargo test runs every selected test. Programs and benchmarks run live.
   jato cargo build --release
 ";
 
-const MIGRATION: &str = "Jato's command API has changed. Re-read the Jato skill and documentation, and update any tooling, workflows or scripts that invoke Jato.";
+const MIGRATION: &str = concat!(
+    "The command API has changed in Jato ",
+    env!("CARGO_PKG_VERSION"),
+    ". Re-read the Jato skill and documentation and update any tooling, workflows or scripts that invoke Jato."
+);
 
 /// Programs that stand in for a compiler in order to cache or distribute
 /// its work.

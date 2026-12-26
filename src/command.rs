@@ -4517,7 +4517,7 @@ pub fn first_look(job: &Job, store: &mut Store, recipe: &Digest, ran: &Ran, repo
         job,
         store,
         recipe,
-        ran,
+        Some(ran),
         report,
         Recording::Unit(&mut None),
         &mut timing,
@@ -11709,26 +11709,56 @@ fn live_selection_key(job: &Job) -> Digest {
     *hash.finalize().as_bytes()
 }
 
+fn live_files_only(mut manifest: Manifest) -> Result<Manifest, String> {
+    // This observation includes the tests or program too. Only a
+    // program with a recorded build-script compiler marker can be
+    // counted as a script when rechecking a later edit. Keep every
+    // other program's reads as conditions on the entire selection.
+    let script_dirs: HashSet<_> = manifest
+        .outputs
+        .iter()
+        .filter(|out| {
+            out.root == roots::TARGET && in_profile(&out.path) && script_marker(&out.path)
+        })
+        .filter_map(|out| out.path.parent())
+        .collect();
+    let mut scripts = Vec::new();
+    for script in manifest.scripts {
+        let out = &manifest.outputs[script.program as usize];
+        if out.root == roots::TARGET
+            && crate::target_lock::profile(&out.path)
+                .and_then(|profile| script_program_dir(&out.path, profile))
+                .is_some_and(|dir| script_dirs.contains(dir.as_path()))
+        {
+            scripts.push(script);
+        } else if script.outputs.is_empty() && script.started.is_empty() {
+            manifest.strays.extend(script.inputs);
+        } else {
+            return Err(format!(
+                "{} changed its build during execution",
+                out.path.display()
+            ));
+        }
+    }
+    manifest.strays.sort_unstable();
+    manifest.strays.dedup();
+    manifest.scripts = scripts;
+    Ok(manifest)
+}
+
 pub(crate) fn note_live_files(job: &Job, store: &mut Store, report: &Report, parts: &Parts) {
     if parts.units.is_empty() || report.survivors || job.declares_env() {
         return;
     }
     let recipe = job.recipe();
     let mut metrics = RecordMetrics::new("inputs", Instant::now(), false);
-    let streams = Ran {
-        success: true,
-        code: 0,
-        stdout: Some(Vec::new()),
-        stderr: Some(Vec::new()),
-        millis: 0,
-    };
     let manifest = match record(
         job,
         store,
         &recipe,
-        &streams,
+        None,
         report,
-        Recording::Verification(parts),
+        Recording::Build(parts),
         &mut metrics,
     ) {
         Ok(manifest) => manifest,
@@ -11743,6 +11773,14 @@ pub(crate) fn note_live_files(job: &Job, store: &mut Store, report: &Report, par
     if inherited_fingerprints(&manifest) || manifest.parts.is_empty() {
         return;
     }
+    log(
+        job.name(),
+        format_args!(
+            "observed Cargo fingerprints after execution (units={} scripts={})",
+            manifest.parts.len(),
+            manifest.scripts.len()
+        ),
+    );
     let Ok((_, packed)) = manifest.encode_with_key(&recipe) else {
         return;
     };
@@ -11778,14 +11816,15 @@ pub(crate) fn verified_live_markers(job: &Job, store: &mut Store) -> HashSet<Pat
         return HashSet::new();
     }
     let recipe = job.recipe();
-    let recent = builds_kept_here(store, &job.roots);
-    let previous = || -> Option<_> {
-        let (source, key) = recent.last()?;
-        let entry = store.entry_here(key).ok()??;
-        Some((*source, build_manifest(store, source, &entry, None)?))
-    };
-    if let Some((source, manifest)) = previous()
-        && let Some(paths) = checked_markers(job, store, manifest, source != recipe, false)
+    // A target history only names a candidate. The build index must
+    // independently place that exact record under this profile.
+    if let Some((source, key)) = builds_kept_here(store, &job.roots).last()
+        && let Ok(candidates) = store.whole_builds(&build_profile_tag(job).0, &recipe)
+        && let Some((_, entry, _, _)) = candidates
+            .iter()
+            .find(|(r, entry, _, _)| r == source && entry.key == *key)
+        && let Some(manifest) = build_manifest(store, source, entry, None)
+        && let Some(paths) = checked_markers(job, store, manifest, true, false)
     {
         return paths;
     }
@@ -11919,25 +11958,24 @@ fn checked_markers(
         added |= runner == Some(input.path.as_path());
     }
 
-    let probe = if transition && !added && wrapper && !other {
-        let index = manifest.outputs.iter().position(|out| {
-            out.root == roots::TARGET && out.path == Path::new(".rustc_info.json")
-        })?;
-        let cache = compiler_cache(&manifest, index)?;
-        let path = target.join(&cache.path);
-        let meta = path.symlink_metadata().ok()?;
-        if !meta.is_file()
-            || std::os::unix::fs::MetadataExt::nlink(&meta) != 1
-            || store.holds(cache, &path, &job.roots)
-        {
-            return None;
-        }
-        Some(index)
-    } else if transition && !added {
+    // Cargo replaces its own compiler probe after a wrapper upgrade.
+    // It may only be excluded when no script or compiler relied on it.
+    let probe = manifest
+        .outputs
+        .iter()
+        .position(|out| out.root == roots::TARGET && out.path == Path::new(".rustc_info.json"))
+        .filter(|&index| {
+            let Some(cache) = compiler_cache(&manifest, index) else {
+                return false;
+            };
+            let path = target.join(&cache.path);
+            path.symlink_metadata().is_ok_and(|meta| {
+                meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) == 1
+            }) && !store.holds(cache, &path, &job.roots)
+        });
+    if transition && !added && (!wrapper || other || probe.is_none()) {
         return None;
-    } else {
-        None
-    };
+    }
 
     let stale = manifest
         .stale_told(&edits, false, other, false, &told_alike(job, &manifest))
@@ -11945,10 +11983,26 @@ fn checked_markers(
     if !stale.replanned.is_empty() || stale.scripts.contains(&true) {
         return None;
     }
-    if (transition && other)
-        || probe.is_some()
-        || stale.again.contains(&true)
-        || verify_live_outputs(job, store, &manifest, None).is_none()
+    if (transition && other) || stale.again.contains(&true) {
+        log(
+            job.name(),
+            format_args!(
+                "checking script files after a compiler input changed (programs={})",
+                manifest.scripts.len()
+            ),
+        );
+        return live_script_programs(job, store, &manifest, &stale, probe);
+    }
+    check_live_files(job, &manifest)?;
+    let mut leave = Vec::new();
+    if let Some(index) = probe {
+        leave.resize(manifest.outputs.len(), false);
+        leave[index] = true;
+    }
+    if store
+        .holds_all_parallel(&manifest.outputs, &leave, &job.roots)
+        .0
+        .is_some()
     {
         return live_script_programs(job, store, &manifest, &stale, probe);
     }
@@ -11964,6 +12018,18 @@ fn checked_markers(
         .map(|o| o.path.clone())
         .collect();
     (!markers.is_empty()).then_some(markers)
+}
+
+/// Match a program to its recorded compilation in either Cargo layout.
+fn script_program_dir(program: &Path, profile: &Path) -> Option<PathBuf> {
+    if let Some(dir) = script_dir_at(program, profile) {
+        return Some(dir);
+    }
+    let parent = program.parent()?;
+    if parent.parent()? != profile.join("build") {
+        return None;
+    }
+    Some(profile.join(".fingerprint").join(parent.file_name()?))
 }
 
 /// A test and its program can both have changed since Cargo first
@@ -11994,16 +12060,7 @@ fn live_script_programs(
         // matching recorded marker. A nested Cargo is out of scope.
         let profile = crate::target_lock::profile(&program.path)?;
         profiles.insert(profile);
-        let dir = if let Some(dir) = script_dir_at(&program.path, profile) {
-            dir
-        } else {
-            let parent = program.path.parent()?;
-            if parent.parent()? != profile.join("build") {
-                return None;
-            }
-            profile.join(".fingerprint").join(parent.file_name()?)
-        };
-        dirs.insert(dir);
+        dirs.insert(script_program_dir(&program.path, profile)?);
         program_dirs.insert(program.path.parent()?);
         kept.insert(script.program);
         kept.extend(script.outputs.iter().copied());
@@ -18608,8 +18665,6 @@ fn small_linked_unit(outputs: &[Output]) -> bool {
 /// may instead own a queue of peers waiting for this specific result.
 pub enum Recording<'a> {
     Build(&'a Parts),
-    /// Check a live selection without publishing any build or its outputs.
-    Verification(&'a Parts),
     Unit(&'a mut Option<crate::ofd_lock::OfdLock>),
     #[cfg(target_os = "linux")]
     Linked(
@@ -18945,13 +19000,13 @@ impl InputPositions {
     }
 }
 
-/// Turn what was observed into a cache entry. An error says why this run
-/// cannot be reused.
+/// Turn what was observed into a cache entry. Without a captured result,
+/// return just the verified file conditions and discard all staged bytes.
 fn record(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    ran: &Ran,
+    ran: Option<&Ran>,
     report: &Report,
     recording: Recording<'_>,
     timing: &mut RecordMetrics,
@@ -18961,9 +19016,8 @@ fn record(
     let mut staged_reply = None;
     #[cfg(target_os = "linux")]
     let mut linked = None;
-    let verify = matches!(&recording, Recording::Verification(_));
     let (parts, queue) = match recording {
-        Recording::Build(parts) | Recording::Verification(parts) => (Some(parts), &mut no_queue),
+        Recording::Build(parts) => (Some(parts), &mut no_queue),
         Recording::Unit(queue) => (None, queue),
         #[cfg(target_os = "linux")]
         Recording::Linked(queue, recorder) => {
@@ -19033,8 +19087,12 @@ fn record(
             socket.display()
         ));
     }
-    let (Some(stdout), Some(stderr)) = (&ran.stdout, &ran.stderr) else {
-        return Err("it printed more than can be kept".into());
+    let (stdout, stderr) = match ran {
+        Some(ran) => match (ran.stdout.as_deref(), ran.stderr.as_deref()) {
+            (Some(stdout), Some(stderr)) => (stdout, stderr),
+            _ => return Err("it printed more than can be kept".into()),
+        },
+        None => (&[][..], &[][..]),
     };
     let roots = &job.roots;
     let mut manifest = Manifest::default();
@@ -23347,13 +23405,16 @@ fn record(
             out.mark_state_link();
         }
     }
-    let mounted = job.mounted();
-    let detail = encode_detail(
-        0,
-        &roots.mark(&demount_bytes(stdout, mounted)),
-        &roots.mark(&demount_bytes(stderr, mounted)),
-    );
-    manifest.detail = *blake3::hash(&detail).as_bytes();
+    let mut detail = Vec::new();
+    if ran.is_some() {
+        let mounted = job.mounted();
+        detail = encode_detail(
+            0,
+            &roots.mark(&demount_bytes(stdout, mounted)),
+            &roots.mark(&demount_bytes(stderr, mounted)),
+        );
+        manifest.detail = *blake3::hash(&detail).as_bytes();
+    }
     let mut promote_primary: Option<PrimaryPromote> = None;
     // A macro or a linker can have asked whether the package is primary.
     // Where nothing the compilation read holds the name of that variable,
@@ -24023,9 +24084,9 @@ fn record(
             path.display()
         ));
     }
-    if verify {
-        return Ok(manifest);
-    }
+    let Some(ran) = ran else {
+        return live_files_only(manifest);
+    };
     let left = if job.scope == Scope::Build {
         left_by_scripts(job, store, &manifest, &replaced_by_cargo, start)
     } else {
@@ -26223,7 +26284,15 @@ pub fn finish(
         begun,
         job.scope == Scope::Build || env::var_os("JATO_LOG").is_some(),
     );
-    let recorded = record(job, store, recipe, ran, report, recording, &mut timing);
+    let recorded = record(
+        job,
+        store,
+        recipe,
+        Some(ran),
+        report,
+        recording,
+        &mut timing,
+    );
     job.settle_first(store, recipe, recorded.as_ref().ok(), false);
     if timing.enabled {
         let kind = if job.scope == Scope::Build {
@@ -26924,7 +26993,7 @@ mod tests {
             &job,
             &mut store,
             &[0; 32],
-            &ran,
+            Some(&ran),
             &report,
             Recording::Build(&parts),
             &mut RecordMetrics::new("record", Instant::now(), false),
@@ -26983,7 +27052,7 @@ mod tests {
                 &job,
                 &mut store,
                 &[0; 32],
-                &ran,
+                Some(&ran),
                 report,
                 Recording::Build(&Parts::default()),
                 &mut RecordMetrics::new("record", Instant::now(), false),
@@ -27173,7 +27242,7 @@ mod tests {
             &job,
             &mut store,
             &[0; 32],
-            &ran,
+            Some(&ran),
             &report,
             Recording::Build(&parts),
             &mut RecordMetrics::new("record", Instant::now(), false),
@@ -27189,7 +27258,7 @@ mod tests {
             &job,
             &mut store,
             &[0; 32],
-            &ran,
+            Some(&ran),
             &report,
             Recording::Build(&parts),
             &mut RecordMetrics::new("record", Instant::now(), false),
@@ -27208,7 +27277,7 @@ mod tests {
                 &job,
                 &mut store,
                 &[0; 32],
-                &ran,
+                Some(&ran),
                 report,
                 Recording::Build(parts),
                 &mut RecordMetrics::new("record", Instant::now(), false),
@@ -27285,7 +27354,7 @@ mod tests {
             &job,
             &mut store,
             &[0; 32],
-            &ran,
+            Some(&ran),
             &fp_report,
             Recording::Build(&Parts::default()),
             &mut RecordMetrics::new("record", Instant::now(), false),
@@ -27394,7 +27463,7 @@ mod tests {
             &job,
             &mut store,
             &[0; 32],
-            &ran,
+            Some(&ran),
             &report,
             Recording::Build(&parts),
             &mut RecordMetrics::new("record", Instant::now(), false),
@@ -27414,7 +27483,7 @@ mod tests {
             &job,
             &mut store,
             &[0; 32],
-            &ran,
+            Some(&ran),
             &report,
             Recording::Build(&parts),
             &mut RecordMetrics::new("record", Instant::now(), false),
@@ -27431,7 +27500,7 @@ mod tests {
             &job,
             &mut store,
             &[0; 32],
-            &ran,
+            Some(&ran),
             &report,
             Recording::Build(&parts),
             &mut RecordMetrics::new("record", Instant::now(), false),

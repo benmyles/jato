@@ -31,7 +31,7 @@ the release verdict.
 - [x] Preserve file modes and reject external effects and incomplete observation.
 - [x] Verify compiler selection after same-size replacements with preserved dates.
 - [x] Check a warm target before launching a program. Never retry a program after it ran.
-- [ ] Verify generated files on a live run without rerunning unchanged build scripts.
+- [x] Verify generated files on a live run without rerunning unchanged build scripts.
 
 ## 4. Test the two execution policies
 
@@ -44,7 +44,7 @@ the release verdict.
 
 ## 5. Qualify and deliver
 
-- [ ] Verify the installer and benchmark helpers on the build server.
+- [x] Verify the installer and benchmark helpers on the build server.
 - [ ] Check formatting, Clippy and the locked suite with the pinned nightly and mold.
 - [ ] Repeat with kernel observation, packed storage and Rust 1.89.
 - [ ] Run new random histories with stops, mixed Cargo commands and lockfile changes.
