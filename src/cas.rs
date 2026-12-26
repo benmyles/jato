@@ -4934,6 +4934,8 @@ impl Store {
         if env::var_os("JATO_TRIM_AHEAD").is_some_and(|v| v == "0") {
             return;
         }
+        // Stay at the build's priority. A publisher can be waiting for
+        // the writer or for a name we reserved before an unlink.
         index::room::Cache {
             env: &self.env,
             tables: &self.tables,
