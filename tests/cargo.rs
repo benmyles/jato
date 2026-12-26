@@ -62853,6 +62853,52 @@ fn main() { old(); print!("{}", leaf::value()); }"#;
     assert_eq!(verdicts.map(|v| v.0), verdicts.map(|v| v.1));
 }
 
+/// Cargo checks freshness from dep-bin-app. The file beside it with
+/// the warning may be gone even though the compiler's files are intact.
+#[test]
+fn another_command_cannot_vouch_for_a_missing_warning() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let target = p.root.join("target");
+    write(
+        p.root.join("src/main.rs"),
+        r#"#[deprecated(note="use the new name")] fn old() {}
+fn main() { old(); print!("{}", leaf::value()); }"#,
+    );
+    let args = ["build", "-p", "app"];
+    success(
+        p.command()
+            .env_remove("CARGO_BUILD_WARNINGS")
+            .args(args)
+            .arg("--offline"),
+    );
+    let path = files_of(&target)
+        .into_iter()
+        .find(|path| path.ends_with("output-bin-app"))
+        .unwrap();
+    fs::remove_file(target.join(path)).unwrap();
+    let strict = |program: &Path, dir: &Path| {
+        let out = output_retry_etxtbsy(
+            p.command_with(program, &p.root)
+                .env("CARGO_TARGET_DIR", dir)
+                .env("CARGO_BUILD_WARNINGS", "deny")
+                .args(args),
+        );
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).contains("use the new name"),
+        )
+    };
+    let expected = strict(env!("CARGO").as_ref(), &p.temp.path().join("alone"));
+    let jato = || strict(env!("CARGO_BIN_EXE_jato").as_ref(), &target);
+    let here = jato();
+    fs::remove_dir_all(&target).unwrap();
+    let empty = jato();
+    assert_eq!([here, empty], [expected; 2]);
+}
+
 /// Both programs get what the script printed. Building only warm changes
 /// the transcript while leaving even the program that uses it in place.
 #[test]
