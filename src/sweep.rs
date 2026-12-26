@@ -228,13 +228,143 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
+/// A finished rustc session has a flat set of files. rustc gives its next
+/// session a new name. Jato replaces an options file by rename. Either
+/// changes the directory stamp. Count the blocks while Cargo works and use
+/// the count only for a directory still there with that stamp. This is a
+/// size estimate, never evidence that the state may be used or removed.
+#[derive(Default)]
+struct Sizes {
+    sessions: HashMap<crate::observe::Stamp, u64>,
+    used: std::cell::Cell<usize>,
+}
+
+impl Sizes {
+    fn read(
+        target: &Path,
+        stable: impl Fn(crate::observe::Stamp) -> bool,
+        mut send: impl FnMut(crate::observe::Stamp, u64) -> bool,
+    ) {
+        for inc in incremental_dirs(target) {
+            for entry in fs::read_dir(inc).into_iter().flatten().flatten() {
+                if !entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    || entry
+                        .file_name()
+                        .to_str()
+                        .and_then(split_crate_hash)
+                        .is_none()
+                {
+                    continue;
+                }
+                for session in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+                    let name = session.file_name();
+                    if !name.as_bytes().starts_with(b"s-") || name.as_bytes().ends_with(b"-working")
+                    {
+                        continue;
+                    }
+                    let Ok(meta) = session.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_dir() {
+                        continue;
+                    }
+                    let stamp = crate::observe::Stamp::of(&meta);
+                    if stable(stamp)
+                        && let Some(bytes) = Self::flat(&session.path())
+                        && !send(stamp, bytes)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn flat(path: &Path) -> Option<u64> {
+        let mut bytes = 0u64;
+        for child in fs::read_dir(path).ok()? {
+            let child = child.ok()?;
+            let m = child.metadata().ok()?;
+            if !m.is_file()
+                || matches!(
+                    child.file_name().as_bytes(),
+                    b".cargo-lock" | b"CACHEDIR.TAG"
+                )
+            {
+                return None;
+            }
+            bytes = bytes.saturating_add(m.blocks().saturating_mul(512));
+        }
+        Some(bytes)
+    }
+
+    fn bytes(&self, path: &Path) -> u64 {
+        measure_tree(path, None, None, Some(self)).unwrap_or(0)
+    }
+}
+
+/// The supervisor takes only the counts already available when it would
+/// otherwise walk these directories itself. Dropping the receiver asks
+/// the reader to stop. It holds no build, profile or session locks.
+pub(crate) struct Counting {
+    counts: std::sync::mpsc::Receiver<(crate::observe::Stamp, u64)>,
+    _cancel: std::sync::mpsc::Sender<()>,
+}
+
+impl Counting {
+    pub fn start(target: &Path, store: &crate::cas::Store) -> Option<Self> {
+        let interval = sweep_interval();
+        if interval.is_zero()
+            || (keep_incremental() == 0
+                && incremental_max_age().is_none()
+                && target_incremental_max_bytes().is_none())
+            || crate::cas::TargetUsage::pending(target, store.stamps(), interval).is_some()
+        {
+            return None;
+        }
+        // A long build can cross the interval while Cargo is running.
+        // A short one drops the sender and cancels the wait.
+        let delay = store.until_target_sweep(target, interval);
+        let target = target.to_owned();
+        let (cancel, until) = std::sync::mpsc::channel();
+        let (tx, counts) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("jato-count".into())
+            .spawn(move || {
+                if !delay.is_zero()
+                    && !matches!(
+                        until.recv_timeout(delay),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    )
+                {
+                    return;
+                }
+                Sizes::read(&target, crate::stamps::stamp_at_rest, |stamp, bytes| {
+                    tx.send((stamp, bytes)).is_ok()
+                })
+            })
+            .ok()?;
+        Some(Self {
+            counts,
+            _cancel: cancel,
+        })
+    }
+
+    fn ready(self) -> Sizes {
+        Sizes {
+            sessions: self.counts.try_iter().collect(),
+            ..Default::default()
+        }
+    }
+}
+
 /// Allocated disk bytes (512-byte blocks) of a path tree without following symlinks.
 fn disk_bytes(path: &Path) -> u64 {
     allocated_bytes(path, None)
 }
 
 fn allocated_bytes(path: &Path, hardlinks: Option<&mut HashSet<(u64, u64)>>) -> u64 {
-    measure_tree(path, hardlinks, None).unwrap_or(0)
+    measure_tree(path, hardlinks, None, None).unwrap_or(0)
 }
 
 /// For expiry, require every entry in the tree to be old enough.
@@ -243,6 +373,7 @@ fn measure_tree(
     path: &Path,
     mut hardlinks: Option<&mut HashSet<(u64, u64)>>,
     cutoff: Option<SystemTime>,
+    sizes: Option<&Sizes>,
 ) -> Option<u64> {
     let old_enough =
         |m: &fs::Metadata| cutoff.is_none_or(|limit| m.modified().is_ok_and(|t| t <= limit));
@@ -276,7 +407,14 @@ fn measure_tree(
                 return None;
             }
             if m.is_dir() {
-                stack.push(entry.path());
+                if let Some(sizes) = sizes
+                    && let Some(bytes) = sizes.sessions.get(&crate::observe::Stamp::of(&m))
+                {
+                    total = total.saturating_add(*bytes);
+                    sizes.used.set(sizes.used.get() + 1);
+                } else {
+                    stack.push(entry.path());
+                }
             } else if m.is_file() {
                 if m.nlink() > 1
                     && let Some(seen) = &mut hardlinks
@@ -736,6 +874,7 @@ pub(crate) fn sweep_target_incremental_bounded_at(
         now,
         None,
         &|_, _| false,
+        &Sizes::default(),
     )
     .0
 }
@@ -750,6 +889,7 @@ fn measured_target_sweep(
     now: SystemTime,
     mut budget: Option<ReclaimBudget>,
     newest: &dyn Fn(&Path, SystemTime) -> bool,
+    sizes: &Sizes,
 ) -> (SweepSummary, Duration, bool) {
     let mut reclaim_time = Duration::ZERO;
     let mut deferred = false;
@@ -833,7 +973,7 @@ fn measured_target_sweep(
                     }
                     continue;
                 }
-                let bytes = disk_bytes(&path);
+                let bytes = sizes.bytes(&path);
                 summary.remaining_dirs += 1;
                 summary.remaining_bytes += bytes;
                 if !in_grace && !newest && max_bytes.is_some() {
@@ -1140,6 +1280,7 @@ pub(crate) fn overlay_sweep_due(overlay_dir: &Path, interval: Duration, now: Sys
 pub fn maybe_sweep_target<'a>(
     target: &'a Path,
     store: &mut crate::cas::Store,
+    counting: Option<Counting>,
 ) -> Option<crate::cas::TargetUsage<'a>> {
     let keep = keep_incremental();
     let max_age = incremental_max_age();
@@ -1163,6 +1304,7 @@ pub fn maybe_sweep_target<'a>(
         && crate::cas::filesystem_deficit(target) == Some(0))
     .then(|| crate::elsewhere::Copies::of(store, target))
     .flatten();
+    let sizes = counting.map(Counting::ready).unwrap_or_default();
     let (summary, reclaim, deferred) = measured_target_sweep(
         target,
         keep,
@@ -1176,15 +1318,17 @@ pub fn maybe_sweep_target<'a>(
                 .as_ref()
                 .is_some_and(|copies| copies.is_newest(crate_dir, at))
         },
+        &sizes,
     );
     let line = format!(
-        "incremental sweep scan_ms={} reclaim_ms={} removed_dirs={} reclaimed_bytes={} remaining_dirs={} remaining_bytes={} deferred={deferred}",
+        "incremental sweep scan_ms={} reclaim_ms={} removed_dirs={} reclaimed_bytes={} remaining_dirs={} remaining_bytes={} deferred={deferred} counted_sessions={}",
         started.elapsed().saturating_sub(reclaim).as_millis(),
         reclaim.as_millis(),
         summary.removed_dirs,
         summary.reclaimed_bytes,
         summary.remaining_dirs,
         summary.remaining_bytes,
+        sizes.used.get(),
     );
     crate::why::build_event("cargo", &line);
     crate::command::log("cargo", line);
@@ -1534,7 +1678,7 @@ fn sweep_ra_targets_detailed_at(
             && let Some(_locks) = lock_abandoned_ra_target(cache_dir, &path, now)
             // Updating an existing artifact need not touch the profile's
             // mtime. Check nested outputs on the same walk that counts bytes.
-            && let Some(bytes) = measure_tree(&path, None, Some(before))
+            && let Some(bytes) = measure_tree(&path, None, Some(before),None)
             && opened.still_named(&path)
             && cutoff().is_some_and(|limit| limit >= before)
             && fs::remove_dir_all(&path).is_ok()
@@ -2327,6 +2471,45 @@ mod tests {
         fs::write(&lock, b"").unwrap();
         assert!(check().is_some());
     }
+
+    #[test]
+    fn a_sweep_uses_only_finished_counts_of_the_same_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inc = tmp.path().join("debug/incremental");
+        let now = SystemTime::now();
+        let dir = make_inc_session(&inc, "lib-00000001a", 8000, false, now);
+        let working = make_inc_session(&inc, "lib-00000002a", 8000, true, now);
+        let session = dir.join("s-aaa-bbb-finalhash");
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A fresh stamp on a coarse clock yields no count.
+        Sizes::read(tmp.path(), |_| false, |_, _| panic!("not stable"));
+        Sizes::read(
+            tmp.path(),
+            |_| true,
+            |stamp, bytes| tx.send((stamp, bytes)).is_ok(),
+        );
+        let sizes = Counting {
+            counts: rx,
+            _cancel: std::sync::mpsc::channel().0,
+        }
+        .ready();
+        assert_eq!(sizes.sessions.len(), 1);
+        assert_eq!(sizes.bytes(&dir), disk_bytes(&dir));
+        assert_eq!(sizes.bytes(&working), disk_bytes(&working));
+        assert_eq!(sizes.used.get(), 1);
+        // The reader still has the sender, but the sweep has gone on.
+        assert!(tx.send((crate::observe::Stamp::default(), 0)).is_err());
+
+        // A compiler can have published a different session meanwhile.
+        // Even the same name and mtime cannot carry the old measurement.
+        fs::rename(&session, tmp.path().join("previous")).unwrap();
+        fs::create_dir(&session).unwrap();
+        fs::write(session.join("dep-graph.bin"), [1u8; 1024]).unwrap();
+        set_mtime(&session, 8000, now);
+        assert_eq!(sizes.bytes(&dir), disk_bytes(&dir));
+        assert_eq!(sizes.used.get(), 1);
+    }
+
     #[test]
     fn split_crate_hash_matches_rustc_layout() {
         assert_eq!(
@@ -2838,6 +3021,7 @@ mod tests {
                     deficit: |_| Some(0),
                 }),
                 &|_, _| false,
+                &Sizes::default(),
             );
             assert!(deferred);
             assert_eq!(partial.removed_dirs, 1);
@@ -2883,6 +3067,7 @@ mod tests {
                     },
                 }),
                 &|_, _| false,
+                &Sizes::default(),
             );
             assert!(!deferred);
             assert_eq!(all.removed_dirs, 3);

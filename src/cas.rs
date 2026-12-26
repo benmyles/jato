@@ -4165,10 +4165,14 @@ impl Store {
     }
 
     pub fn target_sweep_due(&self, target: &Path, interval: Duration) -> bool {
+        self.until_target_sweep(target, interval).is_zero()
+    }
+
+    pub fn until_target_sweep(&self, target: &Path, interval: Duration) -> Duration {
         let Ok(ro) = self.env.begin_ro() else {
-            return true;
+            return Duration::ZERO;
         };
-        index::target_sweep_due(&ro, &self.tables, target, interval)
+        index::until_target_sweep(&ro, &self.tables, target, interval)
     }
 
     pub fn set_shared_stamps(&mut self, shared: Arc<SharedStamps>) {
@@ -13624,7 +13628,8 @@ mod tests {
                 assert_eq!((rows[0].dirs, rows[0].bytes), (n, n * 1024));
             }
             assert_eq!(
-                index::target_sweep_due(&ro, &store.tables, &paths[i], Duration::from_secs(3600)),
+                index::until_target_sweep(&ro, &store.tables, &paths[i], Duration::from_secs(3600))
+                    .is_zero(),
                 i != 3
             );
         }

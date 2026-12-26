@@ -2968,29 +2968,30 @@ pub fn encode_target_path(target: &Path) -> Option<Vec<u8>> {
     Some(bytes.to_vec())
 }
 
-pub fn target_sweep_due(
+pub fn until_target_sweep(
     ro: &RoTxn<'_>,
     tables: &Tables,
     target: &Path,
     interval: Duration,
-) -> bool {
+) -> Duration {
     if interval.is_zero() {
-        return true;
+        return Duration::ZERO;
     }
     let Some(key) = encode_target_path(target) else {
-        return true;
+        return Duration::ZERO;
     };
     let Ok(Some(val)) = ro.get(tables.targets, &key) else {
-        return true;
+        return Duration::ZERO;
     };
     if val.len() != 32 {
-        return true;
+        return Duration::ZERO;
     }
     let last_sweep = i64::from_le_bytes(val[24..32].try_into().unwrap());
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    now_secs.saturating_sub(last_sweep) >= interval.as_secs() as i64
+    let due = last_sweep.saturating_add(interval.as_secs() as i64);
+    Duration::from_secs(due.saturating_sub(now_secs).max(0) as u64)
 }
 
 /// Only index operations belong under the writer lease. Callers resolve

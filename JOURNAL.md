@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341 · Counting incremental files while Cargo runs
+
+In seven hours on 0.22.338, Olo’s commands spent 681 seconds scanning incremental state and 162 seconds removing it. ShiftUp’s spent 435 and 148 seconds. In 577 of 582 scans after Cargo, Cargo itself had run longer than the scan took.
+
+One reader starts counting blocks in finished compiler sessions when a sweep falls due, even during a long build. The sweep takes the counts already in for unchanged directories. It checks ages, newer copies in other checkouts and locks as before.
+
+Four alternating pairs of edits to a Cargo library, with 144 existing sessions of 192 files each, took a median 93.5 ms for the scan after Cargo without the reader and 11.5 ms with it. All 144 counts could be used each time. Both builds reported 145 directories and 123,699,200 bytes. The commands took about 2.65 billion instructions either way.
+
 ## 2026-12-26 · Jato 0.22.341 · Carrying an earlier build’s inputs in order
 
 Mark the inputs of retained compilers and the probes Cargo still needs, then merge them in the earlier record’s path order. Those paths form a sorted run when the new record orders all its inputs. Each name still takes its compiler observations first, then Cargo’s probe, then its other readers.

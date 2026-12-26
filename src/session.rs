@@ -3286,6 +3286,7 @@ struct LockedTarget {
     canonical: PathBuf,
     unmarked: bool,
     owner: Option<[u8; 32]>,
+    counting: std::cell::Cell<Option<crate::sweep::Counting>>,
 }
 
 impl Drop for LockedTarget {
@@ -3297,6 +3298,11 @@ impl Drop for LockedTarget {
 }
 
 impl LockedTarget {
+    fn count_sessions(&self, store: &Store) {
+        self.counting
+            .set(crate::sweep::Counting::start(&self.canonical, store));
+    }
+
     fn sweep_usage(&self, store: &mut Store) -> Option<crate::cas::TargetUsage<'_>> {
         self.canonical.parent()?;
         // Only extend automatic tracking to directories Cargo has marked.
@@ -3307,7 +3313,7 @@ impl LockedTarget {
         {
             return None;
         }
-        crate::sweep::maybe_sweep_target(&self.canonical, store)
+        crate::sweep::maybe_sweep_target(&self.canonical, store, self.counting.take())
     }
 }
 
@@ -3422,6 +3428,7 @@ fn lock_target(
         canonical,
         unmarked,
         owner,
+        counting: Default::default(),
     }))
 }
 
@@ -3884,6 +3891,9 @@ fn supervise_unwatched(
     });
     let accept = server.accept(listener);
     let stops = pass_stops_to(pid);
+    if let Some(target) = target_lock {
+        target.count_sessions(&store);
+    }
     let status = wait_for(&mut child, stops).context("waiting for Cargo")?;
     let mut after = note_cargo_exit(job.name(), cargo_started, status);
     drop(new_target);
@@ -4541,6 +4551,9 @@ fn supervise_once(
     // Stopping this process alone would leave the compilers waiting for
     // answers to their system calls. Pass the signal on and wait.
     let stops = pass_stops_to(child.id());
+    if let Some(target) = target_lock {
+        target.count_sessions(&store);
+    }
     let out = child.stdout.take().unwrap();
     let from: Box<dyn io::Read> = match (master, child_err) {
         (Some(master), _) => Box::new(std::fs::File::from(master)),
