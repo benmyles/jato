@@ -32790,6 +32790,8 @@ enum Scratch {
 }
 
 fn competing_compilers(inspect: bool, spelling: Scratch) {
+    use std::time::{Duration, Instant};
+
     // Leave two levels below the temporary directory. Even beneath
     // /tmp the common ancestor is deep enough for a workspace twin.
     let p = Project {
@@ -32871,17 +32873,24 @@ pub fn attempt(input:TokenStream)->TokenStream {
         };
         c
     };
-    let child = spawn_retry_etxtbsy(
+    let mut child = spawn_retry_etxtbsy(
         build()
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped()),
     );
-    // Release right only while left owns the directory. Keep the owner
-    // blocked until the other compiler has written its library.
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !scratch.is_dir() && std::time::Instant::now() < end {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    // Compiling the proc macro can take most of the first wait on a busy
+    // host. Give right its own deadline once left owns the directory.
+    let mut wait_for = |ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ready() {
+            if child.try_wait().unwrap().is_some() || start.elapsed() >= Duration::from_secs(120) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    };
+    let owned = wait_for(&|| scratch.is_dir());
     drop(start_lock);
     let linked = || {
         ignore::WalkBuilder::new(p.root.join("target/debug"))
@@ -32894,13 +32903,12 @@ pub fn attempt(input:TokenStream)->TokenStream {
                     && f.file_name().to_string_lossy().starts_with("libright-")
             })
     };
-    while !linked() && std::time::Instant::now() < end {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    let ready = linked();
+    let ready = owned && wait_for(&linked);
     drop(finish_lock);
     let result = child.wait_with_output().unwrap();
-    assert!(ready && result.status.success(), "{result:?}");
+    assert!(owned, "left never created the directory: {result:?}");
+    assert!(ready, "right never wrote its library: {result:?}");
+    assert!(result.status.success(), "{result:?}");
     let output = || success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
     assert_eq!(output(), b"true:false");
     assert!(!scratch.exists());

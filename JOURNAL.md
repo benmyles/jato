@@ -1,5 +1,20 @@
 # Work journal
 
+## 2026-12-26 · 0.23.1 checks
+
+The optimized binary at 5bfa8db matched Cargo for 51 commands with seed
+43720615586714. The random runs with stops, lockfile changes and plain
+Cargo steps passed on stable, nightly-2026-11-14 and Rust 1.89.0 with
+seeds 4759417071284, 4759417159918 and 4759429093182. Both modes passed
+the mixed-filesystem checks. The Rust 1.89 toolchain needed its matching
+Clippy component, installed in a private copy.
+
+One scratch-directory test gave the first compiler and the second
+compiler a shared minute. The build succeeded after 76 seconds on the
+busy server. The test now waits separately for the first compiler's
+directory and the second compiler's library. It checks both events before
+accepting the result and reports which one it missed.
+
 ## 2026-12-26 · Workspace drivers under rustup
 
 With `rustc-workspace-wrapper = "clippy-driver"`, Cargo's target probe
