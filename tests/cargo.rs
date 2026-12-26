@@ -28638,6 +28638,7 @@ fn a_sweep_leaves_the_newest_state_of_a_command_for_the_other_checkouts() {
 #[test]
 fn stopping_the_build_ahead_of_a_test_stops_the_command() {
     use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::process::CommandExt;
     if !observes() {
         return;
     }
@@ -28651,13 +28652,22 @@ fn stopping_the_build_ahead_of_a_test_stops_the_command() {
         p.root.join("src/main.rs"),
         "fn main() {}\n#[test] fn never_reached() { println!(\"the test ran\"); }",
     );
-    let mut child = p
-        .command()
-        .args(["test", "--", "--nocapture"])
+    let mut cmd = p.command();
+    cmd.args(["test", "--", "--nocapture"])
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::piped());
+    // A shell running this suite in the background can leave SIGINT
+    // ignored across exec. Model a foreground command for this test.
+    // SAFETY: signal is async-signal-safe and changes only the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
     // Cargo says so when it starts on the package with the build script.
     let mut progress = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();

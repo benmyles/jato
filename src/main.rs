@@ -1,4 +1,5 @@
 mod admission;
+mod agent_kit;
 mod attic;
 mod cas;
 mod command;
@@ -100,6 +101,7 @@ Jato caches Rust compilations across checkouts.
 
   jato dev   check|build|test|bench|run|clippy [CARGO_ARGUMENTS...]
   jato cargo check|build|test|bench|run|clippy [CARGO_ARGUMENTS...]
+  jato install-agent-kit [--uninstall]
 
 Use dev while editing. It favors compile speed, uses a private target in
 each checkout and shares verified results. Bare jato dev means dev build.
@@ -108,6 +110,7 @@ Use cargo for the project's own profiles, target and Cargo settings.
 Dev test skips previous passes with matching code, arguments and observed
 inputs. Cargo test runs every selected test. Programs and benchmarks run live.
 Without filesystem support for file cloning, both modes warn and run plain Cargo.
+Use install-agent-kit to install or refresh the bundled agent skill.
 
   jato dev build -p parser
   jato dev test -p parser --lib
@@ -855,6 +858,14 @@ fn run() -> Result<i32> {
             return say(concat!("jato ", env!("CARGO_PKG_VERSION"), "\n"));
         }
         Some("--help" | "-h" | "help") if args.len() == 1 => return say(HELP),
+        Some("install-agent-kit") => {
+            return match &args[1..] {
+                [] => agent_kit::run(false),
+                [flag] if flag == "--uninstall" => agent_kit::run(true),
+                [flag] if flag == "--help" || flag == "-h" => say(agent_kit::HELP),
+                _ => invalid(&args),
+            };
+        }
         Some("dev") => true,
         Some("cargo") => false,
         Some("__dev_test") if args.len() >= 2 && test_history::from_cargo() => {

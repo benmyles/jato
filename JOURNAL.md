@@ -1,8 +1,8 @@
 # Work journal
 
-## 2026-12-26 · Two commands
+## 2026-12-26 · Two build modes
 
-The API for 0.23.0 has two modes and six actions. Cargo selects and runs
+The build interface for 0.23.0 has two modes and six actions. Cargo selects and runs
 programs, tests and benchmarks. Removed the editor and watcher, direct
 diagnostic and program launch paths, and the maintenance interface.
 
@@ -129,3 +129,18 @@ messages, exit code and program output.
 | Stable | 56133001924595 | 67267911326424 | 20874198371961 |
 | 1.89 | 42295685511286 | 53573733968637 | 2791136507966 |
 | Nightly | 69555584020363 | 4662208608676 | 46514683393734 |
+
+## 2026-12-26 · Agent setup
+
+The executable now embeds the skill. `jato install-agent-kit` updates the
+three client locations and removes recognized duplicate Codex and Pi
+skills. `--uninstall` removes the kit. A copied binary passed eight tests
+with an empty PATH, including repeat installs and removals, shared roots,
+custom Claude settings, protection against substituted links and preservation
+of unrelated files. Cargo's package manifest includes both the installer
+and its embedded skill.
+
+Four background test processes inherited an ignored SIGINT from their
+shell. The interrupt test now starts its child with the foreground signal
+disposition. In foreground and background reruns the command returned
+130 and the test executable never ran.

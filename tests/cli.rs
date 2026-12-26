@@ -36,6 +36,19 @@ fn jato(base: &Path) -> Command {
 }
 
 #[test]
+fn agent_kit_is_self_contained_and_preserves_personal_files() {
+    let temp = project();
+    let result = Command::new("python3")
+        .arg("-B")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/install_skill.py"))
+        .args(["--jato", env!("CARGO_BIN_EXE_jato")])
+        .env("TMPDIR", temp.path())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
 fn old_and_misspelled_commands_explain_migration_without_side_effects() {
     let temp = project();
     let base = temp.path();

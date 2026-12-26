@@ -10,14 +10,23 @@ runtime speed. Use exactly the same command in the main checkout and in
 Git worktrees. Jato handles private build files and shares verified
 compilations across checkouts.
 
-Check `jato --help` when starting work. The CLI has two modes and six
-actions. The old top-level commands have been removed. If a script uses
-one, update the script and its instructions. Use plain Cargo for other
-actions, or when Jato is unavailable.
+Check `jato --version` and `jato --help` when starting work. The two-mode
+API starts with 0.23. Older installations can accept similar commands
+with different behavior. Update scripts and instructions that use removed
+commands. Use plain Cargo for other actions or if the installed version
+cannot provide the required behavior.
 
 If Jato warns that it cannot verify file cloning, it runs plain Cargo
 with your arguments. Expect Cargo's own profile, target and live tests.
 The build has already run. Check its exit status before retrying.
+
+## Agent setup
+
+When asked to install or refresh Jato instructions, run
+`jato install-agent-kit`. It replaces old Jato skills with the version
+bundled in the binary. Use `jato install-agent-kit --uninstall` to remove
+them. Both commands work outside a checkout. Installing the executable
+alone leaves agent instructions unchanged.
 
 ## Choose the next command
 

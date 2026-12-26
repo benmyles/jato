@@ -1,8 +1,10 @@
-# Updating tools for the two-command API
+# Updating tools for Jato 0.23
 
 Update every invocation in scripts, aliases, editor tasks, agent instructions
 and CI configuration. Removed commands exit with status 2 and a migration
-message. Run `jato --help` to check the installed interface.
+message. Run `jato --version` and `jato --help` to check the installed
+interface. The new behavior starts with 0.23. Updating the skill alone
+does not replace the executable.
 
 | Previous use | Current command |
 | --- | --- |
@@ -36,4 +38,16 @@ stay local.
 
 Keep existing caches. The new observation generation retires incompatible
 records. Initial builds can take longer while Jato records the new ones.
-Refresh installed skills from this checkout with `./scripts/install-skill`.
+
+## Updating coding agents
+
+`just install` now installs only the binary. After updating the executable,
+replace any separate skill-install step with `jato install-agent-kit`. It
+uses the bundled instructions for Claude Code, Codex, Pi and Antigravity
+CLI. Save personal edits outside Jato’s skill file before upgrading.
+There is no force flag. Matching files are left intact and old Jato
+copies are replaced or retired.
+
+Use `jato install-agent-kit --uninstall` to remove the kit independently
+of the binary. See [agent setup](../README.md#agent-setup) for paths,
+shared directories and cleanup behavior.

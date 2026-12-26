@@ -22,6 +22,10 @@ target need filesystems that support it. Jato checks by cloning a temporary
 file. If it cannot verify support, it warns once and runs plain Cargo.
 Both modes then use Cargo's profile, target and live tests.
 
+For coding agents, run `jato install-agent-kit` once after installing
+Jato and again after upgrades. [Agent setup](#agent-setup) covers the
+installation paths and removal.
+
 ## While editing
 
 ```sh
@@ -104,11 +108,10 @@ Building from source requires Rust 1.89 or newer and a C compiler.
 cargo install --locked --git https://github.com/benmyles/jato
 ```
 
-In this checkout, `./scripts/install-bin` installs the binary and
-`./scripts/install-skill` installs the [agent skill](skills/jato/SKILL.md).
-Use `--force` on the skill installer after reviewing any local edits.
+From this checkout, `just install` or `./scripts/install-bin` installs the
+executable. Check the installation with `jato --version`.
 
-**The command API changed.** Update tools, scripts and workflows using
+**The command API changed in 0.23.** Update tools, scripts and workflows using
 [the migration guide](docs/upgrading.md). See `jato --help` for the
 current interface.
 
@@ -116,3 +119,29 @@ Use a private cache on local storage. Its default location is
 `$XDG_CACHE_HOME/jato`, usually `~/.cache/jato`. Set `JATO_CACHE_DIR`
 to choose another directory and `JATO_MAX_SIZE` to set a cache budget.
 For a trace of a build, set `JATO_LOG=debug`.
+
+## Agent setup
+
+Run either command from any directory. The [skill](skills/jato/SKILL.md)
+is part of the executable. Setup needs no project, Cargo, Python, network
+access or filesystem cloning.
+
+```sh
+jato install-agent-kit              # Install or update
+jato install-agent-kit --uninstall  # Remove
+```
+
+| Client | Installed file |
+| --- | --- |
+| Claude Code | `~/.claude/skills/jato/SKILL.md` |
+| Codex and Pi | `~/.agents/skills/jato/SKILL.md` |
+| Antigravity CLI | `~/.gemini/antigravity-cli/skills/jato/SKILL.md` |
+
+`CLAUDE_CONFIG_DIR` overrides `~/.claude`. Setup replaces existing Jato
+skill files, including local edits. Repeating it leaves identical copies
+untouched. Both commands remove duplicate copies identified as Jato in
+`~/.codex/skills/jato/` and `~/.pi/agent/skills/jato/`. Other files,
+project instructions, agent settings and build caches stay in place.
+Skill roots may be shared by symlink. Jato refuses links at the individual
+`jato` directory or `SKILL.md` file. Restart or reload a running agent
+to pick up the changes.

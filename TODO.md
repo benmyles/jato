@@ -1,7 +1,7 @@
 # Jato engineering checklist
 
 [The reliability checklist](docs/reliability.md) tracks the implementation,
-qualification and delivery of the two public modes. The [work journal](JOURNAL.md)
+qualification and delivery of both build modes and the agent kit. The [work journal](JOURNAL.md)
 records measurements and reproducible seeds.
 
 ## Development feedback

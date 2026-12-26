@@ -1,9 +1,10 @@
 # Jato reliability checklist
 
-The public commands are `jato dev` for fast feedback and `jato cargo` for
+The two build modes are `jato dev` for fast feedback and `jato cargo` for
 the project's own settings and fresh test results. Cargo owns the plan.
 A development skip reports historical evidence. Only live tests supply
-the release verdict.
+the release verdict. Account setup has its own command,
+`jato install-agent-kit [--uninstall]`.
 
 ## 1. Define the two workflows
 
@@ -13,6 +14,8 @@ the release verdict.
 - [x] Preserve explicit package, feature, profile and test selections.
 - [x] Set a fast dev profile for the workspace and dependencies. Measure it on Olo.
 - [x] Update the documentation, agent skill, benchmarks and upgrade path.
+- [x] Embed the skill in the binary and remove the standalone installer and its Just recipe.
+- [x] Test installation, automatic replacement and removal from a copied executable.
 
 ## 2. Isolate writable build state
 
