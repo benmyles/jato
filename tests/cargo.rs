@@ -3375,6 +3375,63 @@ fn a_restored_program_gets_the_callers_execute_bits_after_a_mixed_build() {
     }
 }
 
+/// A linker that takes write permission away still leaves the execute
+/// bits the caller's mask gave the program.
+#[test]
+fn a_read_only_program_gets_the_callers_execute_bits_after_a_mixed_build() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    for (first, second) in [(0o022, 0o033), (0o033, 0o022)] {
+        let p = Project::whole();
+        let linker = p.temp.path().join("cc");
+        write(
+            &linker,
+            r#"#!/bin/sh
+cc "$@" || exit $?
+prev=
+for arg do
+    if [ "$prev" = -o ]; then
+        exec chmod a-w "$arg"
+    fi
+    prev="$arg"
+done
+exit 1
+"#,
+        );
+        fs::set_permissions(&linker, fs::Permissions::from_mode(0o755)).unwrap();
+        let build = |program: &Path, target: &Path, mask, args: &[&str]| {
+            let mut cmd = p.command_with(program, &p.root);
+            cmd.env("CARGO_TARGET_DIR", target).env(
+                "CARGO_ENCODED_RUSTFLAGS",
+                format!("-Clinker={}", linker.display()),
+            );
+            run_under_mask(cmd, mask, args);
+            fs::metadata(target.join("debug/app"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let target = p.root.join("target");
+        let jato = Path::new(env!("CARGO_BIN_EXE_jato"));
+        let args = ["build", "-p", "app"];
+        let old = build(jato, &target, first, &["build", "-p", "app", "--offline"]);
+        build(jato, &target, second, &args);
+        fs::remove_dir_all(&target).unwrap();
+        let got = build(jato, &target, second, &args);
+        let expected = build(
+            env!("CARGO").as_ref(),
+            &p.temp.path().join("alone"),
+            second,
+            &args,
+        );
+        assert_ne!(old, expected);
+        assert_eq!(got, expected, "{first:o} then {second:o}");
+    }
+}
+
 /// Across checkouts with different umasks and unpacked split-debuginfo, a
 /// workspace crate that uses a procedural macro is measured against another
 /// mask's told result, adopts its archive and debug files with the caller's
