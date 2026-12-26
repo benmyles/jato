@@ -14,6 +14,7 @@ use crate::manifest::{Env, Manifest};
 use crate::observe::{self, Report, Scopes};
 use crate::own_tree::NewTarget;
 use crate::roots::{Root, Roots, canonical_target};
+use crate::sweep::After as SweepAfter;
 use crate::target_lock::WorkspaceUse;
 use crate::wire::{self, Reader, Writer};
 use anyhow::{Context, Result, bail};
@@ -3303,7 +3304,11 @@ impl LockedTarget {
             .set(crate::sweep::Counting::start(&self.canonical, store));
     }
 
-    fn sweep_usage(&self, store: &mut Store) -> Option<crate::cas::TargetUsage<'_>> {
+    fn sweep_usage(
+        &self,
+        store: &mut Store,
+        after: SweepAfter,
+    ) -> Option<crate::cas::TargetUsage<'_>> {
         self.canonical.parent()?;
         // Only extend automatic tracking to directories Cargo has marked.
         // A command may have failed before creating the requested target.
@@ -3313,7 +3318,7 @@ impl LockedTarget {
         {
             return None;
         }
-        crate::sweep::maybe_sweep_target(&self.canonical, store, self.counting.take())
+        crate::sweep::maybe_sweep_target(&self.canonical, store, after, self.counting.take())
     }
 }
 
@@ -3494,7 +3499,7 @@ fn finish_hit(
     lookup_done: Instant,
 ) {
     let replied = Instant::now();
-    let usage = target_lock.and_then(|target| target.sweep_usage(store));
+    let usage = target_lock.and_then(|target| target.sweep_usage(store, SweepAfter::Hit));
     let swept = Instant::now();
     let busy = store.settle_build(usage);
     let finished = Instant::now();
@@ -3741,7 +3746,7 @@ impl AfterCargo<'_> {
     }
 
     fn finish(&mut self, target_lock: Option<&LockedTarget>, store: &mut Store) {
-        let usage = target_lock.and_then(|target| target.sweep_usage(store));
+        let usage = target_lock.and_then(|target| target.sweep_usage(store, SweepAfter::Cargo));
         self.mark("sweep");
         let busy = store.settle_build(usage);
         self.mark("settle");

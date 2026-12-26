@@ -8,6 +8,8 @@ One reader starts counting blocks in finished compiler sessions when a sweep fal
 
 Four alternating pairs of edits to a Cargo library, with 144 existing sessions of 192 files each, took a median 93.5 ms for the scan after Cargo without the reader and 11.5 ms with it. All 144 counts could be used each time. Both builds reported 145 directories and 123,699,200 bytes. The commands took about 2.65 billion instructions either way.
 
+Whole hits spent 31 seconds sweeping Olo’s targets and 102 seconds on ShiftUp’s. With disk space to spare a hit leaves sweeping for the next build, up to a grace period or an hour since the last sweep, whichever comes first. A hit that skips the sweep leaves that time alone. An explicit interval still applies to every command.
+
 ## 2026-12-26 · Jato 0.22.341 · Carrying an earlier build’s inputs in order
 
 Mark the inputs of retained compilers and the probes Cargo still needs, then merge them in the earlier record’s path order. Those paths form a sorted run when the new record orders all its inputs. Each name still takes its compiler observations first, then Cargo’s probe, then its other readers.

@@ -1274,12 +1274,32 @@ pub(crate) fn overlay_sweep_due(overlay_dir: &Path, interval: Duration, now: Sys
     }
 }
 
+pub(crate) enum After {
+    Hit,
+    Cargo,
+}
+
+impl After {
+    /// A whole hit adds no incremental state. When there is room it can
+    /// leave the next sweep to a build, up to one grace period or one
+    /// hour. Leave the last sweep time alone so hits cannot put it off
+    /// indefinitely, and keep any explicit interval.
+    fn interval(&self, usual: Duration, grace: Duration, explicit: bool, room: bool) -> Duration {
+        if matches!(self, Self::Hit) && !explicit && room {
+            usual.max(grace.min(Duration::from_secs(3600)))
+        } else {
+            usual
+        }
+    }
+}
+
 /// Opportunistically sweep `target` after a build finishes, throttled per
 /// target directory via the `targets` table in `index-v3.mdbx` (zero lock
 /// files created).
 pub fn maybe_sweep_target<'a>(
     target: &'a Path,
     store: &mut crate::cas::Store,
+    after: After,
     counting: Option<Counting>,
 ) -> Option<crate::cas::TargetUsage<'a>> {
     let keep = keep_incremental();
@@ -1298,17 +1318,27 @@ pub fn maybe_sweep_target<'a>(
         }
     }
     let started = Instant::now();
+    let room = crate::cas::filesystem_deficit(target) == Some(0);
+    let grace = incremental_grace();
+    let next = after.interval(
+        interval,
+        grace,
+        env::var_os("JATO_SWEEP_INTERVAL").is_some(),
+        room,
+    );
+    if next > interval && !store.target_sweep_due(target, next) {
+        return None;
+    }
     // The newest state of a command is what other checkouts start from. It
     // stays for as long as state is kept at all, unless room is short.
-    let copies = (crate::command::saved_state_wanted()
-        && crate::cas::filesystem_deficit(target) == Some(0))
-    .then(|| crate::elsewhere::Copies::of(store, target))
-    .flatten();
+    let copies = (crate::command::saved_state_wanted() && room)
+        .then(|| crate::elsewhere::Copies::of(store, target))
+        .flatten();
     let sizes = counting.map(Counting::ready).unwrap_or_default();
     let (summary, reclaim, deferred) = measured_target_sweep(
         target,
         keep,
-        incremental_grace(),
+        grace,
         max_age,
         max_bytes,
         SystemTime::now(),
@@ -2470,6 +2500,23 @@ mod tests {
         fs::remove_file(&lock).unwrap();
         fs::write(&lock, b"").unwrap();
         assert!(check().is_some());
+    }
+
+    #[test]
+    fn hits_without_new_state_still_sweep_hourly_or_on_request() {
+        let usual = Duration::from_secs(DEFAULT_SWEEP_INTERVAL_SECS);
+        let hour = Duration::from_secs(3600);
+        let short = Duration::from_secs(600);
+        let long = Duration::from_secs(7200);
+        assert_eq!(After::Hit.interval(usual, long, false, true), hour);
+        assert_eq!(After::Hit.interval(usual, short, false, true), short);
+        assert_eq!(After::Hit.interval(usual, hour, true, true), usual);
+        assert_eq!(After::Hit.interval(usual, hour, false, false), usual);
+        assert_eq!(
+            After::Hit.interval(Duration::ZERO, hour, true, true),
+            Duration::ZERO
+        );
+        assert_eq!(After::Cargo.interval(usual, hour, false, true), usual);
     }
 
     #[test]
