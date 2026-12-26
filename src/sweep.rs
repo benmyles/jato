@@ -2505,12 +2505,21 @@ mod tests {
         let one = crate::ofd_lock::OfdLock::try_lock(&store.dir, "plans", 2)
             .unwrap()
             .unwrap();
+        // SAFETY: zero names the calling thread for both queries.
+        let priority = || unsafe {
+            (
+                libc::getpriority(libc::PRIO_PROCESS, 0),
+                libc::syscall(libc::SYS_ioprio_get, 1, 0),
+            )
+        };
+        let inherited = priority();
         retired::tend(&store, &stop);
         assert!(stage.exists());
         drop(one);
         retired::tend(&store, &stop);
         assert!(!stage.exists());
         assert!(next.join("s-aaa-bbb-working/dep-graph.bin").exists());
+        assert_eq!(priority(), inherited);
     }
 
     #[cfg(target_os = "linux")]
