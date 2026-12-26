@@ -20995,6 +20995,106 @@ fn a_source_can_name_a_file_in_the_host_profile_from_the_workspace() {
     }
 }
 
+/// A library that a script's Cargo compiles for a machine it names loads
+/// its macro from the profile beside that machine's directory. By either
+/// name the macro is a file of the build, and no condition on what an
+/// empty target holds.
+#[test]
+fn a_macro_beside_the_named_target_of_a_scripts_cargo_is_the_builds_own() {
+    if !observes() {
+        return;
+    }
+    for place in ["target/carried", "out"] {
+        let p = Project::whole();
+        let populate = |root: &Path| {
+            nested_project(
+                &p,
+                root,
+                &r#"use std::{env, fs, process::Command};
+fn main() {
+    let dir = PLACE;
+    fs::create_dir_all(&dir).unwrap();
+    let triple = env::var("TARGET").unwrap();
+    let status = Command::new(env::var_os("CARGO").unwrap())
+        .args(["build", "-q", "--release", "--offline", "-p", "inner", "--bin", "inner"])
+        .args(["--target", &triple, "--target-dir", &dir])
+        .status().unwrap();
+    assert!(status.success());
+    let result = Command::new(format!("{dir}/{triple}/release/inner")).output().unwrap();
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(result.stdout).unwrap());
+    println!("cargo:rerun-if-changed=inner");
+}"#
+                .replace(
+                    "PLACE",
+                    match place {
+                        "out" => r#"format!("{}/nested", env::var("OUT_DIR").unwrap())"#,
+                        _ => r#"String::from("target/carried")"#,
+                    },
+                ),
+                &[
+                    (
+                        "Cargo.toml",
+                        "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nuser={path='user'}\n",
+                    ),
+                    ("src/main.rs", r#"fn main(){print!("{}",user::said());}"#),
+                    (
+                        "user/Cargo.toml",
+                        "[package]\nname='user'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmac={path='../mac'}\nleaf={path='../leaf'}\n",
+                    ),
+                    (
+                        "user/src/lib.rs",
+                        "pub fn said()->String{format!(\"{}{}\",mac::word!(),leaf::WORD)}",
+                    ),
+                    (
+                        "leaf/Cargo.toml",
+                        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+                    ),
+                    ("leaf/src/lib.rs", "pub const WORD:&str=\"-leaf\";"),
+                    (
+                        "mac/Cargo.toml",
+                        "[package]\nname='mac'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+                    ),
+                    (
+                        "mac/src/lib.rs",
+                        "#[proc_macro]\npub fn word(_:proc_macro::TokenStream)->proc_macro::TokenStream{\"\\\"one\\\"\".parse().unwrap()}",
+                    ),
+                ],
+            );
+            write(
+                root.join("Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['inner','inner/user','inner/leaf','inner/mac']\n",
+            );
+        };
+        populate(&p.root);
+        let run = |root: &Path, want: &[u8]| {
+            let out = success(p.command_in(root).env("JATO_LOG", "debug").arg("build"));
+            let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                success(&mut Command::new(root.join("target/debug/app"))).stdout,
+                want,
+                "{trace}"
+            );
+            trace
+        };
+        let first = run(&p.root, b"one-leaf");
+        assert_eq!(p.count("build_stored"), 1, "{place}: {first}");
+        p.clean();
+        let back = run(&p.root, b"one-leaf");
+        assert_eq!(p.count("build_hit"), 1, "{place}: {back}");
+        assert_as_from_nothing(&p, &p.root.join("target"), "alone");
+        // An edit of the macro has the library made again, in place and
+        // where nothing is.
+        write(
+            p.root.join("inner/mac/src/lib.rs"),
+            "#[proc_macro]\npub fn word(_:proc_macro::TokenStream)->proc_macro::TokenStream{\"\\\"two\\\"\".parse().unwrap()}",
+        );
+        let edited = run(&p.root, b"two-leaf");
+        assert_eq!(p.count("build_stored"), 2, "{place}: {edited}");
+        p.clean();
+        run(&p.root, b"two-leaf");
+    }
+}
+
 /// The directory a script makes can be the target directory itself of a
 /// Cargo that builds for a machine named on its command line. What that
 /// Cargo builds to run here, a build script, goes into a profile directly

@@ -10588,6 +10588,18 @@ impl Parts {
         let apart = cargo && !manifest.outputs.is_empty();
         let mut examined = Vec::with_capacity(manifest.inputs.len());
         let mut listed = HashSet::new();
+        // What a compiler searched beside its target directory has a name
+        // from there too (`HostSearch`). Where that leads to a file or a
+        // directory the record also names by itself, one is enough.
+        let beside = |input: &Input| input.root == roots::TARGET && input.path.starts_with("..");
+        let named: HashSet<Place> = if manifest.inputs.iter().any(beside) {
+            (manifest.inputs.iter())
+                .filter(|input| input.root != roots::ORIGINAL && !beside(input))
+                .filter_map(|input| place(input.root, &input.path))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         for (index, input) in manifest.inputs.iter().enumerate() {
             if input.root == roots::ORIGINAL
                 && matches!(input.state, State::Dir(None, _))
@@ -10601,6 +10613,14 @@ impl Parts {
             // path and a second condition on its original spelling.
             let at = if input.root == roots::ORIGINAL {
                 Some((input.root, input.path.clone()))
+            } else if beside(input) {
+                // Below a directory of this build it is known by its
+                // place there, like whatever wrote it.
+                from.join(input.root, &input.path).map(|path| {
+                    let path = crate::roots::lexical(&path);
+                    let (root, rest) = to.split(&path);
+                    (root, rest.to_owned())
+                })
             } else {
                 place(input.root, &input.path)
             };
@@ -10608,6 +10628,9 @@ impl Parts {
                 lost = true;
                 continue;
             };
+            if beside(input) && named.contains(&at) {
+                continue;
+            }
             let nothing_found = observe::listing_digest(Vec::new());
             // A compiler of a script's own Cargo may have that Cargo's
             // directory for its target directory, somewhere below this

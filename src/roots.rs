@@ -105,7 +105,7 @@ pub fn is_own_jato_path(path: &Path) -> bool {
 
 /// Compare spellings only. Opening a path still requires the kernel's
 /// resolution of links and parent components.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut norm = PathBuf::new();
     for component in path.components() {
