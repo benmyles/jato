@@ -2741,6 +2741,22 @@ fn go_by_finds(
     true
 }
 
+/// A file already present in the target can be an input to the script
+/// or to its compiler. A unit's own outputs, directories and Cargo's
+/// note of when it started the script do not supply such an input.
+pub(crate) fn unguarded_target_read(record: &Manifest, input: &crate::manifest::Input) -> bool {
+    input.root == roots::TARGET
+        && matches!(
+            input.state,
+            State::File(..) | State::Update(..) | State::Replaced
+        )
+        && crate::command::script_transcript(&input.path) != Some("script_timestamp")
+        && !record
+            .outputs
+            .iter()
+            .any(|o| o.root == roots::TARGET && o.path == input.path)
+}
+
 // A direct plan never runs the build script. Carry what the observed script
 // actually read into its structural guards, even when it emitted only env
 // directives or the watched directory was empty. A missing observation
@@ -2783,6 +2799,9 @@ pub(crate) fn observed_plan_guards(
             // macro fixture outside the checkout. The recorded unit's
             // workspace sources alone cannot prove it fresh.
             if input.root == roots::TARGET {
+                if is_script && unguarded_target_read(record, input) {
+                    return Err("script_target_input");
+                }
                 continue;
             }
             if input.path.components().any(|c| c.as_os_str() == ".git")

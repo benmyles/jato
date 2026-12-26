@@ -170,6 +170,9 @@ pub(crate) const DIAG_EXTERN_EPOCH: u32 = 77;
 // Earlier plans could keep directives after an edit to a build script's
 // modules or build dependencies. Only relearn plans with a script.
 pub(crate) const SCRIPT_PLAN: u32 = 1 << 8;
+// This linked unit read a target file the script's compiler graph
+// cannot verify. It may still serve an ordinary test compilation.
+pub(crate) const UNCHECKED_TARGET_READ: u32 = 1 << 9;
 // Direct compiler plans include the manifest at each declared path
 // even when the dependency has changed its library name.
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";

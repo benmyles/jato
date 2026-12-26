@@ -59357,6 +59357,127 @@ fn a_comment_in_another_checkout_keeps_this_scripts_compilation() {
 }
 
 #[cfg(target_os = "linux")]
+fn script_answer_project() -> Project {
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    write(
+        p.root.join("src/lib.rs"),
+        r#"const _: () = assert!(env!("ANSWER").as_bytes()[0] != b'9', "nine");
+           #[test] fn answer() { println!("says {}", env!("ANSWER")); }"#,
+    );
+    p
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_direct_test_checks_a_script_compiled_from_its_earlier_output() {
+    if !observes() {
+        return;
+    }
+    let p = script_answer_project();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(out.join("word.rs"), "\"a\"").unwrap();
+            println!("cargo:rustc-env=ANSWER=a");
+        }"#,
+    );
+    success(
+        p.command_with(Path::new(env!("CARGO")), &p.root)
+            .args(["test", "--lib", "--no-run"]),
+    );
+    let file = find_out_dir(&p.root.join("target"), "word.rs").join("word.rs");
+    write(
+        p.root.join("build.rs"),
+        &format!(
+            r#"fn main() {{
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=ANSWER={{}}", include!({file:?}));
+        }}"#
+        ),
+    );
+    let test = |want: &str| {
+        let result = success(p.command().env("JATO_CACHE_TESTS", "0").args([
+            "test",
+            "-p",
+            "app",
+            "--lib",
+            "--",
+            "--nocapture",
+        ]));
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains(want),
+            "{result:?}"
+        );
+    };
+    test("says a");
+    write(&file, "\"b\"");
+    test("says b");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_direct_check_depends_on_a_dot_d_file_used_to_compile_a_script() {
+    if !observes() {
+        return;
+    }
+    let p = script_answer_project();
+    let file = p.root.join("target/extra.d");
+    write(&file, "a");
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[build-dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        &format!("pub const WORD: &str = include_str!({file:?});"),
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=ANSWER={}", leaf::WORD);
+        }"#,
+    );
+    p.run(&["diag", "-p", "app"]);
+    write(&file, "9");
+    let output = p.command().args(["diag", "-p", "app"]).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(format!("{output:?}").contains("nine"), "{output:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_direct_check_depends_on_an_archive_a_script_read_in_the_target() {
+    if !observes() {
+        return;
+    }
+    let p = script_answer_project();
+    let file = p.root.join("target/libword.a");
+    fs::create_dir_all(p.root.join("target")).unwrap();
+    fs::write(&file, script_archive(&p, "early11")).unwrap();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let bytes = std::fs::read("target/libword.a").unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            println!("cargo:rerun-if-changed=target/libword.a");
+            println!("cargo:rustc-env=ANSWER={}", if text.contains("other33") { "9" } else { "a" });
+        }"#,
+    );
+    p.run(&["diag", "-p", "app"]);
+    fs::write(&file, script_archive(&p, "other33")).unwrap();
+    let output = p.command().args(["diag", "-p", "app"]).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(format!("{output:?}").contains("nine"), "{output:?}");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_direct_check_depends_on_what_made_a_script_with_another_name() {
     if !observes() {

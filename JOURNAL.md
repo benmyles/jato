@@ -32,6 +32,8 @@ In a copy of ShiftUp’s workspace I added the first file in a crate’s `exampl
 
 ## 2026-12-26 · Jato 0.22.341 · What made a build script
 
+One script included a source from an earlier run’s `OUT_DIR`. Another used a library that included a file ending in `.d`. A third read an archive by a relative name in the target. After an edit Jato still ran the old test or reported no errors where Cargo found one. A linked plan now says when the compiler read a target file that the check of a script cannot account for. This and a script’s own read of such a file leave the command to Cargo. In the trial cache for ShiftUp I found no such file among the inputs of 162 compilations of scripts, 808 other compilations and 11 script runs.
+
 After an edit to a module of `build.rs`, a direct test still printed the old value. A build or check could run the script again without changing the plan of that test. After an edit to a build dependency, `jato diag` reported no errors in a crate that no longer compiled.
 
 A script’s record now names the executable by its unit directory and digest. Direct tests and checks follow that pair to the compiler’s observations, then follow the local libraries and macros it read by file name and digest. Each checkout keeps its own observations as well as a copy for a checkout that restored the build. A comment in one checkout can leave the program unchanged without displacing another checkout’s plan. Only plans that take a script’s output need the new guard. An unchanged whole build from an earlier Jato still works.

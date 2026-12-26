@@ -599,7 +599,7 @@ impl BuildPlan {
         let plan = Self::from_body(&raw)?;
         let expected = plan_version(&plan.args, &plan.required_overrides)
             | crate::diag::script_version(plan.out_dir_rel.as_deref());
-        (plan.version == expected
+        (plan.version & !crate::command::UNCHECKED_TARGET_READ == expected
             && (plan.out_dir_rel.is_none()
                 || crate::diag::has_script_guard(&plan.guard_files, &plan.package_manifest)))
         .then_some(plan)
@@ -1886,6 +1886,22 @@ pub fn prepare_unit_plan(
         exec_target,
     };
 
+    // The script check follows only the crate artifacts in target_deps.
+    // Compare the list with what the compiler read. Even a .d file can
+    // be a source, and target_deps deliberately leaves those out.
+    if (script || plan.library())
+        && manifest.inputs.iter().any(|input| {
+            crate::diag::unguarded_target_read(manifest, input)
+                && (artifact_crate_name(&input.path).is_none()
+                    || plan
+                        .target_deps
+                        .binary_search_by(|d| d.rel_path.cmp(&input.path))
+                        .is_err())
+        })
+    {
+        plan.version |= crate::command::UNCHECKED_TARGET_READ;
+    }
+
     if script {
         if plan.target_kind != "bin" {
             return;
@@ -1926,7 +1942,8 @@ pub fn prepare_unit_plan(
             .get_check_plan(&ws_key)
             .and_then(|b| BuildPlan::decode_indexed(&b, &ws_key, &canon_work));
         if let Some(existing) = existing_ws {
-            if crate::plans::fresh_enough(existing.recorded_at_secs, plan.recorded_at_secs)
+            if existing.version == plan.version
+                && crate::plans::fresh_enough(existing.recorded_at_secs, plan.recorded_at_secs)
                 && existing.target_alias == plan.target_alias
                 && existing.marker == plan.marker
                 && existing.compiler_messages == plan.compiler_messages
@@ -2747,7 +2764,8 @@ fn check_script_plan(
     let mut checked = HashSet::new();
     let mut declared = None;
     while let Some((plan, moved)) = pending.pop() {
-        if plan.sources.is_empty()
+        if plan.version & crate::command::UNCHECKED_TARGET_READ != 0
+            || plan.sources.is_empty()
             || now_secs().saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS
             || check_plan_guards(&plan, work, store, moved, shared).is_err()
             || shared.script_sources_changed(&plan.sources, work, store)
@@ -5410,7 +5428,7 @@ pub fn try_run_direct_test(
         (!dirty.contains(idx) && plans[*idx].compiler_messages)
             || (!parsed.quiet && plans[*idx].script_warnings)
             // Only Cargo can aggregate dependency warnings across a package.
-            || (plans[*idx].version & !crate::command::SCRIPT_PLAN == crate::command::TEST_EXTERN_EPOCH && plans[*idx].args.iter().any(|a| a == b"--json=unused-externs"))
+            || (plans[*idx].version & !(crate::command::SCRIPT_PLAN | crate::command::UNCHECKED_TARGET_READ) == crate::command::TEST_EXTERN_EPOCH && plans[*idx].args.iter().any(|a| a == b"--json=unused-externs"))
     }) {
         fallback_log(
             &mut store,
