@@ -20406,6 +20406,18 @@ fn cargo_is_given_its_tokens_by_name_unless_something_says_how_many() {
     let third = p.temp.path().join("third");
     build(&third, &[], None);
     assert_eq!(program(&third), "one:handed down\n");
+    // Cargo reads a quoted key in the same way. An unrelated alias
+    // containing the word include says nothing about the job count.
+    write(
+        p.root.join(".cargo/config.toml"),
+        r#"build."jo\u0062s" = 2
+[alias]
+lint = "test -- --include-ignored"
+"#,
+    );
+    let quoted = p.temp.path().join("quoted");
+    build(&quoted, &[], None);
+    assert_eq!(program(&quoted), "one:handed down\n");
 }
 
 /// A build has more files than a process may hold open at once.
