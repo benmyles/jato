@@ -4076,9 +4076,9 @@ impl Job {
         Some((argv, seen))
     }
 
-    /// The compiler's private directory is excluded in its own observer.
-    /// Cargo makes the directory for it. Only Cargo's own look there
-    /// belongs with its locks and caches.
+    /// The observer cannot skip names containing `..`. The configured
+    /// target itself can have one, so compare the two names below it.
+    /// A script's Cargo can also start rustc without our wrapper.
     fn recorded_path<'a>(
         &self,
         path: &'a Path,
@@ -4088,15 +4088,21 @@ impl Job {
             return None;
         }
         let (root, rest) = self.roots.split(path);
-        if root == roots::TARGET
-            && access.cargo_only
-            && !access.read
-            && rest
-                .components()
-                .take(3)
-                .any(|c| c.as_os_str() == "incremental")
-        {
-            return None;
+        if root == roots::TARGET && !crate::mount::has_parent(rest) {
+            if let Some(dir) = &self.facts.incremental
+                && let (roots::TARGET, state) = self.roots.split(dir)
+                && rest.starts_with(state)
+            {
+                return None;
+            }
+            if access.state_only
+                && rest
+                    .components()
+                    .take(3)
+                    .any(|c| c.as_os_str() == "incremental")
+            {
+                return None;
+            }
         }
         Some((root, rest))
     }

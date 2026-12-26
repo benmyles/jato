@@ -59,7 +59,9 @@ That workspace on a copy of its sources, with a cache of its own, 16 compilers a
 
 A build script read `.global-cache-list`. We changed the word in it from `first` to `other`, cleaned the target and built again. Jato put back a program that printed `first`. The same happened with a script reading `target/generated/incremental/word` and with a compiler reading `.package-cache-data` through `include_str!` with whole builds off.
 
-Jato now checks who used names beginning with `.global-cache` or `.package-cache`, names matching `.cargo-*lock` and directories named `incremental` in the first three levels of the target. The compiler’s own saved state is set aside in its observer. A file a script or compiler read under one of these names is an input.
+Jato now checks who used names beginning with `.global-cache` or `.package-cache`, names matching `.cargo-*lock` and directories named `incremental` in the first three levels of the target. A file a script or compiler reads under one of these names is an input.
+
+With the target set to `../artifacts`, a compiler’s private lock ended up among the outputs and prevented a restore. The same lock was put back in an empty target when a script started Cargo without the wrapper. Jato now compares the compiler’s state directory relative to the target. Without the wrapper it checks the running compiler against the ones beside Cargo and uses that compiler’s own `-C incremental` directory. The empty target got 35 files instead of 36, with no lock.
 
 We kept the existing versions for whole builds and compilations. An older build or compilation that missed such an input can still give the old answer until its record is replaced. For a project that used one of these names, `jato gc 0` clears the entire cache at once, including records for other projects that share it.
 

@@ -11731,6 +11731,83 @@ fn a_scripts_own_file_named_like_cargos_global_cache_is_an_input() {
     }
 }
 
+/// With no wrapper the whole build sees rustc's private files as well
+/// as its outputs. Only the outputs belong in an empty target.
+#[test]
+fn a_scripts_cargo_can_run_an_incremental_compiler_without_the_wrapper() {
+    if !observes() {
+        return;
+    }
+    for cache in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("inner/Cargo.toml"),
+            "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+        );
+        write(
+            p.root.join("inner/src/main.rs"),
+            r#"fn main(){print!("{}",include_str!(env!("WORD_FILE")));}"#,
+        );
+        success(p.command_with(env!("CARGO").as_ref(), &p.root).args([
+            "generate-lockfile",
+            "--offline",
+            "--manifest-path",
+            "inner/Cargo.toml",
+        ]));
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,process::Command};
+fn main() {
+    println!("cargo:rerun-if-changed=inner/src/main.rs");
+    let status = Command::new(env::var_os("CARGO").unwrap())
+        .args(["build","--offline","-q","--locked","--manifest-path","inner/Cargo.toml",
+               "--target-dir","target/inside"])
+        .env_remove("RUSTC_WRAPPER").env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env("WORD_FILE",env::current_dir().unwrap().join("target/generated/incremental/word"))
+        .env("CARGO_INCREMENTAL","1").status().unwrap();
+    assert!(status.success());
+    let answer = Command::new("target/inside/debug/inner").output().unwrap();
+    assert!(answer.status.success());
+    println!("cargo:rustc-env=ANSWER={}",String::from_utf8(answer.stdout).unwrap());
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}",env!("ANSWER"));}"#,
+        );
+        let build = |word: &[u8], stored, hits| {
+            let out = success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", cache)
+                    .env("JATO_SEED", "0")
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-q"]),
+            );
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(app_says(&p.root), word, "{log}");
+            assert_eq!(p.count("build_stored"), stored, "{log}");
+            assert_eq!(p.count("build_hit"), hits, "{log}");
+        };
+        let state = || {
+            fs::read_dir(p.root.join("target/inside/debug/incremental"))
+                .is_ok_and(|mut entries| entries.next().is_some())
+        };
+        // A source that only this rustc reads, in a directory of the
+        // same name outside the one the compiler uses for its state.
+        let input = p.root.join("target/generated/incremental/word");
+        write(&input, "first");
+        build(b"first", 1, 0);
+        assert!(state());
+        p.clean();
+        write(&input, "first");
+        build(b"first", 1, 1);
+        assert!(!state());
+        p.clean();
+        write(&input, "other");
+        build(b"other", 2, 1);
+    }
+}
+
 #[test]
 fn a_script_can_keep_its_own_input_in_a_directory_named_incremental() {
     if !observes() {

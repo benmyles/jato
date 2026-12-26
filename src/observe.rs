@@ -351,6 +351,9 @@ pub struct Access {
     /// Each of those Cargos was seen to be building. What one that lists
     /// a package or makes an archive reads of Git can be in its answer.
     pub(crate) build_only: bool,
+    /// Only Cargo preparing a state directory or an unwrapped compiler
+    /// working in its own. A script can use the very same names.
+    pub(crate) state_only: bool,
     /// This output was linked into the compiler's private state.
     pub linked_to_state: bool,
     /// Nothing was there at first, and later something was that the
@@ -992,6 +995,7 @@ impl Access {
         }
         whole.cargo_only &= later.cargo_only;
         whole.build_only &= later.build_only;
+        whole.state_only &= later.state_only;
         whole.others |= later.others;
         whole.listed_by_others |= later.listed_by_others;
         for program in later.by {
@@ -1500,6 +1504,7 @@ impl Report {
                     nested_cargo: flags & (1 << 24) != 0,
                     cargo_only: false,
                     build_only: false,
+                    state_only: false,
                     linked_to_state: flags & (1 << 18) != 0,
                     first,
                     made,
@@ -2376,6 +2381,8 @@ mod imp {
         others: bool,
         /// A Cargo executable reached inside a build script's scope.
         script_cargo: bool,
+        /// Private state of a compiler running without a unit scope.
+        unwrapped: Option<Arc<Path>>,
         /// That Cargo can consult Git just to find a package's files.
         git_search: bool,
         /// The program, of those told apart, in whose doing that thread
@@ -2458,21 +2465,36 @@ mod imp {
         ));
     }
 
-    fn building_cargo(tid: u32) -> bool {
+    fn proc_words(tid: u32, name: &str) -> Option<Vec<u8>> {
         use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(format!("/proc/{tid}/{name}"))
+            .ok()?
+            .take(1 << 20)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() < 1 << 20 && (bytes.is_empty() || bytes.ends_with(&[0]))).then_some(bytes)
+    }
+
+    /// An unwrapped compiler has no Job to say where its private files
+    /// go. It can also read sources under a directory named incremental.
+    fn compiler_state(tid: u32) -> Option<Arc<Path>> {
+        let line = proc_words(tid, "cmdline")?;
+        let args: Vec<_> = line
+            .strip_suffix(&[0])?
+            .split(|&b| b == 0)
+            .skip(1)
+            .map(|s| OsStr::from_bytes(s).to_owned())
+            .collect();
+        let dir = crate::facts::Facts::parse(&args, Path::new("")).incremental?;
+        (dir.is_absolute() && dir.ends_with("incremental")).then(|| dir.into())
+    }
+
+    fn building_cargo(tid: u32) -> bool {
         let proc = PathBuf::from(format!("/proc/{tid}"));
-        let read = |name: &str| -> Option<Vec<u8>> {
-            let mut bytes = Vec::new();
-            fs::File::open(proc.join(name))
-                .ok()?
-                .take(1 << 20)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            (bytes.len() < 1 << 20 && (bytes.is_empty() || bytes.ends_with(&[0]))).then_some(bytes)
-        };
         if fs::read_link(proc.join("exe")).is_ok_and(|p| p.file_name() == Some(OsStr::new("cargo")))
-            && let Some(line) = read("cmdline")
-            && let Some(env) = read("environ")
+            && let Some(line) = proc_words(tid, "cmdline")
+            && let Some(env) = proc_words(tid, "environ")
         {
             build_command(&line, &env)
         } else {
@@ -3094,6 +3116,15 @@ mod imp {
             let building = !self.others && self.config.programs_in.is_some();
             let cargo_only = self.script_cargo || building;
             let build_only = self.git_search || building;
+            let state_only = (cargo_only
+                && !matches!(
+                    how,
+                    Use::Read | Use::Execute | Use::Write { read: true, .. }
+                ))
+                || self
+                    .unwrapped
+                    .as_deref()
+                    .is_some_and(|dir| path.starts_with(dir));
             // Look at the name only after mapping the target and skipping
             // ignored paths. A failed conditional write is a probe. Reuse
             // this lstat for the first observation instead of looking twice.
@@ -3135,6 +3166,7 @@ mod imp {
                 access.repeated = true;
                 access.cargo_only &= cargo_only;
                 access.build_only &= build_only;
+                access.state_only &= state_only;
                 if !self.report.directories.is_empty()
                     && (access.removed || matches!(how, Use::Write { .. }))
                 {
@@ -3285,6 +3317,7 @@ mod imp {
                 nested_cargo: self.script_cargo,
                 cargo_only,
                 build_only,
+                state_only,
                 linked_to_state: false,
                 first: self.now,
                 made: 0,
@@ -4131,6 +4164,7 @@ mod imp {
     struct ObservedProgram {
         caller: Option<(u64, u64)>,
         git_search: Option<bool>,
+        unwrapped: Option<Arc<Path>>,
         at: u64,
     }
 
@@ -4211,6 +4245,8 @@ mod imp {
         /// Those seen starting a build script. A launcher, for example a
         /// shell on the way to Cargo, may also run under the script.
         starters: HashSet<(u64, u64)>,
+        /// Executables beside the Cargo actually seen starting a script.
+        compilers: HashSet<(u64, u64)>,
         /// The processes in which the command itself started a program
         /// from the directory it tells programs apart in, each with the
         /// program's number and the program's file, by which the process
@@ -4422,6 +4458,7 @@ mod imp {
                     now: 0,
                     others: false,
                     script_cargo: false,
+                    unwrapped: None,
                     git_search: false,
                     under: 0,
                     starting: None,
@@ -4442,6 +4479,7 @@ mod imp {
                 became: 0,
                 program: HashMap::new(),
                 starters: HashSet::new(),
+                compilers: HashSet::new(),
                 started: HashMap::new(),
                 under: HashMap::new(),
             }
@@ -4527,6 +4565,7 @@ mod imp {
             let cargo = check_cargo && own;
             let script_cargo = (script || under != 0) && own;
             let git_search = script_cargo && self.git_search(tid);
+            let unwrapped = self.unwrapped(tid, script || under != 0);
             let others = scope.is_some() || !own || under != 0;
             let tracker = match scope {
                 Some(scope) => &mut self.scopes.get_mut(&scope).unwrap().1,
@@ -4535,6 +4574,7 @@ mod imp {
             tracker.now = now;
             tracker.others = others;
             tracker.script_cargo = script_cargo;
+            tracker.unwrapped = unwrapped;
             tracker.git_search = git_search;
             tracker.under = under;
             tracker.starting = None;
@@ -4799,15 +4839,17 @@ mod imp {
             };
             let others =
                 !matches!(scope, Some(None)) || under != 0 || !self.own_program(process, false);
-            let script_cargo = (under != 0
+            let in_script = under != 0
                 || scope.flatten().is_some_and(|root| {
                     matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
-                }))
-                && self.own_program(process, true);
+                });
+            let script_cargo = in_script && self.own_program(process, true);
+            let unwrapped = self.unwrapped(process, in_script);
             let git_search = script_cargo && self.git_search(process);
             let record = |tracker: &mut Tracker| {
                 tracker.caller = process;
                 tracker.script_cargo = script_cargo;
+                tracker.unwrapped.clone_from(&unwrapped);
                 tracker.git_search = git_search;
                 tracker.now = now;
                 tracker.others = others;
@@ -4848,7 +4890,8 @@ mod imp {
             {
                 program.caller
             } else {
-                let caller = running(tid).filter(|theirs| {
+                let program = running(tid);
+                let caller = program.filter(|theirs| {
                     running(leader).as_ref() == Some(theirs) || self.been.contains(theirs)
                 });
                 self.program.insert(
@@ -4856,12 +4899,22 @@ mod imp {
                     ObservedProgram {
                         caller,
                         git_search: None,
+                        unwrapped: program
+                            .filter(|p| in_script && self.compilers.contains(p))
+                            .and_then(|_| compiler_state(tid)),
                         at: self.events,
                     },
                 );
                 caller
             };
             caller.is_some_and(|p| !in_script || self.starters.contains(&p))
+        }
+
+        fn unwrapped(&self, tid: u32, in_script: bool) -> Option<Arc<Path>> {
+            if !in_script || self.compilers.is_empty() {
+                return None;
+            }
+            self.program.get(&tid)?.unwrapped.clone()
         }
 
         /// On the first call after exec, while the new program is stopped.
@@ -4887,8 +4940,19 @@ mod imp {
                 return;
             };
             let process = ids(tid).map_or(tid, |(process, _)| process);
-            if let Some(caller) = self.program.get(&tid).and_then(|p| p.caller) {
-                self.starters.insert(caller);
+            if let Some(caller) = self.program.get(&tid).and_then(|p| p.caller)
+                && self.starters.insert(caller)
+                && let Ok(cargo) = fs::read_link(format!("/proc/{tid}/exe"))
+                && cargo.file_name() == Some(OsStr::new("cargo"))
+            {
+                for name in ["rustc", "clippy-driver"] {
+                    let path = cargo.with_file_name(name);
+                    if crate::command::is_toolchains_own(&path)
+                        && let Ok(m) = fs::metadata(&path)
+                    {
+                        self.compilers.insert((m.dev(), m.ino()));
+                    }
+                }
             }
             self.whole.report.programs.push(program);
             let number = self.whole.report.programs.len() as u16;
@@ -5111,6 +5175,7 @@ mod imp {
                         now: 0,
                         others: true,
                         script_cargo: false,
+                        unwrapped: None,
                         git_search: false,
                         under: 0,
                         starting: None,
@@ -5146,6 +5211,7 @@ mod imp {
                         now: 0,
                         others: true,
                         script_cargo: false,
+                        unwrapped: None,
                         git_search: false,
                         under: 0,
                         starting: None,
@@ -5828,6 +5894,7 @@ mod tests {
             nested_cargo: false,
             cargo_only: false,
             build_only: false,
+            state_only: false,
             linked_to_state: false,
             absolute_lookup: false,
             absolute_link: false,
@@ -6649,6 +6716,7 @@ mod tests {
                 nested_cargo: true,
                 cargo_only: false,
                 build_only: false,
+                state_only: false,
                 linked_to_state: true,
                 absolute_lookup: true,
                 absolute_link: true,
