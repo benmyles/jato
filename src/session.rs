@@ -1262,8 +1262,14 @@ impl Server {
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         };
         // A fetched package's binding would be indexed under its own
-        // directory, where the project's plans cannot look it up.
-        if !fetched && let (crate::roots::TARGET, rel) = script_roots.split(&req.binary) {
+        // directory, where the project's plans cannot look it up. Cargo
+        // starts the program by its real name: where the target directory
+        // is a link, only the session knows that this name is below it.
+        let placed = [&script_roots, &self.roots].into_iter().find_map(|roots| {
+            let (root, rel) = roots.split(&req.binary);
+            (root == crate::roots::TARGET).then_some(rel)
+        });
+        if !fetched && let Some(rel) = placed {
             req.bind_plan = Some(crate::scripts_cache::script_program(rel, &binary_digest));
         }
         let recipe = crate::scripts_cache::script_recipe(&req, &script_roots, &binary_digest);

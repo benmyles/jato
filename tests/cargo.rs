@@ -68570,6 +68570,78 @@ fn another_selection_leaves_compilers_in_place_that_nobody_asked() {
     }
 }
 
+/// A check and a Clippy ask for descriptions alone. The test build in the
+/// same target has many more files that stay where they are, and none of its
+/// code is of use to them. A command that never ran here goes on from the
+/// last one that made such descriptions.
+#[test]
+fn a_first_check_goes_on_from_another_check_and_not_from_a_larger_test_build() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    fs::remove_dir_all(&p.root).unwrap();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['low','app','other']\nresolver='2'\n",
+    );
+    for (name, more) in [
+        ("low", ""),
+        ("app", "[dependencies]\nlow={path='../low'}\n"),
+        ("other", ""),
+    ] {
+        let manifest = format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{more}");
+        write(p.root.join(name).join("Cargo.toml"), &manifest);
+    }
+    // Its compiler has to be told again wherever a command selects others.
+    write(
+        p.root.join("low/src/lib.rs"),
+        "pub fn told() -> bool { option_env!(\"CARGO_PRIMARY_PACKAGE\").is_some() }\n",
+    );
+    write(
+        p.root.join("app/src/main.rs"),
+        "fn main() { print!(\"{}\", low::told()); }\n",
+    );
+    write(
+        p.root.join("other/src/lib.rs"),
+        "pub fn one() -> u8 { 1 }\n",
+    );
+    for at in 0..12 {
+        write(
+            p.root.join(format!("other/tests/more{at}.rs")),
+            "#[test] fn holds() { assert_eq!(other::one(), 1); }\n",
+        );
+    }
+    let log = p.temp.path().join("first.log");
+    let run = |args: &str| {
+        let _ = fs::remove_file(&log);
+        success(
+            p.command()
+                .env("JATO_LOG", &log)
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(args.split(' ')),
+        );
+        let log = fs::read_to_string(&log).unwrap();
+        let asked = (["low", "app"].into_iter()).filter(|name| !logged(&log, name).is_empty());
+        (asked.collect::<Vec<_>>(), log)
+    };
+    let mut kinds = vec!["check"];
+    if has_matching_clippy() {
+        kinds.push("clippy");
+    }
+    run("test --workspace --no-run");
+    for kind in kinds {
+        let (asked, log) = run(&format!("{kind} -p app"));
+        assert_eq!(asked, ["low", "app"], "{kind}: {log}");
+        // It selects the same packages and is another command.
+        let (asked, log) = run(&format!("{kind} -p app --keep-going"));
+        assert_eq!(asked, [""; 0], "{kind}: {log}");
+    }
+    // Nothing the test build made has been taken away for all that.
+    let (asked, log) = run("test --workspace --no-run");
+    assert_eq!(asked, [""; 0], "{log}");
+}
+
 /// A library that says in its result whether its compiler was given the
 /// option `told_primary`, in which Clippy finds one thing to say, and a
 /// program that prints what it says.

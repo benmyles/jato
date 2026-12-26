@@ -17627,6 +17627,21 @@ fn part_keys(manifest: &Manifest, coded: bool) -> Vec<Vec<CompiledOutputKey>> {
         .collect()
 }
 
+/// How many compilations of a build are of a kind that this command asks
+/// for, where every output marked in `stays` is in its place. A check or
+/// Clippy asks for descriptions, macros and the programs of build scripts,
+/// and for no archive and no test. A build or a test asks for no description
+/// alone. Of a command that never ran here nothing else is known.
+fn of_use(manifest: &Manifest, coded: bool, stays: &[bool]) -> usize {
+    (part_keys(manifest, coded).iter().zip(&manifest.parts))
+        .filter(|(keys, part)| {
+            !keys.is_empty()
+                && (coded || (keys.iter()).all(|key| matches!(key.ext, "rmeta" | "so" | "script")))
+                && part.outputs.iter().all(|&at| stays[at as usize])
+        })
+        .count()
+}
+
 /// What this command had Cargo make or keep when it last ran in this
 /// target directory: what it is likely to ask for now.
 fn asked_here(
@@ -17724,11 +17739,13 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
     job.apply_target_dir_said(&mut here);
     struct Local {
         there: usize,
+        useful: usize,
         asked: usize,
         manifest: Manifest,
         placed: Vec<bool>,
         applied_paths: Option<ScriptConfirmation>,
     }
+    let coded = build_profile_tag(job).1 > 1;
     let mut best: Option<Local> = None;
     let mut turned_down = NotRested(0);
     let mut edited = Vec::new();
@@ -17743,9 +17760,9 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         .filter(|_| record_edits && env::var_os("JATO_SAME_SELECTION").is_none_or(|v| v != "0")))
     .and_then(|recipe| asked_here(job, store, recipe));
     // A build whose every input is as it was, with compilers that must
-    // be told of the package selection again: how many of its files a
-    // start from it would leave in place.
-    let mut partly: Option<(usize, usize)> = None;
+    // be told of the package selection again: how many compilations of use
+    // here and how many files a start from it would leave in place.
+    let mut partly: Option<((usize, usize), usize)> = None;
     for (theirs, key, entry) in
         other_build_candidates(recent, other_than, |key| store.entry_here(key))
     {
@@ -17787,15 +17804,17 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
                 && !stale.scripts.contains(&true)
             {
                 let leave = omissions(&manifest, &stale.again, &stale.scripts, false, &[]).leave;
-                let kept = (manifest.outputs.iter().zip(&leave))
-                    .filter(|(output, leave)| {
-                        !**leave
+                let stays: Vec<bool> = (manifest.outputs.iter().zip(&leave))
+                    .map(|(output, leave)| {
+                        !leave
                             && job
                                 .roots
                                 .join(output.root, &output.path)
                                 .is_some_and(|path| store.holds(output, &path, &job.roots))
                     })
-                    .count();
+                    .collect();
+                let files = stays.iter().filter(|stays| **stays).count();
+                let kept = (of_use(&manifest, coded, &stays), files);
                 if partly.is_none_or(|(most, _)| kept > most) {
                     partly = Some((kept, edited.len()));
                 }
@@ -17832,14 +17851,17 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
             turned_down.replaced(job, &path);
             continue;
         }
-        // Prefer the up-to-date build in this target directory that covers the
-        // most verified files (ties keep the more recent entry), so an
-        // intermediate smaller command such as `jato run -p server` never
-        // hides a complete test build already sitting in the same target.
+        // Prefer the up-to-date build in this target directory that holds
+        // the most this command can ask for, and of two alike the one with
+        // the most verified files (ties keep the more recent entry). An
+        // intermediate smaller command such as `jato run -p server` then
+        // never hides a complete test build already sitting in the same
+        // target, and a test build never hides the check before a Clippy.
         let kept = (asked.as_deref()).map_or(0, |asked| {
             asked_and_kept(job, store, asked, &manifest, None)
         });
-        if (best.as_ref()).is_none_or(|b| (kept, there) > (b.asked, b.there)) {
+        let useful = of_use(&manifest, coded, &placed);
+        if (best.as_ref()).is_none_or(|b| (kept, useful, there) > (b.asked, b.useful, b.there)) {
             let applied_paths = locks.and_then(|_locks| {
                 if out_of_place(&manifest, &placed).next().is_some() {
                     return None;
@@ -17852,6 +17874,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
             });
             best = Some(Local {
                 there,
+                useful,
                 asked: kept,
                 manifest,
                 placed,
@@ -17890,7 +17913,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
     // than the best one that has none, start from that one.
     if record_edits
         && let Some((kept, at)) = partly
-        && best.as_ref().is_none_or(|best| kept > best.there)
+        && (best.as_ref()).is_none_or(|best| kept > (best.useful, best.there))
     {
         let (theirs, entry) = edited.remove(at);
         if let Some(manifest) = build_manifest(store, &theirs, &entry, None) {
