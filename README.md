@@ -50,6 +50,11 @@ slowly. Use `jato dev build --profile NAME` to select a named profile, or
 `jato dev test --cargo-profile` to use Cargo's usual test profile.
 Use `jato cargo` for the project's usual output paths and test behavior.
 
+Both modes accept Cargo's short options, including `run -qp parser` and
+`run -m path/to/Cargo.toml` on toolchains that support `-m`. Use `--` before
+program flags. Cargo also accepts a positional argument such as `-` first,
+and passes everything after it to the program.
+
 ## What happens on an edit
 
 A matching whole build restores into a fresh target. When an input changes,

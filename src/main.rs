@@ -656,11 +656,7 @@ fn cargo_metadata(
     let mut manifests = Vec::new();
     let mut args = job.iter().take_while(|a| *a != "--");
     while let Some(arg) = args.next() {
-        let bytes = arg.as_bytes();
-        let (option, inline) = match bytes.iter().position(|b| *b == b'=') {
-            Some(at) => (&bytes[..at], Some(OsStr::from_bytes(&bytes[at + 1..]))),
-            None => (bytes, None),
-        };
+        let (option, inline) = cargo_option(arg);
         match option {
             b"--manifest-path" | b"--config" | b"--target-dir" | b"-Z" | b"-C" => {
                 let value = inline
@@ -706,30 +702,66 @@ fn subcommand(args: &[OsString]) -> Option<(usize, &str)> {
     None
 }
 
-/// Options of Cargo's building commands that are followed by their value.
-const VALUED: &[&str] = &[
-    "-p",
-    "--package",
-    "--exclude",
-    "-j",
-    "--jobs",
-    "--bin",
-    "--example",
-    "--test",
-    "--bench",
-    "-F",
-    "--features",
-    "--target",
-    "--target-dir",
-    "--artifact-dir",
-    "--profile",
-    "--manifest-path",
-    "--lockfile-path",
-    "--message-format",
-    "--color",
-    "--config",
-    "-Z",
-];
+/// Inspect Cargo options without changing what the selected Cargo receives.
+/// In a group like `-qp` the first option taking a value ends the group.
+/// Everything left in that word is the value, even if it looks like flags.
+fn cargo_option(arg: &OsStr) -> (&[u8], Option<&OsStr>) {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = arg.as_bytes();
+    if let Some(mut flags) = bytes.strip_prefix(b"-")
+        && !flags.starts_with(b"-")
+    {
+        while let [b'q' | b'v' | b'r', rest @ ..] = flags {
+            flags = rest;
+        }
+        let name: &[u8] = match flags.first() {
+            Some(b'm') => b"--manifest-path",
+            Some(b'p') => b"--package",
+            Some(b'j') => b"--jobs",
+            Some(b'F') => b"--features",
+            Some(b'Z') => b"-Z",
+            Some(b'C') => b"-C",
+            _ => return (bytes, None),
+        };
+        let rest = &flags[1..];
+        let value =
+            (!rest.is_empty()).then(|| OsStr::from_bytes(rest.strip_prefix(b"=").unwrap_or(rest)));
+        return (name, value);
+    }
+    let mut fields = bytes.splitn(2, |&b| b == b'=');
+    (
+        fields.next().unwrap_or_default(),
+        fields.next().map(OsStr::from_bytes),
+    )
+}
+
+fn takes_value(arg: &OsStr) -> bool {
+    matches!(
+        cargo_option(arg),
+        (
+            b"--package"
+                | b"--exclude"
+                | b"--jobs"
+                | b"--bin"
+                | b"--example"
+                | b"--test"
+                | b"--bench"
+                | b"--features"
+                | b"--target"
+                | b"--target-dir"
+                | b"--artifact-dir"
+                | b"--profile"
+                | b"--manifest-path"
+                | b"--lockfile-path"
+                | b"--message-format"
+                | b"--color"
+                | b"--config"
+                | b"-C"
+                | b"-Z",
+            None
+        )
+    )
+}
 
 fn say(text: &str) -> Result<i32> {
     use std::io::Write;
@@ -785,10 +817,10 @@ fn cargo_end(words: &[OsString]) -> usize {
     let mut i = 1;
     while i < words.len() {
         let word = &words[i];
-        if word == "--" || (run && !word.as_encoded_bytes().starts_with(b"-")) {
+        if word == "--" || (run && (word == "-" || !word.as_encoded_bytes().starts_with(b"-"))) {
             return i;
         }
-        if run && word.to_str().is_some_and(|s| VALUED.contains(&s)) {
+        if run && takes_value(word) && words.get(i + 1).is_some_and(|v| v != "--") {
             i += 1;
         }
         i += 1;
@@ -963,6 +995,25 @@ fn builds_only(name: &str, args: &[OsString]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_stops_at_the_first_program_argument() {
+        for (args, end) in [
+            ("run -qj 2 -vF extra -qp demo arg --release", 7),
+            ("run -qj2 -vFextra -qp=demo arg --help", 4),
+            ("run -qm=project/Cargo.toml - --cargo-profile", 2),
+            ("run -m project/Cargo.toml -- -m other", 3),
+            ("run -qpm -mproject/Cargo.toml --offline", 4),
+            ("run -p -- --help", 2),
+            ("run -p", 2),
+        ] {
+            let words = args
+                .split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            assert_eq!(cargo_end(&words), end, "{args}");
+        }
+    }
 
     #[test]
     fn a_compiler_named_behind_a_launcher_is_named_alone() {

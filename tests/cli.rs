@@ -173,6 +173,65 @@ fn run_keeps_positional_arguments_out_of_the_cargo_options() {
 }
 
 #[test]
+fn run_keeps_short_options_with_their_values_and_a_lone_dash_with_the_program() {
+    let temp = project();
+    let base = temp.path();
+    let work = base.join("work");
+    fs::write(
+        work.join("Cargo.toml"),
+        "[package]\nname='short_args'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("src/main.rs"),
+        r#"fn main() {
+            println!("{:?}", std::env::args().skip(1).collect::<Vec<_>>());
+            println!("{}", std::env::current_exe().unwrap().display());
+        }"#,
+    )
+    .unwrap();
+    let run = |mode: &str, options: &[&str]| {
+        let output = jato(base)
+            .current_dir(base)
+            .args([mode, "run"])
+            .args(options)
+            .args([
+                "-qp",
+                "short_args",
+                "-",
+                "--cargo-profile",
+                "--release",
+                "--help",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{mode} {options:?}: {output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let (args, path) = text.trim().split_once('\n').unwrap();
+        assert_eq!(args, r#"["-", "--cargo-profile", "--release", "--help"]"#);
+        let profile = if mode == "dev" { "jato-dev" } else { "debug" };
+        assert!(
+            Path::new(path).ends_with(format!("{profile}/short_args")),
+            "{path}"
+        );
+        path.to_owned()
+    };
+    // Cargo 1.89 only has the long spelling.
+    let help = Command::new(env!("CARGO"))
+        .args(["run", "--help"])
+        .output()
+        .unwrap();
+    let short = String::from_utf8_lossy(&help.stdout).contains("-m, --manifest-path");
+    for mode in ["dev", "cargo"] {
+        let expected = run(mode, &["--manifest-path", "work/Cargo.toml"]);
+        if short {
+            assert_eq!(run(mode, &["-m", "work/Cargo.toml"]), expected);
+            assert_eq!(run(mode, &["-mwork/Cargo.toml"]), expected);
+        }
+    }
+}
+
+#[test]
 fn a_cached_test_executable_still_runs_every_selected_test() {
     let temp = project();
     let base = temp.path();

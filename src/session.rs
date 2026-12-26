@@ -2361,20 +2361,19 @@ fn locate(request: &Request) -> Result<(CargoDirs, Vec<usize>)> {
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let mut target = None;
     let mut manifest = None;
-    let mut i = 0;
-    while i < end {
-        let arg = args[i].as_bytes();
-        for (flag, slot) in [
-            (&b"--target-dir"[..], &mut target),
-            (&b"--manifest-path"[..], &mut manifest),
-        ] {
-            if arg == flag && i + 1 < end {
-                *slot = Some((PathBuf::from(&args[i + 1]), vec![i, i + 1]));
-            } else if let Some(value) = arg.strip_prefix(flag).and_then(|v| v.strip_prefix(b"=")) {
-                *slot = Some((PathBuf::from(OsStr::from_bytes(value)), vec![i]));
-            }
+    let mut options = args[..end].iter().enumerate();
+    while let Some((i, arg)) = options.next() {
+        let (flag, inline) = crate::cargo_option(arg);
+        let slot = match flag {
+            b"--target-dir" => &mut target,
+            b"--manifest-path" => &mut manifest,
+            _ => continue,
+        };
+        if let Some(value) = inline {
+            *slot = Some((PathBuf::from(value), vec![i]));
+        } else if let Some((j, value)) = options.next() {
+            *slot = Some((PathBuf::from(value), vec![i, j]));
         }
-        i += 1;
     }
     let (target, skipped) = target.map_or((None, Vec::new()), |(path, at)| (Some(path), at));
     let short_env = request.env.get(OsStr::new("CARGO_TARGET_DIR"));
@@ -2869,7 +2868,7 @@ fn cargo_display(job: &Job) -> Option<CargoDisplay> {
                 }
             }
         }
-        if arg.to_str().is_some_and(|s| crate::VALUED.contains(&s)) {
+        if crate::takes_value(arg) {
             args.next();
         }
     }

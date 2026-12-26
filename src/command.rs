@@ -1788,14 +1788,13 @@ impl Job {
                                 | "--verbose"
                         )
                     ));
-            // Cargo reads one-letter flags written together: `-qp name`.
             named |= !value
-                && text.is_none_or(|text| {
-                    text.starts_with("--package")
-                        || text.starts_with("--manifest-path")
-                        || (text.starts_with('-') && !text.starts_with("--") && text.contains('p'))
-                });
-            value = !value && text.is_some_and(|text| crate::VALUED.contains(&text));
+                && (text.is_none()
+                    || matches!(
+                        crate::cargo_option(arg).0,
+                        b"--package" | b"--manifest-path"
+                    ));
+            value = !value && crate::takes_value(arg);
             if !apart {
                 field(&mut hash, arg.as_bytes());
             }
@@ -32217,6 +32216,8 @@ mod tests {
             &["build", "-vqpmember"],
             &["build", "--package=member"],
             &["test", "--manifest-path", "member/Cargo.toml"],
+            &["test", "-m", "member/Cargo.toml"],
+            &["build", "-qm=member/Cargo.toml"],
         ] {
             let job = said(&work, named).unwrap();
             assert!(job.named && job.said.1 != check.said.1, "{named:?}");

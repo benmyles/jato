@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-26 · Cargo run arguments
+
+Both 0.23.0 modes split `-qp demo` and `-m example/Cargo.toml` before the
+value. Cargo accepted both commands on its own. The 0.23.1 regression
+runs a program from outside its package, checks the target selected by
+each manifest spelling and verifies that a lone `-` and the flags after
+it reach the program. It failed before the fix and passed in both modes.
+
 ## 2026-12-26 · Automatic updates
 
 Tested `scripts/update-from-origin` with a local Git remote. It installed

@@ -49,9 +49,7 @@ fn workspace(args: &[OsString]) -> Result<PathBuf> {
     let mut start = cwd.clone();
     let mut words = args.iter().take_while(|a| *a != "--");
     while let Some(word) = words.next() {
-        let mut fields = word.as_bytes().splitn(2, |b| *b == b'=');
-        let option = fields.next().unwrap_or_default();
-        let value = fields.next().map(OsStr::from_bytes);
+        let (option, value) = crate::cargo_option(word);
         match option {
             b"--target-dir" | b"--artifact-dir" | b"--out-dir" | b"-C" => {
                 bail!(
@@ -367,8 +365,8 @@ fn shared_checkout(work: &Path, args: &[OsString]) -> Option<PathBuf> {
             // Machine-readable paths and explicitly selected manifests
             // must remain usable after the command exits.
             matches!(
-                a.as_bytes().split(|b| *b == b'=').next(),
-                Some(b"--message-format" | b"--manifest-path")
+                crate::cargo_option(a).0,
+                b"--message-format" | b"--manifest-path"
             )
         })
     {
