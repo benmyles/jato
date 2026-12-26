@@ -16625,6 +16625,73 @@ fn nested_project(p: &Project, root: &Path, script: &str, inner: &[(&str, &str)]
     write(root.join("build.rs"), script);
 }
 
+/// A script that ran again beside what its Cargo had left went by those
+/// files, and a build that starts from its record needs them. An older
+/// build needs none of them, but it was of other sources: going on from it
+/// has the script run again for nothing, each time the same command is
+/// given until the build is a hit.
+#[test]
+fn the_same_build_again_goes_on_from_the_newest_though_an_older_needs_less() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        nested_project(
+            &p,
+            &p.root,
+            r#"use std::process::Command;
+fn main() {
+    println!("cargo:rerun-if-changed=inner");
+    println!("cargo:rerun-if-changed=said.txt");
+    let said = std::fs::read_to_string("said.txt").unwrap();
+    let said = said.split(' ').next().unwrap();
+    let nested = format!("{}/nested", std::env::var("OUT_DIR").unwrap());
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "-q", "--locked", "-p", "inner", "--target-dir", &nested])
+        .status().unwrap();
+    assert!(status.success());
+    let result = Command::new(format!("{nested}/debug/inner")).output().unwrap();
+    let inner = String::from_utf8(result.stdout).unwrap();
+    println!("cargo:rustc-env=CARRIED={inner} {said}");
+}"#,
+            &[("src/main.rs", r#"fn main(){print!("inner");}"#)],
+        );
+        let edit = |said: &str| write(p.root.join("said.txt"), said);
+        let run = |want: &str| {
+            let out = success(
+                (p.command())
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", "debug")
+                    .arg("build"),
+            );
+            let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+            let said = success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+            assert_eq!(String::from_utf8_lossy(&said), want, "{scripts}\n{trace}");
+            trace
+        };
+        edit("one or two");
+        run("inner one");
+        // What the script says of it is the same.
+        edit("one or three");
+        let edited = run("inner one");
+        assert!(edited.contains("[inner]"), "{scripts}\n{edited}");
+        for _ in 0..2 {
+            let again = run("inner one");
+            assert!(
+                !again.contains("[inner]")
+                    && (again.contains(": 0 of its ") || again.contains("[cargo] hit")),
+                "{scripts}\n{again}"
+            );
+        }
+        // With its sources back, the older one is nearer.
+        edit("one or two");
+        run("inner one");
+        let again = run("inner one");
+        assert!(!again.contains("[inner]"), "{scripts}\n{again}");
+    }
+}
+
 /// The directory of a script's Cargo can be directly below the target
 /// directory, and what that Cargo builds there can be for this machine.
 /// Its profile then reads like one of the outer Cargo's. A build that

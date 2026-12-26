@@ -13956,7 +13956,7 @@ pub fn continue_from_cached(
             miss = ContinuationMiss::new("left_to_cargo_evicted", "entry");
             continue;
         };
-        let Some(manifest) = build_manifest(store, recipe, &entry, cache.as_deref_mut()) else {
+        let Some(mut manifest) = build_manifest(store, recipe, &entry, cache.as_deref_mut()) else {
             // A concurrent eviction can remove the record between reads.
             if matches!(store.entry_here(&key), Ok(None)) {
                 miss = ContinuationMiss::new("left_to_cargo_evicted", "record");
@@ -13967,12 +13967,20 @@ pub fn continue_from_cached(
         // Keep the verified fallback while testing at most one alternative
         // at a time. Pass the same decoded record on for output validation.
         if needs_script_outputs(&manifest) {
-            if let Ok(candidates) = store.candidates(recipe) {
+            // Only one that leaves no more to make: an earlier build of
+            // other sources would have scripts run again whose files are
+            // here as this one left them.
+            let most = made_again(job, store, &mut manifest);
+            if most != Some((0, 0))
+                && let Ok(candidates) = store.candidates(recipe)
+            {
                 for cand in candidates.iter().take(12) {
                     if cand.key != key
-                        && let Some(clean) =
+                        && let Some(mut clean) =
                             build_manifest(store, recipe, cand, cache.as_deref_mut())
                         && !needs_script_outputs(&clean)
+                        && (most.is_none()
+                            || made_again(job, store, &mut clean).is_some_and(|n| Some(n) <= most))
                         && let Ok(start) =
                             continue_in_target(job, store, clean, cache.as_deref_mut(), Reuse::Same)
                     {
@@ -13996,6 +14004,39 @@ pub fn continue_from_cached(
         }
     }
     Err(miss)
+}
+
+/// How many build scripts would run again and how many compilations be made
+/// again where a command goes on from this build of its own in the target
+/// directory. Nothing is said of a build that can't be gone on from.
+fn made_again(job: &Job, store: &mut Store, manifest: &mut Manifest) -> Option<(usize, usize)> {
+    if manifest.parts.is_empty() || manifest.placed(&job.roots).is_err() {
+        return None;
+    }
+    let given = job.seen_env_in(&store.dir);
+    let (width, ansi) = (job.facts.width, job.facts.ansi);
+    let mut here = Here::new(&job.roots, &given, &job.path, width, ansi);
+    job.apply_target_dir_said(&mut here);
+    let nested = nested_script_locks(job, manifest, Reuse::Same).ok()?;
+    let paths = live_script_paths(job, store, manifest, nested.as_ref(), Reuse::Same, None);
+    store.begin_read();
+    let differences = manifest.differences_with_seen(&mut here, store, MOST, false);
+    store.end_read();
+    let live = !inherited_fingerprints(manifest);
+    let stale = (differences.ok()).and_then(|differences| {
+        manifest
+            .stale_told(&differences, false, false, live, &[])
+            .ok()
+    });
+    for (i, original) in paths.existing {
+        manifest.inputs[i].state = original;
+    }
+    let stale = stale?;
+    let count = |again: &[bool]| again.iter().filter(|again| **again).count();
+    Some((
+        count(&stale.scripts) + stale.replanned.len(),
+        count(&stale.again),
+    ))
 }
 
 fn needs_script_outputs(manifest: &Manifest) -> bool {
@@ -14818,7 +14859,9 @@ fn left_by_scripts(
             continue;
         }
         room -= meta.len();
-        if let Ok(digest) = store.digest_placed(&path, Stamp::of(&meta), &job.roots) {
+        // A script sees every byte, also those that `digest_placed` leaves
+        // out because no compiler goes by them.
+        if let Ok(digest) = store.digest_known(&path, Stamp::of(&meta)) {
             left.push(LeftFile {
                 at,
                 digest,
@@ -14865,7 +14908,7 @@ pub(crate) fn still_left(store: &mut Store, roots: &Roots, manifest: &Manifest) 
                             && meta.len() == file.size
                             && observe::file_mode(&meta) == file.mode
                             && store
-                                .digest_placed(&path, Stamp::of(&meta), roots)
+                                .digest_known(&path, Stamp::of(&meta))
                                 .is_ok_and(|now| now == file.digest)
                     })
                 })
@@ -14888,13 +14931,21 @@ fn existing_left_files(
     if !(manifest.verified_key).is_some_and(|key| last_of_its_command(job, &key)) {
         return Vec::new();
     }
-    let left = still_left(store, &job.roots, manifest);
-    for file in &left {
+    let mut left = still_left(store, &job.roots, manifest);
+    left.retain(|file| {
         let i = file.at as usize;
-        let state = &mut manifest.inputs[i].state;
-        let live = State::File(file.digest, file.mode, 1);
-        existing.push((i, std::mem::replace(state, live)));
-    }
+        let input = &mut manifest.inputs[i];
+        // From here on it is compared like any other input.
+        let digest = (job.roots.join(input.root, &input.path)).and_then(|path| {
+            let stamp = Stamp::of(&path.symlink_metadata().ok()?);
+            store.digest_placed(&path, stamp, &job.roots).ok()
+        });
+        if let Some(digest) = digest {
+            let live = State::File(digest, file.mode, 1);
+            existing.push((i, std::mem::replace(&mut input.state, live)));
+        }
+        digest.is_some()
+    });
     left
 }
 
