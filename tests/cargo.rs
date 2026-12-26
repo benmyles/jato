@@ -20764,6 +20764,237 @@ fn main() {
     assert_eq!(program(), b"two", "{edited}\n{built}");
 }
 
+fn host_machine() -> String {
+    let version = success(Command::new(env!("CARGO")).arg("-vV"));
+    std::str::from_utf8(&version.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap()
+        .to_owned()
+}
+
+/// With --target Cargo gives even a leaf the host profile to search.
+/// The script can have made the upper directory before starting Cargo.
+#[test]
+fn a_leaf_can_search_the_host_profile_beside_another_targets_directory() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let machine = host_machine();
+    for n in 0..3 {
+        let root = p.temp.path().join(format!("checkout-{n}"));
+        populate(&root);
+        let target = match n {
+            0 => root.join("target"),
+            1 => {
+                let dir = root.join("target/carried");
+                fs::create_dir_all(&dir).unwrap();
+                dir
+            }
+            _ => p.temp.path().join("outside"),
+        };
+        let recipes = root.join("recipes");
+        fs::create_dir(&recipes).unwrap();
+        let out = success(
+            p.command_in(&root)
+                .env_remove("CARGO_TARGET_DIR")
+                .env("CARGO_INCREMENTAL", "0")
+                .env("JATO_LOG", "debug")
+                .env("JATO_RECIPES", &recipes)
+                .args(["build", "--target", &machine, "--target-dir"])
+                .arg(&target),
+        );
+        let log = String::from_utf8_lossy(&out.stderr);
+        let recipe = fs::read_dir(recipes)
+            .unwrap()
+            .flatten()
+            .find(|f| f.file_name().as_encoded_bytes().starts_with(b"leaf."))
+            .unwrap();
+        let text = fs::read_to_string(recipe.path()).unwrap();
+        assert!(text.contains("dependency=|jato:host|/debug/"), "{text}");
+        assert_eq!(log.contains("[leaf] hit"), n != 0, "{log}");
+        let app = target.join(&machine).join("debug/app");
+        assert_eq!(success(&mut Command::new(app)).stdout, b"one:none\n");
+    }
+}
+
+/// The host library is found through -L alone. Keep the first checkout
+/// intact so looking for it there would wrongly answer the last command.
+#[test]
+fn a_library_read_from_the_host_profile_must_match_in_the_new_target() {
+    host_library(false);
+}
+
+#[test]
+fn a_host_library_named_in_the_dep_file_must_be_here() {
+    host_library(true);
+}
+
+fn host_library(binary_deps: bool) {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let base = p.temp.path();
+    let machine = host_machine();
+    let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
+    let host = base.join("hostlib.rs");
+    let bridge = base.join("bridge.rs");
+    write(&bridge, "extern crate hostlib; pub use hostlib::VALUE;");
+    // On Cargo 1.89 debug/deps is also on the loader's path. Keep
+    // this a search by rustc alone on every toolchain.
+    let search = "debug/build/hostlib/1111111111111111/out";
+    let builds = if binary_deps { 2 } else { 3 };
+    for n in 0..builds {
+        let target = base.join(format!("target-{n}"));
+        let deps = target.join(search);
+        fs::create_dir_all(&deps).unwrap();
+        let lib = deps.join("libhostlib.rlib");
+        if n == 1 {
+            fs::copy(
+                base.join("target-0").join(search).join("libhostlib.rlib"),
+                &lib,
+            )
+            .unwrap();
+        } else {
+            write(&host, &format!("pub const VALUE: u8 = {n};"));
+            success(
+                Command::new(&rustc)
+                    .args(["--crate-type", "lib"])
+                    .arg(&host)
+                    .arg("-o")
+                    .arg(&lib),
+            );
+        }
+        if n == 0 {
+            success(
+                Command::new(&rustc)
+                    .args(["--crate-type", "lib", "--extern"])
+                    .arg(format!("hostlib={}", lib.display()))
+                    .arg(&bridge)
+                    .arg("--out-dir")
+                    .arg(base),
+            );
+        }
+        let root = base.join(format!("work-{n}"));
+        write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            root.join("src/lib.rs"),
+            "extern crate bridge; pub const WORD:u8 = bridge::VALUE;",
+        );
+        // A path passed after 'cargo rustc --' would also change the
+        // unit's name. Have Cargo give the directory to the compiler.
+        write(
+            root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rustc-link-search=dependency={}", std::env::var("HOST_LIB").unwrap());
+}"#,
+        );
+        let mut cmd = p.command_with(Path::new(env!("CARGO")), &root);
+        cmd.env_remove("CARGO_TARGET_DIR")
+            .env("HOST_LIB", &deps)
+            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"))
+            .env("CARGO_INCREMENTAL", "0")
+            .env("JATO_LOG", "debug")
+            .args(["rustc", "--lib", "--target", &machine, "--target-dir"])
+            .arg(&target)
+            .args(["--", "--extern"])
+            .arg(format!("bridge={}", base.join("libbridge.rlib").display()));
+        if binary_deps {
+            cmd.env("RUSTC_BOOTSTRAP", "app")
+                .arg("-Zbinary-dep-depinfo");
+        }
+        let out = output_retry_etxtbsy(&mut cmd);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), n != 2, "{log}");
+        if binary_deps {
+            let profile = target.join(&machine).join("debug");
+            let file = files_of(&profile)
+                .into_iter()
+                .find(|p| {
+                    p.extension().is_some_and(|ext| ext == "d")
+                        && p.file_name().unwrap().to_string_lossy().starts_with("app-")
+                })
+                .unwrap();
+            let dep = fs::read_to_string(profile.join(&file)).unwrap();
+            assert!(
+                dep.contains(&*lib.to_string_lossy()),
+                "{file:?} lacks {lib:?}"
+            );
+            continue;
+        }
+        assert_eq!(log.contains("[app] hit"), n == 1, "{log}");
+        if n == 2 {
+            assert!(
+                log.contains("E0460") && log.contains("libhostlib.rlib"),
+                "{log}"
+            );
+        }
+    }
+}
+
+/// A relative include can read a file from the host search directory
+/// by coincidence. Keep that prerequisite when the search moves away.
+#[test]
+fn a_source_can_name_a_file_in_the_host_profile_from_the_workspace() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let machine = host_machine();
+    for first in [true, false] {
+        let root = p.temp.path().join(if first { "one" } else { "two" });
+        let target = if first {
+            root.join("target")
+        } else {
+            p.temp.path().join("other")
+        };
+        write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='lib.rs'\n",
+        );
+        write(
+            root.join("lib.rs"),
+            r#"const _: () = assert!(include_str!("target/debug/deps/word").as_bytes()[0] == b'a');"#,
+        );
+        write(
+            root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rustc-link-search=dependency={}", std::env::var("HOST_LIB").unwrap());
+}"#,
+        );
+        let deps = target.join("debug/deps");
+        write(deps.join("word"), "a");
+        if !first {
+            write(root.join("target/debug/deps/word"), "b");
+        }
+        let out = output_retry_etxtbsy(
+            p.command_in(&root)
+                .env_remove("CARGO_TARGET_DIR")
+                .env("CARGO_INCREMENTAL", "0")
+                .env("HOST_LIB", &deps)
+                .env("JATO_LOG", "debug")
+                .args(["build", "--target", &machine, "--target-dir"])
+                .arg(&target),
+        );
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), first, "{log}");
+        assert!(
+            if first {
+                log.contains("[app] stored")
+            } else {
+                log.contains("E0080")
+            },
+            "{log}"
+        );
+    }
+}
+
 /// The directory a script makes can be the target directory itself of a
 /// Cargo that builds for a machine named on its command line. What that
 /// Cargo builds to run here, a build script, goes into a profile directly

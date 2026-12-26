@@ -2320,6 +2320,8 @@ impl RestoreScratch {
 
 /// Reusable per-worker buffers and zstd encoder for `stage_file` / `stage_many`.
 struct StageScratch<'a> {
+    /// A directory outside the target whose name cannot be marked.
+    host_profile: Option<&'a [u8]>,
     /// Only learn what each file is. The record they are for stays where
     /// they are, and nothing is asked of the cache or copied to it.
     name_only: bool,
@@ -2374,6 +2376,7 @@ impl<'a> StageScratch<'a> {
     fn new(store: &'a Store) -> io::Result<Self> {
         Ok(Self {
             store,
+            host_profile: None,
             name_only: false,
             pack_large: pack_large_files(),
             batch: None,
@@ -3025,7 +3028,11 @@ fn stage_file(
 ) -> Result<(Staged, Option<(Stamp, Digest)>)> {
     use std::os::unix::fs::MetadataExt;
     let spellings = roots.spellings();
-    let needles: Vec<&[u8]> = spellings.iter().map(|(_, s)| *s).collect();
+    let needles: Vec<&[u8]> = spellings
+        .iter()
+        .map(|(_, s)| *s)
+        .chain(scratch.host_profile)
+        .collect();
     let mut source = File::open(file).with_context(|| format!("opening {}", file.display()))?;
     let meta = source.metadata()?;
     ensure!(meta.is_file(), "{} is not a regular file", file.display());
@@ -3058,7 +3065,7 @@ fn stage_file(
         // root. Match the streaming scanner. Keep path delimiters for
         // text, where marking must leave sibling names alone.
         let binary = !needles.is_empty() && memchr::memchr(0, &bytes).is_some();
-        let names: Vec<bool> = needles
+        let mut names: Vec<bool> = needles
             .iter()
             .map(|n| {
                 if binary {
@@ -3068,7 +3075,7 @@ fn stage_file(
                 }
             })
             .collect();
-        let has_root = names.contains(&true);
+        let has_root = names[..spellings.len()].contains(&true);
         let text = has_root && !binary;
         let cargo_dep = if !text
             && has_root
@@ -3100,11 +3107,12 @@ fn stage_file(
                 out.set_permissions(fs::Permissions::from_mode(0o444))?;
             }
             staged.encoding = encoding;
-            staged.names = if encoding.is_marked() {
-                vec![false; needles.len()]
-            } else {
-                names
-            };
+            if encoding.is_marked() {
+                // The roots can move in marked text. A host library
+                // named in the same dep-info file still binds it here.
+                names[..spellings.len()].fill(false);
+            }
+            staged.names = names;
             // The object holds marked bytes. Its source inode still
             // holds the original bytes, even for a different build.
             let digest = if encoding.is_marked() {
@@ -8035,7 +8043,28 @@ impl Store {
     ) -> Vec<Result<Staged>> {
         let clone = self.clone;
         let hot = self.use_hot_tier();
-        self.stage_many_inner(files, roots, clone, hot, one_pass, false, max_threads)
+        self.stage_many_inner(files, roots, None, clone, hot, one_pass, false, max_threads)
+    }
+
+    /// Stage a compiler's outputs and look for its host profile in the
+    /// same pass. Its answer follows the roots in `Staged::names`.
+    pub fn stage_with_host(
+        &mut self,
+        files: &[&Path],
+        roots: &Roots,
+        profile: &Path,
+    ) -> Vec<Result<Staged>> {
+        let hot = self.use_hot_tier();
+        self.stage_many_inner(
+            files,
+            roots,
+            Some(profile),
+            self.clone,
+            hot,
+            true,
+            false,
+            24,
+        )
     }
 
     /// Learn what each of these files is, as staging does, for a record
@@ -8043,7 +8072,7 @@ impl Store {
     /// copy and is not asked for one.
     pub fn name_many(&mut self, files: &[&Path], roots: &Roots) -> Vec<Result<Staged>> {
         self.name_only = true;
-        let named = self.stage_many_inner(files, roots, false, false, false, false, 24);
+        let named = self.stage_many_inner(files, roots, None, false, false, false, false, 24);
         self.name_only = false;
         named
     }
@@ -8054,7 +8083,7 @@ impl Store {
     pub fn restage_many(&mut self, files: &[&Path], roots: &Roots) -> Vec<Result<Staged>> {
         let clone = self.clone;
         let hot = self.use_hot_tier();
-        self.stage_many_inner(files, roots, clone, hot, true, true, 16)
+        self.stage_many_inner(files, roots, None, clone, hot, true, true, 16)
     }
 
     /// Stage files always zstd-compressed (even on cloning filesystems), used
@@ -8066,7 +8095,7 @@ impl Store {
         roots: &Roots,
         max_threads: usize,
     ) -> Vec<Result<Staged>> {
-        self.stage_many_inner(files, roots, false, false, true, false, max_threads)
+        self.stage_many_inner(files, roots, None, false, false, true, false, max_threads)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8074,6 +8103,7 @@ impl Store {
         &mut self,
         files: &[&Path],
         roots: &Roots,
+        host_profile: Option<&Path>,
         clone: bool,
         hot: bool,
         one_pass: bool,
@@ -8109,6 +8139,7 @@ impl Store {
             };
             scratch.batch = batch.as_ref();
             scratch.name_only = store.name_only;
+            scratch.host_profile = host_profile.map(|path| path.as_os_str().as_bytes());
             loop {
                 let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(file) = files.get(at) else {
@@ -11797,7 +11828,7 @@ mod tests {
             plant();
         }
         let mut staged = [store
-            .stage_many_inner(&[&source], &roots, false, !packed, false, false, 1)
+            .stage_many_inner(&[&source], &roots, None, false, !packed, false, false, 1)
             .pop()
             .unwrap()
             .unwrap()];
@@ -12339,7 +12370,7 @@ mod tests {
                     fs::write(&file, bytes)?;
                     staged.push(
                         store
-                            .stage_many_inner(&[&file], &roots, false, true, false, false, 1)
+                            .stage_many_inner(&[&file], &roots, None, false, true, false, false, 1)
                             .pop()
                             .unwrap()?,
                     );
@@ -12482,7 +12513,7 @@ mod tests {
             // publication of the same entry and one for another command.
             // Staging already declined to use a file of the wrong length.
             let mut staged = [store
-                .stage_many_inner(&[&source], &roots, false, true, false, false, 1)
+                .stage_many_inner(&[&source], &roots, None, false, true, false, false, 1)
                 .pop()
                 .unwrap()?];
             assert!(staged[0].has_temp());
@@ -12516,7 +12547,7 @@ mod tests {
         fs::write(&source, &bytes)?;
         let roots = Roots::default();
         let mut staged = [store
-            .stage_many_inner(&[&source], &roots, false, true, false, false, 1)
+            .stage_many_inner(&[&source], &roots, None, false, true, false, false, 1)
             .pop()
             .unwrap()?];
         assert!(!staged[0].packed);
@@ -17811,7 +17842,7 @@ mod tests {
         let files: Vec<_> = paths.iter().map(|p| p.as_path()).collect();
         for (clone, hot) in [(false, false), (false, true), (true, false)] {
             let outputs = store
-                .stage_many_inner(&files, &roots, clone, hot, true, false, 4)
+                .stage_many_inner(&files, &roots, None, clone, hot, true, false, 4)
                 .into_iter()
                 .collect::<Result<Vec<_>>>()
                 .unwrap();

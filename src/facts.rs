@@ -25,9 +25,11 @@ pub struct Facts {
     pub hint: Option<PathBuf>,
     pub incremental: Option<PathBuf>,
     pub search: Vec<PathBuf>,
+    /// The machine named by `--target`, when there is one.
+    pub machine: Option<OsString>,
     /// Those of `search` given for the libraries of dependencies alone
-    /// (`-L dependency=`), as Cargo gives its own.
-    pub dependencies: Vec<PathBuf>,
+    /// (`-L dependency=`), with the position of the argument naming each.
+    pub dependencies: Vec<(usize, PathBuf)>,
     pub reads_stdin: bool,
     pub width: Option<u16>,
     pub ansi: bool,
@@ -154,6 +156,7 @@ impl Facts {
             let tokens = if wide { vec![at, at + 1] } else { vec![at] };
             match flag {
                 "--crate-name" => facts.name = value.to_owned(),
+                "--target" => facts.machine = Some(value.into()),
                 "--crate-type" => {
                     facts.has_crate_type = true;
                     for kind in value.split(',') {
@@ -190,7 +193,7 @@ impl Facts {
                     let dir = value.split_once('=').map_or(value, |(_, dir)| dir);
                     facts.search.push(cwd.join(dir));
                     if let Some(dir) = value.strip_prefix("dependency=") {
-                        facts.dependencies.push(cwd.join(dir));
+                        facts.dependencies.push((i - 1, cwd.join(dir)));
                     }
                 }
                 "-C" | "--codegen" => {
@@ -511,7 +514,7 @@ mod tests {
             facts.search,
             [PathBuf::from("/t/debug/deps"), PathBuf::from("/usr/lib")]
         );
-        assert_eq!(facts.dependencies, [PathBuf::from("/t/debug/deps")]);
+        assert_eq!(facts.dependencies, [(11, PathBuf::from("/t/debug/deps"))]);
         assert_eq!(
             facts.incremental.as_deref(),
             Some(Path::new("/t/debug/incremental"))

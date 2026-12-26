@@ -26,6 +26,11 @@ Two generated libraries sharing one private cache each linked a 603 MB test prog
 ## 2026-12-26 · Jato 0.22.341 · Removing idle state during another build
 
 An automatic sweep can move an idle crate aside in the target directory. The next build can remove the files without a compiler place or a lock on that target. On a trial with 384 objects, Cargo ended in a sibling checkout with 1,843,200 bytes removed and 1,302,528 bytes still there. The next build removed the rest. The build in the first checkout hit before and after. The 0.22.339 sweep left the directory alone. A profile on a Btrfs subvolume of its own still had its files removed at once.
+## 2026-12-26 · Jato 0.22.341 · The host profile beside a named target
+
+With `--target`, Cargo marks the machine’s directory as a target directory of its own. Even a leaf library gets a search path for the host profile one level up. Jato now names that path relative to the machine’s directory in the compiler’s recipe. It keeps both names of every input there. A source can include a file by its workspace name even when the search moves elsewhere. A dependency file that names a host archive ties the result to that target.
+
+In two copies of a small project with Olo’s pool build script and the proposed development flags, the second copy took `unicode-ident` and `typenum` from the cache for both x86_64 and AArch64 Linux with musl. All four had compiled again on 0.22.340. Both final links still hit. Both executables, the four archives and their metadata matched 0.22.340 byte for byte. The host macro in `generic-array`’s `--extern` still names the checkout. A build without `--target` kept all four of its recipes unchanged.
 
 ## 2026-12-26 · Jato 0.22.340 · One copy of a compiler session
 

@@ -1231,6 +1231,8 @@ pub struct Job {
     pub request: Request,
     pub facts: Facts,
     pub roots: Roots,
+    /// Where Cargo has this compiler look for dependencies built for the host.
+    host_search: Option<HostSearch>,
     pub scope: Scope,
     /// An inner Cargo can have a different target, profile and feature set.
     /// Its compiler result can be cached but cannot select a direct plan.
@@ -1539,6 +1541,7 @@ impl Job {
             request,
             facts,
             roots,
+            host_search: None,
             scope: Scope::Unit,
             mixed_target: None,
             selected_by_caller: false,
@@ -1570,6 +1573,7 @@ impl Job {
             tool: false,
             salt: Vec::new(),
         };
+        job.host_search = HostSearch::of(&job);
         // Asked only of a compilation that would be given one.
         job.descriptor = job.held().is_some()
             && job.request.spare
@@ -1662,6 +1666,7 @@ impl Job {
             },
             request,
             roots,
+            host_search: None,
             scope: Scope::Unit,
             mixed_target: None,
             selected_by_caller: false,
@@ -1706,6 +1711,7 @@ impl Job {
             request,
             facts,
             roots,
+            host_search: None,
             scope: Scope::Build,
             mixed_target: None,
             selected_by_caller: false,
@@ -2163,6 +2169,14 @@ impl Job {
         field(&mut hash, &roots.mark_os(self.request.cwd.as_os_str()));
         for (i, arg) in self.request.args.iter().enumerate() {
             if self.facts.skipped.contains(&i) {
+                continue;
+            }
+            if let Some(relative) = self.host_search.as_ref().and_then(|host| host.args.get(&i)) {
+                // Only a recipe can carry this mark. Neither the command
+                // nor anything kept for replay uses a third root.
+                let mut marked = b"dependency=\0jato:host\0/".to_vec();
+                marked.extend_from_slice(relative.as_os_str().as_bytes());
+                field(&mut hash, &marked);
                 continue;
             }
             if self.facts.json_at == Some(i) {
@@ -4191,9 +4205,14 @@ impl Job {
                     .is_some_and(|profile| self.own_profile(profile))
         });
         // Cargo can name several hundred of these for one compilation.
-        let units = self.facts.dependencies.iter().filter(|path| {
-            library_unit_profile(path).is_some_and(|profile| self.own_profile(profile))
-        });
+        let units = self
+            .facts
+            .dependencies
+            .iter()
+            .map(|(_, path)| path)
+            .filter(|path| {
+                library_unit_profile(path).is_some_and(|profile| self.own_profile(profile))
+            });
         let mut searched: Vec<PathBuf> = shared.chain(units).cloned().collect();
         searched.sort_unstable();
         searched.dedup();
@@ -4234,6 +4253,104 @@ impl Job {
                 .map(|(real, mp)| (mp.to_owned(), real.to_owned())),
             shown: self.hide().and_then(|hide| hide.shown()),
         }
+    }
+}
+
+/// With --target, Cargo marks the machine's directory as a target in
+/// its own right. The compiler still searches the host profile beside
+/// it. Cargo leaves the upper directory unmarked if a script made it.
+struct HostSearch {
+    profile: PathBuf,
+    args: BTreeMap<usize, PathBuf>,
+}
+
+impl HostSearch {
+    fn of(job: &Job) -> Option<Self> {
+        let machine = job.facts.machine.as_deref()?;
+        let target = job.roots.target.as_ref()?;
+        if target.path.file_name()? != machine
+            || target.alias_key().is_some()
+            || !job.facts.compiles()
+            || job.facts.out_dir_at.is_none()
+            // Keep actual links on their existing recipes. The linker
+            // can be given the directory's full name.
+            || (!job.facts.metadata_only() && (!job.facts.emits_rlib || job.facts.links))
+            || !job.request.env.contains_key(OsStr::new("CARGO_CRATE_NAME"))
+            || !job.starts_the_compiler()
+            || !target.path.join(TARGET_TAG).is_file()
+        {
+            return None;
+        }
+        let out = job.facts.hint.as_deref()?.strip_prefix(&target.path).ok()?;
+        let profile = crate::target_lock::profile(out)?;
+        if profile.components().count() != 1 {
+            return None;
+        }
+        let top = target.path.parent()?;
+        let host = top.join(profile);
+        let deps = host.join("deps");
+        let mut args = BTreeMap::new();
+        for (i, path) in &job.facts.dependencies {
+            if !path.starts_with(&host) {
+                continue;
+            }
+            let Some(said) = job.request.args[*i].as_bytes().strip_prefix(b"dependency=") else {
+                continue;
+            };
+            if said != path.as_os_str().as_bytes()
+                || !said.starts_with(host.as_os_str().as_bytes())
+                || crate::mount::has_parent(path)
+            {
+                continue;
+            }
+            if path == &deps || library_unit_profile(path) == Some(host.as_path()) {
+                args.insert(*i, path.strip_prefix(top).ok()?.to_owned());
+            }
+        }
+        (!args.is_empty()).then_some(Self {
+            profile: host,
+            args,
+        })
+    }
+
+    fn under_search<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        if !path.starts_with(&self.profile) {
+            return None;
+        }
+        let rest = path.strip_prefix(self.profile.parent()?).ok()?;
+        self.args
+            .values()
+            .any(|dir| rest.starts_with(dir))
+            .then_some(rest)
+    }
+
+    // The profile moves with TARGET. Where WORK is part of its name,
+    // marking a text file may also have replaced that prefix.
+    fn pin(&self, roots: &Roots, manifest: &mut Manifest) {
+        for id in [roots::TARGET, roots::WORK] {
+            if let Some(path) = roots.path(id)
+                && (id == roots::TARGET || self.profile.starts_with(path))
+                && !manifest.pins.iter().any(|(known, _)| *known == id)
+            {
+                manifest.pins.push((id, path.to_owned()));
+            }
+        }
+    }
+
+    // The kernel also runs the compiler's ELF loader. It comes with the
+    // executable and is an input in its own right.
+    fn ran_another(compiler: &Path, report: &Report) -> bool {
+        if !compiler.is_absolute() {
+            return true;
+        }
+        let loader = match crate::scan::interpreter(compiler) {
+            Ok(Some(crate::scan::Interpreter::Loader(path))) => Some(path),
+            Ok(None) => None,
+            _ => return true,
+        };
+        report.paths.iter().any(|(path, access)| {
+            access.executed && path != compiler && Some(path) != loader.as_ref()
+        })
     }
 }
 
@@ -19976,7 +20093,11 @@ fn record(
                 && !a.created
                 && shared_library(path)
                 && (matches!(roots.split(path).0, roots::WORK | roots::TARGET)
-                    || job.facts.externs.contains(path))
+                    || job.facts.externs.contains(path)
+                    || job
+                        .host_search
+                        .as_ref()
+                        .is_some_and(|host| host.under_search(path).is_some()))
         });
     // Classify each path once. The pre-scan and the parallel readers
     // must use the same spelling and exclusions as the ordered pass.
@@ -21289,7 +21410,7 @@ fn record(
                 state: original,
             });
         }
-        manifest.inputs.push(Input {
+        let input = Input {
             root,
             path: rel.to_owned(),
             link: access
@@ -21297,7 +21418,30 @@ fn record(
                 .as_ref()
                 .map(|target| roots.mark_os(target.as_os_str()).into_owned()),
             state,
-        });
+        };
+        // A host library found by -L must still be there beside the
+        // current TARGET. Keep the ordinary input too. A source could
+        // have included the same file by its name from the workspace.
+        if let Some(host) = &job.host_search
+            && let Some(relative) = host.under_search(path)
+        {
+            let mut twin = Input {
+                root: roots::TARGET,
+                path: Path::new("..").join(relative),
+                link: input.link.clone(),
+                state: input.state.clone(),
+            };
+            if let State::File(digest, ..) = &mut twin.state {
+                let stamp = access
+                    .stamp
+                    .ok_or_else(|| format!("no stamp for {}", path.display()))?;
+                *digest = store
+                    .digest_placed(path, stamp, roots)
+                    .map_err(|e| format!("could not check {}: {e}", path.display()))?;
+            }
+            manifest.inputs.push(twin);
+        }
+        manifest.inputs.push(input);
     }
     // A path leads where the links along it point. Each directory on the
     // way to an input that is a link is an input too.
@@ -21540,6 +21684,17 @@ fn record(
         && (job.lints_primary_only()
             || !job.starts_the_compiler()
             || crate::marker::others_ran(&manifest, roots));
+    // The host profile is outside the mount. A macro or a linker can
+    // make something of the name in argv without opening a file there.
+    if let Some(host) = &job.host_search
+        && (plugins
+            || (others && HostSearch::ran_another(Path::new(&job.request.program), report))
+            || [stdout, stderr]
+                .iter()
+                .any(|s| crate::scan::names_path(s, host.profile.as_os_str().as_bytes())))
+    {
+        host.pin(roots, &mut manifest);
+    }
     if others {
         let name = crate::manifest::PRIMARY_PACKAGE;
         explicit_primary = manifest.env.iter().any(|(known, _)| known == name);
@@ -23515,6 +23670,8 @@ fn record(
     let mut read: Vec<Option<Staged>> = Vec::with_capacity(to_read.len());
     let files = if stays {
         store.name_many(&to_read, roots)
+    } else if let Some(host) = &job.host_search {
+        store.stage_with_host(&to_read, roots, &host.profile)
     } else {
         store.stage_many_with(&to_read, roots, job.scope == Scope::Unit)
     };
@@ -23579,6 +23736,19 @@ fn record(
                 );
                 manifest.pins.push(pin);
             }
+        }
+        if let Some(host) = &job.host_search
+            && output.names[spellings.len()]
+        {
+            log(
+                job.name(),
+                format_args!(
+                    "{} names the host profile {}, so this result is only reused here",
+                    path.display(),
+                    host.profile.display()
+                ),
+            );
+            host.pin(roots, &mut manifest);
         }
         if output.names.contains(&true) {
             named_here.push(output.digest);
@@ -31365,6 +31535,67 @@ mod tests {
             assert!(watch.is_none());
             assert_eq!(&argv[1..], job.request.args);
         }
+    }
+
+    #[test]
+    fn only_the_named_machines_host_search_moves_in_a_recipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("checkout");
+        let top = dir.path().join("artifacts");
+        let target = top.join("x86_64-unknown-linux-gnu");
+        let deps = top.join("debug/deps");
+        let unit = top.join("debug/build/leaf/1111111111111111/out");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(target.join("debug/deps")).unwrap();
+        let recipe = |machine: Option<&str>| {
+            let mut args = vec![
+                "--crate-name".into(),
+                "app".into(),
+                "src/lib.rs".into(),
+                "--crate-type=lib".into(),
+                "--out-dir".into(),
+                target.join("debug/deps").into(),
+            ];
+            if let Some(machine) = machine {
+                args.extend(["--target".into(), machine.into()]);
+            }
+            for path in [
+                &deps,
+                &unit,
+                &top.join("release/deps"),
+                &top.join("debug/private"),
+            ] {
+                args.extend(["-L".into(), format!("dependency={}", path.display()).into()]);
+            }
+            args.extend([
+                "-L".into(),
+                format!("native={}", deps.display()).into(),
+                "--extern".into(),
+                format!("mac={}/libmac.so", unit.display()).into(),
+            ]);
+            let job = Job::unit(
+                Request {
+                    program: Path::new(env!("CARGO")).with_file_name("rustc").into(),
+                    args,
+                    cwd: work.clone(),
+                    env: Env::from([("CARGO_CRATE_NAME".into(), "app".into())]),
+                    spare: true,
+                },
+                Some(&target),
+            );
+            String::from_utf8_lossy(&job.recipe_said()).into_owned()
+        };
+        let machine = target.file_name().unwrap().to_str();
+        assert!(!recipe(machine).contains("|jato:host|"));
+        fs::write(target.join(TARGET_TAG), "").unwrap();
+        assert!(!recipe(None).contains("|jato:host|"));
+        assert!(!recipe(Some("aarch64-unknown-linux-gnu")).contains("|jato:host|"));
+        let said = recipe(machine);
+        assert_eq!(said.matches("|jato:host|").count(), 2, "{said}");
+        assert!(said.contains(&format!("native={}", deps.display())));
+        assert!(said.contains(&format!("mac={}/libmac.so", unit.display())));
+        fs::create_dir_all(unit.parent().unwrap().join("run")).unwrap();
+        assert_eq!(recipe(machine).matches("|jato:host|").count(), 1);
     }
 
     #[test]
