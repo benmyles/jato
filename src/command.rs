@@ -4769,6 +4769,34 @@ struct ActiveCompilerCache {
     dir: crate::target_cleanup::Directory,
 }
 
+fn last_other_build(job: &Job, store: &mut Store, manifest: &Manifest) -> Option<Manifest> {
+    let (recipe, key) = builds_kept_here(store, &job.roots).pop()?;
+    if key == manifest.verified_key? {
+        return None;
+    }
+    let entry = store.entry_here(&key).ok()??;
+    build_manifest(store, &recipe, &entry, None)
+}
+
+/// In Cargo's old shared deps directory rustc can open another
+/// command's macro library beside its own. Going on despite gaps
+/// would leave the check dependent on a file its record cannot put
+/// back. Let it try the fuller record instead.
+fn another_library_beside(job: &Job, store: &mut Store, manifest: &Manifest) -> bool {
+    let shared = |file: &Output| {
+        file.root == roots::TARGET
+            && file.path.extension() == Some(OsStr::new("so"))
+            && file.path.parent().is_some_and(|dir| dir.ends_with("deps"))
+    };
+    manifest.outputs.iter().any(shared)
+        && last_other_build(job, store, manifest).is_some_and(|prior| {
+            prior
+                .outputs
+                .iter()
+                .any(|file| shared(file) && manifest.output_at(file.root, &file.path).is_none())
+        })
+}
+
 /// Recognize the exact cache left here by the last recorded Cargo
 /// selection. Check the other outputs we will keep under profile locks.
 fn active_compiler_cache(
@@ -4778,6 +4806,7 @@ fn active_compiler_cache(
     failure: crate::cas::OutputMismatch,
     omitted: &[bool],
     _locks: &crate::target_lock::CargoLocks,
+    missing: impl Fn(usize) -> bool + Sync,
 ) -> Option<ActiveCompilerCache> {
     use std::os::unix::fs::MetadataExt;
     if job.mixed_target.is_some() || !matches!(failure.change, "size" | "contents") {
@@ -4792,12 +4821,7 @@ fn active_compiler_cache(
     if !meta.is_file() || meta.nlink() != 1 {
         return None;
     }
-    let (recipe, key) = builds_kept_here(store, &job.roots).pop()?;
-    if key == manifest.verified_key? {
-        return None;
-    }
-    let entry = store.entry_here(&key).ok()??;
-    let prior = build_manifest(store, &recipe, &entry, None)?;
+    let prior = last_other_build(job, store, manifest)?;
     let other = prior
         .outputs
         .iter()
@@ -4816,7 +4840,9 @@ fn active_compiler_cache(
     };
     skip[index] = true;
     if store
-        .holds_all_parallel(&manifest.outputs, &skip, &job.roots)
+        .check_outputs(&manifest.outputs, &skip, &job.roots, |index, change| {
+            change == "missing" && missing(index)
+        })
         .0
         .is_some()
         || !dir.still_named(target)
@@ -4842,7 +4868,7 @@ fn switch_compiler_cache(
     locks: &crate::target_lock::CargoLocks,
 ) -> Option<(u64, Duration)> {
     let ActiveCompilerCache { index, dir, .. } =
-        active_compiler_cache(job, store, manifest, failure, &[], locks)?;
+        active_compiler_cache(job, store, manifest, failure, &[], locks, |_| false)?;
     let out = &manifest.outputs[index];
     let target = job.roots.path(roots::TARGET)?;
     let path = dir.anchored().join(&out.path);
@@ -15579,70 +15605,78 @@ fn continue_checked(
     // most of them answered from the cache.
     let here_only = repair && !existing.is_empty();
     let kept = std::sync::LazyLock::new(|| kept_of_units(manifest));
+    let mut active = None;
     let (mut mismatch, hashed) = if !inputs_hold {
         (None, 0)
     } else if live_script || repair {
         let compilers = repair.then(|| compiler_files(manifest));
         let most = if here_only { MAX_FILES } else { MAX_GAPS };
         let pending = std::sync::Mutex::new((&mut missing, &mut replaced, &mut cargos));
-        store.check_outputs(
-            &manifest.outputs,
-            &outputs.leave,
-            &job.roots,
-            |index, change| {
-                let mut lists = pending.lock().unwrap();
-                if lists.0.len() + lists.1.len() + lists.2.len() >= most {
-                    return false;
+        let defer = |index, change| {
+            let mut lists = pending.lock().unwrap();
+            if lists.0.len() + lists.1.len() + lists.2.len() >= most {
+                return false;
+            }
+            let of_compiler = compilers.as_ref().is_some_and(|files| files[index]);
+            let compiled = if repair && !of_compiler {
+                compiler_for_cargo_file(&kept, index, &outputs.leave, here_only)
+            } else {
+                None
+            };
+            match (change, compiled) {
+                ("contents" | "size", _) if of_compiler => lists.1.push((index, change)),
+                // Cargo must make a missing dep marker again. On its
+                // own that gap says nothing replaced the compiler file.
+                ("missing", Some(_)) if in_profile(&manifest.outputs[index].path) => {
+                    lists.0.push(index);
                 }
-                let of_compiler = compilers.as_ref().is_some_and(|files| files[index]);
-                let compiled = if repair && !of_compiler {
-                    compiler_for_cargo_file(&kept, index, &outputs.leave, here_only)
-                } else {
-                    None
-                };
-                match (change, compiled) {
-                    ("contents" | "size", _) if of_compiler => lists.1.push((index, change)),
-                    // Cargo must make a missing dep marker again. On its
-                    // own that gap says nothing replaced the compiler file.
-                    ("missing", Some(_)) if in_profile(&manifest.outputs[index].path) => {
-                        lists.0.push(index);
-                    }
-                    ("missing" | "contents" | "size", Some(compiled)) => {
-                        lists.2.push((index, compiled, change));
-                    }
-                    ("missing", None) if live_script || here_only => lists.0.push(index),
-                    _ => return false,
+                ("missing" | "contents" | "size", Some(compiled)) => {
+                    lists.2.push((index, compiled, change));
                 }
-                true
-            },
-        )
+                ("missing", None) if live_script || here_only => lists.0.push(index),
+                _ => return false,
+            }
+            true
+        };
+        let (mut mismatch, hashed) =
+            store.check_outputs(&manifest.outputs, &outputs.leave, &job.roots, defer);
+        // Clippy changes Cargo's saved compiler answers. Another command
+        // can also have taken away the fingerprints of units this edit
+        // already requires Cargo to remake. In the check against the
+        // latest recorded answers, only those files may be missing.
+        if let Some(failure) = mismatch
+            && repair
+            && !differences.is_empty()
+        {
+            // The first pass can have seen some gaps before it stopped.
+            // The second checks every retained file under the same locks.
+            let mut lists = pending.lock().unwrap();
+            lists.0.clear();
+            lists.1.clear();
+            lists.2.clear();
+            drop(lists);
+            let fingerprint = |index| {
+                compiler_for_cargo_file(&kept, index, &outputs.leave, false).is_some()
+                    && cargo_output_alone(manifest, index as u32, &manifest.outputs[index])
+                    && defer(index, "missing")
+            };
+            if let Some(verified) = active_compiler_cache(
+                job,
+                store,
+                manifest,
+                failure,
+                &outputs.leave,
+                &cargo_locks,
+                fingerprint,
+            ) {
+                active = Some((verified.index, verified.current));
+                mismatch = None;
+            }
+        }
+        (mismatch, hashed)
     } else {
         store.holds_all_parallel(&manifest.outputs, &outputs.leave, &job.roots)
     };
-    // After a compiler-only edit Cargo is going to run. Leave the
-    // current cache in place and let Cargo decide whether to update it.
-    // No script or compiler may depend on either version. Other changed
-    // files must already be due to be remade by this selection.
-    // What a build script left here is checked as it is without this:
-    // the cache is Cargo's alone, and Clippy has it written anew every
-    // time it follows another command. A build that goes on that way
-    // confirms no script's files for a later launch.
-    let mut active = None;
-    if let Some(failure) = mismatch
-        && reuse != Reuse::Other
-        && elsewhere.is_none()
-        && !differences.is_empty()
-        && replanned.is_empty()
-        && missing.is_empty()
-        && replaced.is_empty()
-        && cargos.is_empty()
-        && outputs.compilers_only(manifest)
-        && let Some(verified) =
-            active_compiler_cache(job, store, manifest, failure, &outputs.leave, &cargo_locks)
-    {
-        active = Some((verified.index, verified.current));
-        mismatch = None;
-    }
     if let Some(failure) = mismatch
         && !existing.is_empty()
         && !other
@@ -15675,7 +15709,15 @@ fn continue_checked(
         let of_cargo = cargos
             .first()
             .map(|&(i, _, change)| ("cargo", cargos.len(), first(i, change)));
+        let missing_for_edit = !differences.is_empty()
+            && (missing
+                .iter()
+                .any(|&i| compiler_for_cargo_file(&kept, i, &outputs.leave, false).is_some())
+                || cargos
+                    .iter()
+                    .any(|&(_, file, change)| change == "missing" && outputs.leave[file]));
         let retry = leave_incomplete(manifest, &stale, &missing, &replaced, &cargos, here_only)
+            .filter(|_| !missing_for_edit || !another_library_beside(job, store, manifest))
             .and_then(|(next, mut retry, stays)| {
                 let tests = keep_live_tests(manifest, target, &mut retry.leave);
                 // These locks cover the files already checked. The new

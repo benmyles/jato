@@ -11341,6 +11341,20 @@ fn a_script_can_observe_the_top_level_compiler_cache() {
 
 #[test]
 fn a_source_edit_after_clippy_keeps_verified_library_fingerprints() {
+    edit_after_clippy(&[], true);
+}
+
+#[test]
+fn an_edit_after_clippy_can_lack_fingerprints_of_the_edited_unit() {
+    edit_after_clippy(&["dep-bin-app", "bin-app"], true);
+}
+
+#[test]
+fn an_edit_after_clippy_cannot_lack_a_marker_of_a_retained_unit() {
+    edit_after_clippy(&["dep-bin-app", "bin-app", "dep-lib-leaf"], false);
+}
+
+fn edit_after_clippy(missing: &[&str], in_place: bool) {
     if !observes() || !has_matching_clippy() {
         return;
     }
@@ -11360,7 +11374,11 @@ fn a_source_edit_after_clippy_keeps_verified_library_fingerprints() {
         fs::read(&info).unwrap()
     };
     let check = run("build");
+    let files: Vec<_> = missing.iter().map(|name| run_marker(&p, name)).collect();
     let clippy = run("clippy");
+    for path in &files {
+        fs::remove_file(path).unwrap();
+    }
     let src = p.root.join("src/main.rs");
     write(&src, r#"fn main() {println!("edited {}", leaf::value());}"#);
     make_old(&src);
@@ -11369,9 +11387,20 @@ fn a_source_edit_after_clippy_keeps_verified_library_fingerprints() {
     let trace = fs::read_to_string(&log).unwrap();
     let app = || success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
     assert_eq!(app(), b"edited one:none\n");
+    assert!(files.iter().all(|file| file.is_file()), "{trace}");
     if check != clippy {
-        assert!(trace.contains("continuing in-place"), "{trace}");
-        assert!(!trace.contains("[leaf] hit"), "{trace}");
+        assert_eq!(
+            trace.contains("verified the active Cargo compiler cache"),
+            in_place,
+            "{trace}"
+        );
+        assert_eq!(trace.contains("continuing in-place"), in_place, "{trace}");
+        if in_place {
+            assert!(!trace.contains("[leaf] hit"), "{trace}");
+        }
+    }
+    if !missing.is_empty() {
+        return;
     }
     run("clippy");
     let mut user = fs::read(&info).unwrap();
@@ -64893,6 +64922,29 @@ fn a_check_after_an_edit_and_a_test_goes_on_from_its_own_record() {
     assert_eq!(app_says(&p.root), b"four: 3 7");
 }
 
+/// In a shared deps directory rustc opens the macro Clippy compiled
+/// beside the one a check uses. The check needs a record of both even
+/// where Cargo does not keep its answers from rustc.
+#[test]
+fn a_check_after_clippy_can_put_back_every_macro_it_reads() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::whole();
+    commands_to_follow_one_another(&p.root);
+    let go = |stage: &str| success(p.command().env("CARGO_CACHE_RUSTC_INFO", "0").arg(stage));
+    go("check");
+    go("clippy");
+    write(p.root.join("leaf/src/text file"), "two");
+    go("clippy");
+    go("check");
+    p.clean();
+    let hits = p.count("build_hit");
+    let out = go("check");
+    assert_eq!(p.count("build_hit"), hits + 1, "{out:?}");
+    assert!(crates_cargo_made(&out).is_empty(), "{out:?}");
+}
+
 /// One command of a person's loop in `root`: first by Cargo alone in a
 /// target directory of its own, then by Jato. Where Jato had Cargo run,
 /// Cargo was asked for the crates it makes again by itself and no other.
@@ -64978,12 +65030,16 @@ fn a_command_that_follows_another_asks_cargo_for_what_cargo_makes_again() {
     let plain = p.temp.path().join("plain");
     let go = |args: &[&str], more: &[&str]| follow(&p, &p.root, &plain, args, more);
     go(&["check"], &[]);
+    let mut checked = std::collections::BTreeSet::new();
     // Each of these finds the build of the one before it, with compilers
     // that saw the package selection: a member's and a fetched crate's.
     // None is left out for it, and nothing of the other command's goes.
     for args in [&["clippy"][..], &["test", "--no-run"], &["build"]] {
         let before = files_in(&p.root.join("target"));
         let log = go(args, &[]);
+        if args == ["clippy"] {
+            checked = files_of(&plain);
+        }
         assert!(
             log.contains("resting on another command's build"),
             "{args:?}: {log}"
@@ -65034,6 +65090,16 @@ fn a_command_that_follows_another_asks_cargo_for_what_cargo_makes_again() {
     ] {
         let log = go(args, &[]);
         assert!(!log.contains("package_selection="), "{args:?}: {log}");
+        // The check can have dropped stale programs from a test or a
+        // build. Clippy keeps what is still there and supplies everything
+        // Cargo alone made for the check and Clippy at the start.
+        if args == ["check"] {
+            checked.extend(files_of(&p.root.join("target")));
+        } else if args == ["clippy"] {
+            let ours = files_of(&p.root.join("target"));
+            assert_eq!(ours, checked, "{log}");
+            assert!(ours.is_subset(&files_of(&plain)), "{log}");
+        }
     }
     assert_eq!(app_says(&p.root), b"four: 3 7");
     // A check straight after a test that followed an edit. The check's
