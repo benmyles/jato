@@ -19,6 +19,17 @@ Changes:
 - `Start::dropped` leaves out whoever read a library that was replaced before the build began, also where what it wrote is in its place.
 - `src/settings.rs` puts Cargo’s settings together with the files they take in, in Cargo’s order; a unit test holds what `cargo config get` says of the same files. Every reader of settings goes through it, and every digest of them holds one of each file they name, there or not. Files from another directory, and whatever Cargo turns down, leave the build to Cargo as before, and `jato why` says so. It also says when a build is left to Cargo for somebody’s own compiler wrapper.
 
+What the first change brought, on that workspace of 31 crates, from the same state and with a cache of its own, load 170 to 220:
+
+| step | 0.22.338 | 0.22.339 |
+|---|---|---|
+| the test program, after an edit in one library and a build of the server | 127.0 s, 11 crates compiled | 72.7 s, 10 crates |
+| the server, after Clippy over the workspace | 24.1 s, 1 crate compiled | 14.8 s, none |
+| the test program, after a new file that has Cargo plan again | 34.5 s, 219 compilations asked of the cache | 1.4 to 2.8 s, none asked |
+| the server, after the same | 12.6 s, 172 asked | 0.9 to 3.8 s, none asked |
+
+The first build of each kind after the upgrade still asks for everything once, because its record was made by the earlier version. One of the later ones took 22 s, of which 19 went by before Cargo started; six others did not.
+
 ## 2026-12-25 · Jato 0.22.338
 
 A workspace whose builds lint: Clippy’s driver compiles its crates every time, and no Clippy run of its own is needed.
