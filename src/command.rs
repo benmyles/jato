@@ -13649,7 +13649,12 @@ fn leave_incomplete(
         }
         Some(forgotten)
     };
-    for &(_, compiled, _) in cargos {
+    for &(index, compiled, _) in cargos {
+        // A compiler may itself open the fingerprint. Cargo leaves
+        // that file in place while it rebuilds the unit's dependencies.
+        if !cargo_output_alone(manifest, index as u32, manifest.outputs.get(index)?) {
+            return None;
+        }
         next = without(&next, compiled, CompilerChange::Replaced)?;
     }
     for &index in missing {
@@ -27739,6 +27744,10 @@ mod tests {
             // Cargo need not write a fingerprint file again.
             assert_eq!(retry.owed, [false, false, true, true, true, true]);
             assert!(stays.is_empty());
+
+            build.parts[1].reads.insert(0, 1);
+            assert!(repair(&build).is_none());
+            build.parts[1].reads.remove(0);
 
             build.outputs[3].root = roots::WORK;
             assert!(repair(&build).is_none());

@@ -17696,6 +17696,61 @@ fn main() {
     }
 }
 
+/// Cargo leaves the binary's fingerprint readable while compiling the
+/// library below it. The library can have read that file itself.
+#[test]
+fn a_fingerprint_a_compiler_read_is_not_cargos_alone_to_replace() {
+    if !observes() {
+        return;
+    }
+    let run = |jato: bool| {
+        let p = Project::whole();
+        let lib = p.root.join("src/lib.rs");
+        write(&lib, "pub fn message() -> String { String::new() }");
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() { print!("{}", app::message()); }"#,
+        );
+        let build = |cached: bool| {
+            let mut cmd = if cached {
+                p.command()
+            } else {
+                p.command_with(env!("CARGO").as_ref(), &p.root)
+            };
+            success(
+                cmd.env("CARGO_INCREMENTAL", "0")
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-p", "app"]),
+            );
+        };
+        build(false);
+        let target = p.root.join("target");
+        let marker = files_of(&target)
+            .into_iter()
+            .find(|path| path.ends_with("bin-app"))
+            .unwrap();
+        let marker = target.join(marker);
+        let edit = |word: &str| {
+            write(
+                &lib,
+                &format!(
+                    r#"pub fn message() -> String {{ format!("{word} {{}}", include_str!({marker:?})) }}"#
+                ),
+            );
+        };
+        edit("first");
+        build(jato);
+        write(&marker, "1122334455667788");
+        edit("second");
+        build(jato);
+        let out = success(&mut Command::new(target.join("debug/app"))).stdout;
+        assert!(out.starts_with(b"second "));
+        out
+    };
+    let plain = run(false);
+    assert_eq!(run(true), plain);
+}
+
 /// A build script has a Cargo of its own in a target nobody knew of, so
 /// what it left there holds in this target alone. A build that fails takes
 /// the files of the unit it compiles with it and leaves Cargo's own of the
