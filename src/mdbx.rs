@@ -36,8 +36,6 @@ struct RawCursor {
 
 const CUR_FIRST: c_int = 0;
 const CUR_NEXT: c_int = 1;
-const CUR_LAST: c_int = 2;
-const CUR_PREV: c_int = 3;
 const CUR_SET_RANGE: c_int = 4;
 
 unsafe extern "C" {
@@ -93,16 +91,13 @@ unsafe extern "C" {
         val_ptr: *mut *const c_void,
         val_len: *mut usize,
     ) -> c_int;
-    fn jato_mdbx_cursor_del(cur: *mut RawCursor) -> c_int;
     fn jato_mdbx_dbi_entries(txn: *const RawTxn, dbi: u32, out_entries: *mut u64) -> c_int;
     fn jato_mdbx_dbi_bytes(txn: *const RawTxn, dbi: u32, out_bytes: *mut u64) -> c_int;
     fn jato_mdbx_env_info(
         env: *const RawEnv,
         txn: *const RawTxn,
-        out_map_size: *mut u64,
         out_file_size: *mut u64,
         out_recent_txnid: *mut u64,
-        out_readers: *mut u32,
     ) -> c_int;
     fn jato_mdbx_strerror(rc: c_int) -> *const c_char;
     fn jato_mdbx_is_notfound(rc: c_int) -> c_int;
@@ -310,15 +305,6 @@ pub struct Env {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dbi(u32);
 
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-pub struct EnvInfo {
-    pub map_size: u64,
-    pub file_size: u64,
-    pub recent_txnid: u64,
-    pub readers: u32,
-}
-
 impl Env {
     pub(crate) fn same_index(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
@@ -457,7 +443,6 @@ impl Env {
         }
         check(rc, "beginning libmdbx read transaction")?;
         Ok(RoTxn {
-            env: self,
             raw,
             _marker: PhantomData,
         })
@@ -474,11 +459,7 @@ impl Env {
         let mut raw: *mut RawTxn = ptr::null_mut();
         let rc = unsafe { jato_mdbx_txn_begin(self.inner.raw, 0, &mut raw) };
         check(rc, "beginning libmdbx write transaction")?;
-        Ok(RwTxn {
-            env: self,
-            raw,
-            _guard: guard,
-        })
+        Ok(RwTxn { raw, _guard: guard })
     }
 
     /// Reclaim stale reader table slots left behind by crashed/killed processes
@@ -521,20 +502,25 @@ impl Env {
         (waited, done)
     }
 
-    /// Return current environment map size, file size, recent txnid, and active reader count.
-    pub fn info(&self) -> Result<EnvInfo> {
+    /// Read the latest transaction ID and current file size in a snapshot.
+    fn info(&self) -> Result<(u64, u64)> {
         let ro = self.begin_ro()?;
-        ro.info()
+        let mut file_size = 0;
+        let mut recent_txnid = 0;
+        let rc = unsafe {
+            jato_mdbx_env_info(self.inner.raw, ro.raw, &mut file_size, &mut recent_txnid)
+        };
+        check(rc, "reading libmdbx env info")?;
+        Ok((recent_txnid, file_size))
     }
 
     /// Monotonic transaction ID across all processes sharing this database.
     pub fn recent_txnid(&self) -> u64 {
-        self.info().map_or(0, |i| i.recent_txnid)
+        self.info().map_or(0, |(txnid, _)| txnid)
     }
 }
 
 pub struct RoTxn<'env> {
-    env: &'env Env,
     raw: *mut RawTxn,
     _marker: PhantomData<&'env Env>,
 }
@@ -616,35 +602,9 @@ impl<'env> RoTxn<'env> {
             _marker: PhantomData,
         })
     }
-
-    pub fn info(&self) -> Result<EnvInfo> {
-        let mut map_size = 0u64;
-        let mut file_size = 0u64;
-        let mut recent_txnid = 0u64;
-        let mut readers = 0u32;
-        let rc = unsafe {
-            jato_mdbx_env_info(
-                self.env.inner.raw,
-                self.raw,
-                &mut map_size,
-                &mut file_size,
-                &mut recent_txnid,
-                &mut readers,
-            )
-        };
-        check(rc, "reading libmdbx env info")?;
-        Ok(EnvInfo {
-            map_size,
-            file_size,
-            recent_txnid,
-            readers,
-        })
-    }
 }
 
 pub struct RwTxn<'env> {
-    #[allow(dead_code)]
-    env: &'env Env,
     raw: *mut RawTxn,
     _guard: MutexGuard<'env, ()>,
 }
@@ -854,16 +814,6 @@ impl<'txn> RoCursor<'txn> {
         self.step(CUR_NEXT, None)
     }
 
-    #[allow(dead_code)]
-    pub fn last(&mut self) -> Result<Option<(&'txn [u8], &'txn [u8])>> {
-        self.step(CUR_LAST, None)
-    }
-
-    #[allow(dead_code)]
-    pub fn prev(&mut self) -> Result<Option<(&'txn [u8], &'txn [u8])>> {
-        self.step(CUR_PREV, None)
-    }
-
     pub fn set_range(&mut self, key: &[u8]) -> Result<Option<(&'txn [u8], &'txn [u8])>> {
         self.step(CUR_SET_RANGE, Some(key))
     }
@@ -897,11 +847,6 @@ impl RwCursor<'_> {
 
     pub fn next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         self.step(CUR_NEXT)
-    }
-
-    pub fn del_current(&mut self) -> Result<()> {
-        let rc = unsafe { jato_mdbx_cursor_del(self.scan.raw) };
-        check(rc, "libmdbx cursor delete")
     }
 }
 
@@ -1043,8 +988,7 @@ mod tests {
                 assert_eq!(ro.get(db, &key(n * 12_345))?, Some(&[7; 400][..]));
             }
             // A leaf for each, and the few branches above them. With what
-            // lies around them it would be 32 pages a time on ext4 and
-            // 1,024 on Btrfs.
+            // lies around them it would be 1,024 pages a time on Btrfs.
             let rows = there().saturating_sub(before);
             // A large value comes whole, and with nothing around it.
             let before = there();
@@ -1592,7 +1536,7 @@ mod tests {
             rw.commit().unwrap();
         }
         env1.sync().unwrap();
-        let baseline = env1.info().unwrap().file_size;
+        let (_, baseline) = env1.info().unwrap();
         assert!(
             baseline >= 8 << 20,
             "expected grown file >= 8 MiB, got {baseline}"
@@ -1618,7 +1562,7 @@ mod tests {
             }
             env1.sync().unwrap();
         }
-        let after_churn = env1.info().unwrap().file_size;
+        let (_, after_churn) = env1.info().unwrap();
         assert!(
             after_churn <= baseline + (2 << 20),
             "expected libmdbx to recycle freed pages without growing across 40 MiB churn (baseline={baseline}, after_churn={after_churn})"

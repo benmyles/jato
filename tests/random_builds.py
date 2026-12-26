@@ -418,10 +418,10 @@ class Bench:
             os.killpg(child.pid, signal.SIGINT if how == "int" else signal.SIGKILL)
             out, err = child.communicate()
             self.took = time.time() - started
-            self.out, self.err = out, err
+            self.err = err
             return None if how else f"stood still\n{out}\n{err}"
         self.took = time.time() - started
-        self.out, self.err = out, err
+        self.err = err
         return self.judge(at, step, child.returncode, out, err)
 
     def judge(self, at, step, code, out, err):

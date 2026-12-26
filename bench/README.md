@@ -53,7 +53,9 @@ python3 bench/compare.py --project /path/to/project --edit src/lib.rs \
 
 `--test-package` times the package's tests once and three more times.
 `--test-lib` selects just the library tests. Use `jato` for full execution
-with `jato cargo test`. The benchmark checks the number of passing tests.
+with `jato cargo test`. The benchmark compares test counts on full runs.
+For `jato-dev`, `tests_passed` counts fresh passes and
+`test_binaries_skipped` counts executables skipped after a previous pass.
 Other available comparison tools are `kache`, `kache-shim` and `sccache`.
 Use `--help` for their compiler and cache options.
 
@@ -104,11 +106,3 @@ including execution of a program that checks every Unicode scalar. It
 verifies the expected word-character count and edit marker after each
 change. Both Jato binaries must support the chosen mode. `--warm-merge`
 returns to the original checkout for the edited update.
-
-## Earlier results
-
-[Benchmark history](history.md) and the archived JSON files record earlier
-versions and workloads. For example, the Ruff measurements include the
-[environment](ruff-0.20.14/environment.json), [CLI builds](ruff-0.20.14/cli-build.json),
-[parser checks](ruff-0.20.14/parser-check.json) and
-[workspace checks](ruff-0.20.14/workspace-check.json).

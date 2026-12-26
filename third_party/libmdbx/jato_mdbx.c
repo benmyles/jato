@@ -110,10 +110,7 @@
 enum {
     JATO_CUR_FIRST = 0,
     JATO_CUR_NEXT = 1,
-    JATO_CUR_LAST = 2,
-    JATO_CUR_PREV = 3,
     JATO_CUR_SET_RANGE = 4,
-    JATO_CUR_SET = 5,
 };
 
 int jato_mdbx_open(
@@ -307,10 +304,7 @@ int jato_mdbx_cursor_get(
     switch (op_code) {
         case JATO_CUR_FIRST: op = MDBX_FIRST; break;
         case JATO_CUR_NEXT: op = MDBX_NEXT; break;
-        case JATO_CUR_LAST: op = MDBX_LAST; break;
-        case JATO_CUR_PREV: op = MDBX_PREV; break;
         case JATO_CUR_SET_RANGE: op = MDBX_SET_RANGE; break;
-        case JATO_CUR_SET: op = MDBX_SET; break;
         default: return MDBX_EINVAL;
     }
     MDBX_val k;
@@ -327,10 +321,6 @@ int jato_mdbx_cursor_get(
         *val_len = v.iov_len;
     }
     return rc;
-}
-
-int jato_mdbx_cursor_del(MDBX_cursor *cur) {
-    return mdbx_cursor_del(cur, MDBX_UPSERT);
 }
 
 int jato_mdbx_dbi_entries(const MDBX_txn *txn, uint32_t dbi, uint64_t *out_entries) {
@@ -355,18 +345,14 @@ int jato_mdbx_dbi_bytes(const MDBX_txn *txn, uint32_t dbi, uint64_t *out_bytes) 
 int jato_mdbx_env_info(
     const MDBX_env *env,
     const MDBX_txn *txn,
-    uint64_t *out_map_size,
     uint64_t *out_file_size,
-    uint64_t *out_recent_txnid,
-    uint32_t *out_readers
+    uint64_t *out_recent_txnid
 ) {
     MDBX_envinfo info;
     int rc = mdbx_env_info_ex(env, txn, &info, sizeof(info));
     if (rc == MDBX_SUCCESS) {
-        if (out_map_size) *out_map_size = info.mi_mapsize;
         if (out_file_size) *out_file_size = info.mi_geo.current;
         if (out_recent_txnid) *out_recent_txnid = info.mi_recent_txnid;
-        if (out_readers) *out_readers = info.mi_numreaders;
     }
     return rc;
 }

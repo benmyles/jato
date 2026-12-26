@@ -147,6 +147,50 @@ fn main() {
 }
 
 #[test]
+fn a_script_truncating_an_existing_file_cannot_give_its_mode_to_a_clean_target() {
+    for (whole, scripts, hit) in [("0", "1", "script_hit"), ("1", "0", "build_hit")] {
+        let temp = project(
+            r#"use std::{env, fs, path::PathBuf};
+fn main() {
+    println!("cargo:rerun-if-env-changed=CONTENTS");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("file"), env::var("CONTENTS").unwrap()).unwrap();
+}"#,
+        );
+        let dir = temp.path();
+        build(jato(dir).env("JATO_DISABLE", "1").env("CONTENTS", "old"));
+        let file = output(dir);
+        fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+        for expected in [0o644, 0o600, 0o600] {
+            let mut cmd = jato(dir);
+            cmd.env("JATO_WHOLE_BUILDS", whole)
+                .env("JATO_CACHE_SCRIPTS", scripts)
+                .env("CONTENTS", "new");
+            // SAFETY: only the child's umask changes.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::umask(0o077);
+                    Ok(())
+                });
+            }
+            let said = build(&mut cmd);
+            let file = output(dir);
+            assert_eq!(fs::read(&file).unwrap(), b"new", "{said}");
+            assert_eq!(
+                fs::metadata(file).unwrap().mode() & 0o7777,
+                expected,
+                "{said}"
+            );
+            if expected == 0o644 {
+                assert!(said.contains("kept its previous permissions"), "{said}");
+            }
+            fs::remove_dir_all(dir.join("target")).unwrap();
+        }
+        assert_eq!(count(dir, hit), 1);
+    }
+}
+
+#[test]
 fn an_explicit_mode_can_match_the_first_umask_by_chance() {
     let temp = project(
         r#"use std::{path::PathBuf, process::Command};

@@ -1,11 +1,9 @@
 //! The cache: a zero-copy `libmdbx` index and fixed-size lock-free `mmap`
 //! stamp cache beside content-addressed object files.
 //!
-//! An object holds the bytes of one output. On a filesystem that
-//! shares extents (Btrfs, XFS), clone large files in both directions so
-//! the cache and target directories share disk space. Small objects can
-//! come straight from an inspection buffer. Use compressed storage when
-//! a copy would exceed the budget for uncompressed objects.
+//! An object holds the bytes of one output. Cloning shares extents
+//! between the cache and target. Small objects can come straight from
+//! an inspection buffer. Large files that shrink by half are packed.
 //!
 //! Only complete objects may appear at a vacant digest path. Adoption,
 //! replacement and removal are serialized under the index writer lock.
@@ -16,7 +14,6 @@ use crate::observe::Stamp;
 use crate::roots::Roots;
 use crate::scan::{self, Digest};
 use crate::stamps::{StampCache, stamp_at_rest};
-use crate::storage;
 use crate::target_cleanup::{Directory, Unlinks};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -32,15 +29,15 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Zstd compression level for packed cache objects on non-cloning filesystems.
+/// Zstd compression level for explicit packed storage and inspected buffers.
 /// Negative levels (--fast=5) compress ~40% faster and decompress ~33% faster
 /// than level 1 while still shrinking debug build artifacts by ~2.5-3x.
 const PACK_LEVEL: i32 = -5;
-/// Level for the large outputs that are packed where files can be cloned.
+/// Compression level for large outputs selected by sampling.
 /// On debug archives it is as fast as level -5 and packs them half as large
 /// again: 5.8 against 3.6 times on one of 867 MB.
 const LARGE_PACK_LEVEL: i32 = 1;
-/// Where files can be cloned, an output of this size or more is stored
+/// In automatic mode an output of this size or more is stored
 /// packed if it shrinks to half. Btrfs keeps a file it compresses in
 /// pieces of 128 KiB. A clone of a large one adds a reference to each of
 /// thousands, and each has to go again when the cache gives the clone up.
@@ -266,8 +263,8 @@ fn variants_for_bytes(stored_bytes: u64, cache_limit: u64) -> usize {
 /// the recipe budget, keep a few more such manifests. Bound the extra
 /// work on a cold lookup even for tiny differences. Capacity eviction
 /// still accounts for every byte and every reference.
-fn variants_for_record<'a>(
-    record: impl Into<storage::Record<'a>>,
+fn variants_for_record(
+    record: impl Into<Record>,
     linked: u64,
     charge: u64,
     limit: u64,
@@ -298,7 +295,7 @@ const LRU_TOUCH_INTERVAL_US: i64 = index::TOUCH_INTERVAL_US;
 const TEXT_LIMIT: u64 = 1 << 20;
 /// Below this, sharing extents saves nothing.
 const CLONE_FLOOR: u64 = 16 << 10;
-/// Bound extra writes on a cloning filesystem. Larger objects share extents.
+/// Bound extra writes from inspected buffers. Larger objects share extents.
 const BUFFERED_COPY_LIMIT: u64 = 256 << 10;
 
 pub fn cache_dir() -> Result<PathBuf> {
@@ -454,7 +451,6 @@ struct PreparedEntry {
     private: Vec<usize>,
     prepared: Vec<PreparedObject>,
     recheck: bool,
-    checkout: &'static str,
     markers: Option<(u8, Vec<u8>)>,
     script_files: Option<Vec<u8>>,
 }
@@ -545,10 +541,33 @@ impl Files<'_> {
     }
 }
 
+/// Everything the writer needs from an encoded manifest. Joined
+/// publishers pass these counts and the same input mark as their owner.
+#[derive(Clone, Copy)]
+struct Record {
+    outputs: usize,
+    saved: usize,
+    build: bool,
+    pinned: bool,
+    inputs: [u8; 16],
+}
+
+impl From<&Manifest> for Record {
+    fn from(record: &Manifest) -> Self {
+        Self {
+            outputs: record.outputs.len(),
+            saved: record.saved.len(),
+            build: record.is_build_manifest(),
+            pinned: !record.pins.is_empty(),
+            inputs: crate::retain::inputs_mark(record),
+        }
+    }
+}
+
 struct Submission<'a> {
     producer: &'a str,
     detail: &'a [u8],
-    record: storage::Record<'a>,
+    record: Record,
     entry: &'a PreparedEntry,
     secondary: RecordIndex<'a>,
     files: Files<'a>,
@@ -591,9 +610,7 @@ impl Submission<'_> {
         let Files::Local(staged) = &self.files else {
             return None;
         };
-        let files = staged
-            .len()
-            .max(self.record.outputs.len() + self.record.saved.len());
+        let files = staged.len().max(self.record.outputs + self.record.saved);
         let state = matches!(self.secondary, RecordIndex::State { .. });
         let limit = if state { 256 } else { 32 };
         if entry.recheck
@@ -636,8 +653,7 @@ impl Submission<'_> {
         let entry = self.entry.clone();
         let producer = self.producer.to_owned();
         let detail = self.detail.to_vec();
-        let (outputs, saved) = (self.record.outputs.to_vec(), self.record.saved.to_vec());
-        let (build, pinned) = (self.record.build, self.record.pinned);
+        let record = self.record;
         let counts = self.counts.clone();
         let used = self.used.to_vec();
         let noted = self.noted.to_vec();
@@ -663,13 +679,7 @@ impl Submission<'_> {
             let unit = Submission {
                 producer: &producer,
                 detail: &detail,
-                record: storage::Record {
-                    outputs: &outputs,
-                    saved: &saved,
-                    build,
-                    pinned,
-                    inputs: [0; 16],
-                },
+                record,
                 entry: &entry,
                 files: Files::Offered(&staged),
                 secondary: match &state {
@@ -1122,9 +1132,6 @@ pub struct Stats {
     pub artifact_bytes: u64,
     pub object_stored_bytes: u64,
     pub filesystem_available_bytes: Option<u64>,
-    pub disk_sample: Option<storage::DiskSample>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recent_storage: Option<storage::Recent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub targets_incremental: Vec<TargetIncremental>,
     pub retired_dirs: u64,
@@ -1193,14 +1200,32 @@ fn entry_outputs(record: &Manifest, producer: &str) -> (HashSet<Digest>, Vec<u8>
     (seen, encoded)
 }
 
-/// Whether one file in `dir` can be made a clone of another.
-fn clones(dir: &Path) -> bool {
-    let made = (|| -> io::Result<()> {
-        let mut from = tempfile::tempfile_in(dir)?;
-        from.write_all(&[0u8; 4096])?;
-        clone_file(&from, &tempfile::tempfile_in(dir)?)
-    })();
-    made.is_ok()
+/// Exercise the same operation used for objects, including a data extent.
+fn probe_clone(dir: &Path) -> io::Result<()> {
+    let mut from = tempfile::tempfile_in(dir)?;
+    from.write_all(&[0u8; 4096])?;
+    clone_file(&from, &tempfile::tempfile_in(dir)?)
+}
+
+/// Check each filesystem once, before making the cache or changing Cargo's
+/// environment. A directory not created yet inherits its parent's filesystem.
+pub(crate) fn require_clones<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mut checked = Vec::new();
+    for path in paths {
+        for dir in path.ancestors() {
+            let meta = match dir.metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                result => result.with_context(|| format!("checking {}", dir.display()))?,
+            };
+            if !checked.contains(&meta.dev()) {
+                probe_clone(dir).with_context(|| format!("at {}", dir.display()))?;
+                checked.push(meta.dev());
+            }
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// A record that may stand for a command, before it has been read.
@@ -1586,9 +1611,7 @@ pub struct Store {
     env_memory: Option<u64>,
     /// Whether restored bytes are read back and compared with their digest.
     verify: bool,
-    /// Whether to try sharing extents with the files commands write.
-    clone: bool,
-    /// Whether `JATO_STORAGE=packed` explicitly disables uncompressed objects.
+    /// Explicit packed storage skips cloning even for incompressible files.
     force_packed: bool,
     /// Only a standalone compiler version query can opt out of queueing.
     standalone_probe: bool,
@@ -1888,7 +1911,7 @@ struct StageScratch<'a> {
 impl<'a> StageScratch<'a> {
     // A single busy directory serializes creates and unlinks across all
     // builders. Pick a bucket per worker, independent of PID namespaces.
-    // Keep private names out of the digest shards, even at zero GC grace.
+    // Keep private names out of digest shards even when the sweep has no grace period.
     fn staging_dir(&mut self) -> io::Result<&Path> {
         use std::collections::hash_map::RandomState;
         use std::hash::BuildHasher;
@@ -2562,14 +2585,20 @@ impl Store {
     }
 }
 
-/// Copy one output into the cache and learn its digest and
-/// which of `roots`' spellings its bytes name; `clone` says whether to try
-/// sharing its extents, `hot` says whether to store uncompressed in the hot
-/// memory tier when cloning is unavailable, and `one_pass` skips the pre-check
-/// read when the file is freshly generated and unlikely to be cached already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Staging {
+    Auto,
+    /// Keep freshly inspected small binaries uncompressed while the
+    /// cache is below the configured raw byte limit.
+    Buffered,
+    /// Pack binaries, including files that would normally be cloned.
+    Packed,
+}
+
+/// Stage an output and record which roots its bytes name. Fresh outputs
+/// can skip the initial read that looks for an existing object.
 fn stage_file(
-    clone: bool,
-    hot: bool,
+    policy: Staging,
     one_pass: bool,
     force_temp: bool,
     file: &Path,
@@ -2718,14 +2747,13 @@ fn stage_file(
     }
     let mut out = staged.create_temp(scratch)?;
     let large = buffered.is_none() && before.size >= PACK_FLOOR;
+    let clone = policy != Staging::Packed;
     let packs = clone && large && scratch.pack_large && worth_packing(&source, before.size);
     // A clone waits for the compiler's dirty pages to reach disk. Small
     // binaries are already in memory for root inspection. Use that same
     // verified buffer for new units and leave large files shared.
-    let cloned = clone
-        && !packs
-        && !(one_pass && before.size <= BUFFERED_COPY_LIMIT && buffered.is_some())
-        && clone_file(&source, &out).is_ok();
+    let use_buffer = one_pass && before.size <= BUFFERED_COPY_LIMIT && buffered.is_some();
+    let cloned = clone && !packs && !use_buffer && clone_file(&source, &out).is_ok();
     let (digest, length, names) = if let Some(bytes) = &buffered {
         let (expected, names) = checked.take().expect("inspected binary");
         if cloned {
@@ -2736,7 +2764,7 @@ fn stage_file(
                 "{} changed while it was stored",
                 file.display()
             );
-        } else if hot {
+        } else if use_buffer && policy == Staging::Buffered {
             out.write_all(bytes)?;
         } else {
             staged.packed = true;
@@ -2745,14 +2773,10 @@ fn stage_file(
         (expected, bytes.len() as u64, names)
     } else if cloned {
         scan::digest_whole(&mut out, before.size, &needles, &mut scratch.in_buf)?
-    } else if packs || (large && !hot) {
+    } else if large {
         staged.packed = true;
         let level = if packs { LARGE_PACK_LEVEL } else { PACK_LEVEL };
         pack_large(&mut out, &source, before.size, &needles, level)?
-    } else if hot {
-        scan::digest_and_copy(&mut source, &needles, &mut scratch.in_buf, |bytes| {
-            out.write_all(bytes)
-        })?
     } else {
         staged.packed = true;
         pack_output(&mut out, scratch, |buf, emit| {
@@ -2822,10 +2846,7 @@ impl Store {
         store.env_limit = env_limit;
         store.env_memory = env_memory;
         match env::var("JATO_STORAGE").as_deref() {
-            Ok("packed") => {
-                store.clone = false;
-                store.force_packed = true;
-            }
+            Ok("packed") => store.force_packed = true,
             Ok("auto") | Err(_) => (),
             Ok(other) => bail!("JATO_STORAGE must be auto or packed, not {other:?}"),
         }
@@ -2834,7 +2855,9 @@ impl Store {
             Ok("0") => store.verify = false,
             _ => (),
         }
-        store.remote = store.configured_remote();
+        // Only the caller can opt this build into sharing results. Older
+        // indexes can still contain backend paths and limits from past runs.
+        store.remote = Self::configured_remote();
         store.attic = store.configured_attic();
         Ok(store)
     }
@@ -2880,7 +2903,6 @@ impl Store {
             env_limit: None,
             env_memory: None,
             verify,
-            clone: true,
             force_packed: false,
             standalone_probe: false,
             shared: None,
@@ -2918,7 +2940,6 @@ impl Store {
             env_limit: self.env_limit,
             env_memory: self.env_memory,
             verify: self.verify,
-            clone: self.clone,
             force_packed: self.force_packed,
             standalone_probe: false,
             shared: self.shared.clone(),
@@ -3017,15 +3038,11 @@ impl Store {
     }
 
     pub fn supports_clones(&self) -> bool {
-        self.clone
+        !self.force_packed
     }
 
-    fn plan_room(&self, limit: Option<u64>) -> u64 {
-        crate::plans::room(
-            limit
-                .or(self.env_limit)
-                .unwrap_or_else(|| default_budget(&self.dir)),
-        )
+    fn plan_room(&self) -> u64 {
+        crate::plans::room(self.budget())
     }
 
     /// Date a batch of records from an older index, then enforce the
@@ -3039,7 +3056,7 @@ impl Store {
         if let Some(seen) = seen {
             crate::plans::note(tx, &self.tables, seen)?;
         }
-        let room = self.plan_room(index::get_u64_setting_rw(tx, &self.tables, b"limit")?);
+        let room = self.plan_room();
         let at = (now() / 1_000_000) as u64;
         let (plans, bytes) = crate::plans::trim(tx, &self.tables, room, at, most)?;
         if plans > 0 {
@@ -3068,9 +3085,7 @@ impl Store {
                 let seen = {
                     let ro = self.env.begin_ro()?;
                     if crate::plans::seen_all(&ro, &self.tables)? {
-                        let room =
-                            self.plan_room(index::get_u64_setting(&ro, &self.tables, b"limit")?);
-                        if !crate::plans::due(&ro, &self.tables, room, at)? {
+                        if !crate::plans::due(&ro, &self.tables, self.plan_room(), at)? {
                             return Ok(false);
                         }
                         None
@@ -3258,7 +3273,7 @@ impl Store {
             rejected: Mutex::default(),
             objects: &self.objects,
             verify: self.verify || indexed.is_none(),
-            clone: self.clone,
+            clone: self.supports_clones(),
             roots: &roots,
             time: None,
             umask: crate::command::umask(),
@@ -3334,19 +3349,13 @@ impl Store {
     }
 
     fn configured_attic(&self) -> Option<crate::attic::Attic> {
+        let dir = env::var("JATO_ATTIC").ok()?;
+        if matches!(dir.trim(), "" | "0") {
+            return None;
+        }
         let most = env::var("JATO_ATTIC_MAX")
             .ok()
             .and_then(|raw| parse_size(&raw).ok());
-        let (dir, most) = match env::var("JATO_ATTIC") {
-            Ok(dir) if matches!(dir.trim(), "" | "0") => return None,
-            Ok(dir) => (dir, most),
-            Err(_) => {
-                let ro = self.env.begin_ro().ok()?;
-                let dir = ro.get(self.tables.settings, b"attic").ok()??;
-                let stored = index::get_u64_setting(&ro, &self.tables, b"attic_max").ok()?;
-                (std::str::from_utf8(dir).ok()?.to_owned(), most.or(stored))
-            }
-        };
         match crate::attic::Attic::new(&dir, most, &self.dir) {
             Ok(attic) => Some(attic),
             Err(e) => {
@@ -3356,30 +3365,11 @@ impl Store {
         }
     }
 
-    /// Remember a directory for what this cache gives up, or none.
     #[cfg(test)]
-    pub fn set_attic(&mut self, attic: Option<(&str, Option<u64>)>) -> Result<()> {
-        let next = if let Some((dir, most)) = attic {
-            let attic = crate::attic::Attic::new(dir, most, &self.dir)?;
-            attic.create()?;
-            Some(attic)
-        } else {
-            None
-        };
-        let mut wg = WriteGuard::begin(&self.env, &self.dir, "set_remote")?;
-        for name in [&b"attic"[..], b"attic_max"] {
-            let _ = wg.tx.del(self.tables.settings, name)?;
-        }
-        if let Some(attic) = &next {
-            let name = attic
-                .directory()
-                .to_str()
-                .context("the directory's name must be UTF-8")?;
-            wg.tx.put(self.tables.settings, b"attic", name.as_bytes())?;
-            index::set_u64_setting(&mut wg.tx, &self.tables, b"attic_max", attic.most())?;
-        }
-        wg.commit_synced(&self.env, &self.stamps)?;
-        self.attic = next;
+    pub(crate) fn attach_attic(&mut self, dir: &str) -> Result<()> {
+        let attic = crate::attic::Attic::new(dir, None, &self.dir)?;
+        attic.create()?;
+        self.attic = Some(attic);
         Ok(())
     }
 
@@ -3459,38 +3449,18 @@ impl Store {
         now().max(0) as u64
     }
 
-    fn configured_remote(&self) -> Option<crate::remote::Remote> {
-        if let Ok(val) = env::var("JATO_REMOTE") {
-            let trimmed = val.trim();
-            if trimmed.is_empty() || trimmed == "0" {
-                return None;
-            }
-            return match crate::remote::Remote::parse(trimmed) {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    crate::command::log("remote", format_args!("ignoring JATO_REMOTE: {e:#}"));
-                    None
-                }
-            };
+    fn configured_remote() -> Option<crate::remote::Remote> {
+        let val = env::var("JATO_REMOTE").ok()?;
+        if matches!(val.trim(), "" | "0") {
+            return None;
         }
-        let stored = self.remote_url().ok().flatten()?;
-        crate::remote::Remote::parse(&stored).ok()
-    }
-
-    /// Configured remote cache URL (from `JATO_REMOTE` or stored setting).
-    pub fn remote_url(&self) -> Result<Option<String>> {
-        if let Ok(val) = env::var("JATO_REMOTE") {
-            let trimmed = val.trim();
-            if trimmed.is_empty() || trimmed == "0" {
-                return Ok(None);
+        match crate::remote::Remote::parse(&val) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                crate::command::log("remote", format_args!("ignoring JATO_REMOTE: {e:#}"));
+                None
             }
-            return Ok(Some(crate::remote::Remote::parse(trimmed)?.url));
         }
-        let ro = self.env.begin_ro()?;
-        Ok(ro
-            .get(self.tables.settings, b"remote")?
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .map(str::to_owned))
     }
 
     /// Pull a matching entry for `recipe` from the configured remote cache,
@@ -3575,7 +3545,6 @@ impl Store {
             .map(|c| c.key)
             .collect();
         let dir = self.dir.clone();
-        let prefer_packed = !self.clone && !self.use_hot_tier();
         let start = std::time::Instant::now();
         let mut looked = 0;
         let mut dearest_ms = 0;
@@ -3648,7 +3617,7 @@ impl Store {
                     // A large file that packs well is kept packed here too,
                     // as if it had been stored by its own compiler.
                     let keep_packed = out.encoding == Encoding::Raw
-                        && (prefer_packed && out.size >= CLONE_FLOOR
+                        && (self.force_packed && out.size >= CLONE_FLOOR
                             || attic.is_some_and(|attic| {
                                 out.size >= PACK_FLOOR
                                     && pack_large_files()
@@ -3755,7 +3724,7 @@ impl Store {
         fetched: Vec<crate::remote::FetchedObject>,
         producer: &str,
     ) -> Result<bool> {
-        let limit = self.budget()?;
+        let limit = self.budget();
         let total = fetched.iter().fold(
             (manifest_bytes.len() + detail.len()) as u64,
             |total, file| total.saturating_add(file.stored),
@@ -3764,7 +3733,6 @@ impl Store {
             return Ok(false);
         }
         let dir = self.dir.clone();
-        let checkout = crate::why::admission_checkout(&dir);
         let (_, linked) = entry_outputs(record, producer);
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "remote_publish")?;
         let time = now();
@@ -3829,7 +3797,6 @@ impl Store {
             lru_bytes,
         )?;
         let scale = if crate::retain::enabled() {
-            let named: storage::Record<'_> = record.into();
             crate::retain::published(
                 &mut wg.tx,
                 &self.tables,
@@ -3837,8 +3804,7 @@ impl Store {
                 key,
                 recipe,
                 &linked,
-                &named.inputs,
-                &storage::label(named),
+                &crate::retain::inputs_mark(record),
                 cost_ms,
                 time,
                 crate::retain::Origin::TakenBack,
@@ -3854,16 +3820,6 @@ impl Store {
             1.0
         };
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
-        storage::note(
-            &mut wg.tx,
-            self.tables.storage_minutes,
-            time,
-            checkout,
-            "remote fetch",
-            metadata,
-            record.into(),
-            inserted.sizes,
-        )?;
         let trimmed = links.remembering(time).trim_recipe_variants(
             &mut wg.tx,
             &self.tables,
@@ -3893,34 +3849,21 @@ impl Store {
         Ok(true)
     }
 
-    /// Configured RAM budget for accelerating builds (uncompressed hot object
-    /// storage on non-cloning filesystems; `libmdbx` already uses OS page cache).
-    pub fn memory_budget(&self) -> Result<u64> {
-        let ro = self.env.begin_ro()?;
-        let stored = index::get_u64_setting(&ro, &self.tables, b"memory")?;
-        Ok(self.env_memory.or(stored).unwrap_or(0))
-    }
-
-    /// Whether newly staged objects on a non-cloning filesystem should be kept
-    /// uncompressed in the hot memory tier (O(1) live aggregate check).
-    fn use_hot_tier(&self) -> bool {
+    /// Decide once per batch. Only fresh binaries in an inspection
+    /// buffer can use the raw byte allowance.
+    fn staging(&self, fresh: bool) -> Staging {
         if self.force_packed {
-            return false;
+            return Staging::Packed;
         }
-        let Ok(mem) = self.memory_budget() else {
-            return false;
-        };
-        if mem == 0 {
-            return false;
+        if fresh
+            && let Some(limit) = self.env_memory.filter(|&bytes| bytes > 0)
+            && let Ok(ro) = self.env.begin_ro()
+            && let Ok(raw) = index::get_counter_ro(&ro, &self.tables, b"_raw_bytes")
+            && (raw.max(0) as u64) < limit
+        {
+            return Staging::Buffered;
         }
-        let current = self
-            .env
-            .begin_ro()
-            .ok()
-            .and_then(|ro| index::get_counter_ro(&ro, &self.tables, b"_raw_bytes").ok())
-            .unwrap_or(0)
-            .max(0) as u64;
-        current < mem
+        Staging::Auto
     }
 
     /// Record the surviving incremental directory count and allocated bytes.
@@ -4024,30 +3967,18 @@ impl Store {
             dir: &self.dir,
             stamps: &self.stamps,
             objects: &self.objects,
-            limit: self.env_limit.unwrap_or_else(|| default_budget(&self.dir)),
+            limit: self.budget(),
         }
         .tend(stop);
     }
 
-    pub fn budget(&self) -> Result<u64> {
-        let ro = self.env.begin_ro()?;
-        let stored = index::get_u64_setting(&ro, &self.tables, b"limit")?;
-        Ok(stored
-            .or(self.env_limit)
-            .unwrap_or_else(|| default_budget(&self.dir)))
+    pub fn budget(&self) -> u64 {
+        self.env_limit.unwrap_or_else(|| default_budget(&self.dir))
     }
 
     #[cfg(test)]
-    pub fn set_budget(&mut self, size: Option<u64>) -> Result<u64> {
-        let mut wg = WriteGuard::begin(&self.env, &self.dir, "set_budget")?;
-        match size {
-            Some(size) => index::set_u64_setting(&mut wg.tx, &self.tables, b"limit", size)?,
-            None => {
-                let _ = wg.tx.del(self.tables.settings, b"limit")?;
-            }
-        }
-        wg.commit_synced(&self.env, &self.stamps)?;
-        self.budget()
+    pub(crate) fn set_budget(&mut self, size: u64) {
+        self.env_limit = Some(size);
     }
 
     /// Count an event. Hot monotonic counters update lock-free atomics in
@@ -6055,10 +5986,8 @@ impl Store {
                 work.direct = Some(staging_dir.join(&work.output.path));
             }
         }
-        // Pre-create all unique parent directories in sorted order on one
-        // thread: on ext4, concurrent `mkdir` calls into shared parents like
-        // `debug/.fingerprint/` contend on the parent inode's `i_rwsem` and
-        // run ~3x slower than sequential sorted creation.
+        // Create common parents once before the restore workers contend
+        // for the same directories.
         if sources.len() + hardlinks.len() >= 16 {
             let mut parents: Vec<&Path> = sources
                 .iter()
@@ -6081,7 +6010,7 @@ impl Store {
             rejected: Mutex::default(),
             objects: &objects,
             verify: self.verify,
-            clone: self.clone,
+            clone: self.supports_clones(),
             roots,
             time,
             umask: crate::command::umask(),
@@ -6342,30 +6271,17 @@ impl Store {
         if !staged.is_empty() {
             type Known = Vec<(usize, Option<Stamp>)>;
             let dests_ref = &dests;
-            let unlink_large = tree && !target_missing;
-            let moved = |part: &[(PathBuf, usize)]| -> io::Result<(Known, Unlinks)> {
+            let moved = |part: &[(PathBuf, usize)]| -> io::Result<Known> {
                 let mut known = Vec::with_capacity(part.len());
-                let mut removed = Unlinks::default();
                 for (staging, at) in part {
-                    // On ext4, renaming a newly-written large file over an
-                    // existing non-empty file triggers `auto_da_alloc`
-                    // synchronous block allocation/writeback (~40x slower on
-                    // gigabytes of debug data). Only use the unlink shortcut
-                    // for data files. An executable must be available by name.
-                    if unlink_large
-                        && manifest.outputs[*at].root == crate::roots::TARGET
-                        && manifest.outputs[*at].mode & 0o111 == 0
-                        && manifest.outputs[*at].size >= 1 << 20
-                    {
-                        let _ = removed.remove_file(&dests_ref[*at]);
-                    }
+                    // Keep the previous file live until its replacement is ready.
                     fs::rename(staging, &dests_ref[*at])?;
                     let stamp = fs::metadata(&dests_ref[*at])
                         .ok()
                         .map(|meta| Stamp::of(&meta));
                     known.push((*at, stamp));
                 }
-                Ok((known, removed))
+                Ok(known)
             };
             let move_threads = if staged.len() <= 1 {
                 1
@@ -6395,10 +6311,7 @@ impl Store {
             let mut failure = None;
             for part in moves {
                 match part {
-                    Ok((part, removed)) => {
-                        known.extend(part);
-                        unlinks.merge(removed);
-                    }
+                    Ok(part) => known.extend(part),
                     Err(e) => failure = Some(e),
                 }
             }
@@ -6528,9 +6441,6 @@ impl Store {
                 Some(_) => None,
                 None => just_before_now(&dests[todo[0]]),
             };
-            // Update untouched files' mtimes on a single thread (avoids ext4
-            // journal lock contention across 16 threads, which is 2.5x slower
-            // for pure metadata updates).
             if late.is_some() {
                 known.clear();
             }
@@ -6629,7 +6539,7 @@ impl Store {
             .ok()??;
         let mut works: Vec<Work<'_>> = Vec::with_capacity(saved.len());
         for (i, ((file, dest), packed)) in saved.iter().zip(&dests).zip(packed).enumerate() {
-            if self.clone
+            if self.supports_clones()
                 && file.size >= 256 << 10
                 && file.path.extension().is_some_and(|e| e == "bin")
                 && let Some(source) = origin.and_then(|dir| Some(dir.join(file.path.file_name()?)))
@@ -6652,7 +6562,7 @@ impl Store {
             rejected: Mutex::default(),
             objects: &self.objects,
             verify: self.verify,
-            clone: self.clone,
+            clone: self.supports_clones(),
             roots,
             time: None,
             umask: crate::command::umask(),
@@ -6944,11 +6854,9 @@ impl Store {
                 .unwrap_or(false)
     }
 
-    /// What the cache has learned to keep.
     #[cfg(test)]
-    pub fn retention(&self) -> Result<crate::retain::Summary> {
-        let ro = self.env.begin_ro()?;
-        crate::retain::summary(&ro, &self.tables, now())
+    fn retention_counter(&self, name: &[u8]) -> i64 {
+        index::get_counter_ro(&self.env.begin_ro().unwrap(), &self.tables, name).unwrap()
     }
 
     /// Count a record as used now, when the index is next written.
@@ -7103,10 +7011,9 @@ impl Store {
     /// which of `roots`' spellings its bytes name.
     #[cfg(test)]
     pub fn stage(&mut self, file: &Path, roots: &Roots) -> Result<Staged> {
-        let hot = self.use_hot_tier();
         let mut scratch = StageScratch::new(self)?;
         let (staged, learned) =
-            stage_file(self.clone, hot, true, false, file, roots, &mut scratch)?;
+            stage_file(self.staging(true), true, false, file, roots, &mut scratch)?;
         if let Some((stamp, digest)) = learned {
             self.remember(stamp, digest);
         }
@@ -7133,9 +7040,15 @@ impl Store {
         one_pass: bool,
         max_threads: usize,
     ) -> Vec<Result<Staged>> {
-        let clone = self.clone;
-        let hot = self.use_hot_tier();
-        self.stage_many_inner(files, roots, None, clone, hot, one_pass, false, max_threads)
+        self.stage_many_inner(
+            files,
+            roots,
+            None,
+            self.staging(one_pass),
+            one_pass,
+            false,
+            max_threads,
+        )
     }
 
     /// Stage a compiler's outputs and look for its host profile in the
@@ -7146,13 +7059,11 @@ impl Store {
         roots: &Roots,
         profile: &Path,
     ) -> Vec<Result<Staged>> {
-        let hot = self.use_hot_tier();
         self.stage_many_inner(
             files,
             roots,
             Some(profile),
-            self.clone,
-            hot,
+            self.staging(true),
             true,
             false,
             24,
@@ -7164,7 +7075,7 @@ impl Store {
     /// copy and is not asked for one.
     pub fn name_many(&mut self, files: &[&Path], roots: &Roots) -> Vec<Result<Staged>> {
         self.name_only = true;
-        let named = self.stage_many_inner(files, roots, None, false, false, false, false, 24);
+        let named = self.stage_many_inner(files, roots, None, Staging::Auto, false, false, 24);
         self.name_only = false;
         named
     }
@@ -7173,12 +7084,10 @@ impl Store {
     /// files (never skipping on `existing.is_file()`), used to recover from a
     /// concurrent capacity eviction while a build was being recorded.
     pub fn restage_many(&mut self, files: &[&Path], roots: &Roots) -> Vec<Result<Staged>> {
-        let clone = self.clone;
-        let hot = self.use_hot_tier();
-        self.stage_many_inner(files, roots, None, clone, hot, true, true, 16)
+        self.stage_many_inner(files, roots, None, self.staging(true), true, true, 16)
     }
 
-    /// Stage files always zstd-compressed (even on cloning filesystems), used
+    /// Request packed storage irrespective of the selected mode. Used
     /// for large compressible incremental state tables (`dep-graph.bin`,
     /// `query-cache.bin`) that otherwise dominate Btrfs cache footprint.
     pub fn stage_many_packed(
@@ -7187,7 +7096,15 @@ impl Store {
         roots: &Roots,
         max_threads: usize,
     ) -> Vec<Result<Staged>> {
-        self.stage_many_inner(files, roots, None, false, false, true, false, max_threads)
+        self.stage_many_inner(
+            files,
+            roots,
+            None,
+            Staging::Packed,
+            true,
+            false,
+            max_threads,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7196,8 +7113,7 @@ impl Store {
         files: &[&Path],
         roots: &Roots,
         host_profile: Option<&Path>,
-        clone: bool,
-        hot: bool,
+        policy: Staging,
         one_pass: bool,
         force_temp: bool,
         max_threads: usize,
@@ -7239,7 +7155,7 @@ impl Store {
                 };
                 done.push((
                     at,
-                    stage_file(clone, hot, one_pass, force_temp, file, roots, &mut scratch),
+                    stage_file(policy, one_pass, force_temp, file, roots, &mut scratch),
                 ));
             }
         };
@@ -7375,7 +7291,7 @@ impl Store {
     ) -> Result<CommitOutcome> {
         let key = encoded.key;
         let manifest = Arc::clone(&encoded.record);
-        let limit = self.budget()?;
+        let limit = self.budget();
         let metadata_bytes = (manifest.len() + detail.len()) as u64;
         if metadata_bytes > limit / 2 {
             return Ok(CommitOutcome::TooLarge);
@@ -7483,7 +7399,6 @@ impl Store {
             private: outputs,
             prepared,
             recheck: recheck.into_inner(),
-            checkout: crate::why::admission_checkout(&dir),
             markers,
             script_files,
         };
@@ -7537,7 +7452,8 @@ impl Store {
                 1,
             );
         }
-        if let Some(remote) = self.remote.clone()
+        if producer != crate::test_history::PRODUCER
+            && let Some(remote) = self.remote.as_ref()
             && !remote.readonly
             && !record.is_first_look()
         {
@@ -7785,7 +7701,6 @@ impl Store {
         let recipe = &entry.recipe;
         let cost_ms = entry.cost_ms;
         let dir = &self.dir;
-        let checkout = entry.checkout;
         let limit = entry.limit;
         let manifest = &entry.manifest;
         let linked = &entry.linked;
@@ -7832,7 +7747,7 @@ impl Store {
                             &self.tables,
                             recipe,
                             &key,
-                            record.outputs.len(),
+                            record.outputs,
                             &env_tag,
                             kind,
                             now(),
@@ -8155,7 +8070,6 @@ impl Store {
                 recipe,
                 linked,
                 &record.inputs,
-                &storage::label(record),
                 cost_ms,
                 time,
                 crate::retain::Origin::Made,
@@ -8172,16 +8086,6 @@ impl Store {
             (None, 1.0)
         };
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
-        storage::note(
-            &mut wg.tx,
-            self.tables.storage_minutes,
-            time,
-            checkout,
-            producer,
-            metadata,
-            record,
-            inserted.sizes,
-        )?;
         wg.mark(|p| &mut p.storage);
         // Keep a size- and learning-aware bounded history for each command line.
         let variants = variants_for_record(record, entry_stored_bytes, charge, limit, scale);
@@ -8394,10 +8298,7 @@ impl Store {
     /// recycling, and shard stray sweeps all happen inline as you go.
     #[cfg(test)]
     pub fn prune(&mut self, requested: Option<u64>) -> Result<u64> {
-        let limit = match requested {
-            Some(limit) => limit,
-            None => self.budget()?,
-        };
+        let limit = requested.unwrap_or_else(|| self.budget());
         let dir = self.dir.clone();
         {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "prune")?;
@@ -8431,13 +8332,11 @@ impl Store {
         Ok(damaged_bytes)
     }
 
-    fn target_records(
-        &self,
-        ro: &crate::mdbx::RoTxn<'_>,
-        target: Option<&Path>,
-    ) -> Result<Vec<TargetIncremental>> {
+    fn target_records(&self, ro: &crate::mdbx::RoTxn<'_>) -> Result<Vec<TargetIncremental>> {
         let mut rows = Vec::new();
-        let mut add = |key: &[u8], value: &[u8]| {
+        let mut cur = ro.cursor(self.tables.targets)?;
+        let mut item = cur.first()?;
+        while let Some((key, value)) = item {
             if value.len() == 32
                 && let Ok(path) = std::str::from_utf8(key)
             {
@@ -8449,29 +8348,14 @@ impl Store {
                         .max(0) as u64,
                 });
             }
-        };
-        if let Some(target) = target {
-            // The caller canonicalized this path before opening the snapshot.
-            let key = target.as_os_str().as_encoded_bytes();
-            if key.len() <= index::MAX_TARGET_PATH_BYTES
-                && let Some(value) = ro.get(self.tables.targets, key)?
-            {
-                add(key, value);
-            }
-        } else {
-            let mut cur = ro.cursor(self.tables.targets)?;
-            let mut item = cur.first()?;
-            while let Some((key, value)) = item {
-                add(key, value);
-                item = cur.next()?;
-            }
+            item = cur.next()?;
         }
         Ok(rows)
     }
 
     /// Existing target directories deduplicated by canonical path.
     pub fn tracked_target_paths(&self) -> Result<Vec<PathBuf>> {
-        let records = self.target_records(&self.env.begin_ro()?, None)?;
+        let records = self.target_records(&self.env.begin_ro()?)?;
         Ok(self.existing_targets(&records))
     }
 
@@ -8497,13 +8381,7 @@ impl Store {
         }
     }
 
-    #[cfg(test)]
-    pub fn stats(&self, recent: bool) -> Result<Stats> {
-        self.stats_with_target(recent, None)
-    }
-
-    pub fn stats_with_target(&self, recent: bool, target: Option<&Path>) -> Result<Stats> {
-        let recent = recent || target.is_some();
+    pub fn stats(&self) -> Result<Stats> {
         let ro = self.env.begin_ro()?;
         let mut counters = BTreeMap::new();
         let mut object_stored_bytes = 0u64;
@@ -8533,25 +8411,8 @@ impl Store {
                 item = cur.next()?;
             }
         }
-        let mut targets_incremental = self.target_records(&ro, target)?;
-        let disk_sample: Option<storage::DiskSample> = ro
-            .get(self.tables.settings, b"disk_sample")?
-            .and_then(|b| serde_json::from_slice(b).ok());
-        let limit = index::get_u64_setting(&ro, &self.tables, b"limit")?.or(self.env_limit);
+        let mut targets_incremental = self.target_records(&ro)?;
         let (plan_bytes, plans_seen) = crate::plans::size(&ro, &self.tables)?;
-        let memory_bytes = index::get_u64_setting(&ro, &self.tables, b"memory")?
-            .or(self.env_memory)
-            .unwrap_or(0);
-        let recent_storage = recent
-            .then(|| {
-                storage::recent(
-                    &ro,
-                    self.tables.settings,
-                    self.tables.storage_minutes,
-                    now(),
-                )
-            })
-            .transpose()?;
         let BuildNotes {
             unrecorded,
             only_there,
@@ -8560,7 +8421,7 @@ impl Store {
 
         // Drop the snapshot before filesystem queries so slow operations
         // cannot pin old index pages while other builds publish results.
-        let limit_bytes = limit.unwrap_or_else(|| default_budget(&self.dir));
+        let limit_bytes = self.budget();
         for name in crate::stamps::counter_names() {
             counters.entry(name.to_owned()).or_insert(0);
         }
@@ -8593,11 +8454,9 @@ impl Store {
             permits: crate::jobs::stats(&self.dir),
             directory: self.dir.clone(),
             limit_bytes,
-            memory_bytes,
+            memory_bytes: self.env_memory.unwrap_or(0),
             hot_bytes,
             object_stored_bytes,
-            disk_sample,
-            recent_storage,
             targets_incremental,
             retired_dirs,
             retired_bytes,
@@ -8610,7 +8469,7 @@ impl Store {
             damaged_indexes,
             damaged_index_bytes,
             plan_bytes,
-            plan_room: self.plan_room(Some(limit_bytes)),
+            plan_room: self.plan_room(),
             plans_seen,
             entries,
             objects,
@@ -8620,7 +8479,7 @@ impl Store {
             churn,
             unrecorded,
             only_there,
-            clones: self.clone && clones(&self.dir.join("objects")),
+            clones: self.supports_clones() && probe_clone(&self.dir.join("objects")).is_ok(),
             remote: self.remote.as_ref().map(|r| r.url.clone()),
             attic: self.attic.as_ref().map(|attic| AtticStats {
                 directory: attic.directory().to_owned(),
@@ -9304,7 +9163,7 @@ fn remove_earlier_formats_checked(dir: &Path, min_age_secs: Option<u64>) -> (u64
 }
 
 /// How long a `damaged-*` index put aside by `set_aside` is kept for
-/// inspection before inline sweeps and `jato gc` reclaim its space (7 days).
+/// inspection before inline sweeps reclaim its space (7 days).
 const DAMAGED_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
 fn damaged_max_age_secs() -> u64 {
@@ -10364,7 +10223,7 @@ mod tests {
         fs::write(&source, vec![17; bytes.len()]).unwrap();
         assert!(!verified_table_clone(&source, &dest, &output));
         assert!(!dest.exists());
-        if clones(dir.path()) {
+        if probe_clone(dir.path()).is_ok() {
             fs::write(&source, &bytes).unwrap();
             assert!(verified_table_clone(&source, &dest, &output));
             fs::write(&source, b"changed").unwrap();
@@ -10379,7 +10238,7 @@ mod tests {
         let shared = Arc::new(SharedStamps::new());
         parent.set_shared_stamps(shared.clone());
         parent.force_packed = true;
-        parent.clone = false;
+
         parent.verify = true;
         parent.env_limit = Some(123456);
         parent.env_memory = Some(4096);
@@ -10390,7 +10249,7 @@ mod tests {
         assert!(worker.used.is_empty() && worker.noted.is_empty() && worker.counts.is_empty());
         assert!(Arc::ptr_eq(&parent.objects, &worker.objects));
         assert!(Arc::ptr_eq(worker.shared_stamps().unwrap(), &shared));
-        assert!(worker.verify && worker.force_packed && !worker.clone);
+        assert!(worker.verify && !worker.supports_clones());
         assert_eq!(worker.env_limit, parent.env_limit);
         assert_eq!(worker.env_memory, parent.env_memory);
         worker.used.push([3; 32]);
@@ -10449,7 +10308,7 @@ mod tests {
             .path()
             .join(format!("tmp-clone-{}-a", std::process::id()));
         fs::write(&sentinel, b"other probe").unwrap();
-        let _ = clones(dir.path());
+        let _ = probe_clone(dir.path());
         assert_eq!(fs::read(sentinel).unwrap(), b"other probe");
     }
 
@@ -10595,7 +10454,6 @@ mod tests {
     fn check_orphan_representation(packed: bool, before: bool, direct: bool) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
-        store.clone = !packed;
         store.force_packed = packed;
         store.verify = false;
         let roots = Roots::default();
@@ -10617,7 +10475,7 @@ mod tests {
             plant();
         }
         let mut staged = [store
-            .stage_many_inner(&[&source], &roots, None, false, !packed, false, false, 1)
+            .stage_many_capped(&[&source], &roots, false, 1)
             .pop()
             .unwrap()
             .unwrap()];
@@ -10642,7 +10500,6 @@ mod tests {
             .unwrap();
         if !before {
             plant();
-            store.clone = packed;
             store.force_packed = !packed;
         }
         if direct {
@@ -10911,12 +10768,7 @@ mod tests {
             );
         }
         assert_eq!(
-            store
-                .stats(false)?
-                .counters
-                .get("damaged")
-                .copied()
-                .unwrap_or(0),
+            store.stats()?.counters.get("damaged").copied().unwrap_or(0),
             0
         );
         // Genuine damage to the generation we just read is still retired.
@@ -10947,12 +10799,7 @@ mod tests {
             .entry(&key)?
             .expect("a stale reader removed an identical repair");
         assert_eq!(
-            store
-                .stats(false)?
-                .counters
-                .get("damaged")
-                .copied()
-                .unwrap_or(0),
+            store.stats()?.counters.get("damaged").copied().unwrap_or(0),
             0
         );
         fs::remove_file(object_path(&store.dir, &digest, row.packed))?;
@@ -10971,7 +10818,7 @@ mod tests {
         assert!(damaged);
         store.forget(repaired.rejected(Some(saved.detail)));
         assert!(store.entry(&key)?.is_none());
-        assert_eq!(store.stats(false)?.counters.get("damaged"), Some(&1));
+        assert_eq!(store.stats()?.counters.get("damaged"), Some(&1));
         Ok(())
     }
 
@@ -11085,7 +10932,7 @@ mod tests {
                 assert_eq!(strays.len(), 8);
             }
         }
-        let counts = store.stats(false)?.counters;
+        let counts = store.stats()?.counters;
         let direct = if queued { 0 } else { 16 };
         assert_eq!(counts["index_unlinks"], direct);
         assert_eq!(counts["index_deferred_unlinks"], direct);
@@ -11111,7 +10958,7 @@ mod tests {
         assert_eq!(old.superseded, 2);
         assert!(old.superseded_bytes > 2 * ENTRY_OVERHEAD);
         assert_eq!((old.retired, old.evicted), (0, 0));
-        let charge = store.stats(false)?.stored_bytes;
+        let charge = store.stats()?.stored_bytes;
         store.retire(&key.unwrap());
         let rows = store.stamps.churn();
         let last = &rows["unknown"];
@@ -11119,10 +10966,7 @@ mod tests {
         assert_eq!((last.retired, last.evicted), (1, 0));
         assert_eq!(last.retired_bytes, charge);
         assert!(prior.iter().all(|p| !p.exists()));
-        assert_eq!(
-            store.stats(false)?.counters["index_deferred_unlinks"],
-            direct
-        );
+        assert_eq!(store.stats()?.counters["index_deferred_unlinks"], direct);
         Ok(())
     }
 
@@ -11177,7 +11021,7 @@ mod tests {
                 assert!(paths.iter().all(|p| !p.exists()));
             }
         }
-        let counts = store.stats(false)?.counters;
+        let counts = store.stats()?.counters;
         assert_eq!(counts["index_unlinks"], 10);
         assert_eq!(counts["index_deferred_unlinks"], 10);
         Ok(())
@@ -11206,7 +11050,7 @@ mod tests {
                     fs::write(&file, bytes)?;
                     staged.push(
                         store
-                            .stage_many_inner(&[&file], &roots, None, false, true, false, false, 1)
+                            .stage_many_capped(&[&file], &roots, false, 1)
                             .pop()
                             .unwrap()?,
                     );
@@ -11254,7 +11098,7 @@ mod tests {
         store.retire(&key);
         assert_eq!(store.object_row(&old)?.unwrap().refcount, 1);
         store.retire(&other);
-        let stats = store.stats(false)?;
+        let stats = store.stats()?;
         assert_eq!(
             (stats.entries, stats.objects, stats.stored_bytes),
             (0, 0, 0)
@@ -11349,7 +11193,7 @@ mod tests {
             // publication of the same entry and one for another command.
             // Staging already declined to use a file of the wrong length.
             let mut staged = [store
-                .stage_many_inner(&[&source], &roots, None, false, true, false, false, 1)
+                .stage_many_capped(&[&source], &roots, false, 1)
                 .pop()
                 .unwrap()?];
             assert!(staged[0].has_temp());
@@ -11383,7 +11227,7 @@ mod tests {
         fs::write(&source, &bytes)?;
         let roots = Roots::default();
         let mut staged = [store
-            .stage_many_inner(&[&source], &roots, None, false, true, false, false, 1)
+            .stage_many_capped(&[&source], &roots, false, 1)
             .pop()
             .unwrap()?];
         assert!(!staged[0].packed);
@@ -11408,21 +11252,20 @@ mod tests {
         let second = store
             .commit("unit", &recipe, &manifest, &detail, 1, &mut [])?
             .unwrap();
-        let initial = store.stats(false)?;
+        let initial = store.stats()?;
         assert_eq!(initial.hot_bytes, bytes.len() as u64);
         store.retire(&second);
         fs::remove_file(object_path(&store.dir, &digest, false))?;
 
         // The other entry still owns the raw row. The fetch supplies a
         // compressed object and must not just discard it on seeing the row.
-        store.clone = false;
         store.force_packed = true;
         let env = crate::manifest::Env::new();
         let mut here = crate::manifest::Here::new(&roots, &env, &[], None, false);
         assert!(store.pull_remote(&recipe, &mut here, &roots, false, "Rust compiler"));
         let row = store.object_row(&digest)?.unwrap();
         assert!(row.packed && row.refcount == 2);
-        let repaired = store.stats(false)?;
+        let repaired = store.stats()?;
         assert_eq!(repaired.hot_bytes, 0);
         assert_eq!(repaired.object_stored_bytes, row.stored);
         assert_eq!(
@@ -11436,7 +11279,7 @@ mod tests {
         assert!(store.materialize_raw_object(&digest, bytes.len() as u64, 0o644, &out)?);
         assert!(fs::read(out)? == bytes);
         store.retire(&second);
-        let empty = store.stats(false)?;
+        let empty = store.stats()?;
         assert_eq!(
             (
                 empty.stored_bytes,
@@ -11514,7 +11357,6 @@ mod tests {
     fn a_packed_object_can_supply_both_literal_and_relocated_outputs() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(cache_beside(&dir)).unwrap();
-        store.clone = false;
         store.force_packed = true;
         let roots = Roots {
             work: Some(crate::roots::Root::at("/work".into())),
@@ -11610,7 +11452,6 @@ mod tests {
     fn bulk_decompress_handles_empty_and_small_packed_objects() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
-        store.clone = false;
         store.force_packed = true;
         let roots = Roots::default();
         let src_dir = dir.path().join("src");
@@ -11670,7 +11511,6 @@ mod tests {
     fn streaming_decompress_restores_large_packed_objects_and_detects_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
-        store.clone = false;
         store.force_packed = true;
         let roots = Roots::default();
         let src = dir.path().join("big.bin");
@@ -11863,7 +11703,7 @@ mod tests {
     }
 
     #[test]
-    fn large_outputs_that_shrink_are_packed_even_where_files_are_cloned() {
+    fn large_outputs_that_shrink_are_packed_in_auto_mode() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let src = dir.join("output");
@@ -11882,10 +11722,10 @@ mod tests {
             let at = if size > piece + 100 { piece - 2 } else { 1000 };
             bytes[at..at + 6].copy_from_slice(b"/work/");
             fs::write(&src, &bytes).unwrap();
-            for (packs, hot) in [(true, false), (true, true), (false, false), (false, true)] {
+            for packs in [true, false] {
                 scratch.pack_large = packs;
                 let (staged, learned) =
-                    stage_file(true, hot, true, false, &src, &roots, &mut scratch).unwrap();
+                    stage_file(Staging::Auto, true, false, &src, &roots, &mut scratch).unwrap();
                 assert_eq!(staged.digest, *blake3::hash(&bytes).as_bytes());
                 assert_eq!(learned.unwrap().1, staged.digest);
                 assert_eq!((staged.size, &staged.names[..]), (size as u64, &[true][..]));
@@ -11901,10 +11741,10 @@ mod tests {
                 } else {
                     stored
                 };
-                assert!(raw == bytes, "{size} packs={packs} hot={hot}");
+                assert!(raw == bytes, "{size} packs={packs}");
             }
         }
-        // What doesn't shrink is cloned, where files can be.
+        // Incompressible data shares extents with the original.
         scratch.pack_large = true;
         let mut x = 1u64;
         let noise: Vec<u8> = (0..floor + 5)
@@ -11920,7 +11760,8 @@ mod tests {
             &File::open(&src).unwrap(),
             noise.len() as u64
         ));
-        let (staged, _) = stage_file(true, true, true, false, &src, &roots, &mut scratch).unwrap();
+        let (staged, _) =
+            stage_file(Staging::Auto, true, false, &src, &roots, &mut scratch).unwrap();
         assert!(!staged.packed);
         assert!(fs::read(staged.temp.as_ref().unwrap()).unwrap() == noise);
     }
@@ -12069,10 +11910,18 @@ mod tests {
 
     #[test]
     fn restore_deduplicates_identical_large_target_outputs_with_hardlinks() {
+        restore_large_target_outputs(0o755);
+    }
+
+    #[test]
+    fn large_data_files_are_replaced_without_unlinking_the_previous_file() {
+        restore_large_target_outputs(0o644);
+    }
+
+    fn restore_large_target_outputs(mode: u32) {
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
-        store.clone = false;
         store.force_packed = true;
         let target = dir.path().join("target");
         let work = dir.path().join("work");
@@ -12087,7 +11936,7 @@ mod tests {
             .map(|i| ((i * 17 + (i >> 7)) % 251) as u8)
             .collect();
         fs::write(&src, &payload).unwrap();
-        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
         let mut staged = vec![store.stage(&src, &roots).unwrap()];
         let mut manifest = Manifest::default();
         for rel in ["debug/deps/app-1234", "debug/app"] {
@@ -12096,7 +11945,7 @@ mod tests {
                 path: PathBuf::from(rel),
                 digest: staged[0].digest,
                 size: staged[0].size,
-                mode: 0o755,
+                mode,
                 encoding: Encoding::Raw,
             });
         }
@@ -12141,7 +11990,7 @@ mod tests {
         let mb = fs::metadata(&b).unwrap();
         assert_eq!((ma.dev(), ma.ino()), (mb.dev(), mb.ino()));
         assert_eq!(ma.nlink(), 2);
-        assert_eq!(ma.permissions().mode() & 0o777, 0o755);
+        assert_eq!(ma.permissions().mode() & 0o777, mode);
 
         drop(restored);
         // 2. Subsequent `fresh` check sees 0 files to restore.
@@ -12237,7 +12086,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("cache");
         let mut store = Store::at(cache.clone()).unwrap();
-        store.clone = false;
         store.force_packed = true;
         let roots = Roots::default();
         let src = dir.path().join("a.bin");
@@ -12298,7 +12146,7 @@ mod tests {
             key
         };
         store.note_unrecorded("overlap");
-        assert_eq!(store.stats(false).unwrap().unrecorded.unwrap().1, "overlap");
+        assert_eq!(store.stats().unwrap().unrecorded.unwrap().1, "overlap");
         let key = publish(
             &mut store,
             &mut staged,
@@ -12312,7 +12160,7 @@ mod tests {
             store.get_check_plan(&script_key),
             Some(crate::script_files::seal(&key, &manifest, b"script_files"))
         );
-        let stats = store.stats(false).unwrap();
+        let stats = store.stats().unwrap();
         assert!(stats.unrecorded.is_none());
         assert_eq!(stats.only_there.unwrap().1, "prior target");
         assert_eq!(store.whole_builds(&[5u8; 32], &[9u8; 32]).unwrap().len(), 1);
@@ -12329,7 +12177,7 @@ mod tests {
             store.last_reason(&recipe).unwrap().1,
             "not stored: input changed"
         );
-        let stats = store.stats(false).unwrap();
+        let stats = store.stats().unwrap();
         assert_eq!(stats.unrecorded.unwrap().1, "input changed");
         assert_eq!(stats.only_there.unwrap().1, "prior target");
 
@@ -12343,7 +12191,7 @@ mod tests {
             1,
             "build, seed and notes must commit together"
         );
-        let stats = store.stats(false).unwrap();
+        let stats = store.stats().unwrap();
         assert!(stats.unrecorded.is_none() && stats.only_there.is_none());
         assert!(
             store
@@ -12508,13 +12356,13 @@ mod tests {
         store.record_target_incremental(&paths[2], 0, 0);
         store.record_swept_targets(&batch);
         let ro = store.env.begin_ro().unwrap();
+        let rows = store.target_records(&ro).unwrap();
         for (i, n) in [4, 5, 0, 1].into_iter().enumerate() {
-            let rows = store.target_records(&ro, Some(&paths[i])).unwrap();
-            if n == 0 {
-                assert!(rows.is_empty());
-            } else {
-                assert_eq!((rows[0].dirs, rows[0].bytes), (n, n * 1024));
-            }
+            let row = rows.iter().find(|row| Path::new(&row.path) == paths[i]);
+            assert_eq!(
+                row.map(|r| (r.dirs, r.bytes)),
+                (n > 0).then_some((n, n * 1024))
+            );
             assert_eq!(
                 index::until_target_sweep(&ro, &store.tables, &paths[i], Duration::from_secs(3600))
                     .is_zero(),
@@ -12538,7 +12386,7 @@ mod tests {
         assert!(store.seconds_since_note(&[13; 32]).is_some());
         assert!(!store.target_sweep_due(&target, Duration::from_secs(300)));
         let ro = store.env.begin_ro().unwrap();
-        let rows = store.target_records(&ro, None).unwrap();
+        let rows = store.target_records(&ro).unwrap();
         assert_eq!((rows[0].dirs, rows[0].bytes), (12, 4096));
     }
 
@@ -12623,7 +12471,7 @@ mod tests {
         store.flush();
         assert_eq!(store.data_version(), before);
         drop(store);
-        let stats = Store::at(dir).unwrap().stats(false).unwrap();
+        let stats = Store::at(dir).unwrap().stats().unwrap();
         for name in names {
             assert_eq!(stats.counters[name], 7, "{name}");
         }
@@ -12741,7 +12589,7 @@ mod tests {
         assert_eq!(reader.last_reason(&later).unwrap().1, "test backoff");
         assert!(reader.last_reason(&[7; 32]).is_none());
         assert_eq!(reader.last_reason(&[8; 32]).unwrap().1, "newer whole build");
-        assert_eq!(reader.stats(false)?.unrecorded.unwrap().1, "superseded");
+        assert_eq!(reader.stats()?.unrecorded.unwrap().1, "superseded");
         for i in [0, 1, 28, 29] {
             assert_eq!(reader.last_reason(&[i; 32]).unwrap().1, format!("tool {i}"));
         }
@@ -12815,7 +12663,7 @@ mod tests {
             .expect("waited to record an explanation");
         assert_eq!(before, store.data_version());
         assert!(store.last_reason(&recipe).is_none());
-        assert!(store.stats(false).unwrap().unrecorded.is_none());
+        assert!(store.stats().unwrap().unrecorded.is_none());
         assert!(
             store
                 .stamps
@@ -12827,7 +12675,7 @@ mod tests {
         // no deferred operation to overwrite a more recent result.
         store.remember_reason_with_note(&recipe, "not stored: retry", Some("retry"));
         assert_eq!(store.last_reason(&recipe).unwrap().1, "not stored: retry");
-        assert_eq!(store.stats(false).unwrap().unrecorded.unwrap().1, "retry");
+        assert_eq!(store.stats().unwrap().unrecorded.unwrap().1, "retry");
     }
 
     #[test]
@@ -13223,7 +13071,7 @@ mod tests {
                 } else {
                     n * cost + 1
                 };
-                store.set_budget(Some(limit)).unwrap();
+                store.set_budget(limit);
                 let mut seed = WriteGuard::begin(&store.env, &cache, "seed").unwrap();
                 for k in 0..n {
                     let key = *blake3::hash(&k.to_le_bytes()).as_bytes();
@@ -13512,7 +13360,7 @@ mod tests {
             }
             if matches!(case, Pending | HardLimit) {
                 let bytes = index::get_counter_ro(&ro, &store.tables, b"bytes").unwrap();
-                assert!(bytes as u64 <= store.budget().unwrap());
+                assert!(bytes as u64 <= store.budget());
             }
             for (i, (recipe, key, digest, packed, invalid)) in wanted.into_iter().enumerate() {
                 // An aborted replacement keeps the old result with
@@ -13891,11 +13739,10 @@ mod tests {
     }
 
     #[test]
-    fn inline_commit_sweeps_strays_and_legacy_v2_files_without_manual_gc() {
+    fn inline_commit_sweeps_strays_and_legacy_v2_files() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("cache");
         let mut store = Store::at(cache.clone()).unwrap();
-        store.clone = false;
         store.force_packed = true;
         let old_time = SystemTime::now() - Duration::from_secs(3 * 86_400);
         let set_old = |p: &Path| {
@@ -13944,8 +13791,7 @@ mod tests {
         set_old(&legacy_root);
         set_old(&legacy_store);
 
-        // One ordinary commit triggers inline shard-00 + temp + legacy cleanup
-        // with zero manual `jato gc` call.
+        // One ordinary commit cleans shard 00, temporary files and older stores.
         let roots = Roots::default();
         let src = dir.path().join("clean.bin");
         fs::write(&src, b"fresh object").unwrap();
@@ -13992,7 +13838,7 @@ mod tests {
     }
 
     #[test]
-    fn steady_sync_recycles_mdbx_pages_across_rapid_commits_without_gc() {
+    fn steady_sync_recycles_mdbx_pages_across_rapid_commits() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("cache");
         let roots = Roots::default();
@@ -14003,10 +13849,9 @@ mod tests {
         // Perform 400 rapid commits across fresh `Store::open_at` handles
         // (simulating short-lived `rustc` wrapper processes). Each commit
         // replaces/trims variants beyond `VARIANTS = 24`, generating retired
-        // pages that `commit_synced` must recycle automatically without `gc`.
+        // pages that `commit_synced` must recycle automatically.
         for i in 0u64..400 {
             let mut store = Store::open_at(cache.clone()).unwrap();
-            store.clone = false;
             store.force_packed = true;
             let mut staged = vec![store.stage(&src, &roots).unwrap()];
             let mut manifest = Manifest::default();
@@ -14031,7 +13876,7 @@ mod tests {
         let db_bytes = fs::metadata(cache.join("index-v3.mdbx")).unwrap().len();
         assert!(
             db_bytes < 8 * 1024 * 1024,
-            "index-v3.mdbx should recycle retired pages across commits without gc (size={db_bytes})"
+            "index-v3.mdbx should recycle retired pages across commits (size={db_bytes})"
         );
 
         // Verify a cache hit + lock-free counter updates advance zero libmdbx
@@ -14047,7 +13892,7 @@ mod tests {
             tx_before, tx_after,
             "lock-free hit counters must not open a libmdbx write transaction"
         );
-        let stats = store.stats(false).unwrap();
+        let stats = store.stats().unwrap();
         assert_eq!(stats.counters.get("hit").copied(), Some(1));
         assert_eq!(stats.counters.get("saved_ms").copied(), Some(250));
         assert_eq!(stats.counters.get("restored_bytes").copied(), Some(4096));
@@ -14635,7 +14480,7 @@ mod tests {
                 assert_eq!(old_path.exists(), version == 4);
             }
         }
-        assert_eq!(store.stats(false).unwrap().counters["index_transferred"], 1);
+        assert_eq!(store.stats().unwrap().counters["index_transferred"], 1);
         let (key, path) = previous.unwrap();
         store.retire(&key);
         assert!(!path.exists());
@@ -15099,7 +14944,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let stats1 = store.stats(false).unwrap();
+        let stats1 = store.stats().unwrap();
         let tools = &stats1.churn["native tool"];
         assert_eq!(
             (tools.evicted, tools.published, tools.reasked_1h),
@@ -15129,7 +14974,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .stats(false)
+                .stats()
                 .unwrap()
                 .counters
                 .get("evicted_reasked_1h")
@@ -15137,10 +14982,7 @@ mod tests {
             Some(1)
         );
 
-        assert_eq!(
-            store.stats(false).unwrap().churn["native tool"].published,
-            2
-        );
+        assert_eq!(store.stats().unwrap().churn["native tool"].published, 2);
 
         // Capacity-evicting a whole-build manifest and re-committing within 1h
         // increments `build_evicted_reasked_1h`; an eviction older than 1h does not.
@@ -15175,7 +15017,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .stats(false)
+                .stats()
                 .unwrap()
                 .counters
                 .get("build_evicted_reasked_1h")
@@ -15204,7 +15046,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .stats(false)
+                .stats()
                 .unwrap()
                 .counters
                 .get("build_evicted_reasked_1h")
@@ -15212,7 +15054,7 @@ mod tests {
             Some(1)
         );
 
-        let stats = store.stats(false).unwrap();
+        let stats = store.stats().unwrap();
         let builds = &stats.churn["whole build"];
         assert_eq!(
             (builds.evicted, builds.published, builds.reasked_1h),
@@ -15464,8 +15306,9 @@ mod tests {
         assert_eq!(trim(&store, 3 << 20), 1);
         assert!(store.entry_still_present(&library_key));
         assert!(!store.entry_still_present(&other_key));
-        let summary = store.retention().unwrap();
-        assert_eq!((summary.ghosts, summary.regrets), (2, 0));
+        use crate::retain::{GHOSTS, REGRET_EXACT, REGRET_MS, REGRETS};
+        assert_eq!(store.retention_counter(GHOSTS), 2);
+        assert_eq!(store.retention_counter(REGRETS), 0);
 
         // Made again from the same inputs, the one given up was a mistake,
         // and one that produced the same bytes.
@@ -15482,22 +15325,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(again, other_key);
-        let summary = store.retention().unwrap();
-        assert_eq!(
-            (
-                summary.ghosts,
-                summary.regrets,
-                summary.regrets_exact,
-                summary.regret_ms
-            ),
-            (1, 1, 1, 2500)
-        );
-        let mistaken = &summary.regretted[0];
-        assert_eq!(
-            (mistaken.name.as_str(), mistaken.kind),
-            ("libother.rlib", "Rust compiler")
-        );
+        assert_eq!(store.retention_counter(GHOSTS), 1);
+        assert_eq!(store.retention_counter(REGRETS), 1);
+        assert_eq!(store.retention_counter(REGRET_EXACT), 1);
+        assert_eq!(store.retention_counter(REGRET_MS), 2500);
         let ro = store.env.begin_ro().unwrap();
+        let mistaken = crate::retain::Learned::read(&ro, &store.tables, &recipe("other"), now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(mistaken.kind, crate::stamps::producer_code("Rust compiler"));
+        assert!(mistaken.regrets > 0.9);
         let batch = crate::retain::choose(&ro, &store.tables, now(), 64).unwrap();
         assert_eq!(batch.victims.len(), 1);
     }
@@ -15532,11 +15369,10 @@ mod tests {
         }
         assert!(!store.entry_still_present(&first));
         assert_eq!(store.candidates(&recipe)?.len(), VARIANTS);
-        let summary = store.retention()?;
-        assert_eq!(
-            (summary.ghosts, summary.regrets, summary.regrets_newer),
-            (1, 0, 0)
-        );
+        use crate::retain::{GHOSTS, REGRET_NEWER_MS, REGRETS, REGRETS_NEWER};
+        assert_eq!(store.retention_counter(GHOSTS), 1);
+        assert_eq!(store.retention_counter(REGRETS), 0);
+        assert_eq!(store.retention_counter(REGRETS_NEWER), 0);
 
         // The same inputs again: the same key, and a result the cache held.
         assert_eq!(publish(&mut store, 0)?, first);
@@ -15549,18 +15385,13 @@ mod tests {
             "{says}"
         );
         assert_eq!(store.take_given_up(), None);
-        let summary = store.retention()?;
-        assert_eq!(
-            (
-                summary.regrets,
-                summary.regrets_newer,
-                summary.regret_newer_ms
-            ),
-            (1, 1, 700)
-        );
+        assert_eq!(store.retention_counter(REGRETS), 1);
+        assert_eq!(store.retention_counter(REGRETS_NEWER), 1);
+        assert_eq!(store.retention_counter(REGRET_NEWER_MS), 700);
         // It took the place of the next oldest, which is remembered now.
-        assert_eq!(summary.ghosts, 1);
-        let learned = &summary.regretted[0];
+        assert_eq!(store.retention_counter(GHOSTS), 1);
+        let ro = store.env.begin_ro()?;
+        let learned = crate::retain::Learned::read(&ro, &store.tables, &recipe, now())?.unwrap();
         assert!(
             learned.evicted > 1.9 && learned.regrets > 0.9,
             "{learned:?}"
@@ -15586,13 +15417,13 @@ mod tests {
             bytes.extend_from_slice(b"/workcalled");
             fs::write(&src, &bytes).unwrap();
             let (staged, _) =
-                stage_file(false, false, false, false, &src, &roots, &mut scratch).unwrap();
+                stage_file(Staging::Packed, false, false, &src, &roots, &mut scratch).unwrap();
             assert_eq!(staged.names, [true], "size={size}");
             assert_eq!(staged.digest, *blake3::hash(&bytes).as_bytes());
         }
         fs::write(&src, b"/work-old/file").unwrap();
         let (sibling, _) =
-            stage_file(false, false, true, false, &src, &roots, &mut scratch).unwrap();
+            stage_file(Staging::Packed, true, false, &src, &roots, &mut scratch).unwrap();
         assert_eq!(sibling.names, [false]);
         assert_eq!(sibling.digest, *blake3::hash(b"/work-old/file").as_bytes());
         for suffix in ["-old", "/src", "called", ""] {
@@ -15600,13 +15431,13 @@ mod tests {
             bytes.extend_from_slice(b"/work");
             bytes.extend_from_slice(suffix.as_bytes());
             fs::write(&src, &bytes).unwrap();
-            for hot in [false, true] {
+            for policy in [Staging::Packed, Staging::Auto] {
                 let (staged, _) =
-                    stage_file(false, hot, true, false, &src, &roots, &mut scratch).unwrap();
-                assert_eq!(staged.names, [true], "hot={hot}, suffix={suffix:?}");
+                    stage_file(policy, true, false, &src, &roots, &mut scratch).unwrap();
+                assert_eq!(staged.names, [true], "policy={policy:?}, suffix={suffix:?}");
                 assert_eq!(staged.digest, *blake3::hash(&bytes).as_bytes());
                 let stored = fs::read(staged.temp.as_ref().unwrap()).unwrap();
-                let raw = if hot {
+                let raw = if !staged.packed {
                     stored
                 } else {
                     zstd::decode_all(&stored[..]).unwrap()
@@ -15615,6 +15446,50 @@ mod tests {
                 assert!(raw == bytes);
             }
         }
+    }
+
+    #[test]
+    fn fresh_buffers_can_use_the_raw_byte_allowance_until_it_is_full() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let roots = Roots {
+            work: Some(crate::roots::Root::at("/work".into())),
+            target: None,
+        };
+        let src = dir.path().join("unit.rmeta");
+        let size = 32 << 10;
+        let bytes = vec![0; size];
+        fs::write(&src, &bytes)?;
+        assert!(store.stage(&src, &roots)?.packed);
+        store.env_memory = Some(size as u64);
+        let mut staged = [store.stage(&src, &roots)?];
+        assert!(!staged[0].packed);
+        assert_eq!(fs::read(staged[0].temp.as_ref().unwrap())?, bytes);
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let record = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: "unit.rmeta".into(),
+                digest: staged[0].digest,
+                size: staged[0].size,
+                mode: staged[0].mode,
+                encoding: staged[0].encoding,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Manifest::default()
+        };
+        let key = store
+            .commit("Rust compiler", &[15; 32], &record, &detail, 1, &mut staged)?
+            .unwrap();
+        let mut changed = bytes;
+        changed[1] = 1;
+        fs::write(&src, &changed)?;
+        assert!(store.stage(&src, &roots)?.packed);
+        store.retire(&key);
+        assert!(!store.stage(&src, &roots)?.packed);
+        store.force_packed = true;
+        assert!(store.stage(&src, &roots)?.packed);
+        Ok(())
     }
 
     #[test]
@@ -15633,16 +15508,21 @@ mod tests {
             bytes[size - 5..].copy_from_slice(b"/work");
             fs::write(&src, &bytes).unwrap();
             let digest = *blake3::hash(&bytes).as_bytes();
-            for (hot, fresh) in [(false, true), (true, true), (false, false)] {
+            for (policy, fresh) in [
+                (Staging::Auto, true),
+                (Staging::Buffered, true),
+                (Staging::Auto, false),
+                (Staging::Packed, true),
+            ] {
                 let (staged, learned) =
-                    stage_file(true, hot, fresh, false, &src, &roots, &mut scratch).unwrap();
+                    stage_file(policy, fresh, false, &src, &roots, &mut scratch).unwrap();
                 assert_eq!(staged.digest, digest);
                 assert_eq!(learned.unwrap().1, digest);
                 assert_eq!(staged.names, [true]);
                 let stored = fs::read(staged.temp.as_ref().unwrap()).unwrap();
                 assert_eq!(stored.len() as u64, staged.stored);
                 if fresh && size <= 256 << 10 {
-                    assert_eq!(staged.packed, !hot);
+                    assert_eq!(staged.packed, policy != Staging::Buffered);
                 }
                 let raw = if staged.packed {
                     zstd::decode_all(&stored[..]).unwrap()
@@ -15708,20 +15588,16 @@ mod tests {
                     )
                     .unwrap();
                 wg.commit_synced(&store.env, &store.stamps).unwrap();
-                for (clone, hot) in [(false, false), (false, true), (true, false)] {
+                for policy in [Staging::Auto, Staging::Buffered, Staging::Packed] {
                     for one_pass in [false, true] {
                         if one_pass && size as u64 > TEXT_LIMIT {
                             continue;
                         }
                         let _ = events();
                         let (staged, _) =
-                            stage_file(clone, hot, one_pass, false, &src, &roots, &mut scratch)
+                            stage_file(policy, one_pass, false, &src, &roots, &mut scratch)
                                 .unwrap();
-                        assert_eq!(
-                            events(),
-                            0,
-                            "size={size} packed={packed} clone={clone} hot={hot}"
-                        );
+                        assert_eq!(events(), 0, "size={size} packed={packed} policy={policy:?}");
                         assert!(!staged.has_temp());
                         assert_eq!(staged.digest, digest);
                         assert_eq!(staged.names, [true]);
@@ -15730,7 +15606,7 @@ mod tests {
                     }
                 }
                 let (retry, _) =
-                    stage_file(false, false, true, true, &src, &roots, &mut scratch).unwrap();
+                    stage_file(Staging::Packed, true, true, &src, &roots, &mut scratch).unwrap();
                 assert!(retry.has_temp());
                 fs::remove_file(path).unwrap();
             }
@@ -15743,9 +15619,7 @@ mod tests {
         let mut store = Store::at(root.path().join("cache")).unwrap();
         let src = root.path().join("output");
         let mut staged = Vec::new();
-        store.clone = false;
-        store.force_packed = false;
-        store.env_memory = Some(1 << 20);
+
         for byte in 0..4 {
             fs::write(&src, [byte; 32 * 1024]).unwrap();
             if byte % 2 == 0 {
@@ -15815,14 +15689,14 @@ mod tests {
         assert_eq!(counts(&store), totals(&staged[..2], 1));
         store.retire(&k2);
         assert_eq!(counts(&store), [0; 5]);
-        assert_eq!(store.stats(false).unwrap().stored_bytes, 0);
+        assert_eq!(store.stats().unwrap().stored_bytes, 0);
     }
 
     #[test]
     fn admission_counts_each_new_object_once_even_across_batches() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
-        store.set_budget(Some(32 * 1024)).unwrap();
+        store.set_budget(32 * 1024);
         let roots = Roots::default();
         let src = dir.path().join("output");
         fs::write(&src, [42; 10 * 1024]).unwrap();
@@ -15910,9 +15784,9 @@ mod tests {
             })
             .collect();
         let files: Vec<_> = paths.iter().map(|p| p.as_path()).collect();
-        for (clone, hot) in [(false, false), (false, true), (true, false)] {
+        for policy in [Staging::Auto, Staging::Buffered, Staging::Packed] {
             let outputs = store
-                .stage_many_inner(&files, &roots, None, clone, hot, true, false, 4)
+                .stage_many_inner(&files, &roots, None, policy, true, false, 4)
                 .into_iter()
                 .collect::<Result<Vec<_>>>()
                 .unwrap();
@@ -15970,7 +15844,6 @@ mod tests {
             fs::write(file, &bytes).unwrap();
         }
         for packed in [false, true] {
-            store.clone = !packed;
             store.force_packed = packed;
             let large = store
                 .stage_many_with(&files[..8], &Roots::default(), false)
@@ -16311,7 +16184,7 @@ mod tests {
                 .sum();
             came_back += again;
             let store = Store::open_at(dir.clone()).unwrap();
-            let stats = store.stats(false).unwrap();
+            let stats = store.stats().unwrap();
             let stats_reopened = stats
                 .counters
                 .get("index_opened_again")
@@ -16540,7 +16413,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let cache = dir.path().join("cache");
         let mut store = Store::at(cache.clone())?;
-        let stats0 = store.stats(false)?;
+        let stats0 = store.stats()?;
         assert_eq!(stats0.damaged_indexes, 0);
         assert_eq!(stats0.damaged_index_bytes, 0);
 
@@ -16557,7 +16430,7 @@ mod tests {
 
         let group1_bytes = 4096 + 512 + b"corrupted\n".len() as u64;
         let group2_bytes = 2048 + b"corrupted again\n".len() as u64;
-        let stats1 = store.stats(false)?;
+        let stats1 = store.stats()?;
         assert_eq!(stats1.damaged_indexes, 2);
         assert_eq!(stats1.damaged_index_bytes, group1_bytes + group2_bytes);
 
@@ -16589,16 +16462,137 @@ mod tests {
         sweep.run(&store)?;
         assert!(!d1.exists() && !d1_lck.exists() && !d1_why.exists());
         assert!(d2.exists() && d2_why.exists());
-        let stats2 = store.stats(false)?;
+        let stats2 = store.stats()?;
         assert_eq!(stats2.damaged_indexes, 1);
         assert_eq!(stats2.damaged_index_bytes, group2_bytes);
 
         // `prune(Some(0))` clears remaining damaged indexes immediately.
         assert_eq!(store.prune(Some(0))?, group2_bytes);
         assert!(!d2.exists() && !d2_why.exists());
-        let stats3 = store.stats(false)?;
+        let stats3 = store.stats()?;
         assert_eq!(stats3.damaged_indexes, 0);
         assert_eq!(stats3.damaged_index_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn old_backend_settings_and_limits_stay_inert_after_an_upgrade() -> Result<()> {
+        const CHILD: &str = "JATO_TEST_OLD_SETTINGS";
+        if let Some(root) = env::var_os(CHILD).map(PathBuf::from) {
+            let store = Store::open_at(root.join("cache"))?;
+            if env::var_os("JATO_MAX_SIZE").is_some() {
+                assert_eq!(store.budget(), 8 << 30);
+                assert_eq!(store.staging(true), Staging::Buffered);
+                let attic = store.attic().unwrap();
+                assert_eq!(attic.directory(), root.join("attic"));
+                assert_eq!(attic.most(), 16 << 30);
+                assert!(matches!(
+                    &store.remote.as_ref().unwrap().backend,
+                    crate::remote::Backend::File(path) if path == &root.join("remote")
+                ));
+            } else {
+                assert_eq!(store.budget(), default_budget(&store.dir));
+                assert_eq!(store.staging(true), Staging::Auto);
+                assert!(store.attic().is_none() && store.remote.is_none());
+            }
+            return Ok(());
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let cache = root.join("cache");
+        let old_remote = root.join("old-remote");
+        let old_attic = root.join("old-attic");
+        let paths = [
+            (&b"remote"[..], old_remote.as_os_str().as_bytes()),
+            (&b"attic"[..], old_attic.as_os_str().as_bytes()),
+        ];
+        let limits = [(&b"limit"[..], 0), (b"memory", 1024), (b"attic_max", 1)];
+        {
+            let store = Store::at(cache.clone())?;
+            let mut tx = store.env.begin_rw()?;
+            for (key, path) in paths {
+                tx.put(store.tables.settings, key, path)?;
+            }
+            for (key, value) in limits {
+                index::set_u64_setting(&mut tx, &store.tables, key, value)?;
+            }
+            tx.commit()?;
+        }
+        for opt_in in [true, false] {
+            let mut child = std::process::Command::new(env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "cas::tests::old_backend_settings_and_limits_stay_inert_after_an_upgrade",
+                ])
+                .env(CHILD, root)
+                .env_remove("JATO_STORAGE");
+            if opt_in {
+                child
+                    .env("JATO_REMOTE", root.join("remote"))
+                    .env("JATO_ATTIC", root.join("attic"))
+                    .env("JATO_ATTIC_MAX", "16GiB")
+                    .env("JATO_MEMORY", "1MiB")
+                    .env("JATO_MAX_SIZE", "8GiB");
+            } else {
+                child
+                    .env_remove("JATO_REMOTE")
+                    .env_remove("JATO_ATTIC")
+                    .env_remove("JATO_ATTIC_MAX")
+                    .env_remove("JATO_MEMORY")
+                    .env_remove("JATO_MAX_SIZE");
+            }
+            let out = child.output()?;
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+        let store = Store::at(cache)?;
+        let ro = store.env.begin_ro()?;
+        for (key, path) in paths {
+            assert_eq!(ro.get(store.tables.settings, key)?, Some(path));
+        }
+        for (key, value) in limits {
+            assert_eq!(
+                index::get_u64_setting(&ro, &store.tables, key)?,
+                Some(value)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn successful_dev_tests_stay_local_even_when_compilers_upload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let remote = dir.path().join("remote");
+        let mut backend = crate::remote::Remote::parse(remote.to_str().unwrap())?;
+        backend.readonly = false;
+        store.remote = Some(backend.clone());
+        let detail = b"passed";
+        let record = Manifest {
+            detail: *blake3::hash(detail).as_bytes(),
+            ..Default::default()
+        };
+        let pass = [1; 32];
+        let kept = store
+            .commit(
+                crate::test_history::PRODUCER,
+                &pass,
+                &record,
+                detail,
+                1,
+                &mut [],
+            )?
+            .unwrap();
+        assert!(store.has_entry(&kept)?);
+        assert!(!remote.exists());
+        let compiler = [2; 32];
+        let sent = store
+            .commit("Rust compiler", &compiler, &record, detail, 1, &mut [])?
+            .unwrap();
+        assert_eq!(backend.recipe_keys(&compiler)?, [sent]);
+        assert!(backend.recipe_keys(&pass)?.is_empty());
         Ok(())
     }
 
@@ -16638,7 +16632,7 @@ mod tests {
         store.flush();
         assert_eq!(
             store
-                .stats(false)?
+                .stats()?
                 .counters
                 .get("remote_push")
                 .copied()
@@ -16661,7 +16655,7 @@ mod tests {
         store.flush();
         assert_eq!(
             store
-                .stats(false)?
+                .stats()?
                 .counters
                 .get("remote_push")
                 .copied()
@@ -17037,7 +17031,7 @@ mod tests {
             wg,
             None,
             vec![JointWrite {
-                limit: store.budget()?,
+                limit: store.budget(),
                 apply: Box::new(move |store, wg, guard| {
                     assert!(prepared.claim(&wg.tx, &store.tables, guard)?);
                     anyhow::bail!("simulated follower failure after claiming link")

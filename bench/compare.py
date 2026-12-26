@@ -9,7 +9,7 @@ through the same steps:
   fresh       the same build again
   restore     the target directory removed (ordinary targets only)
   new_target  a target directory that has never been used (ordinary targets only)
-  copy        the same sources at another path, building into ./target there
+  copy        the same sources at another path
   copy_edit   one source file changed in that copy, where nothing was compiled
   copy_new    the sources at a third path with one file changed already, and
               nothing built there yet: a new worktree with an edit in it
@@ -21,8 +21,8 @@ through the same steps:
   edit        the median of further changes to that file
   undo        the file as it was before the changes
 
-The built program is run after each step and must print what it printed
-for the first contender. Times are wall-clock seconds; cpu is user plus
+With --verify the built program runs after each step and must print what
+the first contender printed. Times are wall-clock seconds. CPU is user plus
 system time of everything the step started, including a daemon's share.
 """
 import argparse
@@ -34,7 +34,6 @@ import os
 from pathlib import Path
 import platform
 import resource
-import re
 import shlex
 import shutil
 import statistics
@@ -43,7 +42,7 @@ import sys
 import tempfile
 import time
 
-from cargo_output import executable
+from cargo_output import executable, test_counts
 
 TOOLS = ["cargo", "jato", "jato-dev", "kache", "kache-shim", "sccache"]
 STEPS = ["cold", "fresh", "restore", "new_target", "copy", "copy_edit", "copy_new", "copy_manifest", "edit_first", "edit", "undo"]
@@ -306,10 +305,11 @@ def measure(options, rendezvous=None):
                     sample = dict(seconds=round(elapsed, 3), cpu=round(cpu, 2), load=round(load, 1),
                                   compiled=done.stderr.count(b"Compiling "))
                     if testing:
-                        totals = re.findall(rb"test result: ok\. (\d+) passed; 0 failed", done.stdout)
-                        if not sum(map(int, totals)):
-                            raise ValueError(f"{tool} at {name}: missing passing tests")
-                        sample["tests_passed"] = sum(map(int, totals))
+                        passed, skipped = test_counts(
+                            done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace"),
+                            allow_skips=tool == "jato-dev" and name == "test_repeat",
+                        )
+                        sample.update(tests_passed=passed, test_binaries_skipped=skipped)
                     elif options.verify:
                         nonlocal expected
                         binary = target / options.profile_dir / options.verify[0]
@@ -470,10 +470,13 @@ def main():
     else:
         result = measure(options)
     if options.test_lib or options.test_package:
-        counts = {s["tests_passed"] for steps in result["samples"].values()
-                  for key in ("test_first", "test_repeat") for s in steps[key]}
-        if len(counts) != 1:
-            raise ValueError("the contenders ran different numbers of tests")
+        tests = [s for steps in result["samples"].values()
+                 for key in ("test_first", "test_repeat") for s in steps[key]]
+        expected = tests[0]["tests_passed"]
+        for sample in tests:
+            passed = sample["tests_passed"]
+            if passed > expected or (not sample["test_binaries_skipped"] and passed != expected):
+                raise ValueError("the contenders ran different numbers of tests")
     print(json.dumps(result, indent=2))
     median = result["median"]
     width = max(len(t) for t in options.tools) + 2

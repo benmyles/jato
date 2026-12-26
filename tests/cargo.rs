@@ -139,6 +139,12 @@ impl Project {
         self.command_with(env!("CARGO_BIN_EXE_jato").as_ref(), &self.root)
     }
 
+    fn wrapper(&self) -> Command {
+        let mut cmd = self.jato();
+        cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+        cmd
+    }
+
     fn command_with(&self, jato: &Path, root: &Path) -> Command {
         let mut cmd = Command::new(jato);
         cmd.current_dir(root)
@@ -3119,6 +3125,11 @@ fn a_checkouts_crates_that_run_a_macro_are_shared_between_checkouts() {
             } else {
                 p.command_in(root)
             };
+            if args == ["test"] {
+                // Cargo labels the second copy of a warning as a duplicate.
+                // Give the library and its test harness a consistent order.
+                cmd.env("CARGO_BUILD_JOBS", "1");
+            }
             let _ = fs::remove_file(&log);
             let output = success(
                 cmd.env("CARGO_TARGET_DIR", target(root))
@@ -27045,7 +27056,7 @@ fn standalone_rustc_keeps_relative_target_parent_outputs_in_place() {
                 let mut cmd = if native {
                     p.command_with(&rustc, &p.root)
                 } else {
-                    let mut cmd = p.jato();
+                    let mut cmd = p.wrapper();
                     cmd.arg(&rustc);
                     cmd
                 };
@@ -27344,7 +27355,7 @@ fn main() {{
 
         // Chained --extern through target/ext-link with normal out-dir in target.
         success(
-            p.jato()
+            p.wrapper()
                 .env("JATO_REMAP", "1")
                 .env("JATO_MOUNT", "1")
                 .arg(&rustc)
@@ -27366,7 +27377,7 @@ fn main() {{
 
         // Standalone relative --out-dir=target/out-link (-> ../dest) + incremental.
         success(
-            p.jato()
+            p.wrapper()
                 .env("JATO_REMAP", "1")
                 .env("JATO_MOUNT", "1")
                 .arg(&rustc)
@@ -27489,11 +27500,13 @@ fn the_compilers_make_rules_keep_cargos_names_during_an_edit_spell() {
     let target = p.root.join("target");
     for (i, text) in ["first", "second"].iter().enumerate() {
         edit_leaf(&p.root, text);
-        let out = success(
+        // Exercise the compiler-only build path that hands an active edit
+        // straight to rustc, then inspect its dep-info before the next Cargo.
+        let out = built_app(
             p.command()
                 .env("JATO_EDIT_WINDOW", "600")
                 .env("JATO_BUSY", "0.001")
-                .args(["run", "-q"]),
+                .args(["build", "-q"]),
         );
         assert_eq!(out.stdout, format!("{text}\n").as_bytes());
         assert_eq!(p.count("continued"), 2 * (i as u64 + 1), "{}", p.stats());
@@ -27575,11 +27588,11 @@ fn failed_standalone_rustc_changes_only_the_make_rules_it_wrote() {
         let expected = compile(&mut p.command_with(&rustc, &p.root));
         assert!(expected.3.contains("target/real/toy: "), "{expected:?}");
         write(&dep, "old");
-        assert_eq!(compile(p.jato().arg(&rustc)), expected);
+        assert_eq!(compile(p.wrapper().arg(&rustc)), expected);
         write(&source, "fn main( {");
         let untouched = "/proc/self/cwd/target/real/toy.d: old.rs\n";
         write(&dep, untouched);
-        assert_eq!(compile(p.jato().arg(&rustc)).3, untouched);
+        assert_eq!(compile(p.wrapper().arg(&rustc)).3, untouched);
     }
 }
 
@@ -27598,7 +27611,7 @@ fn standalone_make_rules(out: &str, dep: &str, emit: &str, name: bool) {
                 let mut cmd = if native {
                     p.command_with(&rustc, &p.root)
                 } else {
-                    let mut cmd = p.jato();
+                    let mut cmd = p.wrapper();
                     cmd.arg(&rustc);
                     cmd
                 };
@@ -27652,7 +27665,7 @@ fn standalone_rustc_writes_linked_dependency_files_under_the_requested_names() {
             }
             for _ in 0..2 {
                 success(
-                    p.jato()
+                    p.wrapper()
                         .arg(&rustc)
                         .env("JATO_REMAP", "1")
                         .env("JATO_EDIT_WINDOW", if busy { "600" } else { "0" })
@@ -29460,6 +29473,15 @@ fn what_a_proc_macro_reads_is_an_input_of_the_crate_using_it() {
     fs::remove_file(p.root.join("assets/b")).unwrap();
     touch();
     let (hits, misses) = p.during(|| assert_eq!(p.run(&["run", "-q"]).stdout, b"second a\n"));
+    // A live command can ask Cargo to recheck dependencies too. Every
+    // compilation it asks for must be available with these inputs.
+    assert!(hits > 0 && misses == 0, "{}", p.stats());
+    // In the compiler-only path Cargo notices just the application's
+    // timestamp. Its cached result includes the macro's observations.
+    touch();
+    let (hits, misses) = p.during(|| {
+        assert_eq!(built_app(p.command().arg("build")).stdout, b"second a\n");
+    });
     assert_eq!((hits, misses), (1, 0), "{}", p.stats());
 }
 
@@ -30476,7 +30498,7 @@ fn compiler_queries_are_answered_as_the_compiler_answers_them() {
         let gate = p.hold_index_writer();
         let log = p.temp.path().join("version.log");
         let mut probe = p
-            .jato()
+            .wrapper()
             .env("JATO_LOG", &log)
             .args([&rustc, "-vV"])
             .stdout(std::process::Stdio::piped())
@@ -30503,7 +30525,7 @@ fn compiler_queries_are_answered_as_the_compiler_answers_them() {
         assert_eq!(p.count("query_stored"), 0);
     }
     for _ in 0..2 {
-        let wrapped = success(p.jato().args([&rustc, "-vV"]));
+        let wrapped = success(p.wrapper().args([&rustc, "-vV"]));
         assert_eq!(wrapped.stdout, direct.stdout);
         assert_eq!(wrapped.stderr, direct.stderr);
     }
@@ -30512,7 +30534,7 @@ fn compiler_queries_are_answered_as_the_compiler_answers_them() {
     }
     // A failing query is passed on as it is.
     let bad = p
-        .jato()
+        .wrapper()
         .args([&rustc, "--print", "nonsense"])
         .output()
         .unwrap();
@@ -31086,7 +31108,8 @@ fn fast_development_profile_skips_optimization_and_preserves_explicit_profiles_a
         b"true [\"--profile=release\", \"--cargo-profile\", \"two words\"]\n"
     );
     assert_eq!(dev(&["run", "--offline", "-qr"]).stdout, b"false []\n");
-    assert!(p.root.join("target/release/app").is_file());
+    assert!(private.join("release/app").is_file(), "{private:?}");
+    assert!(!p.root.join("target/release/app").exists());
     dev(&["test", "-q", "--", "--list"]);
 }
 
@@ -47762,7 +47785,7 @@ fn preexisting_unexamined_entries_in_listed_out_dir_record_whole_builds() {
     // Discover leaf's exact OUT_DIR path via a quick Cargo build, then wipe
     // the target directory so ONLY OUT_DIR with the three pre-existing
     // unexamined entries exists (no pre-existing Cargo depfiles like app.d).
-    success(p.command().env("JATO_DISABLE", "1").args(["build", "-q"]));
+    success(p.command().env("JATO_DISABLE", "1").arg("build"));
     let out_dir = find_out_dir(&target, "marker.txt");
     fs::remove_dir_all(target.join("debug")).unwrap();
     fs::create_dir_all(&out_dir).unwrap();
@@ -47782,11 +47805,7 @@ fn preexisting_unexamined_entries_in_listed_out_dir_record_whole_builds() {
     let settles = |expected: &str| {
         let hits = p.count("build_hit");
         for _ in 0..4 {
-            success(
-                p.command()
-                    .env("JATO_LOG", &build_log)
-                    .args(["build", "-q"]),
-            );
+            success(p.command().env("JATO_LOG", &build_log).arg("build"));
             assert_eq!(run_app(&target), expected);
             assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
             if p.count("build_hit") > hits {
@@ -47805,7 +47824,7 @@ fn preexisting_unexamined_entries_in_listed_out_dir_record_whole_builds() {
     // Changing only the contents of the unexamined probe file still hits.
     fs::write(&probe, "int probe = 999;\n").unwrap();
     let hits = p.count("build_hit");
-    p.run(&["build", "-q"]);
+    p.run(&["build"]);
     assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
 
     // An unrelated source edit continues cleanly and hits again.
@@ -47821,7 +47840,7 @@ fn preexisting_unexamined_entries_in_listed_out_dir_record_whole_builds() {
     success(
         p.command()
             .env("CARGO_TARGET_DIR", &empty_target)
-            .args(["build", "-q"]),
+            .arg("build"),
     );
     assert_eq!(run_app(&empty_target), "v=7");
     assert_eq!(
@@ -47834,7 +47853,7 @@ fn preexisting_unexamined_entries_in_listed_out_dir_record_whole_builds() {
     // Removing the symlink invalidates the listing digest immediately.
     let hits = p.count("build_hit");
     fs::remove_file(&link).unwrap();
-    p.run(&["build", "-q"]);
+    p.run(&["build"]);
     assert_eq!(
         p.count("build_hit"),
         hits,
@@ -47846,10 +47865,10 @@ fn preexisting_unexamined_entries_in_listed_out_dir_record_whole_builds() {
     // Once all pre-existing entries are gone and rebuilt from empty, the clean
     // record hits in an empty target and matches a build from nothing.
     p.clean();
-    p.run(&["build", "-q"]);
+    p.run(&["build"]);
     p.clean();
     let hits = p.count("build_hit");
-    p.run(&["build", "-q"]);
+    p.run(&["build"]);
     assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
     assert_as_from_nothing(&p, &target, "nothing-cache-unexamined");
 
@@ -47896,7 +47915,7 @@ fn preexisting_unexamined_entries_in_listed_out_dir_record_whole_builds() {
             neg.root.join("src/main.rs"),
             "fn main() { println!(\"{}\", leaf::v()); }\n",
         );
-        neg.run(&["build", "-q"]);
+        neg.run(&["build"]);
         let neg_why = neg.why();
         assert_eq!(neg.count("build_stored"), 0, "{case}: {neg_why}");
         assert!(neg.count("build_uncacheable") >= 1, "{case}: {neg_why}");
@@ -47998,7 +48017,7 @@ fn script_created_out_subdir_filled_by_c_tools_records_whole_builds() {
 
     // 1. Empty target: build script creates OUT_DIR/lua-build/lib and populates
     //    it via cc + ar tools while rustc lists -L native=.../lua-build/lib.
-    success(p.command().args(["build", "-q"]));
+    success(p.command().arg("build"));
     assert_eq!(run_app(&target), "42");
     assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
     assert_eq!(p.count("build_stored"), 1, "{}", why());
@@ -48007,7 +48026,7 @@ fn script_created_out_subdir_filled_by_c_tools_records_whole_builds() {
     //    build from nothing, and unit-only lookup in another target hits too.
     p.clean();
     let hits = p.count("build_hit");
-    success(p.command().args(["build", "-q"]));
+    success(p.command().arg("build"));
     assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
     assert_eq!(run_app(&target), "42");
     assert_as_from_nothing(&p, &target, "nothing-cache-subdir-tools");
@@ -48017,29 +48036,29 @@ fn script_created_out_subdir_filled_by_c_tools_records_whole_builds() {
         p.command()
             .env("JATO_WHOLE_BUILDS", "0")
             .env("CARGO_TARGET_DIR", &unit_target)
-            .args(["build", "-q"]),
+            .arg("build"),
     );
     assert!(p.count("hit") > unit_hits, "{}", why());
     assert_eq!(run_app(&unit_target), "42");
 
     // 3. Populated target with BUMP=2 forces live remove_dir_all + create_dir_all
     //    + cc + ar repopulation over lua-build/lib; must record and hit on repeat.
-    success(p.command().env("BUMP", "2").args(["build", "-q"]));
+    success(p.command().env("BUMP", "2").arg("build"));
     assert_eq!(run_app(&target), "42");
     assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
     let hits = p.count("build_hit");
-    success(p.command().env("BUMP", "2").args(["build", "-q"]));
+    success(p.command().env("BUMP", "2").arg("build"));
     assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
 
     // 4. Unrelated source edit continues cleanly without re-running the script.
     let main = p.root.join("src/main.rs");
     write(&main, "fn main() { println!(\"v={}\", leaf::v()); }\n");
     make_old(&main);
-    success(p.command().env("BUMP", "2").args(["build", "-q"]));
+    success(p.command().env("BUMP", "2").arg("build"));
     assert_eq!(run_app(&target), "v=42");
     assert_eq!(p.count("build_uncacheable"), 0, "{}", why());
     let hits = p.count("build_hit");
-    success(p.command().env("BUMP", "2").args(["build", "-q"]));
+    success(p.command().env("BUMP", "2").arg("build"));
     assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
 
     // 5. Dropping an unexpected stray file into lua-build/lib invalidates the
@@ -48048,7 +48067,7 @@ fn script_created_out_subdir_filled_by_c_tools_records_whole_builds() {
     let stray = lib_dir.join("stray.txt");
     fs::write(&stray, "extra").unwrap();
     let hits = p.count("build_hit");
-    success(p.command().env("BUMP", "2").args(["build", "-q"]));
+    success(p.command().env("BUMP", "2").arg("build"));
     assert_eq!(
         p.count("build_hit"),
         hits,
@@ -48323,11 +48342,7 @@ fn main() {
 
     // Step 1: Populate the target directory via Jato with whole-build recording off,
     // so .rustc_info.json belongs to Jato while nested-Cargo artifacts sit on disk.
-    success(
-        p.command()
-            .env("JATO_WHOLE_BUILDS", "0")
-            .args(["build", "-q"]),
-    );
+    success(p.command().env("JATO_WHOLE_BUILDS", "0").arg("build"));
 
     // Step 2: Edit liba so nested Cargo removes old artifacts unread and rewrites
     // metadata while the 2 GiB unread-removal budget is exhausted
@@ -48341,7 +48356,7 @@ fn main() {
     success(
         p.command()
             .env("JATO_TEST_CARGO_REWRITE_LIMIT", "0")
-            .args(["build", "-q"]),
+            .arg("build"),
     );
     let why = p.why();
     assert_eq!(p.count("build_uncacheable"), 0, "{why}");
@@ -48352,7 +48367,7 @@ fn main() {
     );
     // Re-running in the populated target gets a direct whole-build hit (proving
     // no State::Replaced was emitted and State::Absent matched the recorded output).
-    success(p.command().args(["build", "-q"]));
+    success(p.command().arg("build"));
     let hit_why = p.why();
     assert_eq!(p.count("build_hit"), 1, "{hit_why}");
     let target = p.root.join("target");
@@ -48360,7 +48375,7 @@ fn main() {
     // Overwriting the nested binary with stale bytes must NOT hit State::Absent blindly.
     let stale_bin = target.join("nested-target/release/binb");
     fs::write(&stale_bin, b"stale-binary").unwrap();
-    success(p.command().args(["build", "-q"]));
+    success(p.command().arg("build"));
     let stale_why = p.why();
     assert_eq!(p.count("build_hit"), 1, "{stale_why}");
     // Verify file-for-file equality against a build from nothing in a fresh cache.
@@ -48368,7 +48383,7 @@ fn main() {
     success(
         p.command()
             .env("JATO_CACHE_DIR", p.temp.path().join("fresh-cache"))
-            .args(["build", "-q"]),
+            .arg("build"),
     );
     let nothing = files_in(&target);
     assert_eq!(
@@ -48414,7 +48429,7 @@ fn main() {
     plain2
         .current_dir(&p2.root)
         .env("CARGO_TARGET_DIR", &target2)
-        .args(["build", "-q"]);
+        .arg("build");
     success(&mut plain2);
     write(
         p2.root.join("inner/liba/src/lib.rs"),
@@ -48424,7 +48439,7 @@ fn main() {
         p2.command()
             .env("JATO_TEST_CARGO_REWRITE_LIMIT", "0")
             .env("JATO_TEST_CARGO_METADATA_LIMIT", "0")
-            .args(["build", "-q"]),
+            .arg("build"),
     );
     let why2 = p2.why();
     assert_eq!(p2.count("build_uncacheable"), 0, "{why2}");
@@ -48436,7 +48451,7 @@ fn main() {
     // The State::Replaced record is never put back whole in a fresh target, and
     // builds cleanly from scratch there.
     p2.clean();
-    success(p2.command().args(["build", "-q"]));
+    success(p2.command().arg("build"));
     let why2_next = p2.why();
     assert_eq!(p2.count("build_hit"), 0, "{why2_next}");
     assert_as_from_nothing(&p2, &target2, "fresh-cache-2");
@@ -48571,6 +48586,7 @@ fn pipelined_downstream_library_waits_for_in_flight_rlib_and_hits_cache() {
 
 #[test]
 fn cross_umask_recreated_out_dir_subdirs_record_and_recover() {
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     if !observes() {
         return;
@@ -48692,6 +48708,22 @@ fn main() {
     //    `lua`'s build script cleanly under umask 0077, and records a clean
     //    whole build that hits whole on repeat.
     let empty_target = p.root.join("target-empty");
+    // An in-place compilation can truncate a file made under 0022.
+    // Its retained mode must never reach this new target under 0077.
+    let check_private = || {
+        let mut dep_files = 0;
+        for rel in files_of(&empty_target) {
+            if rel.extension().is_some_and(|ext| ext == "d") {
+                let mode = fs::metadata(empty_target.join(&rel))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o7777, 0o600, "{}", rel.display());
+                dep_files += 1;
+            }
+        }
+        assert!(dep_files > 0);
+    };
     let run_umask_in = |mask: u32, target: &Path, args: &[&str]| {
         let mut cmd = p.command();
         cmd.env("CARGO_TARGET_DIR", target).args(args);
@@ -48706,6 +48738,7 @@ fn main() {
     };
     let hits_before_empty = p.count("build_hit");
     run_umask_in(0o077, &empty_target, &["build", "-q"]);
+    check_private();
     let why_empty = p.why();
     assert_eq!(
         success(&mut Command::new(empty_target.join("debug/app"))).stdout,
@@ -48725,6 +48758,7 @@ fn main() {
     // the clean zero-prerequisite whole build immediately.
     fs::remove_dir_all(&empty_target).unwrap();
     run_umask_in(0o077, &empty_target, &["build", "-q"]);
+    check_private();
     let why_empty2 = p.why();
     assert_eq!(
         p.count("build_hit"),

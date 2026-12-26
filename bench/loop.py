@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from cargo_output import executable
+from cargo_output import executable, test_counts
 
 
 def positive(value):
@@ -131,7 +131,8 @@ class Project:
             write(self.workspace / "main_test.go", 'package main\nimport "testing"\n'
                   f'func TestKnown(t *testing.T){{if total()!={self.value}{{t.Fatal(total())}}}}')
 
-    def measure(self, action, broken):
+    def measure(self, action, phase):
+        broken = phase == "error"
         if self.rust:
             cmd = {
                 "build": ["build", "-q", "-p", "loopbench"],
@@ -156,13 +157,14 @@ class Project:
         elif broken:
             if "mismatched types" not in result.stderr and "cannot convert" not in result.stderr:
                 raise RuntimeError(result.stderr)
+        elif action == "test" and self.rust:
+            passed, skipped = test_counts(result.stdout, result.stderr,
+                                          allow_skips=self.mode == "dev" and phase == "warm")
+            if passed + skipped != 1:
+                raise RuntimeError((result.stdout, result.stderr))
+            sample.update(tests_passed=passed, test_binaries_skipped=skipped)
         elif action == "test":
-            def passed(line):
-                if self.rust:
-                    return line.startswith("test result: ok. 1 passed;")
-                return line.split()[:2] == ["ok", "example.invalid/loop"]
-
-            if not any(passed(line) for line in result.stdout.splitlines()):
+            if not any(line.split()[:2] == ["ok", "example.invalid/loop"] for line in result.stdout.splitlines()):
                 raise RuntimeError(result.stdout)
         else:
             if self.rust and action == "build" and self.mode == "dev":
@@ -196,7 +198,7 @@ def main():
             # Alternate within every repeated comparison.
             order = projects if iteration % 2 == 0 else reversed(projects)
             for position, project in enumerate(order):
-                sample = project.measure(action, phase == "error")
+                sample = project.measure(action, phase)
                 samples.append(dict(phase=phase, action=action, iteration=iteration,
                                     first=position == 0, **sample))
                 row.setdefault(project.name, []).append(sample["ms"])

@@ -1,7 +1,7 @@
 //! Optional shared / remote content-addressed cache (`file://` or `http://`).
 //!
-//! Configured via `JATO_REMOTE` or `jato remote <URL>`. Every remote entry and
-//! object is cryptographically verified before entering the local cache:
+//! Set `JATO_REMOTE` to opt in. Every remote entry and object is verified
+//! before entering the local cache.
 //! - Entries are checked with `Manifest::decode_verified(&manifest, recipe, &key)`
 //!   and `blake3(&detail) == manifest.detail`.
 //! - Local inputs are verified with `manifest.holds()` BEFORE fetching any

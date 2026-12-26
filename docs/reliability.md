@@ -16,6 +16,7 @@ the release verdict.
 
 ## 2. Isolate writable build state
 
+- [x] Require file cloning. Check plain Cargo fallback on separate workspace, cache and target mounts.
 - [x] Give each checkout a private target and lock it through Cargo's lifetime.
 - [x] Publish a complete generation only on success and recover after interruption.
 - [x] Restore into independent writable files. Verify recorded objects and reject damage.
@@ -40,13 +41,14 @@ the release verdict.
 - [x] Distinguish filters, compile-only builds, changed inputs and runtime failures.
 - [x] Decline test passes on locks, stdin reads, sockets, effects or incomplete observation.
 - [x] Exercise a two-crate edit, explicit skips and repeated live Cargo runs.
-- [ ] Compare results across generated command histories and independent Cargo projects.
+- [x] Compare results across generated command histories and independent Cargo projects.
 
 ## 5. Qualify and deliver
 
+- [x] Remove stale configuration, reporting, benchmarks and instructions.
 - [x] Verify the installer and benchmark helpers on the build server.
 - [ ] Check formatting, Clippy and the locked suite with the pinned nightly and mold.
 - [ ] Repeat with kernel observation, packed storage and Rust 1.89.
-- [ ] Run new random histories with stops, mixed Cargo commands and lockfile changes.
+- [x] Run new random histories with stops, mixed Cargo commands and lockfile changes.
 - [ ] Resolve discrepancies and repeat the affected checks.
 - [ ] Verify the final commit, update the journal and confirm the remote branch.

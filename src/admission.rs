@@ -1,5 +1,5 @@
 //! Managed commands can use an exact result or run under Cargo. The normal
-//! wrapper also supports portable recipes, partial builds and direct plans.
+//! wrapper also supports portable recipes and partial builds.
 //! None of those describe the complete invocation being admitted here.
 
 use crate::command::{self, Job, Request, Scope, field};

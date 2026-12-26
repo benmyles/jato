@@ -59,7 +59,8 @@ const GHOST_TTL_US: i64 = 3 * 86_400_000_000;
 const GHOST_MAX: i64 = 400_000;
 /// A class says little before this many records.
 const PRIOR: f64 = 4.0;
-const LABEL_MAX: usize = 48;
+/// Older learned rows have up to 48 bytes of descriptive text after the kind.
+const OLD_LABEL_MAX: usize = 48;
 /// Decayed saved-state publications with zero reuse before declining to save
 /// compiler state for a recipe (7.5 = 8 recent saves under the 3-day half-life),
 /// keeping one in `STATE_PROBE_EVERY` to notice when another checkout begins
@@ -171,9 +172,8 @@ impl Note {
     }
 }
 
-/// What choosing reads: the write that is about to give records up, or a
-/// snapshot of the index for a person who asks what would go. Asking
-/// must never hold the lock every publisher waits for.
+/// Eviction choices can be made in the current write transaction
+/// or from a read-only snapshot taken by a background worker.
 pub trait Reads {
     fn read(&self, table: Dbi, key: &[u8]) -> Result<Option<&[u8]>>;
     fn walk(&self, table: Dbi) -> Result<RoCursor<'_>>;
@@ -222,24 +222,21 @@ pub struct Learned {
     pub evicted: f32,
     pub at: i64,
     pub kind: u8,
-    pub label: Vec<u8>,
 }
 
 impl Learned {
     fn encode(&self) -> Vec<u8> {
-        let label = &self.label[..self.label.len().min(LABEL_MAX)];
-        let mut out = Vec::with_capacity(25 + label.len());
+        let mut out = Vec::with_capacity(25);
         for value in [self.stored, self.reused, self.regrets, self.evicted] {
             out.extend_from_slice(&value.to_le_bytes());
         }
         out.extend_from_slice(&self.at.to_le_bytes());
         out.push(self.kind);
-        out.extend_from_slice(label);
         out
     }
 
     fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < 25 || raw.len() > 25 + LABEL_MAX {
+        if raw.len() < 25 || raw.len() > 25 + OLD_LABEL_MAX {
             return None;
         }
         let float = |at: usize| f32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
@@ -250,7 +247,6 @@ impl Learned {
             evicted: float(12),
             at: i64::from_le_bytes(raw[16..24].try_into().unwrap()),
             kind: raw[24],
-            label: raw[25..].to_vec(),
         };
         [row.stored, row.reused, row.regrets, row.evicted]
             .iter()
@@ -269,7 +265,12 @@ impl Learned {
         self
     }
 
-    fn read(rw: &impl Reads, tables: &Tables, class: &[u8], now: i64) -> Result<Option<Self>> {
+    pub(crate) fn read(
+        rw: &impl Reads,
+        tables: &Tables,
+        class: &[u8],
+        now: i64,
+    ) -> Result<Option<Self>> {
         Ok(rw
             .read(tables.learned, class)?
             .and_then(Self::decode)
@@ -294,8 +295,8 @@ fn kind_class(kind: u8) -> [u8; 2] {
 
 /// Per-recipe counter of records dropped for a newer result of the same
 /// command line and how many of those were made again. Uses the standard
-/// `Learned` row layout under a 33-byte key so `summary` skips it and
-/// `sweep` retires it after `LEARNED_TTL_US`, including on older Jatos.
+/// `Learned` row layout under a 33-byte key so `sweep` retires it
+/// after `LEARNED_TTL_US`, including on older Jatos.
 fn newer_class(recipe: &Digest) -> [u8; 33] {
     let mut out = [0; 33];
     out[0] = b'n';
@@ -308,16 +309,12 @@ fn bump(
     tables: &Tables,
     class: &[u8],
     kind: u8,
-    label: &[u8],
     now: i64,
     change: impl Fn(&mut Learned),
 ) -> Result<()> {
     let mut row = Learned::read(rw, tables, class, now)?.unwrap_or_default();
     row.at = now;
     row.kind = kind;
-    if !label.is_empty() {
-        row.label = label[..label.len().min(LABEL_MAX)].to_vec();
-    }
     change(&mut row);
     rw.put(tables.learned, class, &row.encode())
 }
@@ -327,16 +324,15 @@ fn bump_all(
     tables: &Tables,
     recipe: &Digest,
     kind: u8,
-    label: &[u8],
     now: i64,
     change: impl Fn(&mut Learned),
 ) -> Result<()> {
-    bump(rw, tables, recipe, kind, label, now, &change)?;
-    bump(rw, tables, &kind_class(kind), kind, b"", now, &change)?;
+    bump(rw, tables, recipe, kind, now, &change)?;
+    bump(rw, tables, &kind_class(kind), kind, now, &change)?;
     // Recorded builds are kept apart: what they show is not what the
     // records answered one command at a time show.
     if kind != build_code() {
-        bump(rw, tables, ALL, 0, b"", now, &change)?;
+        bump(rw, tables, ALL, 0, now, &change)?;
     }
     Ok(())
 }
@@ -825,7 +821,6 @@ pub fn published(
     recipe: &Digest,
     outputs: &[u8],
     inputs: &[u8; 16],
-    label: &[u8],
     cost_ms: u64,
     now: i64,
     origin: Origin,
@@ -887,14 +882,14 @@ pub fn published(
         }
         None => None,
     };
-    bump_all(rw, tables, recipe, kind, label, now, |row| {
+    bump_all(rw, tables, recipe, kind, now, |row| {
         row.stored += 1.0;
         if regret.is_some() {
             row.regrets += 1.0;
         }
     })?;
     if regret.is_some_and(|r| r.newer) {
-        bump(rw, tables, &newer_class(recipe), kind, b"", now, |row| {
+        bump(rw, tables, &newer_class(recipe), kind, now, |row| {
             row.regrets += 1.0;
         })?;
     }
@@ -918,7 +913,7 @@ pub fn used(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest, now: i64) -> Resu
         let kind = rw
             .get(tables.entry_outputs, &row.id.to_be_bytes())?
             .map_or(0, kind_of);
-        bump_all(rw, tables, &row.recipe, kind, b"", now, |learned| {
+        bump_all(rw, tables, &row.recipe, kind, now, |learned| {
             learned.reused += 1.0;
         })?;
     }
@@ -1004,7 +999,7 @@ pub fn ghost(
         )?;
     }
     rw.put(tables.ghosts, &recipe_key(&row.recipe), &named)?;
-    bump_all(rw, tables, &row.recipe, kind, b"", now, |learned| {
+    bump_all(rw, tables, &row.recipe, kind, now, |learned| {
         learned.evicted += 1.0;
     })?;
     if gone == Gone::Newer {
@@ -1013,7 +1008,6 @@ pub fn ghost(
             tables,
             &newer_class(&row.recipe),
             kind,
-            b"",
             now,
             |learned| {
                 learned.evicted += 1.0;
@@ -1582,155 +1576,6 @@ fn sweep(rw: &mut RwTxn<'_>, tables: &Tables, now: i64) -> Result<()> {
     Ok(())
 }
 
-// ---- reporting ---------------------------------------------------------------
-
-#[cfg(test)]
-#[derive(serde::Serialize, Default, Debug)]
-pub struct Class {
-    pub name: String,
-    pub kind: &'static str,
-    /// Records stored, used again, given up, and given up by mistake,
-    /// each fading by half in three days.
-    pub stored: f32,
-    pub reused: f32,
-    pub evicted: f32,
-    pub regrets: f32,
-    /// How much longer than an ordinary record one of these is kept
-    /// before its own uses count.
-    pub keep: f64,
-}
-
-#[cfg(test)]
-#[derive(serde::Serialize, Default, Debug)]
-pub struct Summary {
-    pub enabled: bool,
-    /// Records given up for room and then made again from the same inputs.
-    pub regrets: u64,
-    /// Of those, the ones whose outputs were the same bytes.
-    pub regrets_exact: u64,
-    pub regret_ms: u64,
-    pub regret_bytes: u64,
-    /// Of the mistakes, the records that had gone for a newer record of
-    /// their command line and not for room, and the work they took.
-    pub regrets_newer: u64,
-    pub regret_newer_ms: u64,
-    /// Records given up that are still remembered.
-    pub ghosts: u64,
-    /// Saved-state command lines stored repeatedly without ever being given,
-    /// now probed one in eight.
-    pub state_declined_recipes: u64,
-    pub kinds: Vec<Class>,
-    /// The command lines most often given up by mistake.
-    pub regretted: Vec<Class>,
-    /// The command lines kept longest for what they have shown.
-    pub kept: Vec<Class>,
-}
-
-#[cfg(test)]
-pub fn summary(ro: &RoTxn<'_>, tables: &Tables, now: i64) -> Result<Summary> {
-    let counter = |name: &[u8]| -> Result<u64> {
-        Ok(ro
-            .get(tables.counters, name)?
-            .and_then(|b| (b.len() == 8).then(|| i64::from_le_bytes(b.try_into().unwrap())))
-            .unwrap_or(0)
-            .max(0) as u64)
-    };
-    let names = crate::stamps::producer_names();
-    let read = |class: &[u8]| -> Result<Option<Learned>> {
-        Ok(ro
-            .get(tables.learned, class)?
-            .and_then(Learned::decode)
-            .map(|row| row.faded(now)))
-    };
-    let all = Baseline::of(read(ALL)?);
-    let mut kinds = HashMap::new();
-    for code in 0..names.len() {
-        if let Some(row) = read(&kind_class(code as u8))? {
-            kinds.insert(code as u8, row);
-        }
-    }
-    let keep = |row: &Learned, of_kind: Option<&Learned>| -> f64 {
-        if row.kind == build_code() {
-            let rate = row.wanted() / (f64::from(row.stored) + PRIOR);
-            return (1.0 + 16.0 * rate).clamp(1.0, 4.0);
-        }
-        all.map_or(1.0, |all| all.keep(Some(row), of_kind))
-    };
-    let class = |name: String, row: &Learned, of_kind: Option<&Learned>| Class {
-        name,
-        kind: names
-            .get(usize::from(row.kind))
-            .copied()
-            .unwrap_or("unknown"),
-        stored: row.stored,
-        reused: row.reused,
-        evicted: row.evicted,
-        regrets: row.regrets,
-        keep: keep(row, of_kind),
-    };
-    let mut out = Summary {
-        enabled: enabled(),
-        regrets: counter(REGRETS)?,
-        regrets_exact: counter(REGRET_EXACT)?,
-        regret_ms: counter(REGRET_MS)?,
-        regret_bytes: counter(REGRET_BYTES)?,
-        regrets_newer: counter(REGRETS_NEWER)?,
-        regret_newer_ms: counter(REGRET_NEWER_MS)?,
-        ghosts: counter(GHOSTS)?,
-        ..Summary::default()
-    };
-    for (code, name) in names.iter().enumerate() {
-        if let Some(row) = kinds.get(&(code as u8)) {
-            out.kinds.push(class((*name).to_owned(), row, None));
-        }
-    }
-    let mut recipes = Vec::new();
-    let mut cursor = ro.cursor(tables.learned)?;
-    let mut item = cursor.first()?;
-    while let Some((k, v)) = item {
-        if k.len() == 32
-            && let Some(row) = Learned::decode(v)
-        {
-            let row = row.faded(now);
-            if is_state_kind(row.kind)
-                && row.stored >= STATE_DECLINE_STORED
-                && row.reused < 0.5
-                && row.regrets < 0.5
-            {
-                out.state_declined_recipes += 1;
-            }
-            if row.stored >= 0.5 {
-                recipes.push(row);
-            }
-        }
-        item = cursor.next()?;
-    }
-    let named = |row: &Learned| {
-        let label = String::from_utf8_lossy(&row.label).into_owned();
-        class(label, row, kinds.get(&row.kind))
-    };
-    recipes.sort_by(|a, b| b.regrets.total_cmp(&a.regrets));
-    out.regretted = recipes
-        .iter()
-        .filter(|row| row.regrets >= 0.5)
-        .take(12)
-        .map(named)
-        .collect();
-    let mut kept: Vec<Class> = recipes
-        .iter()
-        .filter(|row| row.stored >= 2.0 && row.kind != build_code())
-        .map(named)
-        .collect();
-    kept.sort_by(|a, b| {
-        b.keep
-            .total_cmp(&a.keep)
-            .then(b.stored.total_cmp(&a.stored))
-    });
-    kept.truncate(12);
-    out.kept = kept;
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1807,7 +1652,6 @@ mod tests {
         add_counter(rw, tables, b"bytes", charge as i64)?;
         // What it read is one byte of the test's choosing above the key's.
         let read = [(n >> 32) as u8; 16];
-        let label = kind.as_bytes();
         published(
             rw,
             tables,
@@ -1816,12 +1660,31 @@ mod tests {
             &recipe,
             &outputs,
             &read,
-            label,
             cost_ms,
             used,
             Origin::Made,
         )?;
         Ok((key, trimmed.entries))
+    }
+
+    #[test]
+    fn older_recipe_labels_do_not_change_eviction_counts() {
+        let row = Learned {
+            stored: 13.0,
+            reused: 2.0,
+            regrets: 1.0,
+            evicted: 3.0,
+            at: 42,
+            kind: 1,
+        };
+        let mut bytes = row.encode();
+        assert_eq!(bytes.len(), 25);
+        bytes.extend_from_slice(b"libother.rlib");
+        assert_eq!(Learned::decode(&bytes), Some(row.clone()));
+        bytes.resize(25 + OLD_LABEL_MAX, b'x');
+        assert_eq!(Learned::decode(&bytes), Some(row));
+        bytes.push(b'x');
+        assert_eq!(Learned::decode(&bytes), None);
     }
 
     fn order(rw: &RwTxn<'_>, tables: &Tables, now: i64, want: usize) -> Result<Vec<Digest>> {
@@ -2056,7 +1919,7 @@ mod tests {
         assert_eq!(counter(&rw, &tables, REGRET_BYTES), MIB as i64);
         let learned = Learned::read(&rw, &tables, &digest(200), HOUR + 5)?.unwrap();
         assert!(learned.regrets > 0.99 && learned.evicted > 0.99 && learned.stored > 1.9);
-        assert_eq!(learned.label, kind.as_bytes());
+        assert_eq!(learned.kind, crate::stamps::producer_code(kind));
         // The mistake counts as a use the record would have had.
         let mut outlook = Outlook::new(&rw, &tables, HOUR + 5)?;
         let after = outlook.factor(&digest(200), crate::stamps::producer_code(kind), 0)?;
@@ -2633,9 +2496,10 @@ mod tests {
             "{learned:?}"
         );
         rw.commit()?;
-        let summary = summary(&env.begin_ro()?, &tables, 2 * HOUR)?;
-        assert_eq!((summary.regrets, summary.regrets_newer), (1, 1));
-        assert_eq!(summary.regret_newer_ms, 4000);
+        let ro = env.begin_ro()?;
+        assert_eq!(index::get_counter_ro(&ro, &tables, REGRETS_NEWER)?, 1);
+        assert_eq!(index::get_counter_ro(&ro, &tables, REGRET_NEWER_MS)?, 4000);
+        drop(ro);
 
         // One given up for room and made again counts as that alone.
         let mut rw = env.begin_rw()?;
@@ -2863,12 +2727,8 @@ mod tests {
         OFF.with(|flag| flag.set(false));
         assert_eq!((off_scale, off_cap), (1.0, 24));
 
-        // 33-byte newer rows are invisible to summary() and retired by sweep() after TTL.
+        // A newer-row entry expires on the same schedule as a recipe.
         rw.commit()?;
-        let ro = env.begin_ro()?;
-        let sum = summary(&ro, &tables, 3 * HOUR + 20)?;
-        assert!(sum.regretted.iter().all(|c| !c.name.is_empty()));
-        drop(ro);
         let mut rw = env.begin_rw()?;
         assert!(rw.exists(tables.learned, &newer_class(&digest(thrashing)))?);
         sweep(&mut rw, &tables, 3 * HOUR + LEARNED_TTL_US + HOUR)?;
@@ -3088,13 +2948,7 @@ mod tests {
         OFF.with(|flag| flag.set(false));
         assert_eq!(off, None);
 
-        // Summary counts both declining saved-state recipes.
         rw.commit()?;
-        {
-            let ro = env.begin_ro()?;
-            let s = summary(&ro, &tables, t)?;
-            assert_eq!(s.state_declined_recipes, 2, "{s:?}");
-        }
 
         // Giving the state once immediately stops declining for that recipe.
         let mut rw = env.begin_rw()?;

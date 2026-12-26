@@ -82,6 +82,7 @@ fn main() {
     let output = Command::new(env!("CARGO_BIN_EXE_jato"))
         .current_dir(&workspace)
         .env("CARGO_TARGET_DIR", "../target")
+        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"))
         .env("JATO_CACHE_DIR", &cache)
         .env("JATO_EDIT_WINDOW", "0")
         .env("JATO_BUSY", "0")

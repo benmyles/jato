@@ -256,7 +256,7 @@ const PRODUCERS: &[&str] = &[
     "compiler probe",
     "native tool",
     "build script",
-    "test run",
+    crate::test_history::PRODUCER,
     "whole build",
     "saved state",
     crate::incremental::PRODUCER,

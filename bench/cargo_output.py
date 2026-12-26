@@ -1,7 +1,8 @@
-"""Find an executable from Cargo's JSON messages without starting another build."""
+"""Read executable paths and test results from the timed command."""
 
 import json
 from pathlib import Path
+import re
 
 
 def executable(lines, name):
@@ -15,3 +16,13 @@ def executable(lines, name):
     if len(matches) != 1:
         raise ValueError(f"expected one executable named {name}, found {sorted(matches)}")
     return matches.pop()
+
+
+def test_counts(output, errors, *, allow_skips):
+    passed = sum(map(int, re.findall(r"test result: ok\. (\d+) passed; 0 failed", output)))
+    skipped = len(re.findall(r"^jato: skipped .+ \(previously passed\)$", errors, re.MULTILINE))
+    if skipped and not allow_skips:
+        raise ValueError("expected every selected test executable to run")
+    if not (passed or skipped):
+        raise ValueError("no passing tests or previously passed executables reported")
+    return passed, skipped

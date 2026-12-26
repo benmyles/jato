@@ -86,9 +86,8 @@ pub(crate) struct Target<'a> {
     fd: File,
 }
 
-/// Measure removals of stale products, including old files unlinked
-/// before rename. A replacement may have a different size from the
-/// record. Inspect the name without following it, outside the timer.
+/// Count stale files removed from the target. Inspect each name
+/// without following it, outside the timer.
 #[derive(Default)]
 pub(crate) struct Unlinks {
     files: usize,
@@ -124,13 +123,6 @@ impl Unlinks {
         self.measure(&name, || dir.remove_file(path))
     }
 
-    pub(crate) fn merge(&mut self, other: Self) {
-        self.files += other.files;
-        self.bytes = self.bytes.saturating_add(other.bytes);
-        self.elapsed += other.elapsed;
-        self.longest = self.longest.max(other.longest);
-    }
-
     pub(crate) fn report(&self, phase: Duration, line: &mut String) {
         use std::fmt::Write;
         if phase >= Self::SLOW {
@@ -147,7 +139,7 @@ impl Unlinks {
 }
 
 #[test]
-fn slow_removals_count_only_files_taken_away_and_sum_the_workers() -> io::Result<()> {
+fn slow_removals_count_only_files_taken_away() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let target = Target::open(&root)?;
@@ -159,16 +151,11 @@ fn slow_removals_count_only_files_taken_away_and_sum_the_workers() -> io::Result
         removed.remove_from(&target, &path).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
-    let mut worker = Unlinks::default();
     std::fs::write(&path, b"second")?;
-    worker.remove_file(&path)?;
-    // Synthetic durations exercise the threshold and the maximum
-    // independently of how long any actual operation took.
-    removed.elapsed = Duration::from_millis(9);
-    removed.longest = Duration::from_millis(7);
-    worker.elapsed = Duration::from_millis(8);
-    worker.longest = worker.elapsed;
-    removed.merge(worker);
+    removed.remove_file(&path)?;
+    // Check the threshold independently of filesystem timings.
+    removed.elapsed = Duration::from_millis(17);
+    removed.longest = Duration::from_millis(8);
     let mut line = String::new();
     removed.report(Duration::from_millis(499), &mut line);
     assert!(line.is_empty());

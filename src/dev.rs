@@ -36,7 +36,6 @@ pub fn args(cmd: &mut Command, args: &[OsString]) {
         cmd.args(args);
         return;
     }
-    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     // Put options after the action. A Cargo extension such as Clippy
     // receives only the arguments following its own name.
     cmd.arg(&args[0]);
@@ -48,7 +47,6 @@ pub fn args(cmd: &mut Command, args: &[OsString]) {
         // costs time and space and no later invocation can use it.
         cmd.args(["--config", "profile.jato-dev.incremental=false"]);
     }
-    cmd.args(&args[1..end]);
     cmd.args(["--profile", "jato-dev"]);
-    cmd.args(&args[end..]);
+    cmd.args(&args[1..]);
 }

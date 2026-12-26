@@ -23,6 +23,17 @@ Consumers that expect a stable artifact under Cargo's configured target
 should build with `jato cargo build`. Use `--message-format=json` to read
 the actual artifacts Cargo reports when needed.
 
+Both modes require file cloning on the filesystems used for the workspace,
+cache and active target. If the check fails, expect a warning followed by
+ordinary Cargo behavior, including a live run of every selected test.
+
+Cache settings now come from the environment. Old settings in the cache
+index no longer select a remote, secondary directory or size budget.
+Set `JATO_MAX_SIZE` to keep a custom limit. For optional storage, set
+`JATO_REMOTE` or point `JATO_ATTIC` at an existing private absolute
+directory. Leave both unset for local caching. Development test passes
+stay local.
+
 Keep existing caches. The new observation generation retires incompatible
 records. Initial builds can take longer while Jato records the new ones.
 Refresh installed skills from this checkout with `./scripts/install-skill`.

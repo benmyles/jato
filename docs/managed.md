@@ -4,6 +4,14 @@ Use `jato dev build` in the original checkout and every worktree. Jato
 never counts worktrees to decide whether to change the build environment.
 Adding a worktree leaves existing targets and the cache intact.
 
+## Storage check
+
+Before claiming a checkout, Jato tries to clone a temporary file on each
+filesystem it will use. A dev target lives beside the cache. The Cargo
+mode checks the target selected by Cargo. If cloning is unavailable, both
+commands warn and hand the original action and arguments to plain Cargo.
+The private target, profile changes and test history below then stay idle.
+
 ## One writer per checkout
 
 The canonical workspace and cache paths identify a private directory

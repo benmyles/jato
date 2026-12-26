@@ -79,7 +79,7 @@ fn text_of(path: &Path) -> Result<Option<String>> {
     let mut text = String::new();
     file.take(LIMIT + 1).read_to_string(&mut text)?;
     if text.len() as u64 > LIMIT {
-        bail!("Cargo configuration exceeds the direct execution limit");
+        bail!("Cargo configuration exceeds the 1 MiB inspection limit");
     }
     Ok(Some(text))
 }

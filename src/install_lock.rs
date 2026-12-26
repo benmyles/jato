@@ -119,7 +119,7 @@ mod linux {
                     dir.symlink_metadata()?.is_dir(),
                     "expected an image directory"
                 );
-                // Keep the handoff to an analyzer or watch child within
+                // Keep the handoff to a child process within
                 // the grace period without writing on every invocation.
                 if held
                     .modified()
@@ -174,7 +174,7 @@ mod linux {
             .recursive(true)
             .create(images)?;
         let images = images.canonicalize()?;
-        // A child of watch or the analyzer, or an EXDEV re-exec, already
+        // A re-exec after a cross-device copy already
         // runs from an image. Acquire our own lease before the parent exits.
         if let Some(dir) = installed.parent()
             && dir.parent() == Some(&images)

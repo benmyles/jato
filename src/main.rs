@@ -47,6 +47,9 @@ mod session {
     //! Whole builds are only recorded where commands can be observed.
     use anyhow::Result;
     use std::ffi::{OsStr, OsString};
+    pub fn check_storage(_: &[OsString], _: bool) -> Result<()> {
+        anyhow::bail!("unavailable on this platform")
+    }
     pub fn ask(_: &OsStr, _: &OsStr, _: &[OsString], _: bool) -> Result<Option<i32>> {
         Ok(None)
     }
@@ -73,7 +76,6 @@ mod ofd_lock;
 mod own_tree;
 mod split_debug;
 mod stamps;
-mod storage;
 mod target_cleanup;
 mod target_lock;
 mod test_history;
@@ -105,6 +107,7 @@ On a dev action, --cargo-profile keeps Cargo's usual profile.
 Use cargo for the project's own profiles, target and Cargo settings.
 Dev test skips previous passes with matching code, arguments and observed
 inputs. Cargo test runs every selected test. Programs and benchmarks run live.
+Without filesystem support for file cloning, both modes warn and run plain Cargo.
 
   jato dev build -p parser
   jato dev test -p parser --lib
@@ -320,6 +323,29 @@ fn main() {
         };
         std::process::exit(code);
     }
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "dev" || a == "cargo")
+    {
+        // A public command selects its own policy even if called from an
+        // earlier private build. Only child wrappers inherit that policy.
+        unsafe { env::remove_var("JATO_MANAGED") };
+    } else {
+        configure_path();
+        if managed::active() {
+            configure_managed();
+        }
+    }
+    match run() {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("jato: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn configure_path() {
     // Once per build: what this process starts inherits the result.
     if env::var_os("JATO_PATH").is_none() && env::var_os("JATO_DISABLE").is_none_or(|v| v != "1") {
         if let Some(path) = env::var_os("PATH")
@@ -329,16 +355,6 @@ fn main() {
             unsafe { env::set_var("PATH", cleaned) };
         }
         unsafe { env::set_var("JATO_PATH", "1") };
-    }
-    if managed::active() {
-        configure_managed();
-    }
-    match run() {
-        Ok(code) => std::process::exit(code),
-        Err(e) => {
-            eprintln!("jato: {e:#}");
-            std::process::exit(1);
-        }
     }
 }
 
@@ -720,24 +736,54 @@ fn say(text: &str) -> Result<i32> {
     }
 }
 
-/// Cargo's wrapper protocol is separate from the two user commands. A
-/// driver can be an absolute path, an executable on PATH or a workspace
-/// wrapper followed by rustc. Preserve the byte strings exactly.
-fn compiler_invocation(driver: &OsStr, args: &[OsString]) -> bool {
-    Path::new(driver).components().count() > 1
-        || driver == "rustc"
-        || env::var_os("RUSTC_WORKSPACE_WRAPPER").as_deref() == Some(driver)
+/// A path or a rustc flag alone must never turn an invalid command into a
+/// request to launch a program. Cargo either names this wrapper explicitly
+/// or starts it itself through a project setting.
+fn compiler_invocation(driver: &OsStr) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(cargo) = env::var_os("CARGO") {
+        use std::os::unix::fs::MetadataExt;
+        let parent = format!("/proc/{}/exe", unsafe { libc::getppid() });
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(parent), std::fs::metadata(cargo))
+            && (a.dev(), a.ino()) == (b.dev(), b.ino())
+        {
+            return true;
+        }
+    }
+    // Build scripts may invoke the wrapper themselves. An exported
+    // RUSTC_WRAPPER alone does not authorize an arbitrary subcommand.
+    let compiler = Path::new(driver).file_name() == Some(OsStr::new("rustc"))
         || env::var_os("RUSTC").as_deref() == Some(driver)
-        || args.iter().any(|a| a == "--crate-name")
-        || (args.len() > 1
-            && (args[1] == "-vV" || Path::new(&args[0]).file_name() == Some(OsStr::new("rustc"))))
-        || (env::var_os("CARGO").is_some()
-            && args.iter().any(|a| {
-                a == "-vV"
-                    || a == "--print"
-                    || a.as_encoded_bytes().starts_with(b"--print=")
-                    || Path::new(a).file_name() == Some(OsStr::new("rustc"))
-            }))
+        || env::var_os("RUSTC_WORKSPACE_WRAPPER").as_deref() == Some(driver);
+    compiler
+        && env::var_os("RUSTC_WRAPPER")
+            .or_else(|| env::var_os("CARGO_BUILD_RUSTC_WRAPPER"))
+            .filter(|s| !s.is_empty())
+            .is_some_and(|s| {
+                is_jato_binary(
+                    &s,
+                    env::var_os("PATH").as_deref(),
+                    env::current_exe().ok().as_deref(),
+                )
+            })
+}
+
+/// Cargo run also accepts program arguments without an explicit separator.
+/// From the first positional argument on, even a flag belongs to the app.
+fn cargo_end(words: &[OsString]) -> usize {
+    let run = words.first().is_some_and(|a| a == "run");
+    let mut i = 1;
+    while i < words.len() {
+        let word = &words[i];
+        if word == "--" || (run && !word.as_encoded_bytes().starts_with(b"-")) {
+            return i;
+        }
+        if run && word.to_str().is_some_and(|s| VALUED.contains(&s)) {
+            i += 1;
+        }
+        i += 1;
+    }
+    words.len()
 }
 
 fn invalid(args: &[OsString]) -> Result<i32> {
@@ -768,12 +814,10 @@ fn test_report() -> Result<()> {
         .open(dir.join("test-stats.lock"))?;
     lock.lock()?;
     let store = Store::open()?;
-    let mut stats = serde_json::to_value(store.stats_with_target(false, None)?)?;
-    stats["why"] = why::last(&dir, 0).unwrap_or_default().into();
+    let mut stats = serde_json::to_value(store.stats()?)?;
+    stats["why"] = why::last().unwrap_or_default().into();
     if let Some(target) = env::var_os("CARGO_TARGET_DIR") {
         stats["target_why"] = why::for_target(&dir, Path::new(&target))
-            .ok()
-            .flatten()
             .unwrap_or_default()
             .into();
     }
@@ -814,7 +858,7 @@ fn run() -> Result<i32> {
             return Ok(observe::answer(fd.context("bad descriptor")?));
         }
         Some("__script") if args.len() >= 2 => return scripts_cache::runner(&args[1..]),
-        _ if compiler_invocation(first, &args[1..]) => {
+        _ if compiler_invocation(first) => {
             return reported(command::wrap(first, &args[1..]));
         }
         _ => return invalid(&args),
@@ -822,40 +866,47 @@ fn run() -> Result<i32> {
     if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
         return say(HELP);
     }
-    let mut fast = development;
-    if development {
-        let mut flags = true;
-        args.retain(|word| {
-            if word == "--" {
-                flags = false;
-            }
-            if flags && word == "--cargo-profile" {
-                fast = false;
-                return false;
-            }
-            true
-        });
-        if args
+    if development
+        && args
             .get(1)
             .is_none_or(|a| a.as_encoded_bytes().starts_with(b"-"))
-        {
-            args.insert(1, "build".into());
-        }
+    {
+        args.insert(1, "build".into());
     }
     let Some(name @ ("build" | "check" | "clippy" | "test" | "run" | "bench")) =
         args.get(1).and_then(|a| a.to_str())
     else {
         return invalid(&args);
     };
-    let words = &args[1..];
-    let flags = || words.iter().take_while(|a| *a != "--");
-    if flags().any(|a| a == "-h" || a == "--help") {
-        return command::passthrough(native_cargo(words, CargoOptions::default())?);
+    let mut words = args[1..].to_vec();
+    let mut end = cargo_end(&words);
+    let mut fast = development;
+    if development {
+        for i in (1..end).rev() {
+            if words[i] == "--cargo-profile" {
+                words.remove(i);
+                end -= 1;
+                fast = false;
+            }
+        }
     }
+    if words[..end].iter().any(|a| a == "-h" || a == "--help") {
+        return command::passthrough(native_cargo(&words, CargoOptions::default())?);
+    }
+    if let Err(e) = session::check_storage(&words[..end], development) {
+        eprintln!("jato: warning: could not verify file cloning {e:#}. Running plain Cargo.");
+        return command::passthrough(native_cargo(&words, CargoOptions::default())?);
+    }
+    // Make the program boundary explicit for downstream Cargo option readers.
+    if words.get(end).is_some_and(|a| a != "--") {
+        words.insert(end, "--".into());
+    }
+    let words = &words[..];
     let options = CargoOptions { dev: fast };
     // Admission can re-exec the running image. Do that before setting
     // the private compiler environment or acquiring a checkout lock.
     install_lock::enter()?;
+    configure_path();
     if development {
         let share = env::var_os("JATO_MOUNT").is_none_or(|v| v != "0");
         configure_managed();

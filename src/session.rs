@@ -2253,14 +2253,37 @@ impl Server {
 
 /// Fast path for the usual workspace target. Cargo resolves settings that
 /// might move it, including config includes, quoted keys and CLI overrides.
-fn may_configure_target(request: &Request) -> bool {
-    if request
-        .args
-        .iter()
-        .take_while(|a| *a != "--")
-        .any(|a| a.as_bytes().starts_with(b"--config"))
-    {
-        return true;
+fn may_configure_output(request: &Request, target_known: bool) -> Result<bool> {
+    let moves_output = |s: &str| {
+        s.contains("build-dir")
+            || (!target_known && s.contains("target-dir"))
+            || s.contains("include")
+            || s.contains('\\')
+    };
+    let mut metadata = false;
+    let mut args = request.args.iter().take_while(|s| *s != "--");
+    while let Some(arg) = args.next() {
+        let value = if arg == "--config" {
+            args.next().map(OsString::as_os_str)
+        } else {
+            arg.as_bytes()
+                .strip_prefix(b"--config=")
+                .map(OsStr::from_bytes)
+        };
+        let Some(value) = value else { continue };
+        if let Ok(file) = request.cwd.join(value).metadata() {
+            // Calling metadata on a FIFO could consume its only message.
+            anyhow::ensure!(
+                file.is_file(),
+                "Cargo must read its own configuration stream"
+            );
+            metadata = true;
+        } else {
+            metadata |= value.to_str().is_none_or(moves_output);
+        }
+    }
+    if metadata {
+        return Ok(true);
     }
     let home = request
         .env
@@ -2278,30 +2301,19 @@ fn may_configure_target(request: &Request) -> bool {
         .map(|dir| dir.join(".cargo"))
         .chain(home);
     for dir in dirs {
-        for name in ["config", "config.toml"] {
-            match std::fs::read(dir.join(name))
-                .map(|bytes| crate::settings::to_look_through(&dir, bytes))
-            {
-                Ok((bytes, more))
-                    if more
-                        || [b"target-dir".as_slice(), b"\\"]
-                            .iter()
-                            .any(|key| memchr::memmem::find(&bytes, key).is_some()) =>
-                {
-                    return true;
-                }
-                Ok(_) => (),
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => (),
-                Err(_) => return true,
-            }
+        if let Some((_, text)) = crate::settings::read(&dir)?
+            && moves_output(&text)
+        {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 struct CargoDirs {
     work: Option<PathBuf>,
     target: Option<PathBuf>,
+    build: Option<PathBuf>,
 }
 
 impl CargoDirs {
@@ -2311,6 +2323,30 @@ impl CargoDirs {
             target: self.target.as_deref().and_then(Root::target),
         }
     }
+}
+
+/// Use the same location rules as the build. A private dev target lives
+/// beside the cache and ignores Cargo's configured target directory.
+pub(crate) fn check_storage(args: &[OsString], dev: bool) -> Result<()> {
+    let cache = crate::cache_dir()?;
+    let mut request = Request::current(&crate::cargo_program()?.0, args)?;
+    if dev {
+        let parent = cache
+            .parent()
+            .context("the cache needs a parent directory")?;
+        request.env.insert("CARGO_TARGET_DIR".into(), parent.into());
+        request
+            .env
+            .insert("CARGO_BUILD_BUILD_DIR".into(), parent.into());
+    }
+    let (dirs, _) = locate(&request)?;
+    let workspace = dirs.work.as_deref().unwrap_or(&request.cwd);
+    crate::cas::require_clones(
+        [cache.as_path(), workspace]
+            .into_iter()
+            .chain(dirs.target.as_deref())
+            .chain(dirs.build.as_deref()),
+    )
 }
 
 /// Resolve the target before checking its cache or acquiring its build lock.
@@ -2337,8 +2373,10 @@ fn locate(request: &Request) -> Result<(CargoDirs, Vec<usize>)> {
     let (target, skipped) = target.map_or((None, Vec::new()), |(path, at)| (Some(path), at));
     let short_env = request.env.get(OsStr::new("CARGO_TARGET_DIR"));
     let changes_cwd = args[..end].iter().any(|a| a.as_bytes().starts_with(b"-C"));
-    let (work, target) = if changes_cwd
-        || (target.is_none() && short_env.is_none() && may_configure_target(request))
+    let target_known = target.is_some() || short_env.is_some();
+    let build_env = request.env.get(OsStr::new("CARGO_BUILD_BUILD_DIR"));
+    let (work, target, build) = if changes_cwd
+        || ((!target_known || build_env.is_none()) && may_configure_output(request, target_known)?)
     {
         let mut cmd = Command::new(&request.program);
         cmd.current_dir(&request.cwd).env_clear().envs(&request.env);
@@ -2357,11 +2395,13 @@ fn locate(request: &Request) -> Result<(CargoDirs, Vec<usize>)> {
         struct Location {
             workspace_root: PathBuf,
             target_directory: PathBuf,
+            build_directory: Option<PathBuf>,
         }
         let location: Location = serde_json::from_slice(&out.stdout)?;
         (
             Some(location.workspace_root),
             Some(location.target_directory),
+            location.build_directory,
         )
     } else {
         let start = match &manifest {
@@ -2380,9 +2420,16 @@ fn locate(request: &Request) -> Result<(CargoDirs, Vec<usize>)> {
             })
             .map(|p| request.cwd.join(p).components().collect::<PathBuf>())
             .or_else(|| work.as_ref().map(|w| w.join("target")));
-        (work, target)
+        (work, target, build_env.map(|p| request.cwd.join(p)))
     };
-    Ok((CargoDirs { work, target }, skipped))
+    Ok((
+        CargoDirs {
+            work,
+            target,
+            build,
+        },
+        skipped,
+    ))
 }
 
 pub(crate) fn terminal_size() -> Option<libc::winsize> {

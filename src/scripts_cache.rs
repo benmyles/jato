@@ -1002,6 +1002,9 @@ pub fn record(
                     if std::os::unix::fs::MetadataExt::nlink(meta) > 1 {
                         return Err(format!("it left multiple hard links to {}", path.display()));
                     }
+                    if let Some(why) = command::inherited_permissions(path, access, meta) {
+                        return Err(why);
+                    }
                     if output_set.insert(place) {
                         outputs.push((root, rel.to_owned(), path.clone()));
                     }

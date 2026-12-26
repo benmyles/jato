@@ -4,9 +4,9 @@
 //! A worktree that never compiled a crate, or did so hours ago, has no state
 //! for it, and its compiler makes everything from nothing. The target
 //! directory of another checkout often holds state that the same command
-//! saved minutes ago. It is taken from there: where the filesystem clones
-//! files that costs neither time nor room, and it is newer than what the
-//! cache has, which gives up large state first.
+//! saved minutes ago. Clone that session into a private directory.
+//! A failed clone leaves the candidate unused and lets the compiler
+//! try another checkout or compile from its own state.
 //!
 //! A note beside the crates' directories says which command saved a crate's
 //! state, how the state begins, and of which files it was made. A target
@@ -43,8 +43,6 @@ const MOST_READ: u64 = 16 << 20;
 const MOST_FILES: usize = 20_000;
 /// A note whose state is gone still says how this command's state begins.
 const NOTES_LAST: Duration = Duration::from_secs(7 * 86_400);
-/// Where files cannot be cloned they are copied, which has to be worth it.
-const COPIED_PER_MS: u64 = 300 << 10;
 /// State another checkout saved takes the place of a compiler's own where
 /// this many fewer of the files it was made of have changed since, and at
 /// most half as many.
@@ -64,8 +62,6 @@ pub struct Note {
     /// The options as the compiler was given them. Two command lines with
     /// the same have the same mark.
     given: Digest,
-    /// How long the compilation took.
-    millis: u64,
     at: u64,
     /// The files the compiler read, each with the start of its digest.
     seen: Vec<(u8, PathBuf, [u8; 8])>,
@@ -100,7 +96,7 @@ impl Note {
         w.bytes(&self.header);
         w.0.extend_from_slice(&self.mark);
         w.0.extend_from_slice(&self.given);
-        w.number(self.millis);
+        w.number(0); // JSN1 reserves this field for compilation time.
         w.number(self.at);
         w.number(self.seen.len() as u64);
         for (root, path, _) in &self.seen {
@@ -133,7 +129,7 @@ impl Note {
         let mark = *mark;
         r.0 = rest;
         let given = r.digest().ok()?;
-        let millis = r.number().ok()?;
+        r.number().ok()?; // Compilation time in earlier JSN1 notes.
         let at = r.number().ok()?;
         let count = r.count().ok()?;
         let mut paths = Vec::with_capacity(count.min(MOST_SEEN));
@@ -159,7 +155,6 @@ impl Note {
             header,
             mark,
             given,
-            millis,
             at,
             seen,
         })
@@ -236,7 +231,6 @@ pub fn note(
     kept: &Digest,
     session: &Path,
     unit: Option<&Manifest>,
-    millis: u64,
 ) -> bool {
     if !enabled() {
         return false;
@@ -259,7 +253,6 @@ pub fn note(
             header,
             mark,
             given: given(job)?,
-            millis,
             at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
@@ -418,10 +411,9 @@ fn hold_session(session: &Path) -> Option<File> {
     ((opened.dev(), opened.ino()) == (named.dev(), named.ino())).then_some(lock)
 }
 
-/// Put a file of a session in place. rustc writes no file of a finished
-/// session again, so where files cannot be cloned another name will do for
-/// all but the one whose beginning is written over.
-fn take(source: &Path, dest: &Path, copied: &mut u64) -> io::Result<()> {
+/// Clone each file into the private session. A failure discards the
+/// entire staging directory before anything can reach the compiler.
+fn take(source: &Path, dest: &Path) -> io::Result<()> {
     let from = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -432,20 +424,10 @@ fn take(source: &Path, dest: &Path, copied: &mut u64) -> io::Result<()> {
         .create_new(true)
         .mode(0o666)
         .open(dest)?;
-    if size == 0 || crate::cas::clone_file(&from, &to).is_ok() {
+    if size == 0 {
         return Ok(());
     }
-    if dest.file_name() != Some(OsStr::new("dep-graph.bin")) {
-        fs::remove_file(dest)?;
-        if fs::hard_link(source, dest).is_ok() {
-            return Ok(());
-        }
-    }
-    *copied = copied
-        .checked_sub(size)
-        .ok_or_else(|| io::Error::other("copying it would take too long"))?;
-    drop(to);
-    fs::copy(source, dest).map(|_| ())
+    crate::cas::clone_file(&from, &to)
 }
 
 /// Give the compiler what another checkout's saved, where it has nothing of
@@ -641,7 +623,6 @@ fn place(
         crate::incremental::staging_directory(directory).context("no place to put it together")?;
     let uid = unsafe { libc::geteuid() };
     let mut debug = Vec::new();
-    let mut copied = one.note.millis.saturating_mul(COPIED_PER_MS);
     let mut count = 0;
     for entry in fs::read_dir(&one.session)? {
         let entry = entry?;
@@ -653,7 +634,7 @@ fn place(
             entry.path().display()
         );
         let dest = staging.path().join(entry.file_name());
-        take(&entry.path(), &dest, &mut copied)?;
+        take(&entry.path(), &dest)?;
         if dest.extension() == Some(OsStr::new("dwo")) {
             debug.push(dest);
         }
@@ -816,7 +797,6 @@ mod tests {
             header: b"RSIC\x01\x00\x031.9".to_vec(),
             mark: [3; 8],
             given: [9; 32],
-            millis: 1234,
             at: 1_797_951_000,
             seen: (0..300u16)
                 .map(|n| {
@@ -826,6 +806,27 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_note_with_a_compilation_duration_still_identifies_the_same_session() {
+        let secret = [1; 32];
+        let mut old = note("one-1kofbmie1o30d");
+        old.seen.clear();
+        let name = name("one", &old.kept);
+        let mut w = Writer(old.kept.to_vec());
+        w.bytes(old.crate_dir.as_bytes());
+        w.bytes(&old.header);
+        w.0.extend_from_slice(&old.mark);
+        w.0.extend_from_slice(&old.given);
+        w.number(1234);
+        w.number(old.at);
+        w.number(0);
+        let body = zstd::bulk::compress(&w.0, 1).unwrap();
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&Note::stamp(&secret, &name, &body));
+        file.extend_from_slice(&body);
+        assert_eq!(Note::decode(&secret, &name, &file), Some(old));
     }
 
     #[test]
@@ -1032,41 +1033,30 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_cannot_be_cloned_is_linked_and_the_graph_copied() {
-        let dir = tempfile::tempdir().unwrap();
+    fn every_file_of_a_borrowed_session_is_private() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
         let from = dir.path().join("from");
         let to = dir.path().join("to");
-        for each in [&from, &to] {
-            fs::create_dir(each).unwrap();
+        fs::create_dir(&from)?;
+        fs::create_dir(&to)?;
+        for (name, size) in [
+            ("dep-graph.bin", 9000),
+            ("query-cache.bin", 9000),
+            ("a.o", 9000),
+            ("empty", 0),
+        ] {
+            let source = from.join(name);
+            let dest = to.join(name);
+            let original = vec![5; size];
+            fs::write(&source, &original)?;
+            take(&source, &dest)?;
+            assert_eq!(fs::read(&dest)?, original);
+            assert_ne!(fs::metadata(&source)?.ino(), fs::metadata(&dest)?.ino());
+            fs::write(&dest, b"new compiler options")?;
+            assert_eq!(fs::read(&source)?, original);
+            assert!(take(&source, &dest).is_err());
+            assert_eq!(fs::read(&dest)?, b"new compiler options");
         }
-        for name in ["dep-graph.bin", "query-cache.bin", "a.o"] {
-            fs::write(from.join(name), vec![5; 9000]).unwrap();
-        }
-        let clones = {
-            let (a, b) = (
-                File::open(from.join("a.o")).unwrap(),
-                File::create(dir.path().join("probe")).unwrap(),
-            );
-            crate::cas::clone_file(&a, &b).is_ok()
-        };
-        // Room for one copy of the graph and no more.
-        let mut copied = 9000;
-        for name in ["dep-graph.bin", "query-cache.bin", "a.o"] {
-            take(&from.join(name), &to.join(name), &mut copied).unwrap();
-            assert_eq!(fs::read(to.join(name)).unwrap(), vec![5; 9000]);
-        }
-        let ino = |path: PathBuf| fs::metadata(path).unwrap().ino();
-        assert_eq!(copied, if clones { 9000 } else { 0 });
-        // The one whose beginning is written over is a file of its own.
-        assert_ne!(
-            ino(from.join("dep-graph.bin")),
-            ino(to.join("dep-graph.bin"))
-        );
-        assert_eq!(ino(from.join("a.o")) == ino(to.join("a.o")), !clones);
-        // One byte short, and there is no copy.
-        if !clones {
-            let graph = from.join("dep-graph.bin");
-            assert!(take(&graph, &dir.path().join("dep-graph.bin"), &mut 8999).is_err());
-        }
+        Ok(())
     }
 }

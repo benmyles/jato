@@ -101,12 +101,7 @@ enum Put {
 fn wanted(row: &Row) -> bool {
     matches!(
         row.producer,
-        "Rust compiler"
-            | "Rust test harness"
-            | "native tool"
-            | "build script"
-            | "compiler probe"
-            | "test run"
+        "Rust compiler" | "Rust test harness" | "native tool" | "build script" | "compiler probe"
     ) && (row.stored < 1 << 20
         || row.cost_ms.saturating_mul(1 << 20) >= row.stored.saturating_mul(WORTH_MS_PER_MIB))
 }
@@ -889,7 +884,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut store = Store::at(tmp.path().join("cache"))?;
         let dir = tmp.path().join("attic");
-        store.set_attic(Some((dir.to_str().unwrap(), Some(1 << 30))))?;
+        store.attach_attic(dir.to_str().unwrap())?;
         let attic = store.attic().unwrap().clone();
         let out = tmp.path().join("out");
         Ok(Bench {
@@ -961,7 +956,7 @@ mod tests {
         }
 
         fn counted(&self, name: &str) -> u64 {
-            let counters = self.store.stats(false).unwrap().counters;
+            let counters = self.store.stats().unwrap().counters;
             counters.get(name).copied().unwrap_or(0)
         }
 
@@ -986,10 +981,9 @@ mod tests {
         let keep = project.join("v1/keep");
         fs::write(&keep, "my work")?;
         let path = project.to_str().unwrap();
-        assert!(b.store.set_attic(Some((path, None))).is_err());
+        assert!(b.store.attach_attic(path).is_err());
         assert_eq!(b.store.attic().unwrap().directory(), b.attic.directory());
-        // An environment override or an old setting can name the same
-        // directory without passing through the configuration command.
+        // JATO_ATTIC can name the same directory directly.
         let other = Attic::new(path, Some(0), &b.store.dir)?;
         assert!(other.check().is_err());
         assert!(other.tend(&b.store, &AtomicBool::new(false), true).is_err());
@@ -1023,7 +1017,7 @@ mod tests {
         assert!(b.attic.place("entries", &key).is_file());
         fs::write(&owner, b.attic.cache.as_bytes())?;
         // A local budget of zero can still use the larger store.
-        b.store.set_budget(Some(0))?;
+        b.store.set_budget(0);
         b.store.prune(None)?;
         assert!(b.attic.place("entries", &key).is_file());
         b.store.prune(Some(0))?;
@@ -1082,11 +1076,15 @@ mod tests {
             .collect();
         let key = b.result("Rust compiler", 1, &[small.clone(), large.clone()])?;
         // Nobody asks for these by the command that made them.
-        for (recipe, producer) in [(2, "whole build"), (3, "saved state")] {
+        for (recipe, producer) in [
+            (2, "whole build"),
+            (3, "saved state"),
+            (4, crate::test_history::PRODUCER),
+        ] {
             b.result(producer, recipe, &[vec![recipe; 100]])?;
         }
         let tally = fill(&mut b.store)?;
-        assert_eq!((tally.seen, tally.results), (3, 1), "{tally:?}");
+        assert_eq!((tally.seen, tally.results), (4, 1), "{tally:?}");
         assert!(
             tally.bytes > 0 && b.attic.size() == Some(tally.bytes),
             "{tally:?}"
@@ -1113,7 +1111,7 @@ mod tests {
         assert_eq!((b.counted("attic_hit"), b.counted("remote_hit")), (1, 0));
         assert_eq!(b.counted("attic_saved_ms"), 90_000);
         // Nothing was made twice.
-        assert_eq!(b.store.stats(false)?.counters.get("_regrets"), None);
+        assert_eq!(b.store.stats()?.counters.get("_regrets"), None);
 
         // A cleared cache is cleared here as well.
         b.store.prune(Some(0))?;

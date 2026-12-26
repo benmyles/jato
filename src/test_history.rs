@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+/// Only the local development runner consults this history.
+pub(crate) const PRODUCER: &str = "test run";
 const PASS: &[u8] = b"jato successful development test v1";
 
 fn runner_name() -> String {
@@ -256,7 +258,7 @@ impl Invocation {
         }
         pass.detail = *blake3::hash(PASS).as_bytes();
         pass.normalize();
-        store.commit("test run", &self.key, &pass, PASS, elapsed, &mut [])?;
+        store.commit(PRODUCER, &self.key, &pass, PASS, elapsed, &mut [])?;
         Ok(())
     }
 }

@@ -1,7 +1,6 @@
 """Exercise actual holder lifetimes with an overlapping Cargo build throughout."""
 import fcntl
 import struct
-import termios
 import os
 from pathlib import Path
 import signal
@@ -22,7 +21,7 @@ for k in list(env):
     ):
         del env[k]
 env.update(JATO_CACHE_DIR=str(cache), JATO_JOBS=str(pool), JATO_JOBSERVER="1",
-           JATO_CACHE_SCRIPTS="0", JATO_CACHE_TESTS="0", JATO_TEST_EVENT_LIMIT="0",
+           JATO_CACHE_SCRIPTS="0",
            JATO_EDIT_WINDOW="0", JATO_BUSY="0", CARGO_HOME=str(root/"cargo-home"),
            CARGO_NET_OFFLINE="true", PATH=f"{tools}:{env['PATH']}")
 
@@ -85,9 +84,6 @@ def capacity(held):
 def queued():
     return occupied(cache/"locks/permits/queue")
 
-def pipe_bytes(fd):
-    return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))[0]
-
 def parent(pid):
     return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
 
@@ -110,15 +106,12 @@ try:
     until((anchor_dir/"here").exists, "anchor build script", anchor)
     assert capacity(0)
     local = next((cache/"locks/jobs").glob("tokens-local-*"))
-    with open(local, "rb", buffering=0, opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK)) as f:
+    # Tokens belong to the live Cargo jobserver. Draining its FIFO or
+    # overfilling it must not change the number of compiler slots held.
+    with open(local, "r+b", buffering=0, opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK)) as f:
         assert f.read(4096)
-    # Simulate a still-running old build with a dry, then overfilled FIFO.
-    legacy = cache/"locks/jobs/tokens-shared"
-    os.mkfifo(legacy)
-    fd = os.open(legacy, os.O_NONBLOCK | os.O_RDWR)
-    assert pipe_bytes(fd) == 0
-    os.write(fd, b"|"*40)
-    assert pipe_bytes(fd) == 40 and capacity(0)
+        assert capacity(0)
+        assert f.write(b"|" * 40) == 40 and capacity(0)
 
     # Park a real rustc inside the linker. Its wrapper, Cargo and Jato
     # supervisor are all live and independently killable. The linker stays
@@ -166,7 +159,7 @@ try:
     assert proc.returncode != 0 and capacity(0)
     stop(proc)
 
-    # Prove simultaneous admission, in addition to reading the counters.
+    # Confirm that separate compilers can hold every slot at once.
     p = root/"workspace"
     p.mkdir()
     members = [package(f"member-{i}") for i in range(pool)]
@@ -186,7 +179,6 @@ try:
     assert capacity(pool)
     stop(proc)
     until(lambda: capacity(0), "all slots returned with anchor still active")
-    os.close(fd)
 finally:
     for proc in groups[:]:
         stop(proc)

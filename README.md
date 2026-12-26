@@ -17,6 +17,11 @@ jato cargo check|build|test|bench|run|clippy [CARGO_ARGUMENTS...]
 | Test execution | Skip previous passes with matching recorded inputs | Run every selected test |
 | Programs and benchmarks | Run live | Run live |
 
+**Jato requires file cloning (reflinks).** The workspace, cache and active
+target need filesystems that support it. Jato checks by cloning a temporary
+file. If it cannot verify support, it warns once and runs plain Cargo.
+Both modes then use Cargo's profile, target and live tests.
+
 ## While editing
 
 ```sh

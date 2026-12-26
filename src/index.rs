@@ -4,12 +4,11 @@
 //! - Wait-free zero-copy mmap reads shared across all concurrent processes.
 //! - Inline O(1) object reference counting (`objects.refcount`) and live
 //!   byte/count aggregates (`_stored_bytes`, `_logical_bytes`, `_raw_bytes`,
-//!   `_object_count`, `_entry_count`) — zero table scans on `stats()` or
-//!   `use_hot_tier()`.
+//!   `_object_count`, `_entry_count`) without scanning the object table.
 //! - O(K) LRU eviction with 60 s age-tiered `cost_ms` protection.
-//! - Inline expiry of `ran` markers (>14 d), `storage_minutes` (>60 min),
+//! - Inline expiry of `ran` markers (>14 d),
 //!   `targets` (>7 d), and `aux` cap (4096), plus automatic page recycling in
-//!   `libmdbx` without `VACUUM` or manual GC.
+//!   `libmdbx`.
 
 #[cfg(test)]
 use crate::cas::object_path;
@@ -63,7 +62,6 @@ pub struct Tables {
     pub ran: Dbi,
     pub ran_by_at: Dbi,
     pub reasons: Dbi,
-    pub storage_minutes: Dbi,
     pub targets: Dbi,
     pub aux: Dbi,
     /// Sealed script-file lists and older entries awaiting bounded cleanup.
@@ -102,7 +100,6 @@ impl Tables {
             ran: ro.open_db("ran")?,
             ran_by_at: ro.open_db("ran_by_at")?,
             reasons: ro.open_db("reasons")?,
-            storage_minutes: ro.open_db("storage_minutes")?,
             targets: ro.open_db("targets")?,
             aux: ro.open_db("aux")?,
             check_plans: ro.open_db("check_plans")?,
@@ -132,7 +129,6 @@ impl Tables {
             ran: rw.open_or_create_db("ran")?,
             ran_by_at: rw.open_or_create_db("ran_by_at")?,
             reasons: rw.open_or_create_db("reasons")?,
-            storage_minutes: rw.open_or_create_db("storage_minutes")?,
             targets: rw.open_or_create_db("targets")?,
             aux: rw.open_or_create_db("aux")?,
             check_plans: rw.open_or_create_db("check_plans")?,
@@ -162,14 +158,6 @@ pub fn open_index(dir: &Path) -> Result<(Env, Tables)> {
     let _init = OfdLock::lock(dir, "env-init", 0)?;
     let mut rw = env.begin_rw()?;
     let tables = Tables::open_or_create(&mut rw)?;
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let _ = rw.put_if_absent(
-        tables.settings,
-        b"storage_tracking_since",
-        &now_secs.to_le_bytes(),
-    )?;
     // A brand-new index has no earlier entries to backfill into
     // `entries_by_bytes`. An upgraded index from before this table already
     // holds `entries_by_lru` rows, so leave backfill pending for `retain`.
@@ -1331,6 +1319,7 @@ pub fn take_evicted_key_within(
 
 // ---- counters & settings helpers -------------------------------------------
 
+#[cfg(test)]
 pub fn get_u64_setting(ro: &RoTxn<'_>, tables: &Tables, name: &[u8]) -> Result<Option<u64>> {
     Ok(ro
         .get(tables.settings, name)?
@@ -2036,8 +2025,8 @@ impl DeferredClose {
     }
 }
 
-/// Keep small trims in memory. Explicit GC can drop millions of objects,
-/// so spill complete batches to an anonymous file in the cache. Only a
+/// Keep small trims in memory and spill complete batches of a large trim
+/// to an anonymous file in the cache. Only a
 /// verified batch may supply names for deletion. Any unreadable remainder
 /// is unindexed and will be collected by the ordinary stray sweep.
 const UNLINK_BATCH: usize = 8192;
@@ -2346,8 +2335,7 @@ impl Removals {
     }
 
     /// The commit succeeded but another writer may reclaim any of
-    /// these names before a later batch runs. Leave explicit GC under
-    /// its original lease. Only publication calls this helper.
+    /// these names before a later batch runs. Only publication calls this helper.
     fn needs_another_lease(&self) -> bool {
         self.unlinks > RETIRE_BATCH as u64
             || (cfg!(target_os = "linux") && self.unlinks >= EVICT_UNLINKS)
@@ -2802,7 +2790,7 @@ fn scan_eviction_batch(
 
 /// Keep the hard ceiling in every publication. Once under it, share
 /// further trimming to the lower target across subsequent publications.
-/// Explicit GC passes the same limit and target and always finishes here.
+/// Equal limits leave no further trimming to do.
 pub fn evict_entries(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
@@ -2878,7 +2866,7 @@ fn evict_entries_by(
         result.elapsed = started.elapsed();
         return Ok(result);
     }
-    // Always honor the hard limit, filesystem headroom and explicit GC.
+    // Always honor the hard limit and filesystem headroom.
     // A change in the limit starts a new cycle. While building a large
     // cushion under contention, yield at most every other publication.
     let cushion = effective_limit.saturating_sub(effective_target);
@@ -3707,7 +3695,7 @@ mod tests {
         assert_eq!(trim.max_entry_unlinks, EVICT_UNLINKS);
         assert!(trim.pending);
         assert_eq!(usage_rw(&rw, &tables)?, cost + 8);
-        // An explicit prune must reach zero, including the shared file.
+        // A zero limit also releases the shared file.
         let trim = evict_entries(&mut rw, &tables, dir, 0, 0, 12, true)?;
         assert_eq!((trim.entries, trim.unlinks), (1, EVICT_UNLINKS + 1));
         assert_eq!(trim.max_entry_unlinks, EVICT_UNLINKS + 1);
@@ -4110,7 +4098,7 @@ mod tests {
                 assert_eq!(prefix, Some(lru_idx_key(1, 8193)));
             }
         }
-        // GC with this same limit still uses the original scan, even
+        // A trim to the hard limit still uses the original scan, even
         // when an ordinary publication could seek to the large entries.
         let mut rw = env.begin_rw()?;
         charge_entries(
@@ -4121,8 +4109,11 @@ mod tests {
             now,
             (32 << 20) + ENTRY_OVERHEAD,
         )?;
-        let gc = evict_oldest(&mut rw, &tables, dir, limit, limit, now, false)?;
-        assert_eq!((gc.entries, gc.evict_resumed, gc.pending), (1, 0, false));
+        let trimmed = evict_oldest(&mut rw, &tables, dir, limit, limit, now, false)?;
+        assert_eq!(
+            (trimmed.entries, trimmed.evict_resumed, trimmed.pending),
+            (1, 0, false)
+        );
         assert_eq!(usage_rw(&rw, &tables)?, limit - ENTRY_OVERHEAD + 1);
         Ok(())
     }
@@ -4202,7 +4193,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         let mut store = crate::cas::Store::at(dir.to_owned())?;
-        store.set_budget(Some(4 << 30))?;
+        store.set_budget(4 << 30);
         let (env, tables) = open_index(dir)?;
         let mut rw = env.begin_rw()?;
         charge_entries(&mut rw, &tables, dir, 0..10_000, 1, 0)?;
@@ -4218,7 +4209,7 @@ mod tests {
                 .commit("compiler", &[42; 32], &manifest, &detail, 1, &mut [])?
                 .is_some()
         );
-        let stats = store.stats(false)?;
+        let stats = store.stats()?;
         assert!(stats.stored_bytes <= 1 << 30);
         // Reaching `trim_target(1 GiB)` (`921.6 MiB`) with `32 MiB` objects
         // leaves at least `28 * 32 MiB` (`896 MiB`) while keeping all 10,000

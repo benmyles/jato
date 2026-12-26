@@ -15,6 +15,10 @@ actions. The old top-level commands have been removed. If a script uses
 one, update the script and its instructions. Use plain Cargo for other
 actions, or when Jato is unavailable.
 
+If Jato warns that it cannot verify file cloning, it runs plain Cargo
+with your arguments. Expect Cargo's own profile, target and live tests.
+The build has already run. Check its exit status before retrying.
+
 ## Choose the next command
 
 | Need | Command |

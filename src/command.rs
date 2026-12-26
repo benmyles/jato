@@ -95,9 +95,11 @@ pub(crate) fn cargo_lock_or_cache(
 /// Before v62 a source could be mistaken for a Cargo lock or cache.
 /// From v63 the record of a build keeps script files without instructions
 /// for running a program directly.
+/// Before v64 an in-place rewrite could carry an earlier file's
+/// permissions into an empty target under a different mask.
 macro_rules! observation_epoch {
     () => {
-        "v63"
+        "v64"
     };
     ($kind:literal) => {
         if cfg!(target_arch = "aarch64") {
@@ -244,6 +246,29 @@ pub fn umask() -> u32 {
             mask as u32
         })
     })
+}
+
+/// Truncating a file keeps its permissions. If those differ from
+/// ordinary creation under this mask, putting the result in a
+/// clean target could make a private file public.
+pub(crate) fn inherited_permissions(
+    path: &Path,
+    before: &observe::Access,
+    after: &fs::Metadata,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let old = before.stamp?;
+    let mask = umask();
+    (before.mode == observe::file_mode(after)
+        && !Output::mode_fits_umask(u32::from(before.mode), mask)
+        && (old.dev, old.ino) == (after.dev(), after.ino()))
+        .then(|| {
+            format!(
+                "{} kept its previous permissions {:04o} under umask {mask:04o}",
+                path.display(),
+                before.mode
+            )
+        })
 }
 
 const UMASKS_AUX_KEY: &[u8] = b"umasks";
@@ -18571,6 +18596,9 @@ pub(crate) struct RecordMetrics {
     /// For successful native commands that could not be cached. Record
     /// the cause where it was observed, without inspecting diagnostic text.
     tool_decline: crate::stamps::Counter,
+    /// A compiler whose observations can contribute to its build but
+    /// whose own result cannot be published.
+    build_only: Option<String>,
     inputs: Option<Box<input_time::Inputs>>,
     phase: &'static str,
     since: Instant,
@@ -18582,6 +18610,7 @@ impl RecordMetrics {
     pub(crate) fn new(phase: &'static str, since: Instant, enabled: bool) -> Self {
         Self {
             tool_decline: crate::stamps::Counter::tool_declined_other,
+            build_only: None,
             inputs: None,
             phase,
             since,
@@ -20631,7 +20660,24 @@ fn record(
                 ours.insert((root, rel.to_owned()));
             }
             match &now {
-                Ok(meta) if meta.is_file() => outputs.push((root, rel.to_owned(), path.clone())),
+                Ok(meta) if meta.is_file() => {
+                    if (job.scope == Scope::Unit || access.wrote != 0)
+                        && let Some(why) = inherited_permissions(path, access, meta)
+                    {
+                        // Only Cargo's direct compilations have the whole
+                        // build's independent check of every mode it would
+                        // put back. Keep their observations for that build.
+                        if job.scope == Scope::Build {
+                            return Err(format!("{}: {why}", program(access.wrote).display()));
+                        }
+                        if job.tool || !job.selected_by_caller || job.first_look.load(HIDDEN_ORDER)
+                        {
+                            return Err(why);
+                        }
+                        timing.build_only.get_or_insert(why);
+                    }
+                    outputs.push((root, rel.to_owned(), path.clone()));
+                }
                 Ok(meta) if meta.is_dir() => (),
                 Ok(_) => return Err(format!("it created {}, not a file", path.display())),
                 // A temporary file.
@@ -24212,6 +24258,10 @@ fn record(
         );
     }
     timing.next("publish");
+    if timing.build_only.is_some() {
+        job.remember_omitted_outputs(staged.iter().map(|file| file.digest).collect());
+        return Ok(manifest);
+    }
     if job.scope == Scope::Unit && !job.first_look.load(HIDDEN_ORDER) && job.keeps_first() {
         let can_omit = promote_primary.is_none()
             && promote_said.is_none()
@@ -24416,14 +24466,11 @@ fn record(
         Ok(None) => {
             let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
             let files: u64 = manifest.outputs.iter().map(|output| output.size).sum();
-            let msg = match store.budget() {
-                Ok(budget) => format!(
-                    "it is larger than half the cache: its files take {:.1} GiB and the budget is {:.1} GiB",
-                    gib(files),
-                    gib(budget)
-                ),
-                Err(_) => "it is larger than half the cache".into(),
-            };
+            let msg = format!(
+                "it is larger than half the cache: its files take {:.1} GiB and the budget is {:.1} GiB",
+                gib(files),
+                gib(store.budget())
+            );
             if job.scope == Scope::Build {
                 eprintln!("jato: build not recorded: {msg}");
             }
@@ -24824,7 +24871,7 @@ pub fn keep_state(
     };
     // Once the note is in place another checkout can get this session
     // here. If the note failed, another target may still have one.
-    if crate::elsewhere::note(job, store, &base, &session, unit, cost_ms.unwrap_or(0)) {
+    if crate::elsewhere::note(job, store, &base, &session, unit) {
         return;
     }
     if crate::elsewhere::is_held(job, store, &base) {
@@ -26293,7 +26340,11 @@ pub fn finish(
         recording,
         &mut timing,
     );
-    job.settle_first(store, recipe, recorded.as_ref().ok(), false);
+    let published = recorded
+        .as_ref()
+        .ok()
+        .filter(|_| timing.build_only.is_none());
+    job.settle_first(store, recipe, published, false);
     if timing.enabled {
         let kind = if job.scope == Scope::Build {
             "whole-build"
@@ -26319,8 +26370,8 @@ pub fn finish(
             ),
         );
     }
-    match &recorded {
-        Ok(manifest) => {
+    match (&recorded, &timing.build_only) {
+        (Ok(manifest), None) => {
             job.explain(&format!("stored after {} ms", ran.millis));
             if let Some(given_up) = store.take_given_up() {
                 job.explain(&given_up.says());
@@ -26376,7 +26427,7 @@ pub fn finish(
                 );
             }
         }
-        Err(why) => {
+        (Err(why), _) | (_, Some(why)) => {
             store.count(job.counter("uncacheable"), 1);
             if job.tool {
                 store.stamps().add_counter(timing.tool_decline as usize, 1);

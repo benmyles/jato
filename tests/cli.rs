@@ -45,6 +45,9 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         "run",
         "check",
         "diag --json",
+        "diag --crate-name example",
+        "/usr/bin/true",
+        "./program",
         "hover foo",
         "watch",
         "stats",
@@ -77,6 +80,13 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         assert!(!base.join("cache").exists());
         assert!(!base.join("home").exists());
     }
+    let bad = jato(base)
+        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"))
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("API has changed"));
     for args in ["", "--help", "dev --help", "cargo -h"] {
         let output = jato(base).args(args.split_whitespace()).output().unwrap();
         assert!(output.status.success());
@@ -93,6 +103,59 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         ] {
             assert!(!help.contains(old));
         }
+    }
+}
+
+#[test]
+fn run_keeps_positional_arguments_out_of_the_cargo_options() {
+    let temp = project();
+    let base = temp.path();
+    let work = base.join("work");
+    fs::write(
+        work.join("Cargo.toml"),
+        "[package]\nname='args'\nversion='1.0.0'\nedition='2021'\n[profile.dev]\nopt-level=1\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("build.rs"),
+        r#"fn main() {
+        println!("cargo:rustc-env=LEVEL={}", std::env::var("OPT_LEVEL").unwrap());
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        work.join("src/main.rs"),
+        r#"fn main() {
+        println!("{} {:?}", env!("LEVEL"), std::env::args().skip(1).collect::<Vec<_>>());
+    }"#,
+    )
+    .unwrap();
+    for (mode, level) in [("dev", "0"), ("cargo", "1")] {
+        let output = jato(base)
+            .args([
+                mode,
+                "run",
+                "-p",
+                "args",
+                "hello",
+                "--cargo-profile",
+                "--help",
+                "--release",
+                "--target-dir",
+                "other",
+                "--",
+                "last",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            format!(
+                r#"{level} ["hello", "--cargo-profile", "--help", "--release", "--target-dir", "other", "--", "last"]"#
+            )
+        );
+        assert!(!work.join("other").exists());
     }
 }
 

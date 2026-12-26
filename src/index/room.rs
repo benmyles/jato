@@ -157,7 +157,7 @@ pub(crate) struct Cache<'a> {
 #[derive(Default)]
 struct Cycle {
     owner: Option<OfdLock>,
-    limit: Option<u64>,
+    trimming: bool,
 }
 
 enum Step {
@@ -187,7 +187,7 @@ impl Cache<'_> {
         while !stop.load(Ordering::Acquire) {
             match self.step(&mut cycle, stop) {
                 Ok(Step::Idle) => {
-                    cycle.limit = None;
+                    cycle.trimming = false;
                     park_timeout(Duration::from_secs(1));
                 }
                 Ok(Step::Busy) => park_timeout(Duration::from_millis(50)),
@@ -215,17 +215,16 @@ impl Cache<'_> {
         if ro.exists(self.tables.settings, QUEUE)? {
             return self.drain(ro, stop);
         }
-        let limit = get_u64_setting(&ro, self.tables, b"limit")?.unwrap_or(self.limit);
-        let target = crate::cas::trim_target(limit);
+        let target = crate::cas::trim_target(self.limit);
         let used = get_counter_ro(&ro, self.tables, b"bytes")?.max(0) as u64;
-        if used <= target || (cycle.limit != Some(limit) && used < target + (limit - target) / 2) {
+        if used <= target || (!cycle.trimming && used < target + (self.limit - target) / 2) {
             return Ok(Step::Idle);
         }
-        cycle.limit = Some(limit);
-        self.trim(ro, limit, target, stop)
+        cycle.trimming = true;
+        self.trim(ro, target, stop)
     }
 
-    fn trim(&self, ro: RoTxn<'_>, limit: u64, target: u64, stop: &AtomicBool) -> Result<Step> {
+    fn trim(&self, ro: RoTxn<'_>, target: u64, stop: &AtomicBool) -> Result<Step> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64;
         let tables = self.tables;
         // Score against a snapshot. Keep the exact row to notice a
@@ -279,10 +278,7 @@ impl Cache<'_> {
         let start = Instant::now();
         let rw = &mut writer.tx;
         let before = usage_rw(rw, tables)?;
-        if before <= target
-            || get_u64_setting_rw(rw, tables, b"limit")?.unwrap_or(self.limit) != limit
-            || rw.exists(tables.settings, QUEUE)?
-        {
+        if before <= target || rw.exists(tables.settings, QUEUE)? {
             return Ok(Step::Idle);
         }
         let mut used = before;
@@ -714,6 +710,9 @@ mod tests {
             let mut first = Cycle::default();
             let mut other = Cycle::default();
             let mut rw = env.begin_rw()?;
+            // An older installation saved a much higher budget. This
+            // supervisor uses its own limit for both scoring and eviction.
+            set_u64_setting(&mut rw, tables, b"limit", 10 * cache.limit)?;
             charge_entries(&mut rw, tables, dir, 0..18, 1, 1 << 20)?;
             rw.commit()?;
             assert!(matches!(cache.step(&mut first, &stop)?, Step::More));
@@ -765,9 +764,9 @@ mod tests {
                     .join()
                     .unwrap()
             })?;
-            assert!(matches!(cache.trim(old, limit, target, &stop)?, Step::Busy));
+            assert!(matches!(cache.trim(old, target, &stop)?, Step::Busy));
             assert!(matches!(
-                cache.trim(env.begin_ro()?, limit, target, &stop)?,
+                cache.trim(env.begin_ro()?, target, &stop)?,
                 Step::Idle
             ));
             let ro = env.begin_ro()?;
@@ -798,12 +797,12 @@ mod tests {
             }
             let busy = IndexLock::try_lock(dir)?.unwrap();
             assert!(matches!(
-                cache.trim(env.begin_ro()?, limit, target, &stop)?,
+                cache.trim(env.begin_ro()?, target, &stop)?,
                 Step::Busy
             ));
             drop(busy);
             assert!(matches!(
-                cache.trim(env.begin_ro()?, limit, target, &stop)?,
+                cache.trim(env.begin_ro()?, target, &stop)?,
                 Step::More
             ));
             let ro = env.begin_ro()?;

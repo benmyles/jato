@@ -1440,7 +1440,11 @@ impl Output {
     /// give its programs, nobody knows whether it goes by the mask: such a
     /// build is put back compilation by compilation.
     pub(crate) fn fits_umask(&self, mask: u32) -> bool {
-        let mode = self.mode & 0o7777;
+        Self::mode_fits_umask(self.mode, mask)
+    }
+
+    pub(crate) fn mode_fits_umask(mode: u32, mask: u32) -> bool {
+        let mode = mode & 0o7777;
         mode == 0o666 & !mask || mode == 0o777 & !mask
     }
 
@@ -9694,7 +9698,7 @@ mod tests {
         fs::hard_link(&link_path, &link_alias).unwrap();
         assert_eq!(check(&decoded, &mut store, true), Ok(()));
         assert_eq!(check_parallel(&decoded, &mut store, true), Ok(()));
-        assert_eq!(store.stats(false).unwrap().counters["hashed_bytes"], 0);
+        assert_eq!(store.stats().unwrap().counters["hashed_bytes"], 0);
 
         // Changing group/other bits only on a WORK file holds for compiler and
         // is restated by `with_the_modes_here`, while changing owner bits fails.

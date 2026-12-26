@@ -578,11 +578,11 @@ mod tests {
             .unwrap();
         store.tend_plans_until(&stop);
         assert_eq!(bytes(&store), first);
-        assert!(times(&store).len() == 2 && !store.stats(false).unwrap().plans_seen);
+        assert!(times(&store).len() == 2 && !store.stats().unwrap().plans_seen);
         drop(other);
         // It goes on until there is nothing left to do.
         store.tend_plans_until(&stop);
-        let stats = store.stats(false).unwrap();
+        let stats = store.stats().unwrap();
         assert!(stats.plans_seen);
         assert_eq!(stats.plan_room, 400 << 10);
         assert_eq!(stats.plan_bytes, bytes(&store));
