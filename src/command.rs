@@ -21987,11 +21987,14 @@ fn record(
         if let Some(start) = start {
             let base = &start.manifest;
             let replanned_set: HashSet<u32> = start.replanned.iter().copied().collect();
+            let mut last_position = 0;
             let mut carry = |position: u32,
                              manifest: &mut Manifest,
                              probe_only: bool,
                              kept: bool|
              -> Result<Place, String> {
+                debug_assert!(last_position <= position, "carried inputs out of order");
+                last_position = position;
                 let input = &base.inputs[position as usize];
                 let place = (input.root, input.path.clone());
                 // What Cargo planned this build with again is recorded as
@@ -22082,6 +22085,7 @@ fn record(
             const F_STRAYS: u8 = 1 << 4;
             const F_PART: u8 = 1 << 5;
             const F_KEPT: u8 = 1 << 6;
+            const F_KEEP_PROBE: u8 = 1 << 7;
             let mut flags = vec![0u8; base.inputs.len()];
             for (at, (part, again)) in base.parts.iter().zip(&start.again).enumerate() {
                 let made_again = |output: &&u32| {
@@ -22112,15 +22116,10 @@ fn record(
                         missing.unwrap_or_default().display()
                     ));
                 }
-                // Several retained compilers can share an input. Merge
-                // its old observation once, the first time a retained
-                // part needs it. A dropped part makes no such request.
+                // Several retained compilers can share an input. Mark
+                // it once for all of them, independently of their order.
                 for &position in &part.inputs {
-                    let flag = &mut flags[position as usize];
-                    if *flag & F_KEPT == 0 {
-                        carry(position, &mut manifest, false, true)?;
-                        *flag |= F_KEPT;
-                    }
+                    flags[position as usize] |= F_KEPT;
                 }
                 kept.push((
                     part,
@@ -22134,7 +22133,10 @@ fn record(
                 // behalf of compilers this selection never needed. Keep a
                 // probe if anyone here asked about the file, or even one
                 // retained compiler used it.
+                // Even a probe we drop was accounted for. It must not
+                // come back as an input with no known reader below.
                 let input = &base.inputs[position as usize];
+                flags[position as usize] |= F_ASKED;
                 if fresh_selection
                     && input.root == roots::WORK
                     && flags[position as usize] & (F_PART | F_KEPT) == F_PART
@@ -22142,7 +22144,7 @@ fn record(
                 {
                     continue;
                 }
-                asked.insert(carry(position, &mut manifest, false, false)?);
+                flags[position as usize] |= F_KEEP_PROBE;
             }
             // A script that ran this time supplies its current observations,
             // including any new directory entries. Carry the earlier input
@@ -22179,9 +22181,6 @@ fn record(
             for &p in &base.own {
                 flags[p as usize] |= F_OWN;
             }
-            for &p in &base.asked {
-                flags[p as usize] |= F_ASKED;
-            }
             for &p in &base.cargos {
                 flags[p as usize] |= F_CARGOS;
             }
@@ -22191,8 +22190,17 @@ fn record(
             for &p in &base.strays {
                 flags[p as usize] |= F_STRAYS;
             }
+            // Visit the previous record in its sorted order. New names
+            // then form one sorted run for normalize(). Keep the same
+            // order at each name: compiler, Cargo probe, other readers.
             for (pos_usize, &f) in flags.iter().enumerate() {
                 let position = pos_usize as u32;
+                if f & F_KEPT != 0 {
+                    carry(position, &mut manifest, false, true)?;
+                }
+                if f & F_KEEP_PROBE != 0 {
+                    asked.insert(carry(position, &mut manifest, false, false)?);
+                }
                 let listed = f & F_OWN != 0;
                 let nowhere = f & (F_PART | F_ASKED) == 0;
                 if listed || nowhere {

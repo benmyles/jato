@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341 · Carrying an earlier build’s inputs in order
+
+Mark the inputs of retained compilers and the probes Cargo still needs, then merge them in the earlier record’s path order. Those paths form a sorted run when the new record orders all its inputs. Each name still takes its compiler observations first, then Cargo’s probe, then its other readers.
+
+On six fresh Olo builds we ran each version of the recorder on the same observations in turn, rotating the order. All gave the same inputs and readers for 129,070 inputs, 2,682 compilers and 155 scripts. Carrying in order alone saved a median 78 ms of processor time across the six pairs.
+
 ## 2026-12-26 · Jato 0.22.340
 
 A workspace whose build scripts ran in every command, and the nightly toolchain it uses.

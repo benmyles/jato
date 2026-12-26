@@ -9171,6 +9171,56 @@ fn output_that_names_its_checkout_is_not_used_in_another() {
 }
 
 #[test]
+fn a_retained_script_and_library_keep_their_inputs_in_path_order() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    // The two retained compilers read files on both sides of the
+    // other's sources in path order. The script also supplies the
+    // value of an input the library uses directly.
+    let shared = p.root.join("leaf/src/text file");
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let value = std::fs::read_to_string("leaf/src/text file").unwrap();
+            println!("cargo:rerun-if-changed=leaf/src/text file");
+            println!("cargo:rustc-env=SCRIPT={value}");
+        }"#,
+    );
+    let edit = |word: &str| {
+        write(
+            p.root.join("src/main.rs"),
+            &format!(
+                r#"fn main() {{ print!("{word}:{{}}:{{}}", leaf::value(), env!("SCRIPT")); }}"#
+            ),
+        );
+    };
+    let build = |expected: &str| {
+        success(p.command().env("JATO_SEED", "0").args(["build", "-q"]));
+        let app = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(app.stdout, expected.as_bytes());
+        String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap()
+    };
+    edit("a");
+    build("a:one:none:one");
+    edit("b");
+    let report = build("b:one:none:one");
+    assert!(report.contains("1 of its 3 compilations"), "{report}");
+    p.clean();
+    let report = build("b:one:none:one");
+    assert!(report.contains("restored the complete build"), "{report}");
+    write(&shared, "two");
+    fs::File::open(&shared)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    build("b:two:none:two");
+    p.clean();
+    build("b:two:none:two");
+}
+
+#[test]
 fn every_retained_compiler_keeps_an_input_shared_with_another() {
     if !observes() {
         return;
