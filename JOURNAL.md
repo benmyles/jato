@@ -38,6 +38,10 @@ A script’s record now names the executable by its unit directory and digest. D
 
 After Clippy alone, a script that links a local crate compiled by `clippy-driver` still needs Cargo. Jato has no plan for the linked library.
 
+## 2026-12-26 · Jato 0.22.341 · Which build a first command goes on from
+
+A command that has no record of its own in a target directory took the build there with the most files in place. After a test build with many programs that was the test build, for a check as well, which then compiled its own crates again although another check had just made them. On Rust 1.89 the suite showed it with `clippy -p app` after `clippy --workspace`. Until now Cargo’s saved compiler answers, which differ between the two, had mostly kept the test build out of the choice. A build is now weighed first by the compilations in it that the command can ask for, and by its files only where two are alike in that.
+
 ## 2026-12-26 · Jato 0.22.341 · Cargo’s saved compiler answers
 
 Cargo writes `.rustc_info.json` anew whenever the program in front of the compiler is another one, so each time Clippy and a build take turns. In two and a half hours on 0.22.339 this file was all that kept 104 builds of two large workspaces from going on in their targets. Of ShiftUp’s, 45 put files back from an earlier record and 21 asked for some 1,200 compilations one at a time, a median of 146 and 204 seconds.
