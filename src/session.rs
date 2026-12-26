@@ -2327,7 +2327,7 @@ impl CargoDirs {
 
 /// Use the same location rules as the build. A private dev target lives
 /// beside the cache and ignores Cargo's configured target directory.
-pub(crate) fn check_storage(args: &[OsString], dev: bool) -> Result<()> {
+pub(crate) fn check_storage(args: &[OsString], dev: bool) -> Result<bool> {
     let cache = crate::cache_dir()?;
     let mut request = Request::current(&crate::cargo_program()?.0, args)?;
     if dev {
@@ -2339,14 +2339,20 @@ pub(crate) fn check_storage(args: &[OsString], dev: bool) -> Result<()> {
             .env
             .insert("CARGO_BUILD_BUILD_DIR".into(), parent.into());
     }
-    let (dirs, _) = locate(&request)?;
+    let Ok((dirs, _)) = locate(&request) else {
+        // Only a failed filesystem check warrants a cloning warning.
+        // Let Cargo report configuration and manifest errors itself.
+        crate::cas::require_clones([cache.as_path(), &request.cwd])?;
+        return Ok(false);
+    };
     let workspace = dirs.work.as_deref().unwrap_or(&request.cwd);
     crate::cas::require_clones(
         [cache.as_path(), workspace]
             .into_iter()
             .chain(dirs.target.as_deref())
             .chain(dirs.build.as_deref()),
-    )
+    )?;
+    Ok(true)
 }
 
 /// Resolve the target before checking its cache or acquiring its build lock.

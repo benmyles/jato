@@ -47,7 +47,7 @@ mod session {
     //! Whole builds are only recorded where commands can be observed.
     use anyhow::Result;
     use std::ffi::{OsStr, OsString};
-    pub fn check_storage(_: &[OsString], _: bool) -> Result<()> {
+    pub fn check_storage(_: &[OsString], _: bool) -> Result<bool> {
         anyhow::bail!("unavailable on this platform")
     }
     pub fn ask(_: &OsStr, _: &OsStr, _: &[OsString], _: bool) -> Result<Option<i32>> {
@@ -736,19 +736,26 @@ fn say(text: &str) -> Result<i32> {
     }
 }
 
+/// Cargo can ask about the compiler before it exports CARGO, including
+/// through a workspace driver. Check the parent executable against the
+/// selected Cargo in both cases.
+fn cargo_is_parent() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let cargo = env::var_os("CARGO")
+        .map(std::path::PathBuf::from)
+        .or_else(|| tools::find("cargo", &env::var_os("PATH")?));
+    let Some(cargo) = cargo.and_then(|path| path.metadata().ok()) else {
+        return false;
+    };
+    let parent = format!("/proc/{}/exe", std::os::unix::process::parent_id());
+    std::fs::metadata(parent).is_ok_and(|p| (p.dev(), p.ino()) == (cargo.dev(), cargo.ino()))
+}
+
 /// A path or a rustc flag alone must never turn an invalid command into a
-/// request to launch a program. Cargo either names this wrapper explicitly
-/// or starts it itself through a project setting.
+/// request to launch a program.
 fn compiler_invocation(driver: &OsStr) -> bool {
-    #[cfg(target_os = "linux")]
-    if let Some(cargo) = env::var_os("CARGO") {
-        use std::os::unix::fs::MetadataExt;
-        let parent = format!("/proc/{}/exe", unsafe { libc::getppid() });
-        if let (Ok(a), Ok(b)) = (std::fs::metadata(parent), std::fs::metadata(cargo))
-            && (a.dev(), a.ino()) == (b.dev(), b.ino())
-        {
-            return true;
-        }
+    if cargo_is_parent() {
+        return true;
     }
     // Build scripts may invoke the wrapper themselves. An exported
     // RUSTC_WRAPPER alone does not authorize an arbitrary subcommand.
@@ -893,8 +900,11 @@ fn run() -> Result<i32> {
     if words[..end].iter().any(|a| a == "-h" || a == "--help") {
         return command::passthrough(native_cargo(&words, CargoOptions::default())?);
     }
-    if let Err(e) = session::check_storage(&words[..end], development) {
+    let ready = session::check_storage(&words[..end], development).unwrap_or_else(|e| {
         eprintln!("jato: warning: could not verify file cloning {e:#}. Running plain Cargo.");
+        false
+    });
+    if !ready {
         return command::passthrough(native_cargo(&words, CargoOptions::default())?);
     }
     // Make the program boundary explicit for downstream Cargo option readers.

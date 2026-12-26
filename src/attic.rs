@@ -837,20 +837,6 @@ pub fn tend_until(store: &mut Store, stop: &AtomicBool) {
     }
 }
 
-/// Copy all there is to copy now, whoever else is at it.
-#[cfg(test)]
-pub fn fill(store: &mut Store) -> Result<Tally> {
-    let attic = store.attic().cloned().context("no attic is set")?;
-    let never = AtomicBool::new(false);
-    loop {
-        if let Some(tally) = attic.tend(store, &never, true)? {
-            report(store, &tally);
-            return Ok(tally);
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 fn report(store: &mut Store, tally: &Tally) {
     if tally.results == 0 && tally.removed == 0 {
         return;
@@ -872,6 +858,20 @@ mod tests {
     use super::*;
     use crate::manifest::{Encoding, Env, Here, Manifest, Output};
     use crate::roots::Roots;
+
+    /// Another test can fork while the writer is locked. Its child holds
+    /// a copy of the descriptor until exec, even after this thread closes
+    /// its own. Require a real lock before testing what a writer may do.
+    fn wait_for_writer<T>(mut acquire: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+        let begun = std::time::Instant::now();
+        loop {
+            if let Some(value) = acquire()? {
+                return Ok(value);
+            }
+            anyhow::ensure!(begun.elapsed().as_secs() < 30, "attic writer still locked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     struct Bench {
         _tmp: tempfile::TempDir,
@@ -933,18 +933,14 @@ mod tests {
                 .unwrap())
         }
 
-        /// `Attic::tend` once the lock is free. A process that another test
-        /// starts has the descriptor of a lock given up here, and with it
-        /// the lock, until it runs its own program.
         fn tend(&self, stop: &AtomicBool, all: bool) -> Result<Tally> {
-            let begun = std::time::Instant::now();
-            loop {
-                if let Some(tally) = self.attic.tend(&self.store, stop, all)? {
-                    return Ok(tally);
-                }
-                anyhow::ensure!(begun.elapsed().as_secs() < 30, "still locked");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            wait_for_writer(|| self.attic.tend(&self.store, stop, all))
+        }
+
+        fn fill(&mut self) -> Result<Tally> {
+            let tally = self.tend(&AtomicBool::new(false), true)?;
+            report(&mut self.store, &tally);
+            Ok(tally)
         }
 
         fn pull(&mut self, recipe: u8) -> bool {
@@ -998,7 +994,7 @@ mod tests {
     fn an_old_attic_belongs_to_the_cache_named_by_its_cursor() -> Result<()> {
         let mut b = bench()?;
         let key = b.result("Rust compiler", 1, &[b"kept".to_vec()])?;
-        fill(&mut b.store)?;
+        b.fill()?;
         let owner = b.attic.dir.join("v1").join(OWNER);
         fs::remove_file(&owner)?;
         let other = Attic::new(b.attic.dir.to_str().unwrap(), None, &b.out)?;
@@ -1006,7 +1002,7 @@ mod tests {
         other.clear()?;
         b.store.retire(&key);
         assert!(b.pull(1));
-        fill(&mut b.store)?;
+        b.fill()?;
         assert_eq!(fs::read(&owner)?, b.attic.cache.as_bytes());
         assert!(other.check().is_err());
         other.clear()?;
@@ -1029,8 +1025,8 @@ mod tests {
     fn clearing_during_a_copy_keeps_the_writers_open_directories() -> Result<()> {
         let mut b = bench()?;
         let key = b.result("Rust compiler", 1, &[b"file".to_vec()])?;
-        fill(&mut b.store)?;
-        let (_lock, data) = b.attic.lock()?.unwrap();
+        b.fill()?;
+        let (_lock, data) = wait_for_writer(|| b.attic.lock())?;
         let (shard, path) = item(&data, "entries", &key, false)?;
         assert!(path.is_file());
         b.store.prune(Some(0))?;
@@ -1083,13 +1079,13 @@ mod tests {
         ] {
             b.result(producer, recipe, &[vec![recipe; 100]])?;
         }
-        let tally = fill(&mut b.store)?;
+        let tally = b.fill()?;
         assert_eq!((tally.seen, tally.results), (4, 1), "{tally:?}");
         assert!(
             tally.bytes > 0 && b.attic.size() == Some(tally.bytes),
             "{tally:?}"
         );
-        let again = fill(&mut b.store)?;
+        let again = b.fill()?;
         assert_eq!((again.results, again.bytes), (0, 0), "{again:?}");
 
         b.store.retire(&key);
@@ -1126,7 +1122,7 @@ mod tests {
         let mut b = bench()?;
         let files = [b"one".repeat(9000), b"two".repeat(9000)];
         let key = b.result("native tool", 1, &files)?;
-        fill(&mut b.store)?;
+        b.fill()?;
         let entry = b.attic.place("entries", &key);
         let object = b.attic.place("objects", blake3::hash(&files[1]).as_bytes());
         let frame = fs::read(&entry)?;
@@ -1152,14 +1148,14 @@ mod tests {
             if entry_stays {
                 // It was looked at a moment ago and isn't looked at again
                 // for an hour.
-                assert_eq!(fill(&mut b.store)?.results, 0, "{damage}");
+                assert_eq!(b.fill()?.results, 0, "{damage}");
                 age(&entry, 2)?;
                 put_bytes(
                     &b.attic.dir.join("v1/cursors").join(&b.attic.cache),
                     &[0; 16],
                 )?;
             }
-            assert_eq!(fill(&mut b.store)?.results, 1, "{damage}");
+            assert_eq!(b.fill()?.results, 1, "{damage}");
             b.store.retire(&key);
             assert!(b.pull(1), "{damage}");
         }
@@ -1213,7 +1209,10 @@ mod tests {
         let mut b = bench()?;
         let key = b.result("Rust compiler", 1, &[b"file".to_vec()])?;
         let never = AtomicBool::new(false);
-        let held = b.attic.lock()?.unwrap();
+        let (writer, _) = wait_for_writer(|| b.attic.lock())?;
+        // Model the descriptor inherited between fork and exec.
+        let held = writer.try_clone()?;
+        drop(writer);
         assert_eq!(b.attic.tend(&b.store, &never, true)?, None);
         drop(held);
         fs::set_permissions(&b.attic.dir, fs::Permissions::from_mode(0o770))?;

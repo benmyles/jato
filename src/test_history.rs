@@ -92,14 +92,7 @@ pub(crate) fn offer(cmd: &mut Command, args: &[OsString], program: &Path) {
 }
 
 pub(crate) fn from_cargo() -> bool {
-    if !crate::managed::active() || env::var_os(runner_name()).is_none() {
-        return false;
-    }
-    let Some(cargo) = env::var_os("CARGO").and_then(|path| fs::metadata(path).ok()) else {
-        return false;
-    };
-    let parent = format!("/proc/{}/exe", std::os::unix::process::parent_id());
-    fs::metadata(parent).is_ok_and(|p| (p.dev(), p.ino()) == (cargo.dev(), cargo.ino()))
+    crate::managed::active() && env::var_os(runner_name()).is_some() && crate::cargo_is_parent()
 }
 
 struct Invocation {

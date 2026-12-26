@@ -69,7 +69,7 @@ lockfile changes and direct Cargo invocations. Seven exposed a misplaced
 profile option. Putting profile settings after the action let Clippy see
 them. All seven saved histories passed on replay.
 
-| Toolchain | Stops | No locks | Stops, no locks and plain Cargo every five steps |
+| Toolchain | Stops | No locks | Stops, no locks and `--plain 5` |
 | --- | --- | --- | --- |
 | Stable | 234480471992746 | 233036551866015 | 162206745502464 |
 | 1.89 | 191389481418718 | 277416921682862 | 198256885430597 |
@@ -92,3 +92,23 @@ and obsolete benchmark snapshots. Debug logging remains available. The
 development pass history stays local. The recovery tests check that
 a failed replacement preserves the previous file and saved compiler state
 has private inodes.
+
+## 2026-12-26 · Adding a worktree
+
+Tested the first checkout of Olo at 82e0b4009 before adding a linked
+worktree. Selected four libraries with `--lib` on the pinned nightly.
+The first dev invocation ran 54 tests. Its repeat and the first invocation
+in the new worktree each reused 30 compiler results and four previous
+passes. Replacing the source of `olo-agent-context` with its version from
+0d8c30ab5 and preserving the file time left 29 compiler hits. Jato ran
+the 11 tests in that executable and skipped `olo-color`, `olo-complete`
+and `olo-theme`. Plain Cargo and two successive `jato cargo test` runs
+each ran all 50 tests. An undo and a return to the original checkout
+each reused all four previous passes.
+
+A configuration with a workspace compiler driver exposed a Cargo probe
+before Cargo exports its own path. Jato now checks the parent against
+the selected Cargo, including the one found on PATH. A failure to read
+a configuration file goes to Cargo for diagnosis. The cloning warning
+belongs to the filesystem check. In the secondary storage tests, wait
+for the lock after a child inherits its descriptor during a fork.

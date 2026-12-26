@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::process::Command;
 
-const PROFILE: [&str; 9] = [
+const PROFILE: [&str; 10] = [
     "profile.jato-dev.inherits=\"dev\"",
     "profile.jato-dev.opt-level=0",
     "profile.jato-dev.package.\"*\".opt-level=0",
@@ -13,6 +13,8 @@ const PROFILE: [&str; 9] = [
     "profile.jato-dev.debug=\"line-tables-only\"",
     "profile.jato-dev.split-debuginfo=\"unpacked\"",
     "profile.jato-dev.package.\"*\".debug=\"none\"",
+    // Each dev build starts empty. No later invocation could use this state.
+    "profile.jato-dev.incremental=false",
 ];
 
 fn explicit_profile(args: &[OsString]) -> bool {
@@ -41,11 +43,6 @@ pub fn args(cmd: &mut Command, args: &[OsString]) {
     cmd.arg(&args[0]);
     for setting in PROFILE {
         cmd.args(["--config", setting]);
-    }
-    if crate::managed::active() {
-        // A private build starts empty. Saving incremental state here
-        // costs time and space and no later invocation can use it.
-        cmd.args(["--config", "profile.jato-dev.incremental=false"]);
     }
     cmd.args(["--profile", "jato-dev"]);
     cmd.args(&args[1..]);
