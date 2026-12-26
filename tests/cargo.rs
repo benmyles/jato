@@ -11850,6 +11850,127 @@ fn main() {
 }
 
 #[test]
+fn a_scripts_cargo_can_use_its_global_cache() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env,process::Command};
+fn main() {
+    println!("cargo:rerun-if-changed=leaf/Cargo.toml");
+    let out = Command::new(env::var_os("CARGO").unwrap())
+        .env("CARGO_TARGET_DIR",env::var_os("OUT_DIR").unwrap())
+        .args(["metadata","--format-version=1","--offline"]).output().unwrap();
+    assert!(out.status.success());
+    println!("cargo:rustc-env=WORD={}",String::from_utf8(out.stdout).unwrap().contains("unique-word"));
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("WORD"));}"#,
+    );
+    let build = |option: &str| {
+        let out = success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_SEED", "0")
+                .env("JATO_TEST_UPDATE_LIMIT", "0")
+                .env("JATO_LOG", "debug")
+                .args(["build", option]),
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let first = build("-q");
+    assert_eq!(app_says(&p.root), b"false");
+    assert_eq!(p.count("script_stored"), 1, "{first}");
+    p.clean();
+    let repeat = build("--message-format=json");
+    assert_eq!(p.count("script_hit"), 1, "{repeat}");
+    assert_eq!(app_says(&p.root), b"false");
+    p.clean();
+    write(
+        p.root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\ndescription='unique-word'\n",
+    );
+    let edit = build("--message-format=json");
+    assert_eq!(app_says(&p.root), b"true", "{edit}");
+    assert_eq!(p.count("script_hit"), 1, "{edit}");
+}
+
+/// The only target requires a feature. Cargo still takes its locks and
+/// reads the configuration, without a nested compilation in this test.
+#[test]
+fn a_scripts_cargo_can_take_its_locks_and_still_read_configuration() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("inner/Cargo.toml"),
+        r#"[package]
+name='inner'
+version='0.1.0'
+edition='2021'
+[features]
+run=[]
+[[bin]]
+name='inner'
+required-features=['run']
+[workspace]
+"#,
+    );
+    write(p.root.join("inner/src/main.rs"), "fn main(){}");
+    success(p.command_with(env!("CARGO").as_ref(), &p.root).args([
+        "generate-lockfile",
+        "--offline",
+        "--manifest-path",
+        "inner/Cargo.toml",
+    ]));
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env,process::Command,path::PathBuf};
+fn main() {
+    println!("cargo:rerun-if-changed=.cargo-my-lock");
+    let out = Command::new(env::var_os("CARGO").unwrap())
+        .args(["build","-q","--offline","--config",".cargo-my-lock","--manifest-path","inner/Cargo.toml","--target-dir"])
+        .arg(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("inside")).output().unwrap();
+    println!("cargo:rustc-env=ACCEPTED={}",out.status.success());
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("ACCEPTED"));}"#,
+    );
+    let build = |option: &str| {
+        let out = success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_SEED", "0")
+                .env("JATO_TEST_UPDATE_LIMIT", "0")
+                .env("JATO_LOG", "debug")
+                .args(["build", option]),
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let config = p.root.join(".cargo-my-lock");
+    write(&config, "[build]\njobs=1\n");
+    let first = build("-q");
+    assert_eq!(app_says(&p.root), b"true", "{first}");
+    assert_eq!(p.count("script_stored"), 1, "{first}");
+    p.clean();
+    let repeat = build("--message-format=json");
+    assert_eq!(p.count("script_hit"), 1, "{repeat}");
+    assert_eq!(app_says(&p.root), b"true");
+    p.clean();
+    write(&config, "broken TOML");
+    let edit = build("--message-format=json");
+    assert_eq!(app_says(&p.root), b"false", "{edit}");
+    assert_eq!(p.count("script_hit"), 1, "{edit}");
+}
+
+#[test]
 fn a_script_can_observe_the_top_level_compiler_cache() {
     if !observes() {
         return;

@@ -944,7 +944,13 @@ pub fn record(
             .iter()
             .any(|place| place != path && place.starts_with(path))
     };
-    let mut paths: Vec<_> = report.paths.iter().collect();
+    // A Cargo the script starts takes the same locks as the one
+    // that started the script. Keep a file either script or tool used.
+    let mut paths: Vec<_> = report
+        .paths
+        .iter()
+        .filter(|(path, access)| !command::cargo_lock_or_cache(path, access))
+        .collect();
     paths.sort_by_key(|(path, _)| *path);
 
     // Pre-register all paths written by the script itself so `sub/../gen.h`
