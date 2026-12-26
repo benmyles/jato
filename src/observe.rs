@@ -345,8 +345,8 @@ pub struct Access {
     /// Only Cargo running below a script saw this name before replacing
     /// it. A script can read the result after its child has finished.
     pub nested_cargo: bool,
-    /// Every reader was the building Cargo or another Cargo that ran
-    /// under a script. Only a live observer can vouch for that.
+    /// Every reader was the building Cargo or a script's Cargo acting
+    /// on its own. Only a live observer can vouch for that.
     pub(crate) cargo_only: bool,
     /// Each of those Cargos was seen to be building. What one that lists
     /// a package or makes an archive reads of Git can be in its answer.
@@ -2385,11 +2385,9 @@ mod imp {
         /// own.
         others: bool,
         /// A Cargo executable reached inside a build script's scope.
-        script_cargo: bool,
+        script_cargo: Option<Arc<ScriptCargo>>,
         /// Private state of a compiler running without a unit scope.
         unwrapped: Option<Arc<Path>>,
-        /// That Cargo can consult Git just to find a package's files.
-        git_search: bool,
         /// The program, of those told apart, in whose doing that thread
         /// runs: its number, or none.
         under: u16,
@@ -2470,6 +2468,64 @@ mod imp {
         ));
     }
 
+    struct ScriptCargo {
+        git_search: bool,
+        names: HashSet<OsString>,
+        home: Option<PathBuf>,
+    }
+
+    impl ScriptCargo {
+        /// A name given to this Cargo may be a setting, even where
+        /// Cargo also keeps a lock or the repository keeps its files.
+        /// Only keep more of what we saw. Matching just the last name
+        /// also covers relative paths and the same path seen elsewhere.
+        fn new(line: &[u8], env: &[u8]) -> Self {
+            let mut names = HashSet::new();
+            let mut home = None;
+            let mut remember = |name: &[u8]| {
+                if let Some(name) = Path::new(OsStr::from_bytes(name)).file_name() {
+                    names.insert(name.to_owned());
+                }
+            };
+            let mut words = line.split(|&c| c == 0).skip(1);
+            while let Some(word) = words.next() {
+                if word == b"--config" {
+                    if let Some(file) = words.next() {
+                        remember(file);
+                    }
+                } else if let Some(file) = word.strip_prefix(b"--config=") {
+                    remember(file);
+                }
+            }
+            for entry in env.split(|&c| c == 0) {
+                if let Some(value) = entry.strip_prefix(b"CARGO_HOME=") {
+                    home = Some(PathBuf::from(OsStr::from_bytes(value)));
+                } else if entry.starts_with(b"CARGO_")
+                    && let Some(value) = entry.splitn(2, |&c| c == b'=').nth(1)
+                {
+                    remember(value);
+                }
+            }
+            Self {
+                git_search: build_command(line, env),
+                names,
+                home,
+            }
+        }
+
+        fn named(&self, path: &Path) -> bool {
+            let Some(name) = path.file_name() else {
+                return false;
+            };
+            self.names.contains(name)
+                || (matches!(name.as_bytes(), b"config" | b"config.toml")
+                    && path.parent().is_some_and(|dir| {
+                        dir.ends_with(".cargo")
+                            || self.home.as_ref().is_some_and(|h| dir.ends_with(h))
+                    }))
+        }
+    }
+
     fn proc_words(tid: u32, name: &str) -> Option<Vec<u8>> {
         use std::io::Read;
         let mut bytes = Vec::new();
@@ -2495,16 +2551,15 @@ mod imp {
         (dir.is_absolute() && dir.ends_with("incremental")).then(|| dir.into())
     }
 
-    fn building_cargo(tid: u32) -> bool {
+    fn script_cargo(tid: u32) -> Option<Arc<ScriptCargo>> {
         let proc = PathBuf::from(format!("/proc/{tid}"));
-        if fs::read_link(proc.join("exe")).is_ok_and(|p| p.file_name() == Some(OsStr::new("cargo")))
-            && let Some(line) = proc_words(tid, "cmdline")
-            && let Some(env) = proc_words(tid, "environ")
-        {
-            build_command(&line, &env)
-        } else {
-            false
+        if fs::read_link(proc.join("exe")).ok()?.file_name() != Some(OsStr::new("cargo")) {
+            return None;
         }
+        Some(Arc::new(ScriptCargo::new(
+            &proc_words(tid, "cmdline")?,
+            &proc_words(tid, "environ")?,
+        )))
     }
 
     /// Whether a thread has ended or is ending. A program that exits takes
@@ -3114,13 +3169,19 @@ mod imp {
             // The script record keeps the input. A read or any probe by
             // another program still makes its contents a condition of
             // the enclosing script.
+            // A script also goes by whether Cargo found a setting it
+            // gave it. Attribute that lookup to the caller even on a miss.
+            let cargo = self.script_cargo.as_ref().filter(|c| {
+                !matches!(how, Use::Probe | Use::ReadLink | Use::Read) || !c.named(path)
+            });
+            let script_cargo = cargo.is_some();
             let others = self.others
-                && !(self.script_cargo
+                && !(script_cargo
                     && matches!(how, Use::Probe | Use::ReadLink)
                     && self.config.roots.split(path).0 == crate::roots::WORK);
             let building = !self.others && self.config.programs_in.is_some();
-            let cargo_only = self.script_cargo || building;
-            let build_only = self.git_search || building;
+            let cargo_only = script_cargo || building;
+            let build_only = cargo.is_some_and(|c| c.git_search) || building;
             let state_only = (cargo_only
                 && !matches!(
                     how,
@@ -3179,8 +3240,8 @@ mod imp {
                 }
                 if !access.created || matches!(how, Use::Write { .. } | Use::Remove { .. }) {
                     access.mixed_owner |=
-                        access.nested_cargo != self.script_cargo || access.others != others;
-                    access.nested_cargo &= self.script_cargo;
+                        access.nested_cargo != script_cargo || access.others != others;
+                    access.nested_cargo &= script_cargo;
                 }
                 access.absolute_link |= absolute && matches!(how, Use::ReadLink);
                 access.absolute_lookup |= absolute && !matches!(how, Use::ReadLink);
@@ -3319,7 +3380,7 @@ mod imp {
                 tried_removal: false,
                 exclusive_create: false,
                 replaced_alone: false,
-                nested_cargo: self.script_cargo,
+                nested_cargo: script_cargo,
                 cargo_only,
                 build_only,
                 state_only,
@@ -4170,7 +4231,7 @@ mod imp {
 
     struct ObservedProgram {
         caller: Option<(u64, u64)>,
-        git_search: Option<bool>,
+        script_cargo: std::sync::OnceLock<Option<Arc<ScriptCargo>>>,
         unwrapped: Option<Arc<Path>>,
         at: u64,
     }
@@ -4464,9 +4525,8 @@ mod imp {
                     caller: 0,
                     now: 0,
                     others: false,
-                    script_cargo: false,
+                    script_cargo: None,
                     unwrapped: None,
-                    git_search: false,
                     under: 0,
                     starting: None,
                     marker_read: None,
@@ -4570,8 +4630,11 @@ mod imp {
             let own = (scope.is_none() || check_cargo || script)
                 && self.own_program(tid, script || under != 0);
             let cargo = check_cargo && own;
-            let script_cargo = (script || under != 0) && own;
-            let git_search = script_cargo && self.git_search(tid);
+            let script_cargo = if (script || under != 0) && own {
+                self.script_cargo(tid)
+            } else {
+                None
+            };
             let unwrapped = self.unwrapped(tid, script || under != 0);
             let others = scope.is_some() || !own || under != 0;
             let tracker = match scope {
@@ -4582,7 +4645,6 @@ mod imp {
             tracker.others = others;
             tracker.script_cargo = script_cargo;
             tracker.unwrapped = unwrapped;
-            tracker.git_search = git_search;
             tracker.under = under;
             tracker.starting = None;
             // Recording must never keep the command from continuing.
@@ -4850,14 +4912,16 @@ mod imp {
                 || scope.flatten().is_some_and(|root| {
                     matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
                 });
-            let script_cargo = in_script && self.own_program(process, true);
+            let script_cargo = if in_script && self.own_program(process, true) {
+                self.script_cargo(process)
+            } else {
+                None
+            };
             let unwrapped = self.unwrapped(process, in_script);
-            let git_search = script_cargo && self.git_search(process);
             let record = |tracker: &mut Tracker| {
                 tracker.caller = process;
-                tracker.script_cargo = script_cargo;
+                tracker.script_cargo = script_cargo.clone();
                 tracker.unwrapped.clone_from(&unwrapped);
-                tracker.git_search = git_search;
                 tracker.now = now;
                 tracker.others = others;
                 tracker.under = under;
@@ -4905,7 +4969,7 @@ mod imp {
                     tid,
                     ObservedProgram {
                         caller,
-                        git_search: None,
+                        script_cargo: Default::default(),
                         unwrapped: program
                             .filter(|p| in_script && self.compilers.contains(p))
                             .and_then(|_| compiler_state(tid)),
@@ -4926,10 +4990,12 @@ mod imp {
 
         /// On the first call after exec, while the new program is stopped.
         /// becomes_another forgets the answer on every exec attempt.
-        fn git_search(&mut self, tid: u32) -> bool {
+        fn script_cargo(&self, tid: u32) -> Option<Arc<ScriptCargo>> {
             self.program
-                .get_mut(&tid)
-                .is_some_and(|p| *p.git_search.get_or_insert_with(|| building_cargo(tid)))
+                .get(&tid)?
+                .script_cargo
+                .get_or_init(|| script_cargo(tid))
+                .clone()
         }
 
         /// The command's own program is starting `program` in the process
@@ -5181,9 +5247,8 @@ mod imp {
                         caller: 0,
                         now: 0,
                         others: true,
-                        script_cargo: false,
+                        script_cargo: None,
                         unwrapped: None,
-                        git_search: false,
                         under: 0,
                         starting: None,
                         marker_read: None,
@@ -5217,9 +5282,8 @@ mod imp {
                         caller: 0,
                         now: 0,
                         others: true,
-                        script_cargo: false,
+                        script_cargo: None,
                         unwrapped: None,
-                        git_search: false,
                         under: 0,
                         starting: None,
                         marker_read: None,
@@ -6566,6 +6630,31 @@ mod tests {
     }
 
     #[test]
+    fn a_second_reader_can_only_take_away_cargos_claim() {
+        let lock = Access {
+            written: true,
+            cargo_only: true,
+            build_only: true,
+            ..read(1)
+        };
+        let path = Path::new(".package-cache");
+        assert!(crate::command::cargo_lock_or_cache(path, &lock));
+        for first in [0, 2] {
+            let metadata = Access {
+                cargo_only: true,
+                opened_for_read: true,
+                ..read(first)
+            };
+            let mut both = lock.clone();
+            both.absorb(metadata);
+            assert!(both.cargo_only && !both.build_only);
+            assert!(!crate::command::cargo_lock_or_cache(path, &both));
+            both.absorb(read(first));
+            assert!(!both.cargo_only && !both.build_only);
+        }
+    }
+
+    #[test]
     fn a_part_s_report_joins_the_command_s() {
         let mut whole = Report::default();
         whole.paths.insert("/nowhere/shared".into(), read(1));
@@ -6722,9 +6811,9 @@ mod tests {
                 exclusive_create: true,
                 replaced_alone: true,
                 nested_cargo: true,
-                cargo_only: false,
-                build_only: false,
-                state_only: false,
+                cargo_only: true,
+                build_only: true,
+                state_only: true,
                 opened_for_read: false,
                 linked_to_state: true,
                 absolute_lookup: true,
@@ -6761,6 +6850,7 @@ mod tests {
         assert_eq!(a.exclusive_create, b.exclusive_create);
         assert_eq!(a.replaced_alone, b.replaced_alone);
         assert_eq!(a.nested_cargo, b.nested_cargo);
+        assert!(!a.cargo_only && !a.build_only && !a.state_only);
         assert_eq!(a.link_only, b.link_only);
         assert_eq!(a.listing, b.listing);
         assert_eq!(a.origin, b.origin);

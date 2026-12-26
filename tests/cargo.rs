@@ -11977,6 +11977,66 @@ fn main() {
 }
 
 #[test]
+fn a_settings_file_a_scripts_cargo_asked_for_can_appear() {
+    if !observes() {
+        return;
+    }
+    for name in [
+        "target/generated/incremental/config.toml",
+        ".cargo-my-lock",
+        ".git/ours/config",
+        "target/generated/incremental/config",
+    ] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            &r#"use std::{env, path::Path, process::Command};
+fn main() {
+    println!("cargo:rerun-if-changed=FILE");
+    let mut cmd = Command::new(env::var_os("CARGO").unwrap());
+    if "FILE".ends_with(".toml") {
+        cmd.env("CARGO_HOME", Path::new("FILE").parent().unwrap());
+    } else {
+        cmd.arg("--config=FILE");
+    }
+    let out = cmd
+        .env("CARGO_TARGET_DIR", env::var_os("OUT_DIR").unwrap())
+        .args(["metadata", "--format-version=1", "--offline", "--no-deps"])
+        .output().unwrap();
+    println!("cargo:rustc-env=ACCEPTED={}", out.status.success());
+}"#
+            .replace("FILE", name),
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}",env!("ACCEPTED"));}"#,
+        );
+        let build = || {
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", "0")
+                    .args(["build", "-q"]),
+            );
+            app_says(&p.root)
+        };
+        let file = p.root.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let home = name.ends_with(".toml");
+        assert_eq!(build(), home.to_string().as_bytes(), "{name}");
+        p.clean();
+        write(
+            &file,
+            if home {
+                "broken TOML"
+            } else {
+                "[build]\njobs=1\n"
+            },
+        );
+        assert_eq!(build(), (!home).to_string().as_bytes(), "{name}");
+    }
+}
+
+#[test]
 fn a_scripts_cargo_can_look_for_settings_and_read_them_in_a_lock_it_takes() {
     if !observes() {
         return;
