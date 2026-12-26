@@ -63987,6 +63987,98 @@ pub fn note() -> &'static str {{ "NOTE=n1;" }}"#
     same_bytes(&p.root.join("target"), &carried_from_nothing(&p), &next);
 }
 
+/// A script's Cargo removes a library's old metadata before compiling.
+/// One dependent reads the fresh metadata. A macro in another checks
+/// its length after the first has compiled, without opening the file.
+#[test]
+fn a_probe_and_a_read_of_the_metadata_a_scripts_cargo_replaced_agree() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    nested_project(
+        &p,
+        &p.root,
+        r#"use std::{env, process::Command};
+fn main() {
+    let target = env::var("TARGET").unwrap();
+    assert!(Command::new(env::var_os("CARGO").unwrap())
+        .args(["build", "--offline", "--locked", "-p", "inner", "--release",
+               "--target-dir", "target/inside", "--target", &target])
+        .status().unwrap().success());
+    let ran = Command::new(format!("target/inside/{target}/release/inner")).output().unwrap();
+    assert!(ran.status.success());
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(ran.stdout).unwrap());
+    println!("cargo:rerun-if-changed=leaf/src");
+}"#,
+        &[(
+            "src/main.rs",
+            r#"fn main() { print!("{}:{}", reader::word(), later::LEN); }"#,
+        )],
+    );
+    let target = p.root.join("target");
+    let library = |name: &str, extra: &str, source: &str| {
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{extra}\n"),
+        );
+        write(p.root.join(name).join("src/lib.rs"), source);
+    };
+    library(
+        "reader",
+        "[dependencies]\nleaf={path='../leaf'}",
+        "pub fn word() -> &'static str { leaf::word() }",
+    );
+    library(
+        "probe",
+        "[lib]\nproc-macro=true",
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn size(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let path = std::env::var_os("LOOK_AT").unwrap();
+    std::fs::metadata(path).unwrap().len().to_string().parse().unwrap()
+}"#,
+    );
+    // Depend on reader only to order the two compilers.
+    library(
+        "later",
+        "[dependencies]\nreader={path='../reader'}\nprobe={path='../probe'}",
+        "pub const LEN: u64 = probe::size!();",
+    );
+    write(
+        p.root.join("inner/Cargo.toml"),
+        "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nreader={path='../reader'}\nlater={path='../later'}\n",
+    );
+    let edit = |word| {
+        write(
+            p.root.join("leaf/src/lib.rs"),
+            &format!("pub fn word() -> &'static str {{ \"{word}\" }}"),
+        )
+    };
+    let run = |cache: &str, path: &Path| {
+        success(
+            p.command()
+                .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                .env("LOOK_AT", path)
+                .args(["build", "-p", "app"]),
+        );
+    };
+    edit("one");
+    run("before", &p.root.join("Cargo.toml"));
+    let file = target.join(carried_file(&target, "libleaf-", ".rmeta").0);
+    edit("another");
+    run("cache", &file);
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert_eq!(p.count("build_stored"), 1, "{why}");
+    run("cache", &file);
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    let expected = format!("another:{}", fs::metadata(file).unwrap().len());
+    assert_eq!(
+        success(&mut Command::new(target.join("debug/app"))).stdout,
+        expected.as_bytes()
+    );
+}
+
 /// A Cargo runs a build script again for any change to the script's
 /// package where the script names nothing to watch. The Cargo of a build
 /// script does so too when one of its crates has changed, in a directory

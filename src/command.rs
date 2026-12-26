@@ -21733,6 +21733,7 @@ fn record(
                 }
             }
         }
+        let mut probed_replacements = HashMap::new();
         for (place, (link, state)) in &parts.inputs {
             if let Some(&(number, digest, mode)) = restored_directories.get(place) {
                 compiler_listings.insert(place, (number, digest));
@@ -21934,6 +21935,18 @@ fn record(
                     _ => false,
                 }
             {
+                // One compiler may have probed the replacement and
+                // another read it. Check that size against the read
+                // below, while the build still requires the old absence.
+                if let Some(&size) = parts.probed_sizes.get(place) {
+                    if size != out.size {
+                        return Err(format!(
+                            "inconsistent observations of {}",
+                            place.1.display()
+                        ));
+                    }
+                    probed_replacements.insert(place, state);
+                }
                 continue;
             }
             if prior_absence || conditional_outputs.contains(place) || !was_made(place) {
@@ -22360,12 +22373,19 @@ fn record(
         for (place, probed_size) in &probed_sizes {
             if let Some(&at) = have.get(place) {
                 let input = &manifest.inputs[at];
+                let state = match &input.state {
+                    State::Absent => probed_replacements
+                        .get(place)
+                        .copied()
+                        .unwrap_or(&input.state),
+                    other => other,
+                };
                 if !verify_probed_file_size(
                     store,
                     roots,
                     input.root,
                     &input.path,
-                    &input.state,
+                    state,
                     *probed_size,
                 ) {
                     return Err(format!(
@@ -27323,6 +27343,25 @@ mod tests {
         assert!(kept.inputs.iter().any(|input| {
             input.root == roots::TARGET && input.path == at && input.state == State::Absent
         }));
+        // Two downstream units saw the same replacement. One read
+        // its bytes. The other's probe must agree with those bytes,
+        // not with the absence before this compiler started.
+        parts.probed_sizes.insert(place.clone(), out.size);
+        let kept = try_record(&parts, &report).unwrap();
+        assert!(kept.inputs.iter().any(|input| {
+            input.root == roots::TARGET && input.path == at && input.state == State::Absent
+        }));
+        parts.units[1].window.before = 5;
+        assert!(try_record(&parts, &report).is_err());
+        parts.units[1].window.before = 15;
+        parts.probed_sizes.insert(place.clone(), out.size + 1);
+        assert!(try_record(&parts, &report).is_err());
+        parts.probed_sizes.insert(place.clone(), out.size);
+        // Agreement between the records alone cannot prove the actual file.
+        fs::write(&file, vec![1; out.size as usize]).unwrap();
+        assert!(try_record(&parts, &report).is_err());
+        fs::write(&file, new_bytes).unwrap();
+        parts.probed_sizes.clear();
         parts.inputs.get_mut(&place).unwrap().1 =
             State::Probed(Some(crate::manifest::ProbedFile {
                 size: new_bytes.len() as u64,
