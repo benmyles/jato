@@ -10677,6 +10677,199 @@ fn commit_sources(p: &Project) {
     git(&p.root, &["commit", "-q", "-m", "first"]);
 }
 
+fn nested_git_project(p: &Project, value: &str) {
+    let script = r#"fn main() {
+    let status = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "-q", "--offline", "--locked", "-p", "inner", "--target-dir", "target/nested"])
+        .status().unwrap();
+    assert!(status.success());
+    println!("cargo:rustc-env=CARRIED={}", VALUE);
+    println!("cargo:rerun-if-changed=inner/src");
+}"#;
+    nested_project(
+        p,
+        &p.root,
+        &script.replace("VALUE", value),
+        &[
+            ("src/main.rs", "fn main() {}"),
+            ("build.rs", "fn main() {}"),
+        ],
+    );
+    commit_sources(p);
+}
+
+/// Only Cargo lists the package for a script with no rerun-if-changed.
+/// In a worktree the same config can be reached via commondir as ../../config.
+#[test]
+fn a_scripts_cargo_can_consult_git_to_find_a_packages_files() {
+    if !observes() || !has_git() {
+        return;
+    }
+    for (nested, scripts) in [(true, "1"), (true, "0"), (false, "1")] {
+        let p = Project::whole();
+        if nested {
+            nested_git_project(&p, "true");
+        } else {
+            commit_all(&p);
+        }
+        let here = p.temp.path().join("here");
+        let there = p.temp.path().join("else");
+        for tree in [&here, &there] {
+            git(&p.root, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+        }
+        if nested && scripts == "1" {
+            // Cargo opens packed-refs even when it only lists the package.
+            git(&here, &["pack-refs", "--all"]);
+        }
+        let build = |tree: &Path| {
+            success(
+                p.command_in(tree)
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .args(["build", "-q", "-p", "app"]),
+            );
+            String::from_utf8(success(p.command_in(tree).arg("why")).stdout).unwrap()
+        };
+        let why = build(&here);
+        assert_eq!(p.count("build_stored"), 1, "{why}");
+        git(&here, &["config", "user.name", "Another"]);
+        let why = build(&here);
+        assert_eq!(p.count("build_hit"), 1, "nested={nested}\n{why}");
+        git(&here, &["checkout", "-q", "-b", "topic"]);
+        let why = build(&here);
+        assert_eq!(p.count("build_hit"), 2, "nested={nested}\n{why}");
+        // A location-bound build can still supply its portable compilations.
+        let why = build(&there);
+        assert_eq!(
+            p.count("build_hit") + p.count("build_near"),
+            3,
+            "nested={nested}\n{why}"
+        );
+        if nested && scripts == "1" {
+            // Packing topic changes packed-refs itself. We kept that input.
+            let hits = p.count("build_hit");
+            git(&here, &["pack-refs", "--all"]);
+            let why = build(&here);
+            assert_eq!(p.count("build_hit"), hits, "{why}");
+        }
+        let package = if nested {
+            here.join("inner")
+        } else {
+            here.clone()
+        };
+        for (file, contents) in [
+            (package.join("notes"), "an untracked file"),
+            (here.join(".gitignore"), "/target\nnotes\n"),
+            (package.join("notes"), "an ignored file"),
+        ] {
+            write(file, contents);
+            let why = build(&here);
+            assert_eq!(p.count("build_uncacheable"), 0, "{why}");
+            let hits = p.count("build_hit");
+            let why = build(&here);
+            assert_eq!(p.count("build_hit"), hits + 1, "{why}");
+        }
+    }
+}
+
+#[test]
+fn the_git_config_a_script_reads_with_its_cargo_is_still_an_input() {
+    if !observes() || !has_git() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        nested_git_project(
+            &p,
+            r#"std::fs::read_to_string(".git/config").unwrap().contains("Another")"#,
+        );
+        let run = || {
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .args(["run", "-q", "-p", "app"]),
+            )
+            .stdout
+        };
+        assert_eq!(run(), b"false");
+        assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+        git(&p.root, &["config", "user.name", "Another"]);
+        p.clean();
+        assert_eq!(run(), b"true");
+        assert_eq!(p.count("build_hit"), 0, "{}", p.stats());
+    }
+}
+
+#[test]
+fn a_script_that_packages_a_crate_keeps_the_commit_of_its_own_checkout() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    assert!(Command::new(env::var_os("CARGO").unwrap())
+        .args(["package", "--no-verify", "--allow-dirty", "--offline", "--manifest-path", "leaf/Cargo.toml", "--target-dir"])
+        .arg(&out).status().unwrap().success());
+    let vcs = Command::new("tar").arg("-xOf")
+        .arg(out.join("package/leaf-0.1.0.crate")).arg("leaf-0.1.0/.cargo_vcs_info.json")
+        .output().unwrap();
+    assert!(vcs.status.success());
+    fs::write(out.join("vcs"), vcs.stdout).unwrap();
+    println!("cargo:rerun-if-changed=leaf");
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}", include_str!(concat!(env!("OUT_DIR"), "/vcs"))); }"#,
+    );
+    commit_sources(&p);
+    let tree = p.temp.path().join("checkout");
+    git(&p.root, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+    let check = |dirty: bool| {
+        let head = success(
+            Command::new("git")
+                .current_dir(&tree)
+                .args(["rev-parse", "HEAD"]),
+        );
+        let head = String::from_utf8(head.stdout).unwrap();
+        success(p.command_in(&tree).args(["build", "-q"]));
+        let actual = success(&mut Command::new(tree.join("target/debug/app")));
+        let vcs: Value = serde_json::from_slice(&actual.stdout).unwrap();
+        let why = String::from_utf8(success(p.command_in(&tree).arg("why")).stdout).unwrap();
+        assert_eq!(vcs["git"]["sha1"], head.trim(), "{why}");
+        assert_eq!(
+            vcs["git"]
+                .get("dirty")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            dirty,
+            "{why}"
+        );
+        assert_eq!(p.count("build_uncacheable"), 0, "{why}");
+        success(p.command_in(&tree).args(["cargo", "clean"]));
+    };
+    check(false);
+    // Keep the worktree unchanged. Cargo sees a staged edit only in the index.
+    let text = tree.join("leaf/src/text file");
+    write(&text, "staged");
+    git(&tree, &["add", "leaf/src/text file"]);
+    write(&text, "one");
+    check(true);
+    git(&tree, &["restore", "--staged", "leaf/src/text file"]);
+    check(false);
+    git(&tree, &["commit", "-q", "--allow-empty", "-m", "next"]);
+    check(false);
+    git(&tree, &["checkout", "-q", "-b", "another", "HEAD~"]);
+    check(false);
+    git(&tree, &["checkout", "-q", "--detach", "checkout"]);
+    check(false);
+    git(&tree, &["checkout", "-q", "--detach", "HEAD~"]);
+    check(false);
+}
+
 #[test]
 fn a_build_is_put_back_in_another_worktree_and_after_a_commit() {
     if !observes() || !has_git() {

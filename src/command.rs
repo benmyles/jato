@@ -18681,6 +18681,78 @@ fn of_git(path: &Path, repositories: &[PathBuf]) -> bool {
     repositories.iter().any(|dir| path.starts_with(dir))
 }
 
+/// The building Cargo and the ones its scripts start can consult the same
+/// index to find the files of a package. A Cargo making an archive also
+/// puts HEAD and the index's view of those files in .cargo_vcs_info.json.
+/// Keep all its Git inputs when we saw an archive or a read of history.
+fn git_discovery<'a>(
+    report: &'a Report,
+    request: &Request,
+    repositories: &[PathBuf],
+) -> HashSet<&'a Path> {
+    let mut skip = HashSet::new();
+    if repositories.is_empty() || report.programs.is_empty() {
+        return skip;
+    }
+    let env = |name: &str| request.env.get(OsStr::new(name)).map(PathBuf::from);
+    let mut settings = vec![PathBuf::from("/etc/gitconfig")];
+    if let Some(home) = env("HOME") {
+        settings.push(home.join(".gitconfig"));
+    }
+    if let Some(xdg) = env("XDG_CONFIG_HOME").or_else(|| Some(env("HOME")?.join(".config"))) {
+        settings.extend([xdg.join("git/config"), xdg.join("git/ignore")]);
+    }
+    let mut index = false;
+    for (path, a) in &report.paths {
+        if a.written && path.extension() == Some(OsStr::new("crate")) {
+            return HashSet::new();
+        }
+        if !a.others || !a.cargo_only || a.kind != Kind::File || !a.read {
+            continue;
+        }
+        // Look under the closest directory. In particular a worktree's
+        // commondir can name its shared repository as ../..
+        let name = repositories
+            .iter()
+            .rev()
+            .find_map(|dir| path.strip_prefix(dir).ok());
+        let metadata = match name.map(|n| n.as_os_str().as_bytes()) {
+            Some(b"index") => {
+                index = true;
+                true
+            }
+            Some(b"config" | b"commondir" | b"gitdir" | b"info/exclude") => true,
+            Some(b"") => path.file_name() == Some(OsStr::new(".git")),
+            // Cargo opens this even in an ordinary build. Keep it as an
+            // input without mistaking that open for reading a commit.
+            Some(b"packed-refs") => false,
+            Some(b"HEAD") => {
+                use std::os::unix::fs::OpenOptionsExt;
+                const BRANCH: &[u8] = b"ref: refs/heads/";
+                let mut prefix = [0; BRANCH.len()];
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+                    .and_then(|mut f| {
+                        f.read_exact(&mut prefix)?;
+                        f.metadata()
+                    })
+                    .is_ok_and(|m| prefix == BRANCH && a.still_holds(path, &m, false))
+            }
+            Some(_) => return HashSet::new(),
+            None => settings.contains(path),
+        };
+        if metadata && !a.written && !a.removed && !a.executed && a.link.is_none() {
+            skip.insert(path.as_path());
+        }
+    }
+    if !index {
+        skip.clear();
+    }
+    skip
+}
+
 /// Whether `path` is a directory on the way to one of `places`.
 fn leads_to(path: &Path, places: &[PathBuf]) -> bool {
     places
@@ -19771,6 +19843,7 @@ fn record(
         Scope::Build => git_directories(report),
         Scope::Unit => Vec::new(),
     };
+    let discovery = git_discovery(report, &job.request, &repositories);
     let homes: Vec<PathBuf> = [roots::WORK, roots::TARGET]
         .iter()
         .filter_map(|root| job.roots.path(*root).map(Path::to_owned))
@@ -19800,6 +19873,13 @@ fn record(
         .paths
         .iter()
         .filter_map(|(path, access)| {
+            if !discovery.is_empty()
+                && access.cargo_only
+                && access.others
+                && discovery.contains(path.as_path())
+            {
+                return None;
+            }
             let (root, rel) = job.recorded_path(path)?;
             Some((path, (access, root, rel)))
         })

@@ -345,6 +345,10 @@ pub struct Access {
     /// Only Cargo running below a script saw this name before replacing
     /// it. A script can read the result after its child has finished.
     pub nested_cargo: bool,
+    /// Only the building Cargo or a Cargo a script started examined this
+    /// path. Unlike nested_cargo this survives two such programs looking
+    /// at the same file. Only a live observer can vouch for their identity.
+    pub(crate) cargo_only: bool,
     /// This output was linked into the compiler's private state.
     pub linked_to_state: bool,
     /// Nothing was there at first, and later something was that the
@@ -960,6 +964,7 @@ impl Access {
         if whole.writer.is_none() {
             whole.writer = later.writer;
         }
+        whole.cargo_only &= later.cargo_only;
         whole.others |= later.others;
         whole.listed_by_others |= later.listed_by_others;
         for program in later.by {
@@ -1466,6 +1471,7 @@ impl Report {
                     exclusive_create: flags & (1 << 17) != 0,
                     replaced_alone: flags & (1 << 16) != 0,
                     nested_cargo: flags & (1 << 24) != 0,
+                    cargo_only: false,
                     linked_to_state: flags & (1 << 18) != 0,
                     first,
                     made,
@@ -2988,6 +2994,8 @@ mod imp {
                 && !(self.script_cargo
                     && matches!(how, Use::Probe | Use::ReadLink)
                     && self.config.roots.split(path).0 == crate::roots::WORK);
+            let cargo_only =
+                self.script_cargo || (!self.others && self.config.programs_in.is_some());
             // Look at the name only after mapping the target and skipping
             // ignored paths. A failed conditional write is a probe. Reuse
             // this lstat for the first observation instead of looking twice.
@@ -3027,6 +3035,7 @@ mod imp {
             let mut need_listing = false;
             if let Some(access) = self.report.paths.get_mut(path) {
                 access.repeated = true;
+                access.cargo_only &= cargo_only;
                 if !self.report.directories.is_empty()
                     && (access.removed || matches!(how, Use::Write { .. }))
                 {
@@ -3175,6 +3184,7 @@ mod imp {
                 exclusive_create: false,
                 replaced_alone: false,
                 nested_cargo: self.script_cargo,
+                cargo_only,
                 linked_to_state: false,
                 first: self.now,
                 made: 0,
@@ -5677,6 +5687,7 @@ mod tests {
             exclusive_create: false,
             replaced_alone: false,
             nested_cargo: false,
+            cargo_only: false,
             linked_to_state: false,
             absolute_lookup: false,
             absolute_link: false,
@@ -6454,6 +6465,7 @@ mod tests {
                 exclusive_create: true,
                 replaced_alone: true,
                 nested_cargo: true,
+                cargo_only: false,
                 linked_to_state: true,
                 absolute_lookup: true,
                 absolute_link: true,
