@@ -11976,6 +11976,52 @@ fn main() {
     assert_eq!(p.count("script_hit"), 1, "{edit}");
 }
 
+#[test]
+fn a_scripts_cargo_can_look_for_settings_and_read_them_in_a_lock_it_takes() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, path::Path, process::Command};
+fn main() {
+    let accepts = |file: &Path| {
+        println!("cargo:rerun-if-changed={}", file.display());
+        Command::new(env::var_os("CARGO").unwrap())
+            .env("CARGO_TARGET_DIR", env::var_os("OUT_DIR").unwrap())
+            .args(["metadata", "--format-version=1", "--offline", "--config"])
+            .arg(file).output().unwrap().status.success()
+    };
+    let lock = Path::new(&env::var_os("CARGO_HOME").unwrap()).join(".package-cache");
+    println!("cargo:rustc-env=ANSWER={} {}", accepts(&lock), accepts(Path::new(".cargo-my-lock")));
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("ANSWER"));}"#,
+    );
+    let build = |option: &str| {
+        success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_SEED", "0")
+                .args(["build", option]),
+        );
+        let answer = app_says(&p.root);
+        p.clean();
+        answer
+    };
+    let lock = p.temp.path().join("cargo/.package-cache");
+    write(&lock, "[build]\njobs=1\n");
+    assert_eq!(build("-q"), b"true false");
+    write(&lock, "broken TOML");
+    write(p.root.join(".cargo-my-lock"), "[build]\njobs=1\n");
+    assert_eq!(build("-q"), b"false true");
+    write(&lock, "[build]\njobs=1\n");
+    assert_eq!(build("--message-format=json"), b"true true");
+}
+
 /// The only target requires a feature. Cargo still takes its locks and
 /// reads the configuration, without a nested compilation in this test.
 #[test]

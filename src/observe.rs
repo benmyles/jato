@@ -354,6 +354,9 @@ pub struct Access {
     /// Only Cargo preparing a state directory or an unwrapped compiler
     /// working in its own. A script can use the very same names.
     pub(crate) state_only: bool,
+    /// An open for reading apart from any open for update. Cargo can
+    /// read settings from a file on which it also takes a lock.
+    pub(crate) opened_for_read: bool,
     /// This output was linked into the compiler's private state.
     pub linked_to_state: bool,
     /// Nothing was there at first, and later something was that the
@@ -996,6 +999,7 @@ impl Access {
         whole.cargo_only &= later.cargo_only;
         whole.build_only &= later.build_only;
         whole.state_only &= later.state_only;
+        whole.opened_for_read |= later.opened_for_read;
         whole.others |= later.others;
         whole.listed_by_others |= later.listed_by_others;
         for program in later.by {
@@ -1505,6 +1509,7 @@ impl Report {
                     cargo_only: false,
                     build_only: false,
                     state_only: false,
+                    opened_for_read: false,
                     linked_to_state: flags & (1 << 18) != 0,
                     first,
                     made,
@@ -3318,6 +3323,7 @@ mod imp {
                 cargo_only,
                 build_only,
                 state_only,
+                opened_for_read: false,
                 linked_to_state: false,
                 first: self.now,
                 made: 0,
@@ -3356,6 +3362,7 @@ mod imp {
             under: u16,
         ) {
             access.last = now;
+            access.opened_for_read |= matches!(how, Use::Read);
             access.link_only &= matches!(how, Use::ReadLink);
             access.others |= others;
             access.listed_by_others |= others && matches!(how, Use::List);
@@ -5895,6 +5902,7 @@ mod tests {
             cargo_only: false,
             build_only: false,
             state_only: false,
+            opened_for_read: false,
             linked_to_state: false,
             absolute_lookup: false,
             absolute_link: false,
@@ -6717,6 +6725,7 @@ mod tests {
                 cargo_only: false,
                 build_only: false,
                 state_only: false,
+                opened_for_read: false,
                 linked_to_state: true,
                 absolute_lookup: true,
                 absolute_link: true,

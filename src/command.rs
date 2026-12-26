@@ -67,7 +67,7 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// A script or a compiler can use a file with the same name as a
 /// source. Even Cargo can read one when packaging a crate.
 pub(crate) fn cargo_lock_or_cache(path: &Path, access: &observe::Access) -> bool {
-    if !access.cargo_only || (access.read && !access.written) {
+    if !access.cargo_only || !access.written || access.opened_for_read {
         return false;
     }
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
