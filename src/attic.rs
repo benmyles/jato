@@ -743,6 +743,20 @@ mod tests {
                 .unwrap())
         }
 
+        /// `Attic::tend` once the lock is free. A process that another test
+        /// starts has the descriptor of a lock given up here, and with it
+        /// the lock, until it runs its own program.
+        fn tend(&self, stop: &AtomicBool, all: bool) -> Result<Tally> {
+            let begun = std::time::Instant::now();
+            loop {
+                if let Some(tally) = self.attic.tend(&self.store, stop, all)? {
+                    return Ok(tally);
+                }
+                anyhow::ensure!(begun.elapsed().as_secs() < 30, "still locked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         fn pull(&mut self, recipe: u8) -> bool {
             let roots = Roots::default();
             let env = Env::new();
@@ -912,7 +926,7 @@ mod tests {
         fs::set_permissions(&b.attic.dir, fs::Permissions::from_mode(0o770))?;
         assert!(b.attic.tend(&b.store, &never, true).is_err());
         fs::set_permissions(&b.attic.dir, fs::Permissions::from_mode(0o700))?;
-        assert_eq!(b.attic.tend(&b.store, &never, true)?.unwrap().results, 1);
+        assert_eq!(b.tend(&never, true)?.results, 1);
         fs::set_permissions(&b.attic.dir, fs::Permissions::from_mode(0o770))?;
         b.store.retire(&key);
         assert!(!b.pull(1));
@@ -926,10 +940,7 @@ mod tests {
         fs::set_permissions(&b.attic.dir, fs::Permissions::from_mode(0o700))?;
         assert!(b.pull(1));
         let over = AtomicBool::new(true);
-        assert_eq!(
-            b.attic.tend(&b.store, &over, false)?,
-            Some(Tally::default())
-        );
+        assert_eq!(b.tend(&over, false)?, Tally::default());
         Ok(())
     }
 }

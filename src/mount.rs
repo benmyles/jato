@@ -544,10 +544,20 @@ pub enum Untold {
 /// compiler nor one of the system's libraries nor the library Jato watches
 /// it with.
 pub fn loaded_plugin(pid: u32, ours: impl Fn(&Path) -> bool) -> Result<Option<PathBuf>, Untold> {
+    let maps = format!("/proc/{pid}/maps");
+    plugin_in(|| fs::read(&maps).unwrap_or_default(), ours)
+}
+
+/// What `loaded_plugin` makes of the list of a process's memory.
+fn plugin_in(
+    list: impl Fn() -> Vec<u8>,
+    ours: impl Fn(&Path) -> bool,
+) -> Result<Option<PathBuf>, Untold> {
     // A process that has ended and that nobody has asked about yet has no
-    // memory left to list.
-    let maps = fs::read(format!("/proc/{pid}/maps")).unwrap_or_default();
-    if maps.is_empty() {
+    // memory left to list. The list is read in pieces, so that of one that
+    // ends meanwhile stops short: it is whole where there is one still.
+    let maps = list();
+    if maps.is_empty() || list().is_empty() {
         return Err(Untold::Gone);
     }
     let mut files: Vec<&Path> = maps
@@ -1409,6 +1419,40 @@ mod tests {
         assert_eq!(waited, 0);
         assert_eq!(loaded_plugin(ended.id(), |_| false), Err(Untold::Gone));
         assert!(ended.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_list_cut_short_by_the_end_of_a_compiler_says_nothing_of_it() {
+        let compiler = "7f01 r-xp 0 00:1 7   /rust/lib/librustc_driver-1.so\n";
+        let code = "7f02 r-xp 0 00:1 8   /work/target/debug/deps/libmacros.so\n";
+        let asked = std::cell::Cell::new(0);
+        let look = |whole: &str, after: &str| {
+            asked.set(0);
+            plugin_in(
+                || {
+                    asked.set(asked.get() + 1);
+                    let said = if asked.get() == 1 { whole } else { after };
+                    said.as_bytes().to_vec()
+                },
+                |_| false,
+            )
+        };
+        let both = format!("{compiler}{code}");
+        assert_eq!(
+            look(&both, &both),
+            Ok(Some("/work/target/debug/deps/libmacros.so".into()))
+        );
+        assert_eq!(look(compiler, compiler), Ok(None));
+        assert_eq!(
+            look("7f00 r-xp 0 00:1 6   /bin/sh\n", code),
+            Err(Untold::Strange)
+        );
+        // Neither the macro nor the compiler itself is missing from these.
+        assert_eq!(look(compiler, ""), Err(Untold::Gone));
+        assert_eq!(
+            look("7f00 r-xp 0 00:1 6   /rust/bin/rustc\n", ""),
+            Err(Untold::Gone)
+        );
     }
 
     #[cfg(target_os = "linux")]
