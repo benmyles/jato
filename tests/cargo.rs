@@ -62669,11 +62669,20 @@ fn a_script_that_runs_again_has_cargo_make_again_what_it_asks_about_of_another_c
     assert_eq!(said(&success(p.command().args(test))), "said two");
 }
 
-/// All three commands tell the compiler the same about its package. The
-/// second has the current inputs, but the third replaced its program and
-/// Cargo still considers that program fresh after a backdated edit.
 #[test]
 fn a_fresher_build_cannot_vouch_for_a_replaced_program() {
+    replaced_program(true);
+}
+
+#[test]
+fn another_command_cannot_vouch_for_a_replaced_program() {
+    replaced_program(false);
+}
+
+/// All three commands tell the compiler the same about its package. The
+/// offline build has the current inputs, but the locked build replaced its
+/// program and Cargo still considers it fresh after a backdated edit.
+fn replaced_program(stale: bool) {
     if !observes() {
         return;
     }
@@ -62692,7 +62701,9 @@ fn a_fresher_build_cannot_vouch_for_a_replaced_program() {
         app_says(&p.root)
     };
     write(&main, source);
-    assert_eq!(build(&[]), b"one:none true");
+    if stale {
+        assert_eq!(build(&[]), b"one:none true");
+    }
     write(p.root.join("leaf/src/text file"), "two");
     assert_eq!(build(&["--offline"]), b"two:none true");
     write(&main, r#"fn main() { print!("replaced"); }"#);
