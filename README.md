@@ -55,6 +55,10 @@ Both modes accept Cargo's short options, including `run -qp parser` and
 program flags. Cargo also accepts a positional argument such as `-` first,
 and passes everything after it to the program.
 
+Cargo still applies a configured `build.rustc-workspace-wrapper` in both
+modes. For example, setting it to `clippy-driver` also lints workspace
+crates during ordinary checks and builds.
+
 ## What happens on an edit
 
 A matching whole build restores into a fresh target. When an input changes,
@@ -106,6 +110,12 @@ Supply `--workspace` for all members. Cargo still honors filters,
 `--no-run`, ignored tests and the project's runner settings.
 
 ## Install and upgrade
+
+The [Linux releases](https://github.com/benmyles/jato/releases) include
+x86_64 and aarch64 archives for glibc 2.35 or newer. Download the archive
+matching `uname -m` and `SHA256SUMS` from the same release. In a fresh
+directory, run `sha256sum --check --ignore-missing SHA256SUMS`, then extract
+the verified archive and put its `jato` executable on your `PATH`.
 
 Building from source requires Rust 1.89 or newer and a C compiler.
 

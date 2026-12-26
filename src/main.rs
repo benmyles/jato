@@ -776,14 +776,33 @@ fn say(text: &str) -> Result<i32> {
 /// selected Cargo in both cases.
 fn cargo_is_parent() -> bool {
     use std::os::unix::fs::MetadataExt;
+    let parent = format!("/proc/{}/exe", std::os::unix::process::parent_id());
+    let Ok(parent) = std::fs::metadata(parent) else {
+        return false;
+    };
+    let is_parent = |path: &Path| {
+        path.metadata()
+            .is_ok_and(|p| (p.dev(), p.ino()) == (parent.dev(), parent.ino()))
+    };
     let cargo = env::var_os("CARGO")
         .map(std::path::PathBuf::from)
         .or_else(|| tools::find("cargo", &env::var_os("PATH")?));
-    let Some(cargo) = cargo.and_then(|path| path.metadata().ok()) else {
+    if cargo.as_deref().is_some_and(is_parent) {
+        return true;
+    }
+    // With rustup, PATH can still name the proxy during Cargo's target
+    // probe. Check the actual Cargo selected by rustup by file identity.
+    let (Some(home), Some(toolchain)) =
+        (env::var_os("RUSTUP_HOME"), env::var_os("RUSTUP_TOOLCHAIN"))
+    else {
         return false;
     };
-    let parent = format!("/proc/{}/exe", std::os::unix::process::parent_id());
-    std::fs::metadata(parent).is_ok_and(|p| (p.dev(), p.ino()) == (cargo.dev(), cargo.ino()))
+    is_parent(
+        &Path::new(&home)
+            .join("toolchains")
+            .join(toolchain)
+            .join("bin/cargo"),
+    )
 }
 
 /// A path or a rustc flag alone must never turn an invalid command into a

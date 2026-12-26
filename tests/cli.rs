@@ -59,6 +59,7 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         "check",
         "diag --json",
         "diag --crate-name example",
+        "clippy-driver rustc -vV",
         "/usr/bin/true",
         "./program",
         "hover foo",
@@ -275,6 +276,43 @@ fn a_cached_test_executable_still_runs_every_selected_test() {
         "{said}"
     );
     assert!(log.contains("[example_tests] hit"), "{log}");
+}
+
+#[test]
+fn cargo_through_rustup_can_probe_a_configured_workspace_driver() {
+    let temp = project();
+    let base = temp.path();
+    let work = base.join("work");
+    fs::write(
+        work.join("Cargo.toml"),
+        "[package]\nname='linted'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::create_dir(work.join(".cargo")).unwrap();
+    fs::write(
+        work.join(".cargo/config.toml"),
+        "[build]\nrustc-workspace-wrapper='clippy-driver'\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("src/lib.rs"),
+        "#![warn(clippy::needless_return)]\npub fn value() -> i32 { return 1; }",
+    )
+    .unwrap();
+    for (mode, action) in [("dev", "check"), ("cargo", "build")] {
+        // At the prompt a user starts Cargo through PATH. Exporting the
+        // test harness's absolute CARGO would hide rustup's proxy.
+        let out = jato(base)
+            .env_remove("CARGO")
+            .args([mode, action])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{mode} {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("clippy::needless_return"),
+            "{mode} {out:?}"
+        );
+    }
 }
 
 #[test]

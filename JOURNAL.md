@@ -1,5 +1,14 @@
 # Work journal
 
+## 2026-12-26 · Workspace drivers under rustup
+
+With `rustc-workspace-wrapper = "clippy-driver"`, Cargo's target probe
+ran before it exported `CARGO`. The executable on `PATH` was rustup.
+Jato rejected the probe even though the real Cargo was its parent.
+The regression starts Jato with `CARGO` unset and checks for the driver's
+lint in both `dev check` and `cargo build`. Jato checks the parent against
+the Cargo executable in rustup's selected toolchain too.
+
 ## 2026-12-26 · Cargo run arguments
 
 Both 0.23.0 modes split `-qp demo` and `-m example/Cargo.toml` before the
