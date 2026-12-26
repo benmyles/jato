@@ -70,10 +70,20 @@ pub(crate) fn cargo_lock_or_cache(path: &Path, access: &observe::Access) -> bool
     if !access.cargo_only || !access.written || access.opened_for_read {
         return false;
     }
-    let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
-    name.starts_with(".cargo-") && name.ends_with("lock")
-        || name.starts_with(".package-cache")
-        || name.starts_with(".global-cache")
+    matches!(
+        path.file_name().and_then(OsStr::to_str),
+        Some(
+            ".cargo-lock"
+                | ".cargo-build-lock"
+                | ".cargo-artifact-lock"
+                | ".package-cache"
+                | ".package-cache-mutate"
+                | ".global-cache"
+                | ".global-cache-journal"
+                | ".global-cache-wal"
+                | ".global-cache-shm"
+        )
+    )
 }
 
 /// An earlier command can supply the starting build by its own recipe

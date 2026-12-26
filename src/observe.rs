@@ -6665,6 +6665,9 @@ mod tests {
         };
         let path = Path::new(".package-cache");
         assert!(crate::command::cargo_lock_or_cache(path, &lock));
+        for name in [".cargo-my-lock", ".package-cache-data", ".global-cache-list"] {
+            assert!(!crate::command::cargo_lock_or_cache(Path::new(name), &lock));
+        }
         for first in [0, 2] {
             let metadata = Access {
                 cargo_only: true,
