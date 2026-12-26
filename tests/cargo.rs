@@ -3296,6 +3296,59 @@ fn an_empty_target_takes_no_build_made_under_another_umask() {
     }
 }
 
+/// A build can rest on a test build made under a different mask in the
+/// same target. Its own record must not carry those modes to a new one.
+#[test]
+fn an_empty_target_gets_its_own_umask_after_a_mixed_build() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    if !observes() {
+        return;
+    }
+    let run = |mut cmd: Command, mask: libc::mode_t, args: &[&str]| {
+        // SAFETY: only the child changes its mask, before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        success(cmd.args(args));
+    };
+    for (first, second) in [(0o022, 0o077), (0o077, 0o022)] {
+        for here in [true, false] {
+            // Start each restore with only the mixed build on record.
+            let p = Project::whole();
+            add_side(&p.root);
+            run(p.command(), first, &["test", "--no-run"]);
+            run(p.command(), second, &["build"]);
+            let root = if here {
+                fs::remove_dir_all(p.root.join("target")).unwrap();
+                p.root.clone()
+            } else {
+                checkout(&p, "copy")
+            };
+            run(p.command_in(&root), second, &["build"]);
+            let target = root.join("target");
+            let mut libraries = 0;
+            for rel in files_of(&target) {
+                let ext = rel.extension().and_then(|e| e.to_str());
+                if matches!(ext, Some("rlib" | "rmeta")) {
+                    let mode = fs::metadata(target.join(&rel)).unwrap().permissions().mode();
+                    assert_eq!(
+                        mode & 0o777,
+                        0o666 & !second,
+                        "{first:o} then {second:o}, here={here}, {}",
+                        rel.display()
+                    );
+                    libraries += usize::from(ext == Some("rlib"));
+                }
+            }
+            assert_eq!(libraries, 2);
+        }
+    }
+}
+
 /// Across checkouts with different umasks and unpacked split-debuginfo, a
 /// workspace crate that uses a procedural macro is measured against another
 /// mask's told result, adopts its archive and debug files with the caller's
