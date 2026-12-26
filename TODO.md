@@ -7,6 +7,8 @@
 - [x] Share library compilations when Cargo’s `-L dependency` search moves with the host profile beside a named target. Check files read there under both names and keep results that name the profile in place (0.22.341).
 
 - [x] Measure how much time publishers spend removing older results of the same command line. Let them give the files to a running worker and count the reasons they keep a batch (0.22.341).
+- [ ] Have Cargo ask again about a compiler that was replaced in place by one of the same length and dates. A build script still gets the old one’s `CARGO_CFG_*` while the sources get the new one’s `cfg!`, and the result can be put back later.
+- [ ] Observe calls that change a file’s mode. A build script that changes the mode of a file it didn’t make is answered from its record, and the mode stays as it was.
 - [x] Leave a build script alone in the target directory its build was made in while the files it replaced are as it left them, for the same command and for another (0.22.340).
 - [x] Go on from the last recorded build after one that failed or was not recorded, without running every script again (0.22.340).
 - [x] Record the first build of a workspace whose script’s own Cargo has its compilers search a directory that a build script made (0.22.340).

@@ -1,5 +1,29 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341
+
+A direct test or a quick check could go by a build script that was no longer the one in the sources. That fault is why this version comes the same day as the last. The entries below say what else is in it.
+
+The trial used the copy of ShiftUp’s workspace described under 0.22.340, with 14 compilers at once and a host at load 160 to 250. It ran the change that ties direct commands to a script’s program, without the later one that leaves Cargo’s saved answers in their place. Seconds, with billions of instructions in brackets:
+
+| step | 0.22.339 | 0.22.340 | 0.22.341 |
+|---|---|---|---|
+| test program, first command after the upgrade | 17.7 (24) | 53.9 (85) | 37.0 (86) |
+| server | 0.9 (under 1) | 2.7 (15) | 5.3 (15) |
+| server after an edit in one library | 45.7 (154) | 34.7 (134) | 73.3 (133) |
+| test program after the same edit | 88.7 (543) | 101.4 (454) | 119.9 (454) |
+| Clippy | 118.3 (347) | 107.1 (315) | 65.3 (315) |
+| server | 11.4 (28) | 6.8 (28) | 4.1 (24) |
+| test program | 31.1 (62) | 22.9 (56) | 22.3 (59) |
+| test program after the first file in a crate’s `examples` | 62.1 (139) | 61.7 (154) | 1.8 (6) |
+| server | 9.7 (16) | 7.3 (16) | 4.9 (5) |
+
+Without the first command the instructions went from 1,172 to 1,011 billion. The seconds follow the load.
+
+The first quick check of each kind in a worktree goes to Cargo once after the upgrade, because plans of earlier versions don’t say which program ran a build script. In that workspace it took 337 s with Clippy and 458 s without. The second took 9 and 8 s.
+
+Olo’s workspace on nightly gains nothing here and loses nothing. The same kind of edit with 0.22.340 and this version by turns, four times each, took a median of 99.4 and 98.9 billion instructions and 41.5 and 40.4 s of processor time.
+
 ## 2026-12-26 · Jato 0.22.341 · Test builds where Cargo plans again
 
 A test build asks about each build script it goes by before it starts from the record in its target directory. It stopped there when Cargo had to plan the build again, for a changed manifest, a new example or another test program. The build then had nothing to start from, and every compilation was asked for one at a time. The scripts’ files are still in place at that point, so it now goes on from the record as any other build does.
