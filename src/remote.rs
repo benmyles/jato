@@ -402,8 +402,24 @@ impl Remote {
     }
 
     fn open_stream(&self, rel: &str) -> Result<Option<Box<dyn Read>>> {
+        // All local reads use v1/<kind>/<shard>/<name>. An attic or a
+        // remote can have a link or a pipe in place of any of them.
+        let local = |root: &Path| -> io::Result<File> {
+            let path = root.join(rel);
+            let base = path
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(|| io::Error::other("invalid remote object path"))?;
+            let file = crate::target_cleanup::Target::open(root)?
+                .directory(base)?
+                .read_object(&path)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("expected a regular remote file"));
+            }
+            Ok(file)
+        };
         match &self.backend {
-            Backend::File(root) => match File::open(root.join(rel)) {
+            Backend::File(root) => match local(root) {
                 Ok(f) => Ok(Some(Box::new(f))),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e.into()),

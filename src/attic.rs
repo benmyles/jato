@@ -23,6 +23,7 @@
 use crate::cas::Store;
 use crate::remote::{Backend, Remote};
 use crate::scan::Digest;
+use crate::target_cleanup::Directory;
 use anyhow::{Context, Result, ensure};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -52,11 +53,14 @@ const SHARDS: usize = 256;
 /// and how old.
 const SAMPLE: usize = 4096;
 const KINDS: [&str; 3] = ["objects", "entries", "recipes"];
+const OWNER: &str = ".jato-attic";
 
 #[derive(Clone, Debug)]
 pub struct Attic {
     dir: PathBuf,
     most: u64,
+    /// The same identity earlier versions used for the copy cursor.
+    cache: String,
 }
 
 /// One result of the cache, as far as the attic has to know it.
@@ -84,7 +88,6 @@ pub struct Tally {
 struct Kept {
     age: Duration,
     bytes: u64,
-    path: PathBuf,
 }
 
 enum Put {
@@ -135,7 +138,7 @@ fn in_use(path: &Path) -> bool {
         return false;
     };
     match file.metadata() {
-        Ok(meta) if meta.is_file() => {
+        Ok(meta) if own_file(&meta) => {
             if older_than(&meta, TOUCHED) {
                 let _ = file.set_modified(SystemTime::now());
             }
@@ -152,19 +155,106 @@ fn make_directory(path: &Path) -> io::Result<()> {
         .create(path)
 }
 
+fn ours(meta: &fs::Metadata) -> bool {
+    // SAFETY: geteuid takes no arguments and always succeeds.
+    meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
+}
+
+fn own_file(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.nlink() == 1 && ours(meta)
+}
+
+/// Keep the parent open through every write or unlink. Neither an old
+/// shard nor one substituted while copying may redirect an operation.
+fn child(dir: &Directory, name: &str, create: bool) -> io::Result<Directory> {
+    let found = match dir.child(name) {
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            match fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir.anchored().join(name))
+            {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+            dir.child(name)?
+        }
+        other => other?,
+    };
+    if !ours(&fs::metadata(found.anchored())?) {
+        return Err(io::Error::other("unrecognized attic directory"));
+    }
+    Ok(found)
+}
+
+fn item(
+    data: &Directory,
+    kind: &str,
+    digest: &Digest,
+    create: bool,
+) -> io::Result<(Directory, PathBuf)> {
+    let hex = blake3::Hash::from(*digest).to_hex();
+    let dir = child(&child(data, kind, create)?, &hex[..2], create)?;
+    let mut path = dir.anchored().join(hex.as_str());
+    if kind != "recipes" {
+        path.set_extension("zst");
+    }
+    Ok((dir, path))
+}
+
+/// Only the names put there by `item` are candidates for eviction.
+fn generated(kind: &str, shard: &str, name: &str) -> bool {
+    let hex = if kind == "recipes" {
+        name
+    } else if let Some(hex) = name.strip_suffix(".zst") {
+        hex
+    } else {
+        return false;
+    };
+    hex.len() == 64
+        && hex.starts_with(shard)
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn visit(
+    bucket: &Directory,
+    kind: &str,
+    shard: &str,
+    mut inspect: impl FnMut(&Path, &fs::Metadata),
+) -> io::Result<()> {
+    for entry in bucket.entries()? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| generated(kind, shard, name))
+            && let Ok(meta) = entry.metadata()
+            && own_file(&meta)
+        {
+            inspect(&entry.path(), &meta);
+        }
+    }
+    Ok(())
+}
+
+fn stored_size(data: &Directory) -> Option<u64> {
+    let path = data.anchored().join("size");
+    let bytes = crate::kept::read_bounded(&path, 20)?;
+    std::str::from_utf8(&bytes).ok()?.parse().ok()
+}
+
 /// Have a file written under a name nobody sees, and give it its own when
 /// all of it is there. `None` where the build ended first.
 fn put_file(to: &Path, write: impl FnOnce(&mut File) -> Result<bool>) -> Result<Option<u64>> {
     let parent = to.parent().context("no directory to write to")?;
+    if let Ok(meta) = fs::symlink_metadata(to) {
+        ensure!(own_file(&meta), "unexpected file at {}", to.display());
+    }
     let mut builder = tempfile::Builder::new();
     builder.permissions(fs::Permissions::from_mode(0o600));
-    let mut staging = match builder.tempfile_in(parent) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            make_directory(parent)?;
-            builder.tempfile_in(parent)?
-        }
-        other => other?,
-    };
+    let mut staging = builder.tempfile_in(parent)?;
     if !write(staging.as_file_mut())? {
         return Ok(None);
     }
@@ -244,8 +334,8 @@ impl Copier {
 }
 
 impl Attic {
-    pub fn new(dir: &str, most: Option<u64>) -> Result<Self> {
-        let dir = PathBuf::from(dir.trim());
+    pub fn new(dir: &str, most: Option<u64>, cache: &Path) -> Result<Self> {
+        let dir = PathBuf::from(dir);
         ensure!(
             dir.is_absolute() && dir.parent().is_some(),
             "the directory must be given in full: {}",
@@ -254,6 +344,7 @@ impl Attic {
         Ok(Self {
             dir,
             most: most.unwrap_or(DEFAULT_MOST),
+            cache: blake3::hash(cache.as_os_str().as_encoded_bytes()).to_hex()[..32].to_owned(),
         })
     }
 
@@ -274,6 +365,7 @@ impl Attic {
         }
     }
 
+    #[cfg(test)]
     fn place(&self, kind: &str, digest: &Digest) -> PathBuf {
         let hex = blake3::Hash::from(*digest).to_hex();
         let mut name = hex.to_string();
@@ -283,100 +375,213 @@ impl Attic {
         self.dir.join("v1").join(kind).join(&hex[..2]).join(name)
     }
 
-    /// Only a directory that is there is used: where the disk isn't mounted
-    /// that it is on, nothing is written below its name. Whoever could write
-    /// to it could have the caller's builds use what they put there.
-    pub fn check(&self) -> Result<()> {
-        let meta = fs::metadata(&self.dir)
+    fn root(&self) -> Result<Directory> {
+        let root = Directory::open(&self.dir)
             .with_context(|| format!("{} can't be used", self.dir.display()))?;
-        ensure!(meta.is_dir(), "{} is not a directory", self.dir.display());
         ensure!(
-            // SAFETY: it takes nothing and always succeeds.
-            meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
+            ours(&fs::metadata(root.anchored())?),
             "{} can be written to by others",
             self.dir.display()
         );
+        Ok(root)
+    }
+
+    /// The directory name and uid alone cannot distinguish an attic
+    /// from somebody's project or a file remote. An older attic has
+    /// the empty writer lock and a 16-byte cursor named for this cache.
+    fn existing(&self, root: &Directory) -> Result<Option<Directory>> {
+        let lock = root.anchored().join("lock");
+        let old_lock = || fs::symlink_metadata(&lock).is_ok_and(|m| own_file(&m) && m.len() == 0);
+        let data = match child(root, "v1", false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                for entry in root.entries()? {
+                    ensure!(
+                        entry?.file_name() == "lock" && old_lock(),
+                        "choose an empty directory for the attic at {}",
+                        self.dir.display()
+                    );
+                }
+                return Ok(None);
+            }
+            other => other?,
+        };
+        let mark = data.anchored().join(OWNER);
+        let recognized = match fs::symlink_metadata(&mark) {
+            Ok(meta) => {
+                own_file(&meta)
+                    && crate::kept::read_bounded(&mark, 32).as_deref()
+                        == Some(self.cache.as_bytes())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && old_lock() => {
+                child(&data, "cursors", false).is_ok_and(|cursors| {
+                    let cursor = cursors.anchored().join(&self.cache);
+                    fs::symlink_metadata(cursor).is_ok_and(|m| own_file(&m) && m.len() == 16)
+                })
+            }
+            _ => false,
+        };
+        ensure!(
+            recognized,
+            "no attic for this cache at {}",
+            self.dir.display()
+        );
+        Ok(Some(data))
+    }
+
+    fn data(&self) -> Result<Directory> {
+        self.existing(&self.root()?)?.context("the attic is empty")
+    }
+
+    /// Only an existing attic can supply results. Never initialize a
+    /// missing directory during a build, e.g. when a disk isn't mounted.
+    pub fn check(&self) -> Result<()> {
+        self.data().map(drop)
+    }
+
+    pub fn create(&self) -> Result<()> {
+        make_directory(&self.dir)?;
+        if self.lock()?.is_none() {
+            self.check()?;
+        }
         Ok(())
     }
 
-    /// The directory a person named, made if it isn't there.
-    pub fn create(&self) -> Result<()> {
-        make_directory(&self.dir)?;
-        self.check()
-    }
-
-    /// Held by whoever adds to the directory or removes from it.
-    fn lock(&self) -> Result<Option<File>> {
-        self.check()?;
+    fn writer(root: &Directory) -> Result<Option<File>> {
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.dir.join("lock"))?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.anchored().join("lock"))?;
+        let meta = lock.metadata()?;
+        ensure!(own_file(&meta) && meta.len() == 0, "not an attic lock");
         // SAFETY: the descriptor is open.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(lock));
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            return match error.kind() {
+                io::ErrorKind::WouldBlock => Ok(None),
+                _ => Err(error.into()),
+            };
         }
-        let error = io::Error::last_os_error();
-        match error.kind() {
-            io::ErrorKind::WouldBlock => Ok(None),
-            _ => Err(error.into()),
+        Ok(Some(lock))
+    }
+
+    /// Serialize initialization with the same lock older writers take.
+    fn lock(&self) -> Result<Option<(File, Directory)>> {
+        let root = self.root()?;
+        self.existing(&root)?;
+        let Some(lock) = Self::writer(&root)? else {
+            return Ok(None);
+        };
+        let data = match self.existing(&root)? {
+            Some(data) => data,
+            None => {
+                // Never adopt a tree another program supplied since we
+                // checked for an empty attic.
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(root.anchored().join("v1"))?;
+                child(&root, "v1", false)?
+            }
+        };
+        let mark = data.anchored().join(OWNER);
+        if matches!(fs::symlink_metadata(&mark), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            let mut tmp = tempfile::NamedTempFile::new_in(data.anchored())?;
+            tmp.write_all(self.cache.as_bytes())?;
+            tmp.persist_noclobber(mark)?;
         }
+        Ok(Some((lock, data)))
     }
 
-    /// How far the results of this cache were looked through.
-    fn cursor(&self, cache: &Path) -> PathBuf {
-        let of = blake3::hash(cache.as_os_str().as_encoded_bytes()).to_hex();
-        self.dir.join("v1/cursors").join(&of[..32])
-    }
-
-    fn size_file(&self) -> PathBuf {
-        self.dir.join("v1/size")
-    }
-
-    /// The room its files take, as last counted.
     pub fn size(&self) -> Option<u64> {
-        fs::read_to_string(self.size_file())
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        let data = self.data().ok()?;
+        stored_size(&data)
     }
 
     /// Whether the copy of a file takes half its size or less.
     pub fn halves(&self, digest: &Digest, size: u64) -> bool {
-        fs::metadata(self.place("objects", digest)).is_ok_and(|meta| meta.len() <= size / 2)
+        let Ok(data) = self.data() else { return false };
+        let Ok((_dir, file)) = item(&data, "objects", digest, false) else {
+            return false;
+        };
+        fs::symlink_metadata(file).is_ok_and(|m| own_file(&m) && m.len() <= size / 2)
     }
 
-    /// Take away a result that can't be used. A tender that finds it in the
-    /// cache again makes another copy.
+    fn discard(&self, kind: &str, digest: &Digest) {
+        if let Ok(data) = self.data()
+            && let Ok((dir, path)) = item(&data, kind, digest, false)
+            && fs::symlink_metadata(&path).is_ok_and(|m| own_file(&m))
+        {
+            let _ = dir.remove_file(&path);
+        }
+    }
+
     pub fn drop_entry(&self, key: &Digest) {
-        let _ = fs::remove_file(self.place("entries", key));
+        self.discard("entries", key);
     }
 
     pub fn drop_object(&self, digest: &Digest) {
-        let _ = fs::remove_file(self.place("objects", digest));
+        self.discard("objects", digest);
     }
 
-    /// Forget everything. Whoever is making a copy at the moment takes it
-    /// away again (`put_away`), because the cache was cleared before.
+    /// Only remove recognized files. A private directory can contain
+    /// unrelated data even after it was initialized by Jato.
     pub fn clear(&self) -> Result<()> {
-        if self.check().is_err() {
+        let Ok(root) = self.root() else { return Ok(()) };
+        let Ok(Some(data)) = self.existing(&root) else {
+            return Ok(());
+        };
+        let idle = Self::writer(&root)?;
+        for kind in KINDS {
+            let Ok(dir) = child(&data, kind, false) else {
+                continue;
+            };
+            for n in 0..SHARDS {
+                let shard = format!("{n:02x}");
+                let Ok(bucket) = child(&dir, &shard, false) else {
+                    continue;
+                };
+                visit(&bucket, kind, &shard, |path, _| {
+                    let _ = bucket.remove_file(path);
+                })?;
+                if idle.is_some() {
+                    let _ = fs::remove_dir(dir.anchored().join(shard));
+                }
+            }
+            if idle.is_some() {
+                let _ = fs::remove_dir(data.anchored().join(kind));
+            }
+        }
+        // A running writer checks that its result is still in the
+        // cache before publishing. Do not take away its open directories.
+        if idle.is_none() {
             return Ok(());
         }
-        let old = tempfile::Builder::new()
-            .prefix("cleared-")
-            .tempdir_in(&self.dir)?;
-        match fs::rename(self.dir.join("v1"), old.path().join("v1")) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(old.close()?),
+        if let Ok(cursors) = child(&data, "cursors", false) {
+            let cursor = cursors.anchored().join(&self.cache);
+            if fs::symlink_metadata(&cursor).is_ok_and(|m| own_file(&m) && m.len() == 16) {
+                cursors.remove_file(&cursor)?;
+            }
+            let _ = fs::remove_dir(data.anchored().join("cursors"));
         }
+        if stored_size(&data).is_some() {
+            data.remove_file(Path::new("size"))?;
+        }
+        if data
+            .entries()?
+            .all(|e| e.is_ok_and(|entry| entry.file_name() == OWNER))
+            && data.still_named(&root.anchored().join("v1"))
+        {
+            let _ = data.remove_file(Path::new(OWNER));
+            let _ = fs::remove_dir(root.anchored().join("v1"));
+        }
+        Ok(())
     }
 
     fn put_away(
         &self,
+        data: &Directory,
         store: &Store,
         row: &Row,
         copier: &mut Copier,
@@ -385,7 +590,7 @@ impl Attic {
         if !wanted(row) {
             return Ok(Put::Nothing);
         }
-        let entry = self.place("entries", &row.key);
+        let (_entry_dir, entry) = item(data, "entries", &row.key, true)?;
         let there = fs::symlink_metadata(&entry).ok();
         if there
             .as_ref()
@@ -398,7 +603,7 @@ impl Attic {
         };
         let mut bytes = 0;
         for (digest, packed) in row.objects.iter().zip(packed) {
-            let to = self.place("objects", digest);
+            let (_object_dir, to) = item(data, "objects", digest, true)?;
             if in_use(&to) {
                 continue;
             }
@@ -422,7 +627,7 @@ impl Attic {
                 return Ok(Put::Nothing);
             }
         }
-        self.name(row)?;
+        Self::name(data, row)?;
         Ok(if there.is_some() && bytes == 0 {
             Put::Nothing
         } else {
@@ -431,8 +636,8 @@ impl Attic {
     }
 
     /// Say which command line the result is of, the newest first.
-    fn name(&self, row: &Row) -> Result<()> {
-        let path = self.place("recipes", &row.recipe);
+    fn name(data: &Directory, row: &Row) -> Result<()> {
+        let (_dir, path) = item(data, "recipes", &row.recipe, true)?;
         let hex = blake3::Hash::from(row.key).to_hex();
         let known = crate::kept::read_bounded(&path, 64 << 10).unwrap_or_default();
         let known = String::from_utf8_lossy(&known);
@@ -456,39 +661,37 @@ impl Attic {
         self.most.min(used.saturating_add(spare))
     }
 
-    fn files(&self, shard: usize) -> Vec<Kept> {
+    fn files(data: &Directory, shard: usize, mut each: impl FnMut(&Path, Kept)) {
         let now = SystemTime::now();
-        let mut files = Vec::new();
+        let shard = format!("{shard:02x}");
         for kind in KINDS {
-            let dir = self.dir.join("v1").join(kind).join(format!("{shard:02x}"));
-            for file in fs::read_dir(dir).into_iter().flatten().flatten() {
-                let Ok(meta) = file.metadata() else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
+            let Ok(dir) = child(data, kind, false).and_then(|dir| child(&dir, &shard, false))
+            else {
+                continue;
+            };
+            let _ = visit(&dir, kind, &shard, |path, meta| {
                 let age = meta
                     .modified()
                     .ok()
                     .and_then(|at| now.duration_since(at).ok())
                     .unwrap_or_default();
-                files.push(Kept {
-                    age: if meta.len() < SMALL { age / 4 } else { age },
-                    bytes: meta.blocks() * 512,
-                    path: file.path(),
-                });
-            }
+                each(
+                    path,
+                    Kept {
+                        age: if meta.len() < SMALL { age / 4 } else { age },
+                        bytes: meta.blocks() * 512,
+                    },
+                );
+            });
         }
-        files
     }
 
     /// The files of a few directories from `first` on, or of all of them
     /// where there are few files, and how many directories that were.
-    fn sample(&self, first: usize) -> (Vec<Kept>, usize) {
+    fn sample(data: &Directory, first: usize) -> (Vec<Kept>, usize) {
         let mut files = Vec::new();
         for i in 0..SHARDS {
-            files.extend(self.files(nth_shard(first, i)));
+            Self::files(data, nth_shard(first, i), |_, file| files.push(file));
             if files.len() >= SAMPLE {
                 return (files, i + 1);
             }
@@ -497,18 +700,18 @@ impl Attic {
     }
 
     /// The room its files take.
-    fn estimate(&self) -> u64 {
-        let (files, shards) = self.sample(rand_byte().into());
+    fn estimate(data: &Directory) -> u64 {
+        let (files, shards) = Self::sample(data, rand_byte().into());
         files.iter().map(|file| file.bytes).sum::<u64>() / shards as u64 * SHARDS as u64
     }
 
     /// Take away what was used longest ago until the rest fits. A build that
     /// ends stops it, and what it has done by then is done. Returns how many
     /// files went and what is left.
-    fn trim(&self, size: u64, room: u64, stop: &AtomicBool) -> Result<(u64, u64)> {
+    fn trim(data: &Directory, size: u64, room: u64, stop: &AtomicBool) -> Result<(u64, u64)> {
         let excess = size.saturating_sub(room / 100 * 95);
         let first = usize::from(rand_byte());
-        let (mut sample, _) = self.sample(first);
+        let (mut sample, _) = Self::sample(data, first);
         sample.sort_unstable_by_key(|file| std::cmp::Reverse(file.age));
         let sampled: u64 = sample.iter().map(|file| file.bytes).sum();
         let share = sampled as f64 * (excess as f64 / size.max(1) as f64);
@@ -523,20 +726,20 @@ impl Attic {
         }
         let (mut removed, mut freed, mut left) = (0, 0, 0);
         for i in 0..SHARDS {
-            for file in self.files(nth_shard(first, i)) {
-                if file.age >= oldest && freed < excess && fs::remove_file(&file.path).is_ok() {
+            Self::files(data, nth_shard(first, i), |path, file| {
+                if file.age >= oldest && freed < excess && fs::remove_file(path).is_ok() {
                     freed += file.bytes;
                     removed += 1;
                 } else {
                     left += file.bytes;
                 }
-            }
+            });
             if stop.load(Ordering::Acquire) {
                 left = size.saturating_sub(freed);
                 break;
             }
         }
-        put_bytes(&self.size_file(), left.to_string().as_bytes())?;
+        put_bytes(&data.anchored().join("size"), left.to_string().as_bytes())?;
         Ok((removed, left))
     }
 
@@ -544,20 +747,21 @@ impl Attic {
     /// is over, or with `once` until there is nothing left to look at.
     /// `None` where another process does it.
     fn tend(&self, store: &Store, stop: &AtomicBool, once: bool) -> Result<Option<Tally>> {
-        let Some(_lock) = self.lock()? else {
+        let Some((_lock, data)) = self.lock()? else {
             return Ok(None);
         };
         let mut tally = Tally::default();
-        let cursor = self.cursor(&store.dir);
+        let cursors = child(&data, "cursors", true)?;
+        let cursor = cursors.anchored().join(&self.cache);
         let mut at: [u8; 16] = crate::kept::read_bounded(&cursor, 16)
             .and_then(|bytes| bytes.try_into().ok())
             .unwrap_or([0; 16]);
-        let mut size = self.size().unwrap_or_else(|| self.estimate());
+        let mut size = stored_size(&data).unwrap_or_else(|| Self::estimate(&data));
         let mut copier = Copier::new()?;
         while !stop.load(Ordering::Acquire) {
             let room = self.room(size);
             if size > room {
-                let (removed, left) = self.trim(size, room, stop)?;
+                let (removed, left) = Self::trim(&data, size, room, stop)?;
                 tally.removed += removed;
                 size = left;
                 if size > self.room(size) {
@@ -573,7 +777,7 @@ impl Attic {
             let done = rows.is_empty();
             let before = (at, size);
             for row in &rows {
-                match self.put_away(store, row, &mut copier, stop)? {
+                match self.put_away(&data, store, row, &mut copier, stop)? {
                     Put::Nothing => (),
                     Put::Copied(bytes) => {
                         tally.results += 1;
@@ -592,7 +796,7 @@ impl Attic {
                 }
             }
             if size != before.1 {
-                put_bytes(&self.size_file(), size.to_string().as_bytes())?;
+                put_bytes(&data.anchored().join("size"), size.to_string().as_bytes())?;
             }
             if at != before.0 {
                 // Whoever goes on from here looks at the last minutes again.
@@ -771,6 +975,101 @@ mod tests {
     }
 
     #[test]
+    fn a_private_directory_with_a_v1_tree_is_not_an_attic() -> Result<()> {
+        let mut b = bench()?;
+        let project = b.out.join("project");
+        make_directory(&project.join("v1"))?;
+        let keep = project.join("v1/keep");
+        fs::write(&keep, "my work")?;
+        let path = project.to_str().unwrap();
+        assert!(b.store.set_attic(Some((path, None))).is_err());
+        assert_eq!(b.store.attic().unwrap().directory(), b.attic.directory());
+        // An environment override or an old setting can name the same
+        // directory without passing through the configuration command.
+        let other = Attic::new(path, Some(0), &b.store.dir)?;
+        assert!(other.check().is_err());
+        assert!(other.tend(&b.store, &AtomicBool::new(false), true).is_err());
+        other.clear()?;
+        assert_eq!(fs::read(&keep)?, b"my work");
+        assert!(!project.join("lock").exists());
+        assert!(!project.join("v1").join(OWNER).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_attic_belongs_to_the_cache_named_by_its_cursor() -> Result<()> {
+        let mut b = bench()?;
+        let key = b.result("Rust compiler", 1, &[b"kept".to_vec()])?;
+        fill(&mut b.store)?;
+        let owner = b.attic.dir.join("v1").join(OWNER);
+        fs::remove_file(&owner)?;
+        let other = Attic::new(b.attic.dir.to_str().unwrap(), None, &b.out)?;
+        assert!(other.create().is_err());
+        other.clear()?;
+        b.store.retire(&key);
+        assert!(b.pull(1));
+        fill(&mut b.store)?;
+        assert_eq!(fs::read(&owner)?, b.attic.cache.as_bytes());
+        assert!(other.check().is_err());
+        other.clear()?;
+        // A damaged marker cannot be downgraded to a cursor-only attic.
+        fs::write(&owner, b"damaged")?;
+        assert!(b.attic.check().is_err());
+        b.attic.clear()?;
+        assert!(b.attic.place("entries", &key).is_file());
+        fs::write(&owner, b.attic.cache.as_bytes())?;
+        // A local budget of zero can still use the larger store.
+        b.store.set_budget(Some(0))?;
+        b.store.prune(None)?;
+        assert!(b.attic.place("entries", &key).is_file());
+        b.store.prune(Some(0))?;
+        assert!(!owner.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_during_a_copy_keeps_the_writers_open_directories() -> Result<()> {
+        let mut b = bench()?;
+        let key = b.result("Rust compiler", 1, &[b"file".to_vec()])?;
+        fill(&mut b.store)?;
+        let (_lock, data) = b.attic.lock()?.unwrap();
+        let (shard, path) = item(&data, "entries", &key, false)?;
+        assert!(path.is_file());
+        b.store.prune(Some(0))?;
+        assert!(!path.exists());
+        assert!(shard.still_named(b.attic.place("entries", &key).parent().unwrap()));
+        b.attic.check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn eviction_and_clear_preserve_unknown_files_and_never_follow_a_shard() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let b = bench()?;
+        let data = b.attic.data()?;
+        let object = b.attic.place("objects", &[1; 32]);
+        let shard = object.parent().unwrap();
+        make_directory(shard)?;
+        put_bytes(&object, &b"object".repeat(8192))?;
+        let user = shard.join("user-data");
+        fs::write(&user, b"keep")?;
+        let outside = b.out.join("elsewhere");
+        make_directory(&outside)?;
+        let redirected = b.attic.place("objects", &[2; 32]);
+        symlink(&outside, redirected.parent().unwrap())?;
+        fs::write(&redirected, b"also keep")?;
+        assert!(item(&data, "objects", &[2; 32], true).is_err());
+        b.attic.drop_object(&[2; 32]);
+        let size = Attic::estimate(&data);
+        Attic::trim(&data, size, 0, &AtomicBool::new(false))?;
+        assert!(!object.exists());
+        b.attic.clear()?;
+        assert_eq!(fs::read(user)?, b"keep");
+        assert_eq!(fs::read(redirected)?, b"also keep");
+        Ok(())
+    }
+
+    #[test]
     fn what_the_cache_gives_up_comes_back() -> Result<()> {
         let mut b = bench()?;
         let small = b"a small file".to_vec();
@@ -853,7 +1152,10 @@ mod tests {
                 // for an hour.
                 assert_eq!(fill(&mut b.store)?.results, 0, "{damage}");
                 age(&entry, 2)?;
-                put_bytes(&b.attic.cursor(&b.store.dir), &[0; 16])?;
+                put_bytes(
+                    &b.attic.dir.join("v1/cursors").join(&b.attic.cache),
+                    &[0; 16],
+                )?;
             }
             assert_eq!(fill(&mut b.store)?.results, 1, "{damage}");
             b.store.retire(&key);
@@ -865,10 +1167,12 @@ mod tests {
     #[test]
     fn what_was_used_longest_ago_goes_first() -> Result<()> {
         let b = bench()?;
+        let data = b.attic.data()?;
         let never = AtomicBool::new(false);
         let put = |n: u16, len: usize, hours: u64| -> Result<PathBuf> {
             let digest = *blake3::hash(&n.to_le_bytes()).as_bytes();
             let path = b.attic.place("objects", &digest);
+            make_directory(path.parent().unwrap())?;
             put_bytes(&path, &vec![0x5a; len])?;
             age(&path, hours)?;
             Ok(path)
@@ -882,13 +1186,13 @@ mod tests {
         }
         // A small one counts as a quarter of its age.
         let small = put(200, 9000, 60)?;
-        let all: u64 = (0..SHARDS)
-            .flat_map(|i| b.attic.files(i))
-            .map(|f| f.bytes)
-            .sum();
-        assert!(all.abs_diff(b.attic.estimate()) <= SHARDS as u64);
+        let mut all = 0u64;
+        for i in 0..SHARDS {
+            Attic::files(&data, i, |_, file| all += file.bytes);
+        }
+        assert!(all.abs_diff(Attic::estimate(&data)) <= SHARDS as u64);
         let room = all / 2;
-        let (removed, left) = b.attic.trim(all, room, &never)?;
+        let (removed, left) = Attic::trim(&data, all, room, &never)?;
         assert!(removed >= 40 && left <= room, "{removed} {left} {room}");
         assert_eq!(b.attic.size(), Some(left));
         assert!(new.iter().filter(|path| path.exists()).count() >= 36);
@@ -896,7 +1200,7 @@ mod tests {
         assert!(small.exists());
         // A build that is over stops it, and the size stays what is known.
         let over = AtomicBool::new(true);
-        let (_, left) = b.attic.trim(left, room / 2, &over)?;
+        let (_, left) = Attic::trim(&data, left, room / 2, &over)?;
         assert_eq!(b.attic.size(), Some(left));
         assert!(new.iter().any(|path| path.exists()));
         Ok(())

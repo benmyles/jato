@@ -4265,7 +4265,7 @@ impl Store {
                 (std::str::from_utf8(dir).ok()?.to_owned(), most.or(stored))
             }
         };
-        match crate::attic::Attic::new(&dir, most) {
+        match crate::attic::Attic::new(&dir, most, &self.dir) {
             Ok(attic) => Some(attic),
             Err(e) => {
                 crate::command::log("attic", format_args!("not used: {e:#}"));
@@ -4276,23 +4276,28 @@ impl Store {
 
     /// Remember a directory for what this cache gives up, or none.
     pub fn set_attic(&mut self, attic: Option<(&str, Option<u64>)>) -> Result<()> {
+        let next = if let Some((dir, most)) = attic {
+            let attic = crate::attic::Attic::new(dir, most, &self.dir)?;
+            attic.create()?;
+            Some(attic)
+        } else {
+            None
+        };
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "set_remote")?;
         for name in [&b"attic"[..], b"attic_max"] {
             let _ = wg.tx.del(self.tables.settings, name)?;
         }
-        self.attic = None;
-        if let Some((dir, most)) = attic {
-            let attic = crate::attic::Attic::new(dir, most)?;
-            attic.create()?;
+        if let Some(attic) = &next {
             let name = attic
                 .directory()
                 .to_str()
                 .context("the directory's name must be UTF-8")?;
             wg.tx.put(self.tables.settings, b"attic", name.as_bytes())?;
             index::set_u64_setting(&mut wg.tx, &self.tables, b"attic_max", attic.most())?;
-            self.attic = Some(attic);
         }
-        wg.commit_synced(&self.env, &self.stamps)
+        wg.commit_synced(&self.env, &self.stamps)?;
+        self.attic = next;
+        Ok(())
     }
 
     /// The results last used after this place in their order, or at it.
@@ -9497,7 +9502,10 @@ impl Store {
         if limit == 0 {
             // Whoever clears the cache means all it knew, wherever it is.
             crate::kept::forget_all(&dir)?;
-            if let Some(attic) = &self.attic {
+            // A local budget of zero is not a request to clear another disk.
+            if requested == Some(0)
+                && let Some(attic) = &self.attic
+            {
                 attic.clear()?;
             }
         }
