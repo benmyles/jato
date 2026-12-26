@@ -1408,6 +1408,21 @@ impl Output {
         self.mode & Self::SINGLE_LINK != 0
     }
 
+    /// Whether a compiler leaves such a file under `mask`. rustc and the
+    /// linkers keep the mode a file was made with, so it says which mask
+    /// that was. Masks that differ only in who may run a file show in
+    /// programs alone. A linker of somebody's own that gives programs
+    /// another mode is taken for another mask: its builds are then put
+    /// back compilation by compilation.
+    pub(crate) fn fits_umask(&self, mask: u32) -> bool {
+        let mode = self.mode & 0o777;
+        match mode & 0o700 {
+            0o600 => mode == 0o666 & !mask,
+            0o700 => mode == 0o777 & !mask,
+            _ => true,
+        }
+    }
+
     /// Translate an output's recorded permission bits from `from_mask` to
     /// `to_mask` when the compiler asked for ordinary creation modes (`0666`
     /// or `0777` less the process mask) and no special bits. Preserves
@@ -2663,16 +2678,9 @@ fn input_threads(inputs: usize, available: usize) -> usize {
 
 impl Manifest {
     /// Whether the compilers of this build made their files under `mask`.
-    /// rustc leaves a file the mode it was made with, so what it wrote says
-    /// which mask that was: its lists of sources, descriptions, archives.
-    /// Programs are a linker's, which can give them any mode, and say
-    /// nothing here.
     pub(crate) fn made_under(&self, mask: u32) -> bool {
         let mut wrote = self.parts.iter().flat_map(|part| &part.outputs);
-        wrote.all(|&at| {
-            let mode = self.outputs[at as usize].mode & 0o777;
-            mode & 0o700 != 0o600 || mode == 0o666 & !mask
-        })
+        wrote.all(|&at| self.outputs[at as usize].fits_umask(mask))
     }
 
     /// Translate every output's recorded permission bits from `from_mask` to
@@ -4744,14 +4752,6 @@ impl Manifest {
     pub fn pin_build_env(&mut self, roots: &Roots, placed_targets: bool, said_alike: bool) -> bool {
         let mut any = false;
         for (name, value) in &self.env {
-            if placed_targets
-                && matches!(
-                    name.as_slice(),
-                    b"CARGO_TARGET_DIR" | b"CARGO_BUILD_TARGET_DIR"
-                )
-            {
-                continue;
-            }
             if said_alike && name == TARGET_DIR {
                 continue;
             }
@@ -4759,6 +4759,19 @@ impl Manifest {
                 continue;
             }
             let Some(value) = value else { continue };
+            // The parts that are tied to a place answer for the name of the
+            // target directory. Where Cargo was given another one, the
+            // variable names some other place in the checkout, and nobody
+            // answers for that.
+            if placed_targets
+                && matches!(
+                    name.as_slice(),
+                    b"CARGO_TARGET_DIR" | b"CARGO_BUILD_TARGET_DIR"
+                )
+                && !crate::roots::marks_root(value, WORK)
+            {
+                continue;
+            }
             for id in [WORK, crate::roots::TARGET] {
                 if crate::roots::marks_root(value, id)
                     && let Some(path) = roots.path(id)
@@ -5301,12 +5314,15 @@ impl Manifest {
                             })
                     })
                 };
-                if !assigned_target
-                    && !here.elsewhere
+                // The parts of a build answer for the target directory alone.
+                // A variable that names another place in the checkout, as it
+                // does beside `--target-dir`, told every compiler that place.
+                if !here.elsewhere
                     && !(name == LIBRARY_PATH && (self.loader_only || here.compiler))
                     && let Some(value) = recorded
                     && [WORK, crate::roots::TARGET].into_iter().any(|id| {
                         crate::roots::marks_root(value, id)
+                            && !(assigned_target && id == crate::roots::TARGET)
                             && !shown(id)
                             && !self.pins.iter().any(|(known, path)| {
                                 *known == id && Some(path.as_path()) == here.roots.path(id)

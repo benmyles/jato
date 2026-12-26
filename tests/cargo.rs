@@ -3335,7 +3335,10 @@ fn an_empty_target_gets_its_own_umask_after_a_mixed_build() {
             for rel in files_of(&target) {
                 let ext = rel.extension().and_then(|e| e.to_str());
                 if matches!(ext, Some("rlib" | "rmeta")) {
-                    let mode = fs::metadata(target.join(&rel)).unwrap().permissions().mode();
+                    let mode = fs::metadata(target.join(&rel))
+                        .unwrap()
+                        .permissions()
+                        .mode();
                     assert_eq!(
                         mode & 0o777,
                         0o666 & !second,

@@ -15858,6 +15858,11 @@ impl NotRested {
         }
     }
 
+    fn replaced(&mut self, job: &Job, path: &Path) {
+        let path = path.display();
+        self.say(job, format_args!("{path} is another file now"));
+    }
+
     fn missing(&mut self, job: &Job, manifest: &Manifest, placed: &[bool]) {
         let first = placed.iter().position(|placed| !placed);
         let count = placed.iter().filter(|placed| !**placed).count();
@@ -15876,6 +15881,47 @@ impl NotRested {
             ),
         );
     }
+}
+
+/// A file a compiler or a build script of this build wrote that is another
+/// one now, or one where Cargo keeps what they said. Cargo makes again what
+/// is missing. What somebody replaced it can take for right by its times, a
+/// source put back with an old time for one, and a record of that would
+/// hold the other file. What Cargo itself tells fresh from stale by may
+/// differ, and so may a second name it gave a file: it sees to both. The
+/// messages of a compiler it never misses: without them it says nothing.
+fn replaced_since(job: &Job, manifest: &Manifest, placed: &[bool]) -> Option<PathBuf> {
+    if placed.iter().all(|placed| *placed) {
+        return None;
+    }
+    let compiled = manifest.parts.iter().flat_map(|part| &part.outputs);
+    let written = manifest.scripts.iter().flat_map(|script| &script.outputs);
+    let theirs: HashSet<u32> = compiled.chain(written).copied().collect();
+    let gone = |path: &Path| matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    let mut outputs = manifest.outputs.iter().enumerate();
+    outputs.find_map(|(at, output)| {
+        if placed[at] {
+            return None;
+        }
+        let unit = said_by_a_compiler(&output.path);
+        if unit.is_none()
+            && script_transcript(&output.path) != Some("script_stdout")
+            && (!theirs.contains(&(at as u32)) || is_nested_cargo_metadata(&output.path))
+        {
+            return None;
+        }
+        let path = job.roots.join(output.root, &output.path)?;
+        // Cargo takes no unit for fresh that has no record of its name.
+        let fresh = unit.is_some_and(|unit| !gone(&path.with_file_name(unit)));
+        (fresh || !gone(&path)).then_some(path)
+    })
+}
+
+/// The unit whose compiler's messages Cargo keeps in this file, by the name
+/// of its record beside it.
+fn said_by_a_compiler(path: &Path) -> Option<&OsStr> {
+    let unit = (path.file_name()?.as_bytes()).strip_prefix(b"output-")?;
+    in_fingerprint_dir(path).then(|| OsStr::from_bytes(unit))
 }
 
 /// The locks of the Cargo a script of this build started in a directory
@@ -16123,6 +16169,10 @@ fn rest_on_over_stale(
             turned_down.missing(job, &manifest, &placed);
             continue;
         }
+        if let Some(path) = replaced_since(job, &manifest, &placed) {
+            turned_down.replaced(job, &path);
+            continue;
+        }
         // Cargo may select different primary packages this time. Score
         // only the files a continuation would leave in place after
         // dropping the readers of that marker that are not known to be
@@ -16250,8 +16300,8 @@ pub(crate) struct Chosen {
 
 /// Whether nothing Cargo is configured with could give `clippy` another
 /// meaning than Clippy's, which hands the arguments before `--` to
-/// `cargo check`. A mention of an alias or of another file to take in
-/// counts wherever it stands, and so does anything that cannot be read.
+/// `cargo check`. Settings that take in what Jato doesn't follow might,
+/// and so might any that cannot be read.
 fn clippy_unaliased(request: &Request, args: &[OsString]) -> bool {
     let told = |arg: &OsString| {
         let arg = arg.as_bytes();
@@ -16274,11 +16324,8 @@ fn clippy_unaliased(request: &Request, args: &[OsString]) -> bool {
         for name in ["config.toml", "config"] {
             match fs::read(dir.join(name)) {
                 Ok(text) => {
-                    let text = crate::settings::to_look_through(&dir, text);
-                    if memchr::memchr(b'\\', &text).is_some()
-                        || memchr::memmem::find(&text, b"alias").is_some()
-                        || memchr::memmem::find(&text, b"include").is_some()
-                    {
+                    let (text, more) = crate::settings::to_look_through(&dir, text);
+                    if more || crate::settings::renames_clippy(&text) {
                         return false;
                     }
                 }
@@ -16704,6 +16751,10 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         let there = placed.iter().filter(|placed| **placed).count();
         if there * 2 < placed.len() || (whole && there != placed.len()) {
             turned_down.missing(job, &manifest, &placed);
+            continue;
+        }
+        if let Some(path) = replaced_since(job, &manifest, &placed) {
+            turned_down.replaced(job, &path);
             continue;
         }
         // Prefer the up-to-date build in this target directory that covers the
@@ -30460,6 +30511,13 @@ mod tests {
         .unwrap();
         assert!(said(&work.join("member"), &["clippy"]).is_none());
         assert!(said(&work, &["check"]).is_some());
+        // An alias of another name says nothing of Clippy.
+        fs::write(
+            work.join(".cargo/config.toml"),
+            "[alias]\nlint = 'clippy --tests -- --include-ignored'\n",
+        )
+        .unwrap();
+        assert_eq!(said(&work, &["clippy"]).unwrap().said, clippy.said);
     }
 
     #[test]

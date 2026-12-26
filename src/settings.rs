@@ -104,8 +104,15 @@ pub(crate) fn followed(dir: &Path, name: &str, text: &str) -> Option<(toml::Tabl
     (!there || cargo_follows()).then_some((table, files.taken))
 }
 
+/// Whether the word is there at all, or could be, a letter of it written
+/// by its number.
+fn may_name(text: &[u8]) -> bool {
+    memchr::memmem::find(text, INCLUDE.as_bytes()).is_some()
+        || memchr::memchr(b'\\', text).is_some()
+}
+
 fn named(text: &str) -> Option<toml::Table> {
-    if !text.contains(INCLUDE) {
+    if !may_name(text.as_bytes()) {
         return None;
     }
     let table = text.parse::<toml::Table>().ok()?;
@@ -141,15 +148,41 @@ pub(crate) fn names_a_stranger(dir: &Path) -> bool {
 }
 
 /// What a reader that looks for words in the settings of `dir` has to look
-/// through, given the bytes of one of the two files.
-pub(crate) fn to_look_through(dir: &Path, bytes: Vec<u8>) -> Vec<u8> {
-    if memchr::memmem::find(&bytes, INCLUDE.as_bytes()).is_none() {
-        return bytes;
+/// through, given the bytes of one of the two files, and whether they take
+/// in what Jato doesn't follow. The word alone says nothing of that: it is
+/// in `--include-ignored`, which an alias may hold.
+pub(crate) fn to_look_through(dir: &Path, bytes: Vec<u8>) -> (Vec<u8>, bool) {
+    if !may_name(&bytes) {
+        return (bytes, false);
     }
     match read(dir) {
-        Ok(Some((_, text))) => text.into_bytes(),
-        _ => bytes,
+        Ok(Some((_, text))) => {
+            let more = may_name(text.as_bytes())
+                && (text.parse::<toml::Table>())
+                    .map_or(true, |settings| settings.contains_key(INCLUDE));
+            (text.into_bytes(), more)
+        }
+        _ => (bytes, true),
     }
+}
+
+/// Whether these settings give `cargo clippy` a meaning of their own, or
+/// might. Cargo knows its own commands before any alias, and Clippy is none.
+pub(crate) fn renames_clippy(text: &[u8]) -> bool {
+    if ![&b"alias"[..], b"\\"]
+        .iter()
+        .any(|word| memchr::memmem::find(text, word).is_some())
+    {
+        return false;
+    }
+    let settings = std::str::from_utf8(text)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok());
+    settings.is_none_or(|settings| {
+        settings.get("alias").is_some_and(|alias| {
+            (alias.as_table()).is_none_or(|aliases| aliases.contains_key("clippy"))
+        })
+    })
 }
 
 struct Files<'a> {
@@ -588,8 +621,8 @@ term.quiet = true
             }]
         );
         let bytes = std::fs::read(dir.path().join("config.toml")).unwrap();
-        let through = to_look_through(dir.path(), bytes);
-        assert!(memchr::memmem::find(&through, b"include").is_none());
+        let (through, more) = to_look_through(dir.path(), bytes);
+        assert!(!more && memchr::memmem::find(&through, b"include").is_none());
         std::fs::write(dir.path().join("lane.toml"), "[build]\njobs = 9\n").unwrap();
         let there = taken_in(dir.path());
         assert_eq!(there.len(), 1);
@@ -631,21 +664,49 @@ term.quiet = true
             let (_, text) = read(dir.path()).unwrap().unwrap();
             assert_eq!(text, own);
             assert!(names_a_stranger(dir.path()));
-            assert_eq!(to_look_through(dir.path(), own.into()), own.as_bytes());
+            let (through, more) = to_look_through(dir.path(), own.into());
+            assert!(more && through == own.as_bytes());
         }
     }
 
     #[test]
     fn a_word_that_names_no_file_is_no_include() {
-        let own = "# What the lanes include\n[env]\nWHAT = \"include\"\n";
+        let own = "# What the lanes include\n[env]\nWHAT = \"include\"\n[alias]\nlint = \"test -- --include-ignored\"\n";
         let dir = settings(&[("config.toml", own), ("lane.toml", "[build]\njobs = 9\n")]);
         assert_eq!(read(dir.path()).unwrap().unwrap().1, own);
+        let (through, more) = to_look_through(dir.path(), own.into());
+        assert!(!more && through == own.as_bytes());
+        let odd = "\"inc\\u006cude\" = [\"gone.toml\"]\n";
+        let strange = settings(&[("config.toml", odd)]);
+        assert!(names_a_stranger(strange.path()));
+        assert!(to_look_through(strange.path(), odd.into()).1);
+        // What cannot be read may take in anything.
+        let broken = settings(&[("config.toml", "include\n")]);
+        assert!(to_look_through(broken.path(), "include\n".into()).1);
         assert!(taken_in(dir.path()).is_empty());
         assert!(!names_a_stranger(dir.path()));
         // Cargo reads the one without an ending where both are there.
         std::fs::write(dir.path().join("config"), "[build]\njobs = 1\n").unwrap();
         assert_eq!(read(dir.path()).unwrap().unwrap().0, "config");
         assert!(read(&dir.path().join("nowhere")).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_alias_of_another_name_leaves_clippy_what_it_is() {
+        let renames = |text: &str| renames_clippy(text.as_bytes());
+        assert!(!renames("[build]\njobs = 9\n"));
+        assert!(!renames(
+            "[alias]\nlint = \"clippy --all-targets\"\nt = [\"test\", \"-q\"]\n"
+        ));
+        assert!(!renames("# An alias for clippy = a longer word\n"));
+        assert!(!renames("[env]\nWORDS = \"one\\ttwo\"\n"));
+        assert!(renames("[alias]\nclippy = \"check\"\n"));
+        assert!(renames("alias.clippy = \"check\"\n"));
+        assert!(renames("alias = { \"clip\\u0070y\" = \"check\" }\n"));
+        assert!(renames("\"\\u0061lias\" = { clippy = \"check\" }\n"));
+        // What Cargo turns down may mean anything.
+        assert!(renames("alias = 3\n"));
+        assert!(renames("[alias\n"));
     }
 
     #[cfg(target_os = "linux")]

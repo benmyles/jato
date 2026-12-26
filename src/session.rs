@@ -2324,10 +2324,11 @@ fn may_configure_target(request: &Request) -> bool {
             match std::fs::read(dir.join(name))
                 .map(|bytes| crate::settings::to_look_through(&dir, bytes))
             {
-                Ok(bytes)
-                    if [b"target-dir".as_slice(), b"include", b"\\"]
-                        .iter()
-                        .any(|key| memchr::memmem::find(&bytes, key).is_some()) =>
+                Ok((bytes, more))
+                    if more
+                        || [b"target-dir".as_slice(), b"\\"]
+                            .iter()
+                            .any(|key| memchr::memmem::find(&bytes, key).is_some()) =>
                 {
                     return true;
                 }

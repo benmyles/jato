@@ -6467,6 +6467,35 @@ impl Store {
             todo.clear();
         }
         let left = |i: usize| leave.as_ref().is_some_and(|omit| omit[i]);
+        // A build can rest on what another command made in its target
+        // directory under another umask. There those files are as Cargo
+        // leaves them. Anywhere else a compiler would give them the modes
+        // of this mask.
+        let mask = crate::command::umask();
+        if tree && todo.iter().any(|&i| !manifest.outputs[i].fits_umask(mask)) {
+            if manifest.unparsed_build_tail {
+                let Some(tail) = build_tail else {
+                    return decline("missing_tail", None);
+                };
+                if manifest.decode_tail(tail).is_err() {
+                    *damaged = true;
+                    return decline("invalid_tail", None);
+                }
+            }
+            let todo: HashSet<usize> = todo.iter().copied().collect();
+            let odd = (manifest.parts.iter().flat_map(|part| &part.outputs))
+                .map(|&at| at as usize)
+                .find(|at| todo.contains(at) && !manifest.outputs[*at].fits_umask(mask));
+            if let Some(at) = odd {
+                let why = format!(
+                    "not putting back what was made under another umask, {} first",
+                    dests[at].display()
+                );
+                crate::command::log("cargo", &why);
+                crate::why::event("cargo", &why);
+                return decline("another_umask", None);
+            }
+        }
         // Consult ownership before unlinking a stale compiler output's Cargo
         // copy or replacing a live program with another selection's version.
         // Exact hits in fresh and already matching targets need only the core.
