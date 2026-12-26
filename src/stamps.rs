@@ -973,7 +973,7 @@ impl Header {
     }
 }
 
-type CacheRegKey = (u64, u64, String);
+type CacheRegKey = (crate::own_tree::DirectoryId, String);
 
 fn registry() -> &'static Mutex<HashMap<CacheRegKey, Weak<MmapInner>>> {
     static REG: OnceLock<Mutex<HashMap<CacheRegKey, Weak<MmapInner>>>> = OnceLock::new();
@@ -1089,7 +1089,7 @@ impl StampCache {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let dmeta = fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
         let name = "stamps-v3.cache".to_owned();
-        let reg_key = (dmeta.dev(), dmeta.ino(), name.clone());
+        let reg_key = (crate::own_tree::directory_id(&dmeta), name.clone());
 
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = reg.get(&reg_key).and_then(Weak::upgrade) {
@@ -1180,6 +1180,11 @@ impl StampCache {
         });
         reg.insert(reg_key, Arc::downgrade(&inner));
         Ok(Self { inner })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_file(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     #[inline]

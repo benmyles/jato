@@ -29,6 +29,20 @@ fn wanted() -> bool {
     std::env::var_os("JATO_SUBVOLUME").is_none_or(|v| v != "0")
 }
 
+/// Which directory this is, for as long as a process keeps what it opened
+/// there. A device number and an inode don't say it: a subvolume that is
+/// removed gives its number to the next one at once, also while files of it
+/// are open, and the top of every subvolume is the same inode.
+pub(crate) type DirectoryId = (u64, u64, u128);
+
+pub(crate) fn directory_id(meta: &fs::Metadata) -> DirectoryId {
+    use std::os::unix::fs::MetadataExt;
+    let made = (meta.created().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos());
+    (meta.dev(), meta.ino(), made)
+}
+
 /// As `fs::create_dir`, with a tree of its own where that is possible.
 /// Returns whether the directory has one.
 pub(crate) fn create_dir(dir: &Path) -> io::Result<bool> {
@@ -768,6 +782,49 @@ mod tests {
 
     fn top(dir: &Path) -> bool {
         fs::symlink_metadata(dir).unwrap().ino() == 256
+    }
+
+    /// The index and the stamps of a cache are opened once in a process. One
+    /// whose directory is gone must not be taken for the next, which can
+    /// have both its numbers.
+    #[test]
+    fn a_new_directory_is_not_the_removed_one_whose_numbers_it_has() {
+        use crate::mdbx::{Env, Geometry};
+        use crate::stamps::StampCache;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        let numbers = |dir: &Path| {
+            let meta = fs::metadata(dir).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        // Another test can have the number by then.
+        for _ in 0..40 {
+            if !create_dir(&dir).unwrap() {
+                return;
+            }
+            let path = dir.join("index.mdbx");
+            let index = Env::open(&path, Geometry::default()).unwrap();
+            let stamps = StampCache::open(&dir).unwrap();
+            let was = numbers(&dir);
+            fs::remove_dir_all(&dir).unwrap();
+            assert!(create_dir(&dir).unwrap());
+            let new_index = Env::open(&path, Geometry::default()).unwrap();
+            let new_stamps = StampCache::open(&dir).unwrap();
+            assert!(!index.same_index(&new_index));
+            assert!(!stamps.same_file(&new_stamps));
+            // What is there is still opened once, whoever leaves first.
+            drop((index, stamps));
+            let again = Env::open(&path, Geometry::default()).unwrap();
+            assert!(new_index.same_index(&again));
+            assert!(new_stamps.same_file(&StampCache::open(&dir).unwrap()));
+            let same = numbers(&dir) == was;
+            drop((new_index, again, new_stamps));
+            fs::remove_dir_all(&dir).unwrap();
+            if same {
+                return;
+            }
+        }
+        panic!("no subvolume had the number of the one before");
     }
 
     /// mold asks for the room of a whole program at once, and Btrfs writes

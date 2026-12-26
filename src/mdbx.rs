@@ -14,7 +14,6 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
 use std::marker::PhantomData;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::ptr;
 use std::slice;
@@ -195,7 +194,7 @@ impl Default for Geometry {
     }
 }
 
-type EnvRegistryKey = (u64, u64, String);
+type EnvRegistryKey = (crate::own_tree::DirectoryId, String);
 
 #[derive(Default)]
 struct Registry {
@@ -355,7 +354,7 @@ impl Env {
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow!("non-UTF-8 mdbx filename {}", path.display()))?
             .to_owned();
-        let reg_key = (pmeta.dev(), pmeta.ino(), fname);
+        let reg_key = (crate::own_tree::directory_id(&pmeta), fname);
 
         let c_path = CString::new(path.as_os_str().as_bytes())
             .context("mdbx path contains interior NUL byte")?;
@@ -1583,7 +1582,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opening.mdbx");
         let meta = dir.path().metadata().unwrap();
-        let key = (meta.dev(), meta.ino(), "opening.mdbx".to_owned());
+        let key = (
+            crate::own_tree::directory_id(&meta),
+            "opening.mdbx".to_owned(),
+        );
         assert!(registry().acquire(&key, false).unwrap().is_none());
         assert!(Env::open_idle(&path).is_err());
         let other = Env::open(&dir.path().join("other.mdbx"), Geometry::default()).unwrap();
