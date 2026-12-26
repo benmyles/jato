@@ -2482,34 +2482,36 @@ mod imp {
         fn new(line: &[u8], env: &[u8]) -> Self {
             let mut names = HashSet::new();
             let mut home = None;
-            let mut remember = |name: &[u8]| {
-                if let Some(name) = Path::new(OsStr::from_bytes(name)).file_name() {
-                    names.insert(name.to_owned());
-                }
-            };
-            let mut words = line.split(|&c| c == 0).skip(1);
-            while let Some(word) = words.next() {
-                if word == b"--config" {
-                    if let Some(file) = words.next() {
-                        remember(file);
-                    }
-                } else if let Some(file) = word.strip_prefix(b"--config=") {
-                    remember(file);
-                }
-            }
+            Self::configs(&mut names, line.split(|&c| c == 0).skip(1));
             for entry in env.split(|&c| c == 0) {
                 if let Some(value) = entry.strip_prefix(b"CARGO_HOME=") {
                     home = Some(PathBuf::from(OsStr::from_bytes(value)));
-                } else if entry.starts_with(b"CARGO_")
+                } else if entry.starts_with(b"CARGO_ALIAS_")
                     && let Some(value) = entry.splitn(2, |&c| c == b'=').nth(1)
+                    && let Ok(alias) = std::str::from_utf8(value)
                 {
-                    remember(value);
+                    Self::configs(&mut names, alias.split_whitespace().map(str::as_bytes));
                 }
             }
             Self {
                 git_search: build_command(line, env),
                 names,
                 home,
+            }
+        }
+
+        // A Cargo alias can supply --config. Look for it there just
+        // as on the command line.
+        fn configs<'a>(names: &mut HashSet<OsString>, mut words: impl Iterator<Item = &'a [u8]>) {
+            while let Some(word) = words.next() {
+                let file = if word == b"--config" {
+                    words.next()
+                } else {
+                    word.strip_prefix(b"--config=")
+                };
+                if let Some(name) = file.and_then(|f| Path::new(OsStr::from_bytes(f)).file_name()) {
+                    names.insert(name.to_owned());
+                }
             }
         }
 
@@ -2523,6 +2525,30 @@ mod imp {
                         dir.ends_with(".cargo")
                             || self.home.as_ref().is_some_and(|h| dir.ends_with(h))
                     }))
+        }
+    }
+
+    #[test]
+    fn only_settings_names_from_the_environment_belong_to_a_scripts_caller() {
+        let cargo = ScriptCargo::new(
+            b"cargo\0build\0--config\0one\0--config=two\0",
+            b"CARGO_MANIFEST_PATH=/src/Cargo.toml\0CARGO_TARGET_DIR=/target/inner\0\
+              CARGO_PKG_NAME=app\0CARGO_CFG_FEATURE=extra\0CARGO_HOME=/home/c\0\
+              CARGO_ALIAS_QUERY=metadata --config   .cargo-my-lock --config=cfg/three -q\0\
+              CARGO_OTHER=.git\0",
+        );
+        assert!(!cargo.git_search);
+        for name in [
+            "one",
+            "two",
+            ".cargo-my-lock",
+            "three",
+            "/home/c/config.toml",
+        ] {
+            assert!(cargo.named(Path::new(name)), "{name}");
+        }
+        for name in ["Cargo.toml", "inner", "app", "extra", ".git/config"] {
+            assert!(!cargo.named(Path::new(name)), "{name}");
         }
     }
 

@@ -11997,13 +11997,15 @@ fn main() {
     println!("cargo:rerun-if-changed=FILE");
     let mut cmd = Command::new(env::var_os("CARGO").unwrap());
     if "FILE".ends_with(".toml") {
-        cmd.env("CARGO_HOME", Path::new("FILE").parent().unwrap());
+        cmd.env("CARGO_HOME", Path::new("FILE").parent().unwrap()).arg("metadata");
+    } else if "FILE" == ".cargo-my-lock" {
+        cmd.env("CARGO_ALIAS_QUERY", "metadata --config FILE").arg("query");
     } else {
-        cmd.arg("--config=FILE");
+        cmd.args(["metadata", "--config=FILE"]);
     }
     let out = cmd
         .env("CARGO_TARGET_DIR", env::var_os("OUT_DIR").unwrap())
-        .args(["metadata", "--format-version=1", "--offline", "--no-deps"])
+        .args(["--format-version=1", "--offline", "--no-deps"])
         .output().unwrap();
     println!("cargo:rustc-env=ACCEPTED={}", out.status.success());
 }"#
