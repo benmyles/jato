@@ -11980,6 +11980,15 @@ fn main() {
 
 #[test]
 fn a_scripts_cargo_can_find_a_new_build_script_in_its_metadata() {
+    script_metadata(false);
+}
+
+#[test]
+fn a_scripts_cargo_can_lose_a_build_script_from_its_metadata() {
+    script_metadata(true);
+}
+
+fn script_metadata(present: bool) {
     if !observes() {
         return;
     }
@@ -12014,11 +12023,25 @@ fn a_scripts_cargo_can_find_a_new_build_script_in_its_metadata() {
         );
         app_says(&p.root)
     };
-    assert_eq!(build(), b"false");
+    let script = p.root.join("inner/build.rs");
+    if present {
+        write(&script, "fn main() {}");
+    }
+    assert_eq!(build(), present.to_string().as_bytes());
     assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
     p.clean();
-    write(p.root.join("inner/build.rs"), "fn main() {}");
-    assert_eq!(build(), b"true");
+    if present {
+        // Target discovery in the inner package asks whether lib.rs
+        // exists. Nothing in this build reads what it says.
+        write(p.root.join("inner/src/lib.rs"), "pub fn longer() {}");
+        assert_eq!(build(), b"true");
+        assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+        p.clean();
+        fs::remove_file(&script).unwrap();
+    } else {
+        write(&script, "fn main() {}");
+    }
+    assert_eq!(build(), (!present).to_string().as_bytes());
 }
 
 #[test]

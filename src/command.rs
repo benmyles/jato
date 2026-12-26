@@ -20066,6 +20066,7 @@ fn record(
                                 }
                                 if dep_error.is_none()
                                     && !access.executed
+                                    && !access.cargo_target_probe(root, path)
                                     && *path != Path::new("/etc/ld.so.cache")
                                     && !(root == roots::TARGET
                                         && rel == Path::new(".rustc_info.json"))

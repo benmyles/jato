@@ -68,11 +68,11 @@ pub enum State {
     /// Digest, permission bits and hard-link count. A count of zero
     /// denotes an old record read only for eviction.
     File(Digest, u16, u64),
-    /// A regular file a compiler only asked about (stat, access, readlink,
+    /// A regular file a program only asked about (stat, access, readlink,
     /// or O_PATH) without opening or executing it. `Some` checks kind,
     /// length, permissions, and hard-link count; `None` records a
-    /// `readlink`-only check, which observes only existence as a regular
-    /// file and whether it is a symlink.
+    /// `readlink`-only check or Cargo's target discovery, which require
+    /// only existence as a regular file and whether it is a symlink.
     Probed(Option<ProbedFile>),
     /// An executed file needs its original bytes, even under TARGET.
     /// It must also still be executable by this account.
@@ -429,7 +429,9 @@ impl State {
         root: u8,
         access: &crate::observe::Access,
     ) -> io::Result<Self> {
-        if access.executed {
+        if access.cargo_target_probe(root, path) {
+            Ok(Self::Probed(None))
+        } else if access.executed {
             if !executable(path) {
                 return Err(io::Error::other("cannot verify execution permission"));
             }

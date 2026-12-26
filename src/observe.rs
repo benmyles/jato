@@ -822,6 +822,22 @@ impl Access {
             && path.extension() == Some(OsStr::new("rlib"))
     }
 
+    /// Cargo looks for these targets by name. The package description
+    /// says which ones it found, even when no compiler reads them.
+    pub(crate) fn cargo_target_probe(&self, root: u8, path: &Path) -> bool {
+        self.cargo_only
+            && !self.build_only
+            && root == crate::roots::WORK
+            && self.probed
+            && !self.read
+            && !self.executed
+            && !self.written
+            && !self.removed
+            && (path.ends_with("build.rs")
+                || path.ends_with("src/lib.rs")
+                || path.ends_with("src/main.rs"))
+    }
+
     /// A listing away from the target and its ancestors can be
     /// checked under both names. Otherwise each check would have
     /// to exclude a different set of the command's own outputs.
@@ -2469,7 +2485,7 @@ mod imp {
     }
 
     struct ScriptCargo {
-        git_search: bool,
+        plain_build: bool,
         names: HashSet<OsString>,
         home: Option<PathBuf>,
     }
@@ -2494,7 +2510,7 @@ mod imp {
                 }
             }
             Self {
-                git_search: build_command(line, env),
+                plain_build: build_command(line, env),
                 names,
                 home,
             }
@@ -2537,7 +2553,7 @@ mod imp {
               CARGO_ALIAS_QUERY=metadata --config   .cargo-my-lock --config=cfg/three -q\0\
               CARGO_OTHER=.git\0",
         );
-        assert!(!cargo.git_search);
+        assert!(!cargo.plain_build);
         for name in [
             "one",
             "two",
@@ -3195,19 +3211,20 @@ mod imp {
             // The script record keeps the input. A read or any probe by
             // another program still makes its contents a condition of
             // the enclosing script.
-            // A script also goes by whether Cargo found a setting it
-            // gave it. Attribute that lookup to the caller even on a miss.
+            // A script can also ask Cargo which targets it found.
+            // Leave probes to Cargo alone only when we saw it building,
+            // and keep any lookup of a setting the script gave it.
             let cargo = self.script_cargo.as_ref().filter(|c| {
                 !matches!(how, Use::Probe | Use::ReadLink | Use::Read) || !c.named(path)
             });
             let script_cargo = cargo.is_some();
-            let others = self.others
-                && !(script_cargo
-                    && matches!(how, Use::Probe | Use::ReadLink)
-                    && self.config.roots.split(path).0 == crate::roots::WORK);
             let building = !self.others && self.config.programs_in.is_some();
             let cargo_only = script_cargo || building;
-            let build_only = cargo.is_some_and(|c| c.git_search) || building;
+            let build_only = cargo.is_some_and(|c| c.plain_build) || building;
+            let others = self.others
+                && !(build_only
+                    && matches!(how, Use::Probe | Use::ReadLink)
+                    && self.config.roots.split(path).0 == crate::roots::WORK);
             let state_only = (cargo_only
                 && !matches!(
                     how,
