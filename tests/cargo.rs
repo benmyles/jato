@@ -62669,6 +62669,41 @@ fn a_script_that_runs_again_has_cargo_make_again_what_it_asks_about_of_another_c
     assert_eq!(said(&success(p.command().args(test))), "said two");
 }
 
+/// All three commands tell the compiler the same about its package. The
+/// second has the current inputs, but the third replaced its program and
+/// Cargo still considers that program fresh after a backdated edit.
+#[test]
+fn a_fresher_build_cannot_vouch_for_a_replaced_program() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let main = p.root.join("src/main.rs");
+    let source = r#"fn main() {
+        print!("{} {}", leaf::value(), option_env!("CARGO_PRIMARY_PACKAGE").is_some());
+    }"#;
+    let build = |extra: &[&str]| {
+        success(
+            p.command()
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(["build", "-p", "app"])
+                .args(extra),
+        );
+        app_says(&p.root)
+    };
+    write(&main, source);
+    assert_eq!(build(&[]), b"one:none true");
+    write(p.root.join("leaf/src/text file"), "two");
+    assert_eq!(build(&["--offline"]), b"two:none true");
+    write(&main, r#"fn main() { print!("replaced"); }"#);
+    assert_eq!(build(&["--locked"]), b"replaced");
+    write(&main, source);
+    make_old(&main);
+    assert_eq!(build(&[]), b"two:none true");
+    p.clean();
+    assert_eq!(build(&[]), b"two:none true");
+}
+
 #[test]
 fn a_build_goes_on_in_place_where_another_command_replaced_a_library() {
     if !observes() {
