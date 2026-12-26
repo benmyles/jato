@@ -3930,6 +3930,7 @@ fn supervise_unwatched(
         target.count_sessions(&store);
     }
     let status = wait_for(&mut child, stops).context("waiting for Cargo")?;
+    server.shared.cargo_exited();
     let mut after = note_cargo_exit(job.name(), cargo_started, status);
     drop(new_target);
     drop(tokens);
@@ -4623,6 +4624,7 @@ fn supervise_once(
         let _ = child.kill();
     }
     let status = wait_for(&mut child, stops).context("waiting for Cargo")?;
+    server.shared.cargo_exited();
     let mut after = note_cargo_exit(name, cargo_started, status);
     drop(new_target);
     drop(tokens);

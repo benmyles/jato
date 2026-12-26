@@ -490,6 +490,7 @@ pub(crate) struct Churn {
 #[cfg(test)]
 thread_local! {
     pub(crate) static COARSE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static SYNC_TIME: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
 // Linux 6.13 introduced multigrain timestamps. Only filesystems
@@ -925,6 +926,7 @@ const SYNC_COMMITS: u64 = 128;
 /// Upper bound on unsynced commits for post-Cargo and whole-build writes
 /// that defer non-forced steady syncs to a later overlapped commit.
 const DEFER_SYNC_CEILING: u64 = SYNC_COMMITS * 4;
+const DEFER_SYNC_FOR: Duration = Duration::from_secs(60);
 /// How long before a sync is due a writer writes the pages out first,
 /// holding nothing, and how many commits before.
 const FLUSH_LEAD: Duration = Duration::from_secs(1);
@@ -938,6 +940,10 @@ fn nanos(time: Duration) -> u64 {
 }
 
 fn unix_time() -> Duration {
+    #[cfg(test)]
+    if let Some(now) = SYNC_TIME.get() {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1476,55 +1482,48 @@ impl StampCache {
         force: bool,
         clock: impl Fn() -> Duration,
     ) -> Option<&'static str> {
-        if force {
-            return self.sync_due_at(true, clock);
-        }
-        let hdr = self.header();
-        let previous = hdr.txns_since_sync.load(Ordering::Relaxed);
-        if previous >= DEFER_SYNC_CEILING {
-            let now = clock();
-            if hdr.flush_running(now) {
-                return None;
-            }
-            hdr.txns_since_sync
-                .store(DEFER_SYNC_CEILING, Ordering::Relaxed);
-            return Some("commits");
-        }
-        hdr.txns_since_sync.store(previous + 1, Ordering::Relaxed);
-        None
+        self.sync_due_for(force, true, clock())
     }
 
     fn sync_due_at(&self, force: bool, clock: impl Fn() -> Duration) -> Option<&'static str> {
+        self.sync_due_for(force, false, clock())
+    }
+
+    fn sync_due_for(&self, force: bool, defer: bool, now: Duration) -> Option<&'static str> {
         let hdr = self.header();
-        const INTERVAL: u64 = SYNC_COMMITS;
         let previous = hdr.txns_since_sync.load(Ordering::Relaxed);
-        let now = clock();
+        let age = now.checked_sub(hdr.last_sync());
+        let (limit, interval) = if defer {
+            (DEFER_SYNC_CEILING, DEFER_SYNC_FOR)
+        } else {
+            (SYNC_COMMITS, SYNC_EVERY)
+        };
         let reason = if force {
             "forced"
-        } else if previous >= INTERVAL {
+        } else if previous >= limit {
             "retry"
-        } else if previous == INTERVAL - 1 {
+        } else if previous == limit - 1 {
             "commits"
-        } else if now
-            .checked_sub(hdr.last_sync())
-            .is_none_or(|d| d >= SYNC_EVERY)
-        {
+        } else if age.is_none_or(|d| d >= interval) {
             "elapsed"
         } else {
             hdr.txns_since_sync.store(previous + 1, Ordering::Relaxed);
             return None;
         };
-        // A writer that holds nothing is writing the pages out. The sync
-        // would wait for that with every other writer behind it: leave it
-        // due for the next commit, when there is little left to write.
-        if !force && hdr.flush_running(now) {
-            hdr.txns_since_sync
-                .store((previous + 1).min(INTERVAL), Ordering::Relaxed);
+        // A flush can spare the next writer most of the work. Keep counting
+        // every commit while it runs. Neither deadline may slip for it.
+        if !force
+            && previous < DEFER_SYNC_CEILING - 1
+            && age.is_some_and(|d| d < DEFER_SYNC_FOR)
+            && hdr.flush_running(now)
+        {
+            hdr.txns_since_sync.store(previous + 1, Ordering::Relaxed);
             return None;
         }
-        // Even a forced sync can fail or lose its process. Keep it due
-        // for the next writer until the environment confirms success.
-        hdr.txns_since_sync.store(INTERVAL, Ordering::Relaxed);
+        // If the process dies or the sync fails, even a writer after Cargo
+        // must retry. Only successful completion clears this count.
+        hdr.txns_since_sync
+            .store(DEFER_SYNC_CEILING, Ordering::Relaxed);
         Some(reason)
     }
 
@@ -2378,7 +2377,7 @@ mod tests {
         stamps.sync_completed_at(later);
         // Past SYNC_COMMITS: deferred commits keep advancing without syncing
         // until DEFER_SYNC_CEILING, and still honor `force = true`.
-        for _ in 0..DEFER_SYNC_CEILING {
+        for _ in 1..DEFER_SYNC_CEILING {
             assert_eq!(stamps.sync_due_deferred_at(false, || later), None);
         }
         assert_eq!(
@@ -2387,6 +2386,50 @@ mod tests {
         );
         stamps.sync_completed_at(later);
         assert_eq!(stamps.sync_due_deferred_at(true, || later), Some("forced"));
+    }
+
+    #[test]
+    fn a_flush_cannot_extend_either_limit_on_deferred_syncs() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = StampCache::open(dir.path()).unwrap();
+        let peer = StampCache::open(dir.path()).unwrap();
+        let ms = Duration::from_millis;
+        first.sync_at(true, || ms(100_123), |_| true);
+        assert!(first.claim_flush_at(ms(160_000)));
+        assert_eq!(peer.sync_due_deferred_at(false, || ms(160_122)), None);
+        assert_eq!(
+            peer.sync_due_deferred_at(false, || ms(160_123)),
+            Some("elapsed")
+        );
+        // The writer disappeared before confirming the sync.
+        assert_eq!(
+            first.sync_due_deferred_at(false, || ms(160_124)),
+            Some("retry")
+        );
+        first.sync_completed_at(ms(160_125));
+        first.flush_done_at(ms(160_126));
+
+        // An ordinary writer deferring to the flush must keep counting too.
+        for _ in 1..511 {
+            assert_eq!(first.sync_due_deferred_at(false, || ms(163_000)), None);
+        }
+        assert!(peer.claim_flush_at(ms(163_001)));
+        assert_eq!(first.sync_due_at(false, || ms(163_002)), None);
+        assert_eq!(
+            peer.sync_due_deferred_at(false, || ms(163_003)),
+            Some("commits")
+        );
+        peer.sync_completed_at(ms(163_004));
+        assert_eq!(
+            first.sync_due_deferred_at(false, || ms(163_000)),
+            Some("elapsed")
+        );
+        first.sync_completed_at(ms(163_005));
+        peer.sync_at(true, || ms(163_010), |_| false);
+        assert_eq!(
+            first.sync_due_deferred_at(false, || ms(163_011)),
+            Some("retry")
+        );
     }
 
     #[test]

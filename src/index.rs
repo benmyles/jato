@@ -220,12 +220,25 @@ enum SyncState {
 }
 
 #[derive(Default)]
-pub(crate) struct SyncWorker(std::sync::Mutex<SyncState>);
+pub(crate) struct SyncWorker {
+    state: std::sync::Mutex<SyncState>,
+    after_cargo: std::sync::atomic::AtomicBool,
+}
 
 impl SyncWorker {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cargo_exited(&self) {
+        self.after_cargo
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn after_cargo(&self) -> bool {
+        self.after_cargo.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn submit(&self, task: Box<PendingSync>) {
         use std::sync::mpsc;
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*state, SyncState::Idle) {
             let (send, receive) = mpsc::sync_channel::<Box<PendingSync>>(1);
             *state = match std::thread::Builder::new()
@@ -254,7 +267,7 @@ impl SyncWorker {
 
     pub(crate) fn close(&self) {
         let state = std::mem::replace(
-            &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *self.state.lock().unwrap_or_else(|e| e.into_inner()),
             SyncState::Closed,
         );
         if let SyncState::Running(send, thread) = state {
@@ -819,6 +832,12 @@ impl<'env> WriteGuard<'env> {
             if let Some(check) = BEFORE_SYNC.take() {
                 check();
             }
+            // Cargo may have exited while a recorder queued for the
+            // writer or prepared this commit. Decide under the lease.
+            let policy = match policy {
+                SyncPolicy::Worker(worker) if worker.after_cargo() => SyncPolicy::DeferSteady,
+                other => other,
+            };
             let due = match policy {
                 SyncPolicy::DeferSteady => stamps.sync_due_deferred(force),
                 SyncPolicy::Inline | SyncPolicy::Worker(_) => stamps.sync_due(force),
@@ -3158,7 +3177,10 @@ mod tests {
                 task.run();
             }
         });
-        let worker = SyncWorker(std::sync::Mutex::new(SyncState::Running(send, thread)));
+        let worker = SyncWorker {
+            state: std::sync::Mutex::new(SyncState::Running(send, thread)),
+            after_cargo: Default::default(),
+        };
         let mut unit = WriteGuard::begin(&env, dir, "publish")?;
         stamps.sync_at(true, || Duration::ZERO, |_| true);
         set_u64_setting(&mut unit.tx, &tables, b"example", 17)?;
@@ -3241,10 +3263,10 @@ mod tests {
         worker.close();
         assert!(stamps.read_counters().contains(&("index_worker_syncs", 1)));
         let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let paused = SyncWorker(std::sync::Mutex::new(SyncState::Running(
-            send,
-            std::thread::spawn(|| {}),
-        )));
+        let paused = SyncWorker {
+            state: std::sync::Mutex::new(SyncState::Running(send, std::thread::spawn(|| {}))),
+            after_cargo: Default::default(),
+        };
         writer.finish_unit(&env, &stamps, false, Some(&paused), || {})?;
         let task = receive.try_recv()?;
         assert!(env.begin_ro()?.get(tables.objects, &object)?.is_none());
@@ -3309,7 +3331,7 @@ mod tests {
             stamps.sync_at(true, || Duration::ZERO, |_| true);
             writer.finish_unit(&env, &stamps, false, Some(&worker), || {})?;
             assert_eq!(
-                matches!(*worker.0.lock().unwrap(), SyncState::Running(..)),
+                matches!(*worker.state.lock().unwrap(), SyncState::Running(..)),
                 expect_worker
             );
             worker.close();
@@ -3343,7 +3365,7 @@ mod tests {
                 stamps.sync_at(true, || Duration::ZERO, |_| false);
             }
             writer.finish_unit(&env, &stamps, force, Some(&worker), || {})?;
-            assert!(matches!(*worker.0.lock().unwrap(), SyncState::Idle));
+            assert!(matches!(*worker.state.lock().unwrap(), SyncState::Idle));
         }
         let counts = stamps.read_counters();
         assert!(counts.contains(&("index_forced_syncs", 1)));
@@ -3380,7 +3402,9 @@ mod tests {
         stamps.sync_at(true, || Duration::ZERO, |_| true);
         let mut wg = WriteGuard::begin(&env, dir, "publish")?;
         wg.tx.put(tables.settings, b"deferred-key", b"visible")?;
+        crate::stamps::SYNC_TIME.set(Some(Duration::from_secs(6)));
         wg.commit_deferred(&env, &stamps)?;
+        crate::stamps::SYNC_TIME.set(None);
         // Visible immediately in a fresh read transaction with zero syncs.
         let ro = env.begin_ro()?;
         assert_eq!(

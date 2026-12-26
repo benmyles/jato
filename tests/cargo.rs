@@ -70979,13 +70979,15 @@ fn a_whole_build_publishes_without_waiting_for_a_steady_index_sync() {
         p.stats()
     );
 
-    // 5. A subsequent unit compilation picks up the overdue steady sync.
+    // 5. Publish the next unit while Cargo still runs. A recorder which
+    // outlives Cargo can itself leave the sync for another writer.
     write(
         p.root.join("b/src/lib.rs"),
         "pub fn b() -> u32 { a::a() + 2 }\n",
     );
     let mut cmd = p.command();
-    cmd.env("JATO_WHOLE_BUILDS", "1");
+    cmd.env("JATO_WHOLE_BUILDS", "1")
+        .env("JATO_ASYNC_RECORD", "0");
     success(cmd.args(["check", "-p", "b"]));
     assert!(
         p.count("index_elapsed_syncs") > elapsed_before,

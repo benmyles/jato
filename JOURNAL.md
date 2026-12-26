@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341 · Index sync after Cargo
+
+When a compiler result commits after Cargo exits, the next ordinary writer can take its scheduled sync. Its sweep of stray files follows the same rule. The cache syncs on the 512th commit or the first commit after a minute, even during a flush. A failed sync stays due.
+
+Two generated libraries sharing one private cache each linked a 603 MB test program after an edit. Over four alternating pairs of simultaneous builds, the eight commands with the old policy waited 8.78 s from Cargo’s exit to the reply, the eight with deferral 5.66 s (medians 1.054 and 0.597 s). One pair ran for over a minute. The writer paid 403 ms for the sync and the other build waited 391 ms. One stripped binary used both limits throughout and switched policies at Cargo’s exit. Each command compiled one crate and stored its result. The sweep of stray files made a separate commit only during warm-up. A unit test caught it taking the sync after a late publication.
+
 ## 2026-12-26 · Jato 0.22.341 · Removing idle state during another build
 
 An automatic sweep can move an idle crate aside in the target directory. The next build can remove the files without a compiler place or a lock on that target. On a trial with 384 objects, Cargo ended in a sibling checkout with 1,843,200 bytes removed and 1,302,528 bytes still there. The next build removed the rest. The build in the first checkout hit before and after. The 0.22.339 sweep left the directory alone. A profile on a Btrfs subvolume of its own still had its files removed at once.

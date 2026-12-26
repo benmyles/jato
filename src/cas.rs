@@ -106,6 +106,13 @@ impl SharedStamps {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn cargo_exited(&self) {
+        if let Some(worker) = &self.sync_worker {
+            worker.cargo_exited();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn join_sync(&self) {
         if let Some(worker) = &self.sync_worker {
             worker.close();
@@ -3869,7 +3876,10 @@ impl Store {
     /// writer of the cache does that at a time, and a sync that falls due
     /// meanwhile is left for the next commit.
     fn flush_ahead_of_sync(&self) {
-        if std::env::var_os("JATO_INDEX_FLUSH").is_some_and(|v| v == "0")
+        if self
+            .sync_worker()
+            .is_some_and(index::SyncWorker::after_cargo)
+            || std::env::var_os("JATO_INDEX_FLUSH").is_some_and(|v| v == "0")
             || !self.stamps.claim_flush()
         {
             return;
@@ -10298,7 +10308,9 @@ impl InlineSweep {
         if cleaned {
             index::set_u64_setting(&mut wg.tx, &store.tables, b"legacy_cleaned", 3)?;
         }
-        wg.commit_synced(&store.env, &store.stamps)
+        // The publisher may have just left the sync for another build.
+        // Its own sweep must follow the same rule.
+        wg.finish_unit(&store.env, &store.stamps, false, store.sync_worker(), || {})
     }
 }
 
@@ -14392,6 +14404,68 @@ mod tests {
             assert!(queue.is_none());
             assert!(index::BEFORE_SYNC.take().is_none());
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_publisher_still_at_work_after_cargo_and_its_sweep_defer_sync() -> Result<()> {
+        use crate::stamps::SYNC_TIME;
+
+        let tmp = tempfile::tempdir()?;
+        let mut store = Store::at(tmp.path().join("cache"))?;
+        let shared = Arc::new(SharedStamps {
+            sync_worker: Some(index::SyncWorker::default()),
+            ..SharedStamps::new()
+        });
+        store.set_shared_stamps(shared.clone());
+        store.stamps.sync_at(true, || Duration::ZERO, |_| true);
+        SYNC_TIME.set(Some(Duration::from_secs(1)));
+        // Cargo exits during the first publication. The second recorder
+        // has yet to start, with a preparatory flush already due.
+        let exiting = shared.clone();
+        index::BEFORE_SYNC.set(Some(Box::new(move || {
+            SYNC_TIME.set(Some(Duration::from_secs(6)));
+            exiting.cargo_exited();
+        })));
+        let detail = crate::command::encode_detail(0, b"output", b"");
+        let entry = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Manifest::default()
+        };
+        for recipe in [[1; 32], [2; 32]] {
+            store.for_worker().commit_queued(
+                "worker",
+                &recipe,
+                &entry,
+                &detail,
+                3,
+                &mut [],
+                RecordIndex::Plans(&[]),
+                &mut None,
+            )?;
+            assert_eq!(store.candidates(&recipe)?.len(), 1);
+        }
+        shared.join_sync();
+        assert!(index::BEFORE_SYNC.take().is_none());
+        let counts = store.stamps.read_counters();
+        assert!(
+            !counts
+                .iter()
+                .any(|(k, _)| *k == "index_elapsed_syncs" || *k == "index_flushes"),
+            "{counts:?}"
+        );
+        let next = index::SyncWorker::default();
+        let writer = WriteGuard::begin(&store.env, &store.dir, "publish")?;
+        writer.finish_unit(&store.env, &store.stamps, false, Some(&next), || {})?;
+        next.close();
+        SYNC_TIME.set(None);
+        assert!(
+            store
+                .stamps
+                .read_counters()
+                .contains(&("index_worker_syncs", 1))
+        );
         Ok(())
     }
 
