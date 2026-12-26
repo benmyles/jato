@@ -62786,6 +62786,71 @@ fn replaced_program(stale: bool) {
 }
 
 #[test]
+fn another_command_cannot_vouch_for_replaced_warnings() {
+    replaced_warnings(false);
+}
+
+#[test]
+fn a_fresher_build_cannot_vouch_for_replaced_warnings() {
+    replaced_warnings(true);
+}
+
+/// Without debuginfo these sources give the same program. Cargo alone
+/// replaces what it kept of the warning, which can decide the exit status.
+fn replaced_warnings(stale: bool) {
+    if !observes() {
+        return;
+    }
+    let quiet = r#"fn old() {}
+fn main() { old(); print!("{}", leaf::value()); }"#;
+    let warning = format!("#[deprecated(note=\"use the new name\")] {quiet}");
+    let verdicts = [(warning.as_str(), quiet), (quiet, &warning)].map(|(source, other)| {
+        let p = Project::whole();
+        let main = p.root.join("src/main.rs");
+        let cargo = Path::new(env!("CARGO"));
+        let jato = Path::new(env!("CARGO_BIN_EXE_jato"));
+        let build = |program: &Path| {
+            let mut cmd = p.command_with(program, &p.root);
+            cmd.args(["build", "-p", "app"])
+                .env("CARGO_PROFILE_DEV_DEBUG", "0")
+                .env("CARGO_INCREMENTAL", "0")
+                .env_remove("CARGO_BUILD_WARNINGS");
+            cmd
+        };
+        let strict = |program: &Path, target: &Path| {
+            output_retry_etxtbsy(
+                build(program)
+                    .env("CARGO_TARGET_DIR", target)
+                    .env("CARGO_BUILD_WARNINGS", "deny"),
+            )
+        };
+        let target = p.root.join("target");
+        if stale {
+            success(build(jato).env("CARGO_BUILD_WARNINGS", "deny"));
+        }
+        write(p.root.join("leaf/src/text file"), "two");
+        write(&main, source);
+        success(build(jato).arg("--offline"));
+        let program = fs::read(target.join("debug/app")).unwrap();
+        write(&main, other);
+        success(&mut build(cargo));
+        assert!(fs::read(target.join("debug/app")).unwrap() == program);
+        write(&main, source);
+        make_old(&main);
+        let expected = strict(cargo, &p.temp.path().join("alone"));
+        let got = strict(jato, &target);
+        let verdict = |out: &Output| {
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).contains("use the new name"),
+            )
+        };
+        (verdict(&got), verdict(&expected))
+    });
+    assert_eq!(verdicts.map(|v| v.0), verdicts.map(|v| v.1));
+}
+
+#[test]
 fn a_build_goes_on_in_place_where_another_command_replaced_a_library() {
     if !observes() {
         return;
