@@ -4922,10 +4922,57 @@ fn compiler_cache(manifest: &Manifest, index: usize) -> Option<&Output> {
     .then_some(out)
 }
 
-struct ActiveCompilerCache {
-    index: usize,
+/// Where Cargo's saved answers of the compiler are not as this build left
+/// them. Cargo keeps the file for itself and writes it anew whenever the
+/// compiler or a program in front of it is another one, which it is each
+/// time Clippy and a build take turns.
+fn other_answers(
+    job: &Job,
+    store: &mut Store,
+    manifest: &Manifest,
+    leave: &[bool],
+) -> Option<usize> {
+    let at = |out: &Output| out.root == roots::TARGET && out.path == Path::new(".rustc_info.json");
+    let index = manifest.outputs.iter().position(at)?;
+    let out = compiler_cache(manifest, index)?;
+    let path = job.roots.join(out.root, &out.path)?;
+    (!leave[index] && job.mixed_target.is_none() && !store.holds(out, &path, &job.roots))
+        .then_some(index)
+}
+
+/// The files of a recorded build that are not as it left them, but for
+/// Cargo's saved answers of the compiler: see `other_answers`. Whatever
+/// they are now, Cargo goes by what they say themselves of the compiler
+/// and what stands in front of it, and nothing else was made from them.
+fn out_of_place<'a>(
+    manifest: &'a Manifest,
+    placed: &'a [bool],
+) -> impl Iterator<Item = usize> + 'a {
+    (placed.iter().enumerate())
+        .filter(|(at, placed)| !**placed && compiler_cache(manifest, *at).is_none())
+        .map(|(at, _)| at)
+}
+
+/// Cargo's saved answers as another recorded build left them here last.
+struct AnswersHere {
     current: Output,
+    stamp: Stamp,
+    path: PathBuf,
     dir: crate::target_cleanup::Directory,
+}
+
+impl AnswersHere {
+    /// Whether the file and the target directory are still the ones that
+    /// were looked at.
+    fn stands(&self, job: &Job) -> bool {
+        job.roots
+            .path(roots::TARGET)
+            .is_some_and(|target| self.dir.still_named(target))
+            && self
+                .path
+                .symlink_metadata()
+                .is_ok_and(|meta| Stamp::of(&meta) == self.stamp)
+    }
 }
 
 fn last_other_build(job: &Job, store: &mut Store, manifest: &Manifest) -> Option<Manifest> {
@@ -4957,21 +5004,18 @@ fn another_library_beside(job: &Job, store: &mut Store, manifest: &Manifest) -> 
 }
 
 /// Recognize the exact cache left here by the last recorded Cargo
-/// selection. Check the other outputs we will keep under profile locks.
-fn active_compiler_cache(
+/// selection. The caller checks the other outputs it keeps under profile
+/// locks, and then whether this file still stands.
+fn answers_of_last_build(
     job: &Job,
     store: &mut Store,
     manifest: &Manifest,
-    failure: crate::cas::OutputMismatch,
-    omitted: &[bool],
-    _locks: &crate::target_lock::CargoLocks,
-    missing: impl Fn(usize) -> bool + Sync,
-) -> Option<ActiveCompilerCache> {
+    index: usize,
+) -> Option<AnswersHere> {
     use std::os::unix::fs::MetadataExt;
-    if job.mixed_target.is_some() || !matches!(failure.change, "size" | "contents") {
+    if job.mixed_target.is_some() {
         return None;
     }
-    let index = failure.index?;
     let out = compiler_cache(manifest, index)?;
     let target = job.roots.path(roots::TARGET)?;
     let dir = crate::target_cleanup::Directory::open(target).ok()?;
@@ -4986,57 +5030,39 @@ fn active_compiler_cache(
         .iter()
         .position(|o| o.root == out.root && o.path == out.path)?;
     let previous = compiler_cache(&prior, other)?;
-    if previous.digest == out.digest || !store.holds(previous, &path, &job.roots) {
-        return None;
-    }
-    let mut skip = if omitted.is_empty() {
-        vec![false; manifest.outputs.len()]
-    } else {
-        if omitted.len() != manifest.outputs.len() || omitted[index] {
-            return None;
-        }
-        omitted.to_vec()
-    };
-    skip[index] = true;
-    if store
-        .check_outputs(&manifest.outputs, &skip, &job.roots, |index, change| {
-            change == "missing" && missing(index)
-        })
-        .0
-        .is_some()
-        || !dir.still_named(target)
-        || Stamp::of(&fs::symlink_metadata(&path).ok()?) != Stamp::of(&meta)
+    if previous.digest == out.digest
+        || previous.mode != out.mode
+        || !store.holds(previous, &path, &job.roots)
     {
         return None;
     }
-    Some(ActiveCompilerCache {
-        index,
+    Some(AnswersHere {
         current: previous.clone(),
+        stamp: Stamp::of(&meta),
+        path,
         dir,
     })
 }
 
 /// Restore just the compiler cache of this exact selection. The only
 /// allowed difference is the copy another recorded Cargo invocation
-/// just put here. Recheck every other output before changing anything.
-fn switch_compiler_cache(
+/// just put here. The caller has checked every other output.
+fn put_answers_back(
     job: &Job,
     store: &mut Store,
     manifest: &Manifest,
-    failure: crate::cas::OutputMismatch,
-    locks: &crate::target_lock::CargoLocks,
+    index: usize,
+    here: &AnswersHere,
+    _locks: &crate::target_lock::CargoLocks,
 ) -> Option<(u64, Duration)> {
-    let ActiveCompilerCache { index, dir, .. } =
-        active_compiler_cache(job, store, manifest, failure, &[], locks, |_| false)?;
     let out = &manifest.outputs[index];
-    let target = job.roots.path(roots::TARGET)?;
-    let path = dir.anchored().join(&out.path);
     let started = Instant::now();
-    if !store
-        .materialize_raw_object(&out.digest, out.size, out.mode, &path)
-        .ok()?
-        || !dir.still_named(target)
-        || !store.holds(out, &path, &job.roots)
+    if !here.stands(job)
+        || !store
+            .materialize_raw_object(&out.digest, out.size, out.mode, &here.path)
+            .ok()?
+        || !here.dir.still_named(job.roots.path(roots::TARGET)?)
+        || !store.holds(out, &here.path, &job.roots)
     {
         return None;
     }
@@ -5045,6 +5071,30 @@ fn switch_compiler_cache(
         "restored Cargo compiler cache after changing selections",
     );
     Some((out.size, started.elapsed()))
+}
+
+/// The same where a whole build is as it was but for this file.
+fn switch_compiler_cache(
+    job: &Job,
+    store: &mut Store,
+    manifest: &Manifest,
+    failure: crate::cas::OutputMismatch,
+    locks: &crate::target_lock::CargoLocks,
+) -> Option<(u64, Duration)> {
+    let index = failure
+        .index
+        .filter(|_| matches!(failure.change, "size" | "contents"))?;
+    let here = answers_of_last_build(job, store, manifest, index)?;
+    let mut skip = vec![false; manifest.outputs.len()];
+    skip[index] = true;
+    if store
+        .holds_all_parallel(&manifest.outputs, &skip, &job.roots)
+        .0
+        .is_some()
+    {
+        return None;
+    }
+    put_answers_back(job, store, manifest, index, &here, locks)
 }
 
 /// Count any compiler cache replacement separately from the checks.
@@ -12626,7 +12676,7 @@ pub(crate) fn nested_guards(start: Option<&Start>) -> HashSet<PathBuf> {
             s.other
                 && s.replanned.is_empty()
                 && s.rerun.is_empty()
-                && s.placed.iter().all(|placed| *placed)
+                && s.stands_whole()
                 && s.again.iter().all(|again| !again)
                 && s.owed.iter().all(|owed| !owed)
                 && !inherited_fingerprints(&s.manifest)
@@ -12804,6 +12854,12 @@ impl Start {
             })
     }
 
+    /// Whether every file of the build this one starts from is in its
+    /// place, whatever became of Cargo's saved answers of the compiler.
+    fn stands_whole(&self) -> bool {
+        out_of_place(&self.manifest, &self.placed).next().is_none()
+    }
+
     /// When the whole previous build is still there and Cargo ran no
     /// compiler, we may be able to record just the selection it found
     /// fresh. Check every script run and the retained producers below.
@@ -12814,7 +12870,7 @@ impl Start {
             && self.manifest.removed.is_empty()
             && !self.again.contains(&true)
             && self.rerun.is_empty()
-            && !self.placed.contains(&false)
+            && self.stands_whole()
             && parts.units.is_empty()
             && parts.scripted.is_empty()
             && parts.removed.is_empty()
@@ -12836,7 +12892,7 @@ impl Start {
         let fresh_selection = self.fresh_selection(parts) && report.programs.is_empty();
         let borrowing = self.replanned.is_empty() && !self.prune_unused;
         let mut candidates = if borrowing {
-            let replaced = !parts.outputs.is_empty() || self.placed.contains(&false);
+            let replaced = !parts.outputs.is_empty() || !self.stands_whole();
             let mut readers = if self.other && replaced {
                 self.manifest.displaced_readers(|at| {
                     let prior = &self.manifest.outputs[at];
@@ -15956,6 +16012,25 @@ fn continue_checked(
     // most of them answered from the cache.
     let here_only = repair && !existing.is_empty();
     let kept = std::sync::LazyLock::new(|| kept_of_units(manifest));
+    // Cargo's saved answers of the compiler can be another command's by
+    // now, or those of one nobody recorded. Every other file is checked
+    // without them, and then it is decided what becomes of this one.
+    let mut answers = inputs_hold
+        .then(|| other_answers(job, store, manifest, &outputs.leave))
+        .flatten();
+    let nothing_else = !existing.is_empty()
+        && !other
+        && elsewhere.is_none()
+        && differences.is_empty()
+        && diagnostics.is_empty()
+        && !outputs.leave.contains(&true);
+    let known = answers
+        .filter(|_| nothing_else || (repair && !differences.is_empty()))
+        .and_then(|index| answers_of_last_build(job, store, manifest, index));
+    let mut skip = std::borrow::Cow::Borrowed(&outputs.leave);
+    if let Some(index) = answers {
+        skip.to_mut()[index] = true;
+    }
     let mut active = None;
     let (mut mismatch, hashed) = if !inputs_hold {
         (None, 0)
@@ -15989,59 +16064,45 @@ fn continue_checked(
             }
             true
         };
-        let (mut mismatch, hashed) =
-            store.check_outputs(&manifest.outputs, &outputs.leave, &job.roots, defer);
+        store.check_outputs(&manifest.outputs, &skip, &job.roots, defer)
+    } else {
+        store.holds_all_parallel(&manifest.outputs, &skip, &job.roots)
+    };
+    if mismatch.is_none()
+        && let Some(index) = answers
+        && let Some(here) = known.filter(|here| here.stands(job))
+    {
         // Clippy changes Cargo's saved compiler answers. Another command
         // can also have taken away the fingerprints of units this edit
-        // already requires Cargo to remake. In the check against the
-        // latest recorded answers, only those files may be missing.
-        if let Some(failure) = mismatch
-            && repair
-            && !differences.is_empty()
-        {
-            // The first pass can have seen some gaps before it stopped.
-            // The second checks every retained file under the same locks.
-            let mut lists = pending.lock().unwrap();
-            lists.0.clear();
-            lists.1.clear();
-            lists.2.clear();
-            drop(lists);
-            let fingerprint = |index| {
-                compiler_for_cargo_file(&kept, index, &outputs.leave, false).is_some()
-                    && cargo_output_alone(manifest, index as u32, &manifest.outputs[index])
-                    && defer(index, "missing")
-            };
-            if let Some(verified) = active_compiler_cache(
-                job,
-                store,
-                manifest,
-                failure,
-                &outputs.leave,
-                &cargo_locks,
-                fingerprint,
-            ) {
-                active = Some((verified.index, verified.current));
-                mismatch = None;
+        // already requires Cargo to remake. Beside the latest recorded
+        // answers only those files may be missing.
+        let gaps = missing
+            .iter()
+            .copied()
+            .chain(cargos.iter().map(|&(at, _, _)| at));
+        let fingerprints = |mut gaps: std::iter::Chain<_, _>| {
+            gaps.all(|at: usize| {
+                compiler_for_cargo_file(&kept, at, &outputs.leave, false).is_some()
+                    && cargo_output_alone(manifest, at as u32, &manifest.outputs[at])
+            })
+        };
+        if nothing_else {
+            if missing.is_empty()
+                && replaced.is_empty()
+                && cargos.is_empty()
+                && let Some((bytes, _)) =
+                    put_answers_back(job, store, manifest, index, &here, &cargo_locks)
+            {
+                store.count("restored_bytes", bytes);
+                answers = None;
             }
+        } else if replaced.is_empty()
+            && cargos.iter().all(|&(_, _, change)| change == "missing")
+            && fingerprints(gaps)
+        {
+            active = Some((index, here.current));
+            answers = None;
         }
-        (mismatch, hashed)
-    } else {
-        store.holds_all_parallel(&manifest.outputs, &outputs.leave, &job.roots)
-    };
-    if let Some(failure) = mismatch
-        && !existing.is_empty()
-        && !other
-        && elsewhere.is_none()
-        && differences.is_empty()
-        && diagnostics.is_empty()
-        && missing.is_empty()
-        && replaced.is_empty()
-        && cargos.is_empty()
-        && !outputs.leave.iter().any(|&skip| skip)
-        && let Some((bytes, _)) = switch_compiler_cache(job, store, manifest, failure, &cargo_locks)
-    {
-        store.count("restored_bytes", bytes);
-        mismatch = None;
     }
     if mismatch.is_none() && !(missing.is_empty() && replaced.is_empty() && cargos.is_empty()) {
         missing.sort_unstable();
@@ -16118,7 +16179,7 @@ fn continue_checked(
     } = stale;
     let count = again.iter().filter(|a| **a).count();
     let Omissions {
-        leave,
+        mut leave,
         mut owed,
         rerun,
     } = outputs;
@@ -16242,6 +16303,16 @@ fn continue_checked(
         }
         store.end_read();
         return Err(decline("left_to_cargo_diverged"));
+    }
+    if let Some(index) = answers {
+        // Nothing says what is in the file now. Cargo asks the compiler
+        // again and writes it anew, as in an empty target.
+        leave[index] = true;
+        owed[index] = false;
+        let line =
+            "leaving Cargo's saved compiler answers out: they are not as this build left them";
+        job.explain(line);
+        log(job.name(), line);
     }
     let cost_ms = 0u64;
     store.end_read();
@@ -16836,8 +16907,8 @@ impl NotRested {
     }
 
     fn missing(&mut self, job: &Job, manifest: &Manifest, placed: &[bool]) {
-        let first = placed.iter().position(|placed| !placed);
-        let count = placed.iter().filter(|placed| !**placed).count();
+        let first = out_of_place(manifest, placed).next();
+        let count = out_of_place(manifest, placed).count();
         let path = first
             .and_then(|at| {
                 let output = &manifest.outputs[at];
@@ -17152,7 +17223,8 @@ fn rest_on_over_stale(
             untold || job.verify_target_units() || made.is_some() || stands_on_all(&existing);
         drop(made);
         let there = placed.iter().filter(|p| **p).count();
-        if there * 2 < placed.len() || (whole && there != placed.len()) {
+        if there * 2 < placed.len() || (whole && out_of_place(&manifest, &placed).next().is_some())
+        {
             turned_down.missing(job, &manifest, &placed);
             continue;
         }
@@ -17738,7 +17810,8 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         let whole = require_complete || made.is_some() || stands_on_all(&existing);
         drop(made);
         let there = placed.iter().filter(|placed| **placed).count();
-        if there * 2 < placed.len() || (whole && there != placed.len()) {
+        if there * 2 < placed.len() || (whole && out_of_place(&manifest, &placed).next().is_some())
+        {
             turned_down.missing(job, &manifest, &placed);
             continue;
         }
@@ -17755,7 +17828,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         });
         if (best.as_ref()).is_none_or(|b| (kept, there) > (b.asked, b.there)) {
             let applied_paths = locks.and_then(|_locks| {
-                if there != placed.len() {
+                if out_of_place(&manifest, &placed).next().is_some() {
                     return None;
                 }
                 let stamp = script_paths_stamp(&job.roots, &manifest, &existing)?;

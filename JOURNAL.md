@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341 · Cargo’s saved compiler answers
+
+Cargo writes `.rustc_info.json` anew whenever the program in front of the compiler is another one, so each time Clippy and a build take turns. In two and a half hours on 0.22.339 this file was all that kept 104 builds of two large workspaces from going on in their targets. Of ShiftUp’s, 45 put files back from an earlier record and 21 asked for some 1,200 compilations one at a time, a median of 146 and 204 seconds.
+
+Nothing but Cargo reads the file, and Cargo goes by it only where it names the compiler in use. A build now goes on without it, as it does without the output of a compiler that has to run again, and Cargo writes it anew. A command that rests on another’s build only where every file of that build is in its place no longer counts this one. The answers the last recorded command left, beside a source edit, stay as before.
+
 ## 2026-12-26 · Jato 0.22.341 · Helpers at the build’s own priority
 
 The threads that work beside Cargo ran at nice 19 with idle I/O: the attic’s copies, the clean-up of old debug files and compiler state. On a host with 200 to 280 threads for 64 processors one of them removed 1,024 files in a directory on Btrfs while another process created and removed files beside it. In eight alternating pairs that neighbour’s p99 was 638 ms with the helper at the lowest priority and 172 ms with it at the build’s own, and its p95 243 and 111 ms. The removal itself took 6.07 s and 2.49 s. A thread that sleeps in the kernel with a lock of the filesystem held and then waits for a processor keeps everybody else waiting. All helpers now have the build’s priority. They stay one process at a time.

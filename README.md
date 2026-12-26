@@ -320,7 +320,7 @@ jato why                  # See what Jato reused or why it rebuilt
 jato stats                # Check cache hits, replacements and disk usage
 ```
 
-After a source edit, switching between Clippy and a regular build can reuse unchanged dependencies even when Cargo has refreshed `.rustc_info.json`. Jato leaves the active file in place after checking it against the last recorded command and verifying every retained output.
+After a source edit, switching between Clippy and a regular build can reuse unchanged dependencies even when Cargo has refreshed `.rustc_info.json`. Jato leaves the active file in place after checking it against the last recorded command and verifying every retained output. From 0.22.341, where nobody recorded what the file says, where Cargo has to plan the build again or where a build script runs again, Jato takes the file away instead and Cargo asks the compiler again. Before, such a build put files back from the cache or asked for each compilation one at a time.
 
 If verbose Cargo reports a missing fingerprint on a warm target, check `jato why`. It tells you when Jato asked Cargo to recheck the file and how many markers it could verify.
 

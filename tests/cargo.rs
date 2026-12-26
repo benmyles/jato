@@ -12546,6 +12546,135 @@ fn edit_after_clippy(missing: &[&str], in_place: bool) {
     assert_eq!(app(), b"edited two:none\n");
 }
 
+/// Cargo's saved answers of the compiler as Cargo leaves them where
+/// another program stood in front of the compiler: it goes by none of them
+/// and writes its own.
+fn with_answers_of_another_compiler(root: &Path) {
+    const KEY: &str = "\"rustc_fingerprint\":";
+    let info = root.join("target/.rustc_info.json");
+    let text = fs::read_to_string(&info).unwrap();
+    let at = text.find(KEY).unwrap() + KEY.len();
+    let end = at + text[at..].find(',').unwrap();
+    write(&info, &format!("{}1{}", &text[..at], &text[end..]));
+}
+
+/// The crates whose compilations were asked for, as the log names them.
+fn asked_for(log: &str) -> std::collections::BTreeSet<&str> {
+    log.lines()
+        .filter_map(|line| line.split_once("] "))
+        .filter(|(_, said)| said.starts_with("hit") || said.starts_with("stored:"))
+        .filter_map(|(name, _)| name.rsplit_once('['))
+        .map(|(_, name)| name)
+        .filter(|name| !["cargo", "rustc", "___"].contains(name) && !name.contains(':'))
+        .collect()
+}
+
+/// Cargo keeps its saved answers of the compiler for itself and writes them
+/// anew whenever the program in front of the compiler is another one, as it
+/// is each time Clippy and a build take turns. A build goes on in its target
+/// all the same: where nothing changed, after an edit, where a script runs
+/// again and where Cargo plans the build again.
+#[test]
+fn other_saved_compiler_answers_leave_a_build_in_its_place() {
+    if !observes() {
+        return;
+    }
+    for args in [&["build"][..], &["test", "--no-run"]] {
+        let p = Project::whole();
+        let source = |word: &str| {
+            format!(
+                r#"fn main(){{println!("{word} {{}}",leaf::said());}}
+#[test] fn runs(){{main();}}"#
+            )
+        };
+        write(
+            p.root.join("leaf/build.rs"),
+            r#"use std::{env, fs, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let _ = out.join("flag").exists();
+    fs::write(out.join("flag"), "flag").unwrap();
+    println!("cargo:rerun-if-changed=word");
+    println!("cargo:rustc-env=SAID={}", fs::read_to_string("word").unwrap());
+}"#,
+        );
+        write(p.root.join("leaf/word"), "one");
+        write(
+            p.root.join("leaf/src/lib.rs"),
+            r#"pub fn said() -> &'static str { env!("SAID") }"#,
+        );
+        write(p.root.join("src/main.rs"), &source("first"));
+        let info = p.root.join("target/.rustc_info.json");
+        let run = || {
+            let out = success(
+                p.command()
+                    .env_remove("CARGO_CACHE_RUSTC_INFO")
+                    .env("JATO_LOG", "debug")
+                    .args(args),
+            );
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        // The oldest Cargo writes its answers in an order no two of its
+        // runs share.
+        let answers = || {
+            let mut bytes = fs::read(&info).unwrap();
+            bytes.sort_unstable();
+            bytes
+        };
+        // The second has Cargo confirm what the script wrote.
+        run();
+        run();
+        let right = answers();
+        for (step, compiled) in [
+            ("nothing", &[][..]),
+            ("source", &["app"]),
+            ("script", &["build_script_build", "leaf", "app"]),
+            ("plan", &["second"]),
+        ] {
+            with_answers_of_another_compiler(&p.root);
+            match step {
+                "source" => write(p.root.join("src/main.rs"), &source("edited")),
+                "script" => write(p.root.join("leaf/word"), "two"),
+                "plan" => write(
+                    p.root.join("src/bin/second.rs"),
+                    r#"fn main(){println!("second");}"#,
+                ),
+                _ => {}
+            }
+            let continued = p.count("build_continued");
+            let trace = run();
+            assert!(
+                p.count("build_continued") == continued + 1
+                    && trace.contains("leaving Cargo's saved compiler answers out")
+                    && !trace.contains("rechecking"),
+                "{args:?} {step}\n{trace}"
+            );
+            assert_eq!(
+                asked_for(&trace),
+                compiled.iter().copied().collect(),
+                "{args:?} {step}\n{trace}"
+            );
+            assert_eq!(answers(), right, "{args:?} {step}\n{trace}");
+            // What was made there is a build like any other: once Cargo
+            // has confirmed the script's files it is asked for nothing.
+            run();
+            let hits = p.count("build_hit");
+            let again = run();
+            assert_eq!(p.count("build_hit"), hits + 1, "{args:?} {step}\n{again}");
+        }
+        if args == ["build"] {
+            assert_eq!(app_says(&p.root), b"edited two\n");
+            let target = p.root.join("target");
+            let ours = files_in(&target);
+            p.clean();
+            let cache = p.temp.path().join("clean-cache");
+            success(p.command().env("JATO_CACHE_DIR", cache).args(args));
+            let archive = |file: &Path| file.extension().is_some_and(|kind| kind == "rlib");
+            assert_same_files(&ours, &files_in(&target), archive, "from nothing");
+        }
+    }
+}
+
 /// Jato keeps a second name for its own executable, and so may anyone. A
 /// new name changes when the file's entry last changed and nothing that
 /// Cargo or a compiler goes by: what Cargo confirmed of a script's
@@ -12687,7 +12816,10 @@ fn alternating_clippy_keeps_confirmed_script_outputs() {
     run("check");
     assert_eq!(p.count("build_hit"), before + 4);
     let history = fs::read_to_string(&log).unwrap();
-    assert!(history.contains("output_kind=rustc_info"), "{history}");
+    assert!(
+        history.contains("leaving Cargo's saved compiler answers out"),
+        "{history}"
+    );
     if check != clippy {
         assert!(
             history.contains("restored Cargo compiler cache"),
@@ -20578,6 +20710,9 @@ fn smaller_selection(command: &str) {
         assert!(trace.contains("fn lint_other("), "{trace}");
     }
     let original = side();
+    if command == "build" {
+        with_answers_of_another_compiler(&p.root);
+    }
     let (ok, trace) = run(app);
     assert!(
         ok && trace.contains("resting on another command's build"),
@@ -20762,6 +20897,66 @@ fn main() {
     let (edited, ..) = run(&["clippy"]);
     let (built, ..) = run(&["build"]);
     assert_eq!(program(), b"two", "{edited}\n{built}");
+}
+
+/// The same where Cargo's saved answers of the compiler are no longer as
+/// the build left them, whose every other file has to be in its place. The
+/// Cargo of the script is asked for nothing again, in any of the commands.
+#[test]
+fn commands_rest_on_a_build_beside_other_saved_compiler_answers() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    nested_project(
+        &p,
+        &p.root,
+        r#"use std::{fs, process::Command};
+fn main() {
+    let dir = "target/carried/host";
+    fs::create_dir_all(dir).unwrap();
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--release", "--locked", "-p", "inner", "--bin", "inner"])
+        .args(["--target-dir", dir])
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .status().unwrap();
+    assert!(status.success());
+    let result = Command::new(format!("{dir}/release/inner")).output().unwrap();
+    assert!(result.status.success());
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(result.stdout).unwrap());
+    println!("cargo:rerun-if-changed=inner");
+}"#,
+        &[("src/bin/inner.rs", r#"fn main(){print!("one");}"#)],
+    );
+    write(p.root.join("tests/built.rs"), "#[test] fn built(){}");
+    let run = |args: &[&str]| {
+        if p.root.join("target/.rustc_info.json").exists() {
+            with_answers_of_another_compiler(&p.root);
+        }
+        let out = success(p.command().env("JATO_LOG", "debug").args(args));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    run(&["check"]);
+    let mut commands = vec![&["build"][..], &["test", "--no-run"]];
+    if has_matching_clippy() {
+        commands.push(&["clippy"]);
+    }
+    for args in commands {
+        let trace = run(args);
+        assert!(
+            trace.contains("resting on another command's build")
+                && !trace.contains("rechecking")
+                && !trace.contains("[cargo] not stored")
+                && !asked_for(&trace).contains("inner"),
+            "{args:?}\n{trace}"
+        );
+        let again = run(args);
+        assert!(
+            asked_for(&again).is_empty() && !again.contains("rechecking"),
+            "{args:?}\n{again}"
+        );
+    }
+    assert_eq!(app_says(&p.root), b"one");
 }
 
 fn host_machine() -> String {
