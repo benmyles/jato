@@ -66,24 +66,33 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 /// Cargo opens the locks and the database it keeps between commands.
 /// A script or a compiler can use a file with the same name as a
 /// source. Even Cargo can read one when packaging a crate.
-pub(crate) fn cargo_lock_or_cache(path: &Path, access: &observe::Access) -> bool {
-    if !access.cargo_only || !access.written || access.opened_for_read {
-        return false;
-    }
-    matches!(
-        path.file_name().and_then(OsStr::to_str),
+/// SQLite looks for its journals each time it opens the database. They
+/// are there only while some Cargo of this account writes, and they go
+/// with the database: this command may have done no more than look.
+pub(crate) fn cargo_lock_or_cache(
+    path: &Path,
+    access: &observe::Access,
+    paths: &HashMap<PathBuf, observe::Access>,
+) -> bool {
+    let kept =
+        |access: &observe::Access| access.cargo_only && access.written && !access.opened_for_read;
+    match path.file_name().and_then(OsStr::to_str) {
         Some(
             ".cargo-lock"
-                | ".cargo-build-lock"
-                | ".cargo-artifact-lock"
-                | ".package-cache"
-                | ".package-cache-mutate"
-                | ".global-cache"
-                | ".global-cache-journal"
-                | ".global-cache-wal"
-                | ".global-cache-shm"
-        )
-    )
+            | ".cargo-build-lock"
+            | ".cargo-artifact-lock"
+            | ".package-cache"
+            | ".package-cache-mutate"
+            | ".global-cache",
+        ) => kept(access),
+        Some(".global-cache-journal" | ".global-cache-wal" | ".global-cache-shm") => {
+            access.cargo_only
+                && paths
+                    .get(&path.with_file_name(".global-cache"))
+                    .is_some_and(kept)
+        }
+        _ => false,
+    }
 }
 
 /// An earlier command can supply the starting build by its own recipe
@@ -4093,8 +4102,9 @@ impl Job {
         &self,
         path: &'a Path,
         access: &observe::Access,
+        paths: &HashMap<PathBuf, observe::Access>,
     ) -> Option<(u8, &'a Path)> {
-        if cargo_lock_or_cache(path, access) {
+        if cargo_lock_or_cache(path, access, paths) {
             return None;
         }
         let (root, rest) = self.roots.split(path);
@@ -19978,7 +19988,7 @@ fn record(
             {
                 return None;
             }
-            let (root, rel) = job.recorded_path(path, access)?;
+            let (root, rel) = job.recorded_path(path, access, &report.paths)?;
             Some((path, (access, root, rel)))
         })
         .collect();

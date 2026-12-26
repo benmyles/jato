@@ -949,7 +949,7 @@ pub fn record(
     let mut paths: Vec<_> = report
         .paths
         .iter()
-        .filter(|(path, access)| !command::cargo_lock_or_cache(path, access))
+        .filter(|(path, access)| !command::cargo_lock_or_cache(path, access, &report.paths))
         .collect();
     paths.sort_by_key(|(path, _)| *path);
 

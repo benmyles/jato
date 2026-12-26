@@ -6691,14 +6691,42 @@ mod tests {
             build_only: true,
             ..read(1)
         };
-        let path = Path::new(".package-cache");
-        assert!(crate::command::cargo_lock_or_cache(path, &lock));
+        let paths = |database: &Access| HashMap::from([(".global-cache".into(), database.clone())]);
+        let kept = |name: &str, access: &Access, database: &Access| {
+            crate::command::cargo_lock_or_cache(Path::new(name), access, &paths(database))
+        };
+        assert!(kept(".package-cache", &lock, &lock));
         for name in [
             ".cargo-my-lock",
             ".package-cache-data",
             ".global-cache-list",
         ] {
-            assert!(!crate::command::cargo_lock_or_cache(Path::new(name), &lock));
+            assert!(!kept(name, &lock, &lock));
+        }
+        // SQLite looks for a journal and mostly finds none.
+        let looked = Access {
+            kind: Kind::Absent,
+            cargo_only: true,
+            ..read(1)
+        };
+        let source = Access {
+            cargo_only: true,
+            opened_for_read: true,
+            ..read(1)
+        };
+        for name in [
+            ".global-cache-journal",
+            ".global-cache-wal",
+            ".global-cache-shm",
+        ] {
+            assert!(kept(name, &looked, &lock) && kept(name, &lock, &lock));
+            assert!(!kept(name, &looked, &source));
+            assert!(!kept(name, &read(1), &lock));
+            assert!(!crate::command::cargo_lock_or_cache(
+                Path::new(name),
+                &looked,
+                &HashMap::new()
+            ));
         }
         for first in [0, 2] {
             let metadata = Access {
@@ -6709,7 +6737,7 @@ mod tests {
             let mut both = lock.clone();
             both.absorb(metadata);
             assert!(both.cargo_only && !both.build_only);
-            assert!(!crate::command::cargo_lock_or_cache(path, &both));
+            assert!(!kept(".package-cache", &both, &lock));
             both.absorb(read(first));
             assert!(!both.cargo_only && !both.build_only);
         }

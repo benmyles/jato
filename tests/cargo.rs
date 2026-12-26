@@ -11733,6 +11733,74 @@ fn a_scripts_own_file_named_like_cargos_global_cache_is_an_input() {
     }
 }
 
+/// Cargo looks into its database for when it last tidied up. SQLite then
+/// asks whether a journal lies beside it, and one does while any other
+/// Cargo of this account writes there.
+#[test]
+fn a_journal_beside_cargos_database_is_no_input() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("inner/Cargo.toml"),
+        "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    );
+    write(p.root.join("inner/src/lib.rs"), "");
+    success(p.command_with(env!("CARGO").as_ref(), &p.root).args([
+        "generate-lockfile",
+        "--offline",
+        "--manifest-path",
+        "inner/Cargo.toml",
+    ]));
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+        println!("cargo:rerun-if-changed=inner");
+        let done = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+            .args(["fetch", "-q", "--locked", "--manifest-path", "inner/Cargo.toml"])
+            .env("CARGO_TARGET_DIR", format!("{}/nested", std::env::var("OUT_DIR").unwrap()))
+            .status().unwrap();
+        println!("cargo:rustc-env=FETCHED={}", done.success());
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("FETCHED"));}"#,
+    );
+    let home = p.temp.path().join("cargo");
+    let build = |disable: &str, options: &[&str]| {
+        let out = success(
+            p.command()
+                .env("CARGO_NET_OFFLINE", "false")
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_SEED", "0")
+                .env("JATO_DISABLE", disable)
+                .env("JATO_LOG", "debug")
+                .args(["build", "-q"])
+                .args(options),
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    // The first Cargo makes the database and writes in it, the next ones
+    // only look.
+    build("1", &[]);
+    assert!(home.join(".global-cache").is_file());
+    assert_eq!(app_says(&p.root), b"true");
+    p.clean();
+    let said = build("", &[]);
+    assert_eq!(p.count("build_stored"), 1, "{said}");
+    assert_eq!(p.count("script_stored"), 1, "{said}");
+    p.clean();
+    write(home.join(".global-cache-journal"), "");
+    let said = build("", &[]);
+    assert_eq!(p.count("build_hit"), 1, "{said}");
+    // No build was recorded for this command, but the script was.
+    p.clean();
+    let said = build("", &["--message-format=json"]);
+    assert_eq!(p.count("script_hit"), 1, "{said}");
+}
+
 /// With no wrapper the whole build sees rustc's private files as well
 /// as its outputs. Only the outputs belong in an empty target.
 #[test]
