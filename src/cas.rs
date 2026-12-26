@@ -4921,6 +4921,23 @@ impl Store {
         })();
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn make_room_until(&self, stop: &std::sync::atomic::AtomicBool) {
+        if env::var_os("JATO_TRIM_AHEAD").is_some_and(|v| v == "0") {
+            return;
+        }
+        crate::attic::step_back();
+        index::room::Cache {
+            env: &self.env,
+            tables: &self.tables,
+            dir: &self.dir,
+            stamps: &self.stamps,
+            objects: &self.objects,
+            limit: self.env_limit.unwrap_or_else(|| default_budget(&self.dir)),
+        }
+        .tend(stop);
+    }
+
     pub fn budget(&self) -> Result<u64> {
         let ro = self.env.begin_ro()?;
         let stored = index::get_u64_setting(&ro, &self.tables, b"limit")?;

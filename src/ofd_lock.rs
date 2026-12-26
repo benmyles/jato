@@ -389,17 +389,28 @@ impl IndexLock {
     /// a later name check. Require exclusive access up front.
     pub fn try_lock(dir: &Path) -> Result<Option<Self>> {
         #[cfg(target_os = "linux")]
-        {
-            let lock = Self::open(dir)?;
-            Ok(
-                (lock.try_byte(libc::F_WRLCK as _, 1)? && lock.try_byte(libc::F_WRLCK as _, 0)?)
-                    .then_some(lock),
-            )
-        }
+        return Self::open(dir)?.try_exclusive();
         #[cfg(not(target_os = "linux"))]
         {
             Ok(OfdLock::try_lock(dir, "index-writer", 0)?.map(|_gate| Self { _gate }))
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_exclusive(self) -> Result<Option<Self>> {
+        Ok(
+            (self.try_byte(libc::F_WRLCK as _, 1)? && self.try_byte(libc::F_WRLCK as _, 0)?)
+                .then_some(self),
+        )
+    }
+
+    /// A volunteer can leave the files for the next build. Open the
+    /// reservation files before taking any time from a publisher.
+    #[cfg(target_os = "linux")]
+    pub fn try_for_cleanup(dir: &Path) -> Result<Option<Self>> {
+        let gate = Self::open(dir)?;
+        gate.objects().context("cannot reserve object names")?;
+        gate.try_exclusive()
     }
 
     /// Linux scans existing byte locks on an inode when adding another.
@@ -441,6 +452,11 @@ impl IndexLock {
     /// Called after commit and sync. Keep byte 1 through all unlinks
     /// unless every name has its own reservation.
     pub fn defer(&self, names: &[[u8; 33]], more: &[[u8; 33]]) -> bool {
+        names.len() + more.len() >= 8 && self.reserve(names, more)
+    }
+
+    // A background trim must release the writer even for a single file.
+    pub(crate) fn reserve(&self, names: &[[u8; 33]], more: &[[u8; 33]]) -> bool {
         #[cfg(target_os = "linux")]
         {
             let file = &self.file;
@@ -449,7 +465,7 @@ impl IndexLock {
             } else {
                 8192
             };
-            if !(8..=limit).contains(&(names.len() + more.len()))
+            if !(1..=limit).contains(&(names.len() + more.len()))
                 || (!self.reserved_slot
                     && !(2..=3).any(|slot| fcntl_ofd(file, F_OFD_SETLK, slot).is_ok()))
             {

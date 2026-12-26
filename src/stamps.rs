@@ -298,6 +298,8 @@ const MORE_COUNTERS: &[&str] = &[
     "programs_packed",
     "programs_packed_bytes",
     "primary_unnamed",
+    "index_room_unlinks",
+    "index_room_unlink_us",
 ];
 const MORE_SLOTS: usize = 24;
 const _: () = assert!(MORE_COUNTERS.len() <= MORE_SLOTS);
@@ -849,6 +851,7 @@ const WRITERS: &[&str] = &[
     "remote_publish",
     "repair",
     "retire",
+    "room",
 ];
 
 #[derive(Default, serde::Serialize)]

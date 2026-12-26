@@ -401,6 +401,10 @@ If you edit or close a file while rust-analyzer starts or loads the workspace, J
 
 Jato cleans up old entries automatically. If writers are waiting and there is room, Jato can skip one optional cleanup batch before resuming where it left off. On Linux it can remove large groups of files in parallel once their names are reserved and the index writer is free. As of 0.22.274, a reserved batch of 128 or more files can use up to four workers. The workers share one cleanup slot and finish before another build can reuse the names.
 
+On Linux one build at a time makes room in a shared cache while Cargo runs. With a 170 GiB limit the worker starts at 168.3 GiB and aims for 166.6 GiB. It leaves the last minute’s results alone. If Cargo finishes during cleanup, the next build can continue it. A publisher still makes room when a result would exceed the limit or the filesystem needs free space. Set `JATO_TRIM_AHEAD=0` to leave cleanup to publishers and `jato gc`.
+
+`jato stats --json` counts files removed while Cargo runs in `counters.index_room_unlinks`, and the time spent removing them in `counters.index_room_unlink_us`. Both are included in the totals for removals after handoff. The worker’s time waiting for and holding the index writer is in `index_writers.room`.
+
 A batch waiting for a cleanup slot leaves the writer available to other builds. A single resumed batch prefers its own slot so both shared slots remain available for publications. From 0.22.267, if all three slots are busy, the first waiting batch checks all three once a millisecond. It can use whichever opens first, even while a slow removal holds its preferred slot. In `jato why`, `retire_slot_wait_us` shows how much of the retirement wait was spent in that queue.
 
 On Linux, a small compiler result can share an index write with a diagnostic plan or build script update even when the update queued first. Jato groups requests already waiting for the same index. If the transaction fails, each caller retries separately.

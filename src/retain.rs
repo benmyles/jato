@@ -43,7 +43,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 /// Entries scored for one batch. A cache with no more is scored whole.
 const SAMPLE: usize = 512;
 /// Never given up this soon after a use, as before.
-const FRESH_US: i64 = 60_000_000;
+pub(crate) const FRESH_US: i64 = 60_000_000;
 /// A miss costs a process and a lookup beyond the work recorded.
 const MISS_OVERHEAD_MS: f64 = 100.0;
 /// A recorded build is weighed again after this long.
@@ -1239,7 +1239,13 @@ pub fn preview(ro: &RoTxn<'_>, tables: &Tables, now: i64, all: bool) -> Result<V
     Ok(choose(ro, tables, now, want, all)?.explained)
 }
 
-fn choose(rw: &impl Reads, tables: &Tables, now: i64, want: usize, all: bool) -> Result<Batch> {
+pub(crate) fn choose(
+    rw: &impl Reads,
+    tables: &Tables,
+    now: i64,
+    want: usize,
+    all: bool,
+) -> Result<Batch> {
     let count = rw
         .read(tables.counters, b"_entry_count")?
         .and_then(|raw| Some(i64::from_le_bytes(raw.try_into().ok()?)))

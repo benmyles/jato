@@ -25,6 +25,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod room;
+
 pub const ENTRY_OVERHEAD: u64 = 512;
 pub const RAN_MAX_AGE_US: i64 = 14 * 86_400_000_000;
 const AUX_MAX_ENTRIES: u64 = 4096;
@@ -1196,13 +1199,17 @@ pub fn lru_idx_val(key: &Digest, recipe: &Digest, cost_ms: i64, stored_bytes: u6
 }
 
 /// Sum the stored bytes of all unique objects referenced by `entry_id`.
-pub fn entry_stored_bytes(rw: &RwTxn<'_>, tables: &Tables, entry_id: u64) -> Result<u64> {
-    let Some(blob) = rw.get(tables.entry_outputs, &entry_id.to_be_bytes())? else {
+pub fn entry_stored_bytes(
+    rw: &impl crate::retain::Reads,
+    tables: &Tables,
+    entry_id: u64,
+) -> Result<u64> {
+    let Some(blob) = rw.read(tables.entry_outputs, &entry_id.to_be_bytes())? else {
         return Ok(0);
     };
     let mut total = 0u64;
     for chunk in blob.as_chunks::<32>().0 {
-        if let Some(obj) = rw.get(tables.objects, chunk)?.and_then(ObjectRow::decode) {
+        if let Some(obj) = rw.read(tables.objects, chunk)?.and_then(ObjectRow::decode) {
             total = total.saturating_add(obj.stored);
         }
     }
@@ -1320,15 +1327,16 @@ pub fn set_u64_setting(rw: &mut RwTxn<'_>, tables: &Tables, name: &[u8], val: u6
 }
 
 pub fn get_counter_ro(ro: &RoTxn<'_>, tables: &Tables, name: &[u8]) -> Result<i64> {
-    Ok(ro
-        .get(tables.counters, name)?
-        .and_then(|b| (b.len() == 8).then(|| i64::from_le_bytes(b.try_into().unwrap())))
-        .unwrap_or(0))
+    counter(ro, tables, name)
 }
 
 pub fn get_counter_rw(rw: &RwTxn<'_>, tables: &Tables, name: &[u8]) -> Result<i64> {
-    Ok(rw
-        .get(tables.counters, name)?
+    counter(rw, tables, name)
+}
+
+fn counter(view: &impl crate::retain::Reads, tables: &Tables, name: &[u8]) -> Result<i64> {
+    Ok(view
+        .read(tables.counters, name)?
         .and_then(|b| (b.len() == 8).then(|| i64::from_le_bytes(b.try_into().unwrap())))
         .unwrap_or(0))
 }
@@ -2537,10 +2545,53 @@ struct EvictionCandidate {
     compact: bool,
 }
 
+impl EvictionCandidate {
+    fn scored(scored: &crate::retain::Batch) -> Vec<Self> {
+        scored
+            .victims
+            .iter()
+            .map(|&(key, recipe)| Self {
+                key,
+                recipe,
+                extra: false,
+                compact: false,
+            })
+            .collect()
+    }
+
+    fn evict(
+        &self,
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        dir: &Path,
+        now_us: i64,
+        weights: Option<&HashMap<Digest, u64>>,
+        result: &mut Removals,
+    ) -> Result<bool> {
+        put_reason(rw, tables, &self.recipe, now_us, CAPACITY_REASON)?;
+        if let Some(weights) = weights {
+            crate::retain::ghost(
+                rw,
+                tables,
+                &self.key,
+                now_us,
+                weights.get(&self.key).copied(),
+                crate::retain::Gone::Room,
+            )?;
+        }
+        if !result.remove(rw, tables, dir, &self.key, |_| false)? {
+            return Ok(false);
+        }
+        result.evict_extra_entries += u64::from(self.extra);
+        put_evicted_key(rw, tables, &self.key, now_us)?;
+        Ok(true)
+    }
+}
+
 // Score the oldest window in place. Only the selected entries need
 // owned keys after the transaction becomes writable again.
 fn scan_eviction_batch(
-    rw: &RwTxn<'_>,
+    rw: &impl crate::retain::Reads,
     tables: &Tables,
     now_us: i64,
     stats: &mut Removals,
@@ -2556,7 +2607,7 @@ fn scan_eviction_batch(
     const FRESH_FLOOR_US: i64 = MAX_DENSITY_BONUS_US + 60_000_000;
     let cutoff = now_us - 60_000_000;
 
-    let mut cur = rw.scan(tables.entries_by_lru)?;
+    let mut cur = rw.walk(tables.entries_by_lru)?;
     let mut batch = BinaryHeap::<(i64, u64, &[u8], bool)>::with_capacity(EVICT_BATCH);
     let mut examined: usize = 0;
     let resume = stats.evict_next.take();
@@ -2614,10 +2665,10 @@ fn scan_eviction_batch(
                 // large compiler sessions and generated files by mistake.
                 let effective_bytes = if stored_bytes >= (64 << 20)
                     && rw
-                        .get(tables.entry_outputs, &id.to_be_bytes())?
+                        .read(tables.entry_outputs, &id.to_be_bytes())?
                         .is_some_and(|blob| blob.len() >= 64 * 32 && blob.len().is_multiple_of(32))
                 {
-                    rw.get(tables.entries, &v[..32])?
+                    rw.read(tables.entries, &v[..32])?
                         .and_then(EntryRow::decode)
                         .map_or(256 << 10, |row| row.meta_len.max(4096))
                 } else {
@@ -2670,7 +2721,7 @@ fn scan_eviction_batch(
                     && let Some(end) = saved
                     && end.as_slice() > k
                     && rw
-                        .get(tables.entries_by_lru, &end)?
+                        .read(tables.entries_by_lru, &end)?
                         .is_some_and(compact_lru)
                 {
                     *prefix = Some(end);
@@ -2697,9 +2748,10 @@ fn scan_eviction_batch(
                 }
                 // Stay with one window if the average entry is small too.
                 if examined == EVICT_WINDOW {
-                    let count = get_counter_rw(rw, tables, b"_entry_count")?.max(0) as u64;
+                    let count = counter(rw, tables, b"_entry_count")?.max(0) as u64;
                     if count <= EVICT_WINDOW as u64
-                        || usage_rw(rw, tables)? <= count.saturating_mul(COMPACT)
+                        || counter(rw, tables, b"bytes")?.max(0) as u64
+                            <= count.saturating_mul(COMPACT)
                     {
                         break;
                     }
@@ -2852,16 +2904,7 @@ fn evict_entries_by(
         };
         let weights = scored.weights();
         let window = if !scored.victims.is_empty() {
-            scored
-                .victims
-                .iter()
-                .map(|&(key, recipe)| EvictionCandidate {
-                    key,
-                    recipe,
-                    extra: false,
-                    compact: false,
-                })
-                .collect()
+            EvictionCandidate::scored(&scored)
         } else if cushion == 0 {
             scan_eviction_batch(rw, tables, now_us, &mut result, &mut None)?
         } else {
@@ -2876,23 +2919,14 @@ fn evict_entries_by(
             if advancing && used <= effective_limit && candidate.compact {
                 continue;
             }
-            put_reason(rw, tables, &candidate.recipe, now_us, CAPACITY_REASON)?;
-            if learning {
-                let weighed = weights.get(&candidate.key).copied();
-                crate::retain::ghost(
-                    rw,
-                    tables,
-                    &candidate.key,
-                    now_us,
-                    weighed,
-                    crate::retain::Gone::Room,
-                )?;
-            }
-            if result.remove(rw, tables, dir, &candidate.key, |_| false)? {
-                result.evict_extra_entries += u64::from(candidate.extra);
-                put_evicted_key(rw, tables, &candidate.key, now_us)?;
-                removed_any = true;
-            }
+            removed_any |= candidate.evict(
+                rw,
+                tables,
+                dir,
+                now_us,
+                learning.then_some(&weights),
+                &mut result,
+            )?;
             used = usage_rw(rw, tables)?;
             // One compiler session can own hundreds of files. After a
             // contested acquisition share that work with later writers.
@@ -3829,12 +3863,12 @@ mod tests {
         Ok(())
     }
 
-    fn trim_key(n: u64) -> Digest {
+    pub(super) fn trim_key(n: u64) -> Digest {
         *blake3::hash(&n.to_be_bytes()).as_bytes()
     }
 
     // Exercise real index rows, references and charges without writing the payloads.
-    fn charge_entries(
+    pub(super) fn charge_entries(
         rw: &mut RwTxn<'_>,
         tables: &Tables,
         dir: &Path,

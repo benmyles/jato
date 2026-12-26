@@ -242,6 +242,7 @@ Environment
   JATO_SCRATCH_MAX_AGE  Idle lifetime in seconds at first use of a private Linux TMPDIR cache
                       (default 7 days, 0 keeps it out of scratch expiry)
   JATO_MAX_SIZE       Cache budget when none is stored with `jato limit`
+  JATO_TRIM_AHEAD=0   Skip background cache trimming while Cargo runs
   JATO_MIN_FREE       Filesystem headroom to preserve before trimming large caches
                       (default 5% of filesystem up to 50GiB; 0 disables)
   JATO_PLANS_MAX      Room for diagnostic and test plans in the index
@@ -2097,6 +2098,14 @@ fn report(stats: &cas::Stats) -> String {
             count("index_close_us") / 1000,
         );
     }
+    if count("index_room_unlinks") > 0 {
+        let _ = writeln!(
+            out,
+            "           of those, {} files in {} ms to make room while Cargo ran",
+            count("index_room_unlinks"),
+            count("index_room_unlink_us") / 1000,
+        );
+    }
     if count("index_evict_rows") > 0 || count("index_evict_deferred") > 0 {
         let _ = writeln!(
             out,
@@ -2146,6 +2155,8 @@ fn report(stats: &cas::Stats) -> String {
         "index_unlink_us",
         "index_deferred_unlinks",
         "index_deferred_unlink_us",
+        "index_room_unlinks",
+        "index_room_unlink_us",
         "index_close_us",
         "index_commit_us",
         "index_sync_us",

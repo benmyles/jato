@@ -1134,6 +1134,9 @@ impl Server {
                         store.tend_plans_until(&tender.stop);
                         tender.return_store(store);
                     });
+                let room = std::thread::Builder::new()
+                    .name("jato-room".into())
+                    .spawn_scoped(scope, move || tender.template.make_room_until(&tender.stop));
                 let attic = std::thread::Builder::new()
                     .name("jato-attic".into())
                     .spawn_scoped(scope, move || {
@@ -1179,7 +1182,7 @@ impl Server {
                         }
                     });
                 }
-                for tender in [&attic, &leftovers].into_iter().flatten() {
+                for tender in [&attic, &leftovers, &room].into_iter().flatten() {
                     tender.thread().unpark();
                 }
                 // Cargo has exited. Release abandoned clients, then join even a

@@ -7,6 +7,13 @@ Keep the private names through the last publication attempt. Outside the index w
 On a busy Btrfs filesystem, a build script left 2,048 different 1 KiB files. In a plain cache directory, cleanup took 3.99 and 7.25 seconds with one worker, 3.62 and 6.42 with four. Four workers won 11 of 16 adjacent pairs of 128 unlinks in isolation. A filesystem commit overlapped one parallel batch for over seven seconds. On a cache in its own subvolume, cleanup of 4,112 private names took a median 102 and 118 ms respectively. Neither trial showed a gain in total recording time.
 
 Moving each file with `RENAME_NOREPLACE` would save one name change per new object. In the plain directory the two recordings then took 69 and 48 seconds against 18 and 14 with hard links. A hard link also leaves the private copy available if an eviction forces a retry.
+## 2026-12-26 · Jato 0.22.341 · Making room while Cargo runs
+
+In two generated projects with 128 codegen units, keeping compiler state in the checkout cut the number of files removed when emptying the private cache from 822 to 36. With `split-debuginfo="unpacked"` it fell from 1,590 to 804. Four whole builds held the last references to those 804 files. With whole builds off, four compiler results accounted for 522 files and two test harnesses for 260.
+
+In four alternating pairs against a458a65, two checks started together at the limit of a private cache. Each cache gave up the same 131 files of a split-debug library idle for a minute. The eight foreground commands removed 524 files in 3.63 s before the change and none after. They held the writer for 25.86 s and waited 7.98 s before, held it for 36 ms and waited under a millisecond after. The workers held it for 35 ms. They removed 223 files during the checks and finished the other 301 during subsequent edits.
+
+The large trims forced four syncs totalling 24.12 s. The workers left the sync to the ordinary deadline. Some of the cost came back on edits. Including the flush before a sync, from the checks through the next scheduled sync in each cache, 29.34 s fell to 10.24 s. The number of edits varied from one to three and load on the host varied too.
 
 ## 2026-12-26 · Jato 0.22.341 · Index sync after Cargo
 
