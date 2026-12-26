@@ -115,7 +115,7 @@ A program that embeds a real checkout or target path may require rebuilding in a
 | `JATO_DIRECT_TEST=0 JATO_DIRECT_EXEC=0` | Disable direct test compilation and direct executable launches. Whole-build and compiler reuse remain available. |
 | `JATO_WHOLE_BUILDS=0` | Disable whole-build reuse for a compiler-level comparison. |
 | `JATO_SAME_SELECTION=0` | Have every compiler that saw the package selection told again after another command, and start from the newest build after an edit, as before 0.22.293. |
-| `JATO_SHARE_PRIMARY=0` | Keep what a compiler made for a package the command names apart from what it made for a dependency, wherever a macro ran. Try it if a crate’s generated code seems to be another selection’s. If that helps, a macro asks for `CARGO_PRIMARY_PACKAGE` in a way Jato can’t see: set `JATO_KEY_ENV=CARGO_PRIMARY_PACKAGE` for good (0.22.339). |
+| `JATO_SHARE_PRIMARY=0` | Keep what a compiler made for a package the command names apart from what it made for a dependency. Try it if a crate’s generated code seems to be another selection’s. If that helps, a macro asks for `CARGO_PRIMARY_PACKAGE` in a way Jato can’t see: set `JATO_KEY_ENV=CARGO_PRIMARY_PACKAGE` for good, which does the same (0.22.339). |
 | `JATO_CACHE_SCRIPTS=0` | Disable individual build-script result caching. |
 | `JATO_ACCELERATE=1` | Opt into additional incremental variants, seed selection and native tools. Use consistently across the edits being compared. |
 

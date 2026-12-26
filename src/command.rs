@@ -361,18 +361,28 @@ fn remember_umask(store: &Store, mask: u32) {
     }
 }
 
+/// The variables a command declares as read by something no compiler tells
+/// of. `JATO_SHARE_PRIMARY=0` declares the marker of a primary package: a
+/// result made without it says nothing of what its compiler was told, and is
+/// not used then either.
+fn declared_names(env: &Env) -> impl Iterator<Item = &[u8]> {
+    let named = env.get(OsStr::new("JATO_KEY_ENV"));
+    let marker = env
+        .get(OsStr::new("JATO_SHARE_PRIMARY"))
+        .is_some_and(|share| share == "0")
+        .then_some(crate::manifest::PRIMARY_PACKAGE);
+    let named = named.map_or(&b""[..], |list| list.as_bytes());
+    let named = named.split(|b| *b == b',').filter(|name| !name.is_empty());
+    let twice = named.clone().any(|name| Some(name) == marker);
+    named.chain(marker.filter(|_| !twice))
+}
+
 pub(crate) fn declares_env(env: &Env) -> bool {
-    env.get(OsStr::new("JATO_KEY_ENV"))
-        .is_some_and(|list| list.as_bytes().iter().any(|&b| b != b','))
+    declared_names(env).next().is_some()
 }
 
 fn declares_env_name(env: &Env, target: &[u8]) -> bool {
-    env.get(OsStr::new("JATO_KEY_ENV")).is_some_and(|extra| {
-        extra
-            .as_bytes()
-            .split(|b| *b == b',')
-            .any(|name| name == target)
-    })
+    declared_names(env).any(|name| name == target)
 }
 
 /// Extra variables can be read by a proc macro without appearing in
@@ -381,12 +391,7 @@ fn declares_env_name(env: &Env, target: &[u8]) -> bool {
 /// Leave the ordinary Cargo and compiler recipes alone.
 pub(crate) fn declared_env_key(env: &Env) -> Option<Digest> {
     const DECLARED_ENV_EPOCH: &str = "jato literal declared compiler variables v1";
-    let extra = env.get(OsStr::new("JATO_KEY_ENV"))?;
-    let mut names = extra
-        .as_bytes()
-        .split(|b| *b == b',')
-        .filter(|name| !name.is_empty())
-        .peekable();
+    let mut names = declared_names(env).peekable();
     names.peek()?;
     let mut hash = blake3::Hasher::new_derive_key(DECLARED_ENV_EPOCH);
     for name in names {
@@ -412,7 +417,7 @@ fn declared_build_key(key: Digest, roots: &Roots) -> Digest {
 }
 
 pub(crate) fn current_declared_env() -> Option<Digest> {
-    env::var_os("JATO_KEY_ENV")?;
+    env::var_os("JATO_KEY_ENV").or_else(|| env::var_os("JATO_SHARE_PRIMARY"))?;
     declared_env_key(&own_environment().collect())
 }
 
@@ -1276,6 +1281,12 @@ pub struct Job {
     /// one of every checkout. Said when the cache holds what another
     /// checkout made of the same sources.
     told: std::sync::OnceLock<String>,
+    /// Whether the program is a toolchain's own compiler, once somebody
+    /// asked: see [`Job::starts_the_compiler`].
+    own_compiler: std::sync::OnceLock<bool>,
+    /// How a whole command has compilers go by the selection of packages,
+    /// once somebody asked: see [`Job::primary_lints`].
+    primary_lints: std::sync::OnceLock<PrimaryLints>,
     /// A compiler other than rustc, started by a build script.
     pub tool: bool,
     path: Vec<PathBuf>,
@@ -1286,6 +1297,80 @@ pub struct Job {
 /// Why a result is not one for this command where somebody can have asked
 /// whether the package is primary.
 const PRIMARY_CHANGED: &str = "the environment variable CARGO_PRIMARY_PACKAGE changed";
+
+/// Whether compilers of a whole command go by the marker of a primary
+/// package without any macro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimaryLints {
+    No,
+    /// Clippy is given `--no-deps` in front of `--`.
+    Asked,
+    /// It is given it in another way, or a program stands in front of the
+    /// compiler of which nobody knows what it goes by. Up to 0.22.338 such
+    /// a command was taken for one whose compilers make the same of a
+    /// package whether it is primary or not.
+    Otherwise,
+}
+
+/// Whether a program is a compiler that lies in its toolchain, or rustup's
+/// stand-in for it. A script by the same name can tell the compiler other
+/// things than it was told, and go by whatever it likes.
+pub(crate) fn is_toolchains_own(program: &Path) -> bool {
+    static KNOWN: std::sync::Mutex<Vec<(PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+    if let Ok(known) = KNOWN.lock()
+        && let Some((_, own)) = known.iter().find(|(path, _)| path == program)
+    {
+        return *own;
+    }
+    let own = looks_like_a_toolchains_own(program);
+    if let Ok(mut known) = KNOWN.lock()
+        && known.len() < 64
+    {
+        known.push((program.to_owned(), own));
+    }
+    own
+}
+
+fn looks_like_a_toolchains_own(program: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let compiler = |path: &Path| {
+        matches!(
+            path.file_name().and_then(OsStr::to_str),
+            Some("rustc" | "clippy-driver")
+        )
+    };
+    let Ok(real) = fs::canonicalize(program) else {
+        return false;
+    };
+    if !compiler(program) {
+        return false;
+    }
+    let mut start = [0; 4];
+    let binary = fs::File::open(&real)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .is_ok_and(|()| &start == b"\x7fELF");
+    if !binary {
+        return false;
+    }
+    // The stand-ins are links to rustup, of one kind or the other.
+    let same = |other: &Path| {
+        let of = |path: &Path| fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
+        matches!((of(&real), of(other)), (Ok(a), Ok(b)) if a == b)
+    };
+    if real.file_name() == Some(OsStr::new("rustup")) || same(&program.with_file_name("rustup")) {
+        return true;
+    }
+    compiler(&real)
+        && real.parent().is_some_and(|bin| {
+            bin.file_name() == Some(OsStr::new("bin"))
+                && bin.parent().is_some_and(|top| {
+                    ["lib", "lib64"]
+                        .iter()
+                        .any(|lib| top.join(lib).join("rustlib").is_dir())
+                })
+        })
+}
 
 pub(crate) fn is_clippy_program(program: &Path) -> bool {
     program
@@ -1443,6 +1528,8 @@ impl Job {
             first: Default::default(),
             omitted_outputs: Default::default(),
             told: Default::default(),
+            own_compiler: Default::default(),
+            primary_lints: Default::default(),
             tool: false,
             salt: Vec::new(),
         };
@@ -1564,6 +1651,8 @@ impl Job {
             first: Default::default(),
             omitted_outputs: Default::default(),
             told: Default::default(),
+            own_compiler: Default::default(),
+            primary_lints: Default::default(),
             tool: true,
             salt,
         }
@@ -1606,6 +1695,8 @@ impl Job {
             first: Default::default(),
             omitted_outputs: Default::default(),
             told: Default::default(),
+            own_compiler: Default::default(),
+            primary_lints: Default::default(),
             tool: false,
             salt,
         }
@@ -1758,22 +1849,24 @@ impl Job {
         for arg in rest {
             let text = arg.to_str();
             // Whether to run what was built, and how much to say of it.
+            // Clippy keeps `--no-deps` for itself: Cargo never sees it.
             let apart = !value
-                && matches!(
-                    text,
-                    Some(
-                        "--no-run"
-                            | "--no-fail-fast"
-                            | "--keep-going"
-                            | "--locked"
-                            | "--offline"
-                            | "--frozen"
-                            | "-q"
-                            | "--quiet"
-                            | "-v"
-                            | "--verbose"
-                    )
-                );
+                && (word == "clippy" && text == Some("--no-deps")
+                    || matches!(
+                        text,
+                        Some(
+                            "--no-run"
+                                | "--no-fail-fast"
+                                | "--keep-going"
+                                | "--locked"
+                                | "--offline"
+                                | "--frozen"
+                                | "-q"
+                                | "--quiet"
+                                | "-v"
+                                | "--verbose"
+                        )
+                    ));
             // Cargo reads one-letter flags written together: `-qp name`.
             named |= !value
                 && text.is_none_or(|text| {
@@ -1793,15 +1886,56 @@ impl Job {
         })
     }
 
+    /// Whether what a compiler makes of a package of the workspace can hang
+    /// on whether the command selects it, as Clippy's lints do under
+    /// `--no-deps`.
     pub fn clippy_no_deps(&self) -> bool {
-        self.scope == Scope::Build
-            && crate::subcommand(&self.request.args).is_some_and(|(at, sub)| {
-                sub == "clippy"
-                    && self.request.args[at + 1..]
-                        .iter()
-                        .take_while(|a| *a != "--")
-                        .any(|a| a == "--no-deps")
-            })
+        self.primary_lints() != PrimaryLints::No
+    }
+
+    fn primary_lints(&self) -> PrimaryLints {
+        *self.primary_lints.get_or_init(|| {
+            if self.scope != Scope::Build {
+                return PrimaryLints::No;
+            }
+            let args = &self.request.args;
+            let clippy = match crate::subcommand(args) {
+                Some((at, "clippy")) => Some(&args[at + 1..]),
+                _ => None,
+            };
+            if let Some(args) = clippy {
+                let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+                let (cargos, drivers) = args.split_at(end);
+                if cargos.iter().any(|a| a == "--no-deps") {
+                    return PrimaryLints::Asked;
+                }
+                // Clippy hands on what stands behind the two dashes, and says
+                // it itself where it is to mend what it finds.
+                if cargos.iter().any(|a| a == "--fix") || drivers.iter().any(|a| a == "--no-deps") {
+                    return PrimaryLints::Otherwise;
+                }
+            }
+            if crate::settings::compilers_go_by_the_selection(
+                &self.request.env,
+                &self.request.args,
+                &self.request.cwd,
+                clippy.is_some(),
+                |program, base| {
+                    let found = if program.as_bytes().contains(&b'/') {
+                        Some(base.join(program))
+                    } else {
+                        (self.path.iter())
+                            .map(|dir| dir.join(program))
+                            .find(|found| found.is_file())
+                    };
+                    found.is_some_and(|found| is_toolchains_own(&found))
+                },
+            ) {
+                PrimaryLints::Otherwise
+            } else {
+                PrimaryLints::No
+            }
+        })
     }
 
     /// A test build must establish which sources produced its executables.
@@ -1950,6 +2084,14 @@ impl Job {
             field(&mut hash, b"native output probes v2");
         } else if self.scope == Scope::Unit && self.remap && self.facts.out_dir_at.is_some() {
             field(&mut hash, MAKE_RULE_EPOCH);
+        }
+        // Up to 0.22.338 a result from behind a program that is no compiler
+        // said nothing of what that was told of the selection.
+        if match self.scope {
+            Scope::Unit => !self.tool && self.facts.compiles() && !self.starts_the_compiler(),
+            Scope::Build => self.primary_lints() == PrimaryLints::Otherwise,
+        } {
+            field(&mut hash, b"compilers that go by the selection v1");
         }
         // Old records can omit files and listings under -L.
         if self.scope == Scope::Unit && !self.facts.search.is_empty() {
@@ -2153,6 +2295,25 @@ impl Job {
         self.request.args.first().is_some_and(|first| {
             first.as_bytes().starts_with(b"-")
                 || (clippy && Path::new(first).file_name() == Some(OsStr::new("rustc")))
+        })
+    }
+
+    /// Whether the program is a toolchain's own compiler, and nobody stands
+    /// between it and what Jato sees of its arguments and variables.
+    fn starts_the_compiler(&self) -> bool {
+        *self.own_compiler.get_or_init(|| {
+            let program = Path::new(&self.request.program);
+            self.is_direct_rustc()
+                && if program.is_absolute() {
+                    is_toolchains_own(program)
+                } else if program.as_os_str().as_bytes().contains(&b'/') {
+                    is_toolchains_own(&self.request.cwd.join(program))
+                } else {
+                    (self.path.iter())
+                        .map(|dir| dir.join(program))
+                        .find(|found| found.is_file())
+                        .is_some_and(|found| is_toolchains_own(&found))
+                }
         })
     }
 
@@ -2881,7 +3042,6 @@ impl Job {
             && !self.tool
             && self.facts.compiles()
             && !is_clippy_program(Path::new(&self.request.program))
-            && env::var_os("JATO_SHARE_PRIMARY").is_none_or(|v| v != "0")
             && !declares_env_name(&self.request.env, crate::manifest::PRIMARY_PACKAGE)
             && crate::manifest::standard_primary(
                 self.request
@@ -2904,14 +3064,16 @@ impl Job {
 
     /// Whether Cargo's marker for a primary package can be nothing to this
     /// compilation as far as the command goes: it is one of Cargo's two
-    /// values, nobody declared the variable, and the compiler itself
-    /// doesn't go by it.
+    /// values, nobody declared the variable, the compiler itself doesn't go
+    /// by it, and it is the compiler that is started. The tests have results
+    /// recorded as they were up to 0.22.338.
     fn primary_is_cargos(&self) -> bool {
         self.scope == Scope::Unit
             && !self.tool
             && self.facts.compiles()
             && !self.lints_primary_only()
-            && env::var_os("JATO_SHARE_PRIMARY").is_none_or(|v| v != "0")
+            && self.starts_the_compiler()
+            && env::var_os("JATO_TEST_PRIMARY_AS_BEFORE").is_none()
             && !declares_env_name(&self.request.env, crate::manifest::PRIMARY_PACKAGE)
             && crate::manifest::standard_primary(
                 self.request
@@ -2947,6 +3109,17 @@ impl Job {
                 Ok(Some(false))
             )
         }) && crate::marker::unnamed(manifest, &self.roots, store)
+    }
+
+    /// Whether a program beside the compiler can have asked whether the
+    /// package is primary, and the result doesn't say what the answer was.
+    /// Up to 0.22.338 a result said so only where a macro ran, and a linker
+    /// can go by it too.
+    fn may_have_asked_unsaid(&self, manifest: &Manifest, store: &mut Store) -> bool {
+        self.primary_is_cargos()
+            && manifest.unasked.is_none()
+            && !manifest.told_primary()
+            && !crate::marker::others_unnamed(manifest, &self.roots, store)
     }
 
     /// Record the detail digest of a cross-checkout told result used as
@@ -5077,6 +5250,18 @@ fn search(
             });
             continue;
         }
+        // Nobody can have asked its compiler about its package, and that
+        // counts where the same can be said of this compilation.
+        if let Some(crate::manifest::Unasked::Told(told)) = &manifest.unasked
+            && !primary_by_name
+            && told.as_deref()
+                != given
+                    .get(OsStr::from_bytes(crate::manifest::PRIMARY_PACKAGE))
+                    .map(|here| here.as_bytes())
+        {
+            nearest.get_or_insert_with(|| PRIMARY_CHANGED.to_owned());
+            continue;
+        }
         // When Cargo already kept a file its script made, the check
         // for an empty target will usually fail after reading the whole
         // workspace. Try the locked check first for this checkout's
@@ -5156,7 +5341,10 @@ fn search(
             && primary_by_name
             && manifest.told_primary()
             && job.primary_unasked(&manifest, store);
-        let matched = if matched.is_ok() && told_otherwise && !unasked {
+        let matched = if matched.is_ok()
+            && ((told_otherwise && !unasked)
+                || (!tree && job.may_have_asked_unsaid(&manifest, store)))
+        {
             here.primary_unasked = false;
             Err((PRIMARY_CHANGED.to_owned(), None))
         } else {
@@ -5570,6 +5758,15 @@ fn search(
                     "its compiler was told otherwise whether its package is primary, and nothing it read holds the name of that variable",
                 );
             }
+        }
+        // An earlier Jato said what a compiler was told only where a macro
+        // ran. Which recipe this is says that it was told the same.
+        if !tree && job.lints_primary_only() && !manifest.told_primary() {
+            let primary = crate::manifest::PRIMARY_PACKAGE;
+            let told = job.request.env.get(OsStr::from_bytes(primary));
+            let told = told.map(|value| value.as_bytes().to_vec());
+            manifest.env.push((primary.to_vec(), told));
+            manifest.env.sort();
         }
         if !tree
             && manifest
@@ -9032,6 +9229,9 @@ pub struct Parts {
     directory_targets: HashMap<PathBuf, PathBuf>,
     /// Every value each variable had for a command that read it.
     env: BTreeMap<Vec<u8>, BTreeSet<Option<Vec<u8>>>>,
+    /// A compiler among them was told of the package selection what nobody
+    /// can have asked for.
+    unasked: bool,
     which: BTreeMap<Vec<u8>, Option<Place>>,
     pins: BTreeSet<Place>,
     outputs: HashMap<Place, Output>,
@@ -10464,6 +10664,7 @@ impl Parts {
                 }
             }
         }
+        self.unasked |= manifest.unasked.is_some();
         for (name, value) in &manifest.env {
             if name == crate::manifest::PRIMARY_ALIKE
                 || name == crate::manifest::WORK_AT
@@ -15914,8 +16115,10 @@ fn rest_on_over_stale(
             })
             .collect();
         let there = placed.iter().filter(|p| **p).count();
+        // Going on from it asks for all of its files. Where nobody has to
+        // be told anew, Cargo makes the few that are missing.
         if there * 2 < placed.len()
-            || ((reselect || job.verify_target_units()) && there != placed.len())
+            || ((untold || job.verify_target_units()) && there != placed.len())
         {
             turned_down.missing(job, &manifest, &placed);
             continue;
@@ -16640,6 +16843,14 @@ fn build_profile_tag(job: &Job) -> (Digest, u8) {
     if let Some(identity) = job.roots.link_identity() {
         field(&mut hash, &identity);
     }
+    // A build made under another mask has files with other modes, and its
+    // scripts may have gone by the mask. The usual one keeps the tag that
+    // builds had before (see `Manifest::made_under`).
+    let mask = umask();
+    if mask != 0o022 {
+        field(&mut hash, b"umask");
+        field(&mut hash, &mask.to_be_bytes());
+    }
     field(&mut hash, &job.roots.mark_os(&job.request.program));
     let end = job
         .request
@@ -16930,6 +17141,7 @@ fn seed_from_in_read(
     }
     let mut best: Option<Seed> = None;
     let time = time_before(&job.roots);
+    let mask = umask();
     for (pos, &at) in shortlist.iter().enumerate() {
         let (ref cand_recipe, ref candidate, kind, _) = candidates[at];
         let same_class = is_same_class(kind);
@@ -16938,7 +17150,7 @@ fn seed_from_in_read(
             Ok(manifest) => manifest,
             Err(_) => continue,
         };
-        if manifest.parts.is_empty() {
+        if manifest.parts.is_empty() || !manifest.made_under(mask) {
             continue;
         }
         // Quick workspace-identity filter: require at least one recorded
@@ -17286,6 +17498,13 @@ pub fn seed_target_for_workspace(
         };
         if manifest.parts.is_empty() {
             log("ra-seed", format_args!("candidate {at}: no parts"));
+            continue;
+        }
+        if !manifest.made_under(umask()) {
+            log(
+                "ra-seed",
+                format_args!("candidate {at}: made under another umask"),
+            );
             continue;
         }
         let mut probes = manifest
@@ -20207,6 +20426,25 @@ fn record(
             }
         }
     }
+    // A program in front of the compiler can go by the marker as well, and
+    // so can one that the compiler starts, a linker. Clippy's driver does
+    // under `--no-deps`. No macro has to run for that.
+    let others = job.scope == Scope::Unit
+        && !job.tool
+        && job.facts.compiles()
+        && !plugins
+        && (job.lints_primary_only()
+            || !job.starts_the_compiler()
+            || crate::marker::others_ran(&manifest, roots));
+    if others {
+        let name = crate::manifest::PRIMARY_PACKAGE;
+        explicit_primary = manifest.env.iter().any(|(known, _)| known == name);
+        if !explicit_primary {
+            let told = seen.get(OsStr::from_bytes(name));
+            let told = told.map(|value| roots.mark_os(value).into_owned());
+            manifest.env.push((name.to_vec(), told));
+        }
+    }
     let at = crate::manifest::MOUNT_AT;
     if shown && !manifest.env.iter().any(|(known, _)| known == at) {
         // Kept like any other variable, so that it is compared like one.
@@ -21392,7 +21630,9 @@ fn record(
         // On a script-free build, target variables watched only by
         // compiler parts that are pinned or kept from the target directory
         // already have a precise location guard. Do not turn that into an
-        // unassigned pin of the entire build.
+        // unassigned pin of the entire build. Whether such a compiler was
+        // told if its package is primary says nothing of it: where nobody
+        // can have asked for that, its record leaves it out.
         let mut portable_work_at: Option<Vec<u8>> = None;
         if let Some(parts) = parts {
             let carried_work_at = (!kept.is_empty()).then_some(()).and(base_work_at);
@@ -21420,7 +21660,7 @@ fn record(
         }
         let placed_targets = parts.is_some_and(|p| {
             p.scripted.is_empty()
-                && ((start.is_none() && p.units.iter().any(|u| u.names && u.selection))
+                && ((start.is_none() && !p.target_dir_unhidden && p.units.iter().any(|u| u.names))
                     || (portable_work_at.is_some()
                         && !p.target_dir_unhidden
                         && start.is_none_or(|s| s.manifest.scripts.is_empty())))
@@ -21527,6 +21767,13 @@ fn record(
             manifest
                 .env
                 .push((crate::manifest::WORK_AT.to_vec(), Some(at)));
+        }
+        // An earlier Jato would take the compilations nobody asked for ones
+        // that nothing was said to.
+        if parts.is_some_and(|parts| parts.unasked)
+            || start.is_some_and(|start| start.manifest.unasked.is_some())
+        {
+            manifest.unasked = Some(crate::manifest::Unasked::InParts);
         }
     }
     if let Some(target) = roots.path(roots::TARGET)
@@ -22192,9 +22439,10 @@ fn record(
     );
     manifest.detail = *blake3::hash(&detail).as_bytes();
     let mut promote_primary: Option<PrimaryPromote> = None;
-    // A macro can have asked whether its package is primary. Where nothing
-    // the compilation read holds the name of that variable, none has.
-    let unasked = plugins
+    // A macro or a linker can have asked whether the package is primary.
+    // Where nothing the compilation read holds the name of that variable,
+    // none has.
+    let unasked = (plugins || others)
         && !explicit_primary
         && job.primary_by_name()
         && crate::marker::unnamed(&manifest, roots, store);

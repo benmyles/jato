@@ -663,6 +663,12 @@ pub(crate) const PRIMARY_PACKAGE: &[u8] = b"CARGO_PRIMARY_PACKAGE";
 /// result.
 pub const PRIMARY_ALIKE: &[u8] = b"JATO_PRIMARY_ALIKE";
 
+/// Stands there where nobody can have asked: see [`Manifest::unasked`]. A
+/// Jato up to 0.22.338 looks for `either` and doesn't use such a result.
+const UNASKED: &[u8] = b"unasked";
+/// The same entry in the record of a whole build.
+const UNASKED_PARTS: &[u8] = b"unasked in parts";
+
 /// Whether a `CARGO_PRIMARY_PACKAGE` value is one Cargo itself sets (`"1"` or
 /// unset). Any custom value is matched literally.
 pub(crate) fn standard_primary(value: Option<&[u8]>) -> bool {
@@ -1198,6 +1204,16 @@ fn check_root_epoch(tagged: bool, has_root: bool) -> Result<()> {
     Ok(())
 }
 
+/// See [`Manifest::unasked`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unasked {
+    /// The result is one compiler's, which was told this about its package:
+    /// that it is primary, or nothing.
+    Told(Option<Vec<u8>>),
+    /// The record is of a whole build with such a compiler's result in it.
+    InParts,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Manifest {
     pub inputs: Vec<Input>,
@@ -1208,6 +1224,11 @@ pub struct Manifest {
     pub walks: Vec<Walk>,
     /// Environment variables the result depends on, with roots marked.
     pub env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// What its compiler was told of the package selection is no condition
+    /// here, because nobody can have asked. The record says so for whoever
+    /// has other rules: an earlier Jato passes it over, and one that is
+    /// stepped back to makes its own.
+    pub unasked: Option<Unasked>,
     /// The loader may find the same libraries on a different search
     /// path. A program that also examined the string cannot use that rule.
     pub loader_only: bool,
@@ -1552,15 +1573,30 @@ impl Manifest {
                 }
             }
         }
-        w.number(self.env.len() as u64);
-        for (name, value) in &self.env {
+        let mut env: Vec<(&[u8], Option<&[u8]>)> = (self.env.iter())
+            .map(|(name, value)| (name.as_slice(), value.as_deref()))
+            .collect();
+        match &self.unasked {
+            None => {}
+            Some(Unasked::Told(told)) => {
+                env.push((PRIMARY_PACKAGE, told.as_deref()));
+                env.push((PRIMARY_ALIKE, Some(UNASKED)));
+                env.sort();
+            }
+            Some(Unasked::InParts) => {
+                env.push((PRIMARY_ALIKE, Some(UNASKED_PARTS)));
+                env.sort();
+            }
+        }
+        w.number(env.len() as u64);
+        for (name, value) in env {
             w.bytes(name);
             // Older readers reject this non-optional tag. Old entries
             // retain their exact comparison on an explicitly read value.
             if self.loader_only && name == LIBRARY_PATH {
                 w.0.push(2);
             }
-            w.optional(value.as_deref());
+            w.optional(value);
         }
         w.number(self.which.len() as u64);
         for (name, found) in &self.which {
@@ -1992,6 +2028,7 @@ impl Manifest {
             }
             m.env.push((name, value.map(<[u8]>::to_vec)));
         }
+        m.take_unasked()?;
         for _ in 0..r.count()? {
             let name = r.bytes()?.to_vec();
             let found = match r.byte()? {
@@ -2625,6 +2662,19 @@ fn input_threads(inputs: usize, available: usize) -> usize {
 }
 
 impl Manifest {
+    /// Whether the compilers of this build made their files under `mask`.
+    /// rustc leaves a file the mode it was made with, so what it wrote says
+    /// which mask that was: its lists of sources, descriptions, archives.
+    /// Programs are a linker's, which can give them any mode, and say
+    /// nothing here.
+    pub(crate) fn made_under(&self, mask: u32) -> bool {
+        let mut wrote = self.parts.iter().flat_map(|part| &part.outputs);
+        wrote.all(|&at| {
+            let mode = self.outputs[at as usize].mode & 0o777;
+            mode & 0o700 != 0o600 || mode == 0o666 & !mask
+        })
+    }
+
     /// Translate every output's recorded permission bits from `from_mask` to
     /// `to_mask`. Returns `false` (leaving `self.outputs` unchanged) if any
     /// output has custom permissions, special bits, or either mask clears
@@ -4638,10 +4688,13 @@ impl Manifest {
                 .path
                 .file_name()
                 .is_some_and(|name| name == "rust-toolchain" || name == "rust-toolchain.toml")
-            // Settings can take in a file from anywhere. Of all that Cargo
-            // reads, a manifest alone has this ending as well.
-            || (matches!(input.state, State::File(..))
-                && input.path.extension().is_some_and(|kind| kind == "toml")
+            // Settings can take in a file from anywhere, and Cargo's home can
+            // have any name. A file that was looked for counts as one that was
+            // read: it is there now. Of all that Cargo reads, a manifest alone
+            // has this ending as well.
+            || (matches!(input.state, State::File(..) | State::Absent)
+                && (input.path.extension().is_some_and(|kind| kind == "toml")
+                    || input.path.file_name().is_some_and(|name| name == "config"))
                 && input.path.file_name().is_some_and(|name| name != "Cargo.toml")
                 && self.cargos.binary_search(&difference.input).is_ok());
         if settings {
@@ -4828,10 +4881,34 @@ impl Manifest {
             && !self.env.iter().any(|(name, _)| name == PRIMARY_ALIKE)
     }
 
-    /// What its compiler was told about its package is no condition.
+    /// What its compiler was told about its package is no condition: see
+    /// [`Manifest::unasked`].
     pub(crate) fn forget_primary(&mut self) {
+        if let Some((_, told)) = self.env.iter().find(|(name, _)| name == PRIMARY_PACKAGE) {
+            self.unasked = Some(Unasked::Told(told.clone()));
+        }
         self.env
             .retain(|(name, _)| name != PRIMARY_PACKAGE && name != PRIMARY_ALIKE);
+    }
+
+    /// The entries that a record holds for [`Manifest::unasked`].
+    fn take_unasked(&mut self) -> Result<()> {
+        let says = |(name, value): &(Vec<u8>, Option<Vec<u8>>)| {
+            name == PRIMARY_ALIKE
+                && matches!(value.as_deref(), Some(said) if said == UNASKED || said == UNASKED_PARTS)
+        };
+        let Some(at) = self.env.iter().position(says) else {
+            return Ok(());
+        };
+        if self.env.remove(at).1.as_deref() == Some(UNASKED_PARTS) {
+            self.unasked = Some(Unasked::InParts);
+            return Ok(());
+        }
+        let told = (self.env.iter())
+            .position(|(name, _)| name == PRIMARY_PACKAGE)
+            .context("a result that does not say what its compiler was told")?;
+        self.unasked = Some(Unasked::Told(self.env.remove(told).1));
+        Ok(())
     }
 
     /// Whether this result would hold here except for having the opposite
@@ -5171,6 +5248,8 @@ impl Manifest {
                 // A compiler-only target variable is covered by the
                 // parts we will leave out on a move. A script or an
                 // unassigned pin would have cleared the whole part map.
+                // A record of today says so by a pinned part that saw
+                // the selection, or by one nobody can have asked for it.
                 let assigned_target = build_said_target
                     || (matches!(
                         name.as_slice(),
@@ -5180,6 +5259,8 @@ impl Manifest {
                             .pinned
                             .iter()
                             .any(|&part| self.parts[part as usize].selection)
+                            || (self.unasked == Some(Unasked::InParts)
+                                && !self.pinned.is_empty())
                             || (self.is_build_manifest()
                                 && self.env.iter().any(|(entry, at)| {
                                     entry == WORK_AT
@@ -7760,6 +7841,7 @@ mod tests {
             ],
             loader_only: false,
             env: vec![(b"B".to_vec(), None), (b"A".to_vec(), Some(b"1".to_vec()))],
+            unasked: None,
             which: vec![(b"cc".to_vec(), Some((0, "/usr/bin/cc".into())))],
             pins: vec![(1, "/home/a/ws".into())],
             walks: vec![Walk {
@@ -9040,6 +9122,61 @@ mod tests {
         fs::write(&out_abs, b"int main(void) { return 1; }").unwrap();
         let mut here3 = Here::new(&roots, &env, &[], None, false);
         assert!(m.holds(&mut here3, &mut store).is_err());
+    }
+
+    /// What a compiler was told although nobody can have asked is written
+    /// down, for an earlier Jato to go by, and is no condition here.
+    #[test]
+    fn what_nobody_asked_for_is_in_the_record_and_is_no_condition() {
+        for told in [None, Some(b"1".to_vec())] {
+            let mut m = Manifest {
+                env: vec![
+                    (b"A".to_vec(), Some(b"1".to_vec())),
+                    (PRIMARY_PACKAGE.to_vec(), told.clone()),
+                    (b"Z".to_vec(), None),
+                ],
+                ..Manifest::default()
+            };
+            m.forget_primary();
+            m.normalize();
+            assert_eq!(m.unasked, Some(Unasked::Told(told.clone())));
+            assert!(!m.told_primary());
+            let (key, stored) = m.encode_with_key(&[7; 32]).unwrap();
+            let read = Manifest::decode_verified(&stored, &[7; 32], &key).unwrap();
+            assert_eq!(read.unasked, Some(Unasked::Told(told.clone())));
+            assert_eq!(read.env, m.env);
+            assert_eq!(read.env.len(), 2);
+            // Written again it is the same, also with a mask or a mode that
+            // was restated meanwhile.
+            assert_eq!(read.encode().unwrap(), m.encode().unwrap());
+            // What an earlier Jato makes of the bytes: two variables more, of
+            // which one never has this value in its environment.
+            let raw = m.conditions();
+            let holds = |text: &[u8]| memchr::memmem::find(&raw, text).is_some();
+            assert!(holds(PRIMARY_PACKAGE) && holds(PRIMARY_ALIKE) && holds(UNASKED));
+        }
+        // A build with such a part says no more than that. What it says of
+        // a variable by that name is Cargo's own.
+        let own = vec![(PRIMARY_PACKAGE.to_vec(), Some(b"1".to_vec()))];
+        let mut m = Manifest {
+            env: own.clone(),
+            unasked: Some(Unasked::InParts),
+            ..Manifest::default()
+        };
+        m.normalize();
+        let (key, stored) = m.encode_with_key(&[7; 32]).unwrap();
+        let read = Manifest::decode_verified(&stored, &[7; 32], &key).unwrap();
+        assert_eq!((read.env, read.unasked), (own, Some(Unasked::InParts)));
+        let raw = m.conditions();
+        assert!(memchr::memmem::find(&raw, UNASKED_PARTS).is_some());
+        // The one without the other is no record.
+        let mut m = Manifest {
+            env: vec![(PRIMARY_ALIKE.to_vec(), Some(UNASKED.to_vec()))],
+            ..Manifest::default()
+        };
+        m.normalize();
+        let (key, stored) = m.encode_with_key(&[7; 32]).unwrap();
+        assert!(Manifest::decode_verified(&stored, &[7; 32], &key).is_err());
     }
 
     #[test]

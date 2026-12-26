@@ -5,23 +5,24 @@
 //! and leaves it out of what it goes by to tell whether a unit is fresh. The
 //! compiler lists the variables a source asks for. A procedural macro, or a
 //! program it starts, can read this one without a word from the compiler,
-//! but it has to name it, and the name stands in a file the compilation read
-//! then: in the macro, in a source or an included file that gives it to the
-//! macro, in the description of a library whose `macro_rules!` does. Where no
-//! file holds the name, the compiler made what it makes either way.
+//! but it has to name it, and the name stands in something the compilation
+//! examined then: in the macro, in a source or an included file that gives it
+//! to the macro, in the description of a library whose `macro_rules!` does, or
+//! as the name of a file or in a link. Where nothing holds the name, the
+//! compiler made what it makes either way.
 //!
 //! Two things are not seen: code that takes all variables there are, and a
-//! name that is put together while the macro runs. A variable that a macro
-//! reads in such a way is for `JATO_KEY_ENV`, like any other.
+//! name that is put together or unpacked while the macro runs. A variable
+//! that a macro reads in such a way is for `JATO_KEY_ENV`, like any other.
 use crate::cas::Store;
-use crate::manifest::{Input, Manifest, Output, State};
-use crate::observe::Stamp;
+use crate::manifest::{Input, Manifest, Output, State, own_names};
+use crate::observe::{ListedEntry, Stamp, listing_digest};
 use crate::roots::{self, Roots};
 use crate::scan::Digest;
 use crate::stamps::marker_key;
 use memchr::memmem;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
@@ -56,16 +57,24 @@ const LARGEST: u64 = 2 << 30;
 const CLEAN: u8 = 1;
 const HOLDS_IT: u8 = 2;
 
-/// Whether no file this compilation read holds the marker's name. The files
-/// are looked at where they are here, and count only with the contents the
-/// compilation read. What was found is kept for every file that has the same.
+/// Whether nothing this compilation examined holds the marker's name: no file
+/// it read, no name in a directory it listed, no link it followed. All of it
+/// is looked at where it is here, and counts only as the compilation found it.
+/// What was found is kept for every file and listing that has the same.
 pub(crate) fn unnamed(manifest: &Manifest, roots: &Roots, store: &mut Store) -> bool {
+    let name = memmem::Finder::new(NAME);
+    let in_name = |text: &OsStr| name.find(text.as_bytes()).is_some();
     let mut files = Vec::with_capacity(manifest.inputs.len());
     for input in &manifest.inputs {
+        let link = input.link.as_deref().unwrap_or_default();
+        if in_name(input.path.as_os_str()) || in_name(OsStr::from_bytes(link)) {
+            return false;
+        }
         let digest = match &input.state {
             State::File(digest, ..) | State::Program(digest, ..) | State::Update(digest, ..) => {
                 digest
             }
+            State::Dir(Some(names), _) => names,
             // Read, and nothing says any more what was in it.
             State::Replaced => return false,
             _ => continue,
@@ -75,6 +84,44 @@ pub(crate) fn unnamed(manifest: &Manifest, roots: &Roots, store: &mut Store) -> 
         };
         files.push((input, path, digest));
     }
+    none_holds_it(files, manifest, roots, store)
+}
+
+/// Whether a program that is no part of a toolchain ran in this compilation:
+/// a linker most often.
+pub(crate) fn others_ran(manifest: &Manifest, roots: &Roots) -> bool {
+    others(manifest, roots).is_none_or(|others| !others.is_empty())
+}
+
+/// Whether none of those programs holds the marker's name. A script does if
+/// it goes by the variable.
+pub(crate) fn others_unnamed(manifest: &Manifest, roots: &Roots, store: &mut Store) -> bool {
+    others(manifest, roots).is_some_and(|others| none_holds_it(others, manifest, roots, store))
+}
+
+fn others<'a>(
+    manifest: &'a Manifest,
+    roots: &Roots,
+) -> Option<Vec<(&'a Input, PathBuf, &'a Digest)>> {
+    let mut found = Vec::new();
+    for input in &manifest.inputs {
+        let State::Program(digest, ..) = &input.state else {
+            continue;
+        };
+        let path = roots.join(input.root, &input.path)?;
+        if !crate::command::is_toolchains_own(&path) {
+            found.push((input, path, digest));
+        }
+    }
+    Some(found)
+}
+
+fn none_holds_it(
+    files: Vec<(&Input, PathBuf, &Digest)>,
+    manifest: &Manifest,
+    roots: &Roots,
+    store: &mut Store,
+) -> bool {
     let toolchains = toolchains(files.iter().map(|(_, path, _)| path.as_path()));
     let stamps = store.stamps().clone();
     let known = |digest: &Digest| stamps.get(&marker_key(digest)).map(|said| said[0]);
@@ -96,34 +143,74 @@ pub(crate) fn unnamed(manifest: &Manifest, roots: &Roots, store: &mut Store) -> 
         threads(&unknown),
         unknown.len(),
         |at| {
-            let (_, path, digest) = &unknown[at];
+            let (input, path, digest) = &unknown[at];
             // Another compilation may have come by since.
             match known(digest) {
-                Some(said) => Ok((None, said != CLEAN)),
-                None => look(path).map(|(stamp, named)| (Some(stamp), named)),
+                Some(said) => Ok((As::Known, said != CLEAN)),
+                None if matches!(input.state, State::Dir(..)) => {
+                    let (names, named) = look_at_names(input, path, manifest, roots)?;
+                    Ok((As::Listed(names), named))
+                }
+                None => look(path).map(|(stamp, named)| (As::Read(stamp), named)),
             }
         },
-        |looked: io::Result<(Option<Stamp>, bool)>| {
+        |looked: io::Result<(As, bool)>| {
             let Some((input, path, digest)) = files.next() else {
                 return;
             };
-            unnamed &= match looked {
-                Ok((None, named)) => !named,
-                Ok((Some(stamp), named))
-                    if input
-                        .contents(path, stamp, roots, store)
-                        .is_ok_and(|now| now == **digest) =>
-                {
-                    let mut said = [0; 32];
-                    said[0] = if named { HOLDS_IT } else { CLEAN };
-                    stamps.put(&marker_key(digest), said);
-                    !named
-                }
-                _ => false,
+            let Ok((found, named)) = looked else {
+                unnamed = false;
+                return;
             };
+            let the_same = match found {
+                As::Known => {
+                    unnamed &= !named;
+                    return;
+                }
+                As::Listed(names) => names == **digest,
+                As::Read(stamp) => input
+                    .contents(path, stamp, roots, store)
+                    .is_ok_and(|now| now == **digest),
+            };
+            if the_same {
+                let mut said = [0; 32];
+                said[0] = if named { HOLDS_IT } else { CLEAN };
+                stamps.put(&marker_key(digest), said);
+            }
+            unnamed &= the_same && !named;
         },
     );
     unnamed
+}
+
+/// How a file or a directory was found when it was looked at.
+enum As {
+    Known,
+    Listed(Digest),
+    Read(Stamp),
+}
+
+/// The names in a directory as a lookup compares them, and whether one of
+/// them holds the marker's.
+fn look_at_names(
+    input: &Input,
+    path: &Path,
+    manifest: &Manifest,
+    roots: &Roots,
+) -> io::Result<(Digest, bool)> {
+    let outputs = (manifest.outputs.iter()).map(|out| (out.root, out.path.as_path()));
+    let own = own_names((input.root, &input.path), path, outputs, roots);
+    let marker = memmem::Finder::new(NAME);
+    let (mut names, mut named) = (Vec::new(), false);
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if own.binary_search(&name).is_err() {
+            named |= marker.find(name.as_bytes()).is_some();
+            names.push(ListedEntry::read(&entry, name)?);
+        }
+    }
+    Ok((listing_digest(names), named))
 }
 
 /// Start threads only for what takes a while: a target directory's
@@ -196,7 +283,12 @@ fn names_it(file: &File, len: u64) -> io::Result<bool> {
     let read = read_up_to(file, &mut head, 0)?;
     let head = &head[..read];
     if head.starts_with(b"\x7fELF") {
-        let arm = head.get(18..20) == Some(&libc::EM_AARCH64.to_le_bytes());
+        let machine = head.get(18..20);
+        let arm = machine == Some(&libc::EM_AARCH64.to_le_bytes());
+        // How another machine puts a constant together nobody looked at.
+        if !arm && machine != Some(&libc::EM_X86_64.to_le_bytes()) {
+            return Ok(true);
+        }
         return in_program(file, len, arm);
     }
     // Of a Rust library's archive the compiler reads the description. The
@@ -381,6 +473,83 @@ mod tests {
         }
     }
 
+    /// A name can be handed to a macro in more ways than in a file it reads.
+    #[test]
+    fn the_name_is_found_in_what_a_compiler_is_shown() {
+        use crate::manifest::PRIMARY_PACKAGE;
+        let temp = tempfile::tempdir().unwrap();
+        let marker = OsStr::from_bytes(PRIMARY_PACKAGE);
+        let mut store = Store::open_at(temp.path().join("cache")).unwrap();
+        let work = temp.path().join("work");
+        let roots = Roots {
+            work: Some(roots::Root::at(work.clone())),
+            target: None,
+        };
+        std::fs::create_dir_all(work.join("names")).unwrap();
+        std::fs::write(work.join("names/other"), b"quiet").unwrap();
+        let input = |path: &str, link: Option<&[u8]>, state: State| Input {
+            root: roots::WORK,
+            path: path.into(),
+            link: link.map(<[u8]>::to_vec),
+            state,
+        };
+        let listing = |names: &[&str]| {
+            let names = names.iter().map(|name| ListedEntry {
+                name: (*name).into(),
+                kind: libc::DT_REG,
+            });
+            State::directory(Some(listing_digest(names.collect())), 0o755)
+        };
+        let mut unnamed = |inputs: Vec<Input>| {
+            let manifest = Manifest {
+                inputs,
+                ..Manifest::default()
+            };
+            super::unnamed(&manifest, &roots, &mut store)
+        };
+        assert!(unnamed(vec![
+            input("names", None, listing(&["other"])),
+            input("gone", None, State::Absent),
+        ]));
+        // What was asked about, and where a link leads.
+        let name = format!("names/{}", marker.display());
+        assert!(!unnamed(vec![input(&name, None, State::Absent)]));
+        assert!(!unnamed(vec![input(
+            "link",
+            Some(PRIMARY_PACKAGE),
+            State::Absent
+        )]));
+        // A directory that was listed, now and when its names are known.
+        std::fs::write(work.join(&name), b"").unwrap();
+        for _ in 0..2 {
+            assert!(!unnamed(vec![input(
+                "names",
+                None,
+                listing(&["other", "CARGO_PRIMARY_PACKAGE"])
+            )]));
+        }
+        // One that has other names than the compiler was shown says nothing,
+        // unless they were looked at when they were these.
+        assert!(!unnamed(vec![input("names", None, listing(&["third"]))]));
+        assert!(unnamed(vec![input("names", None, listing(&["other"]))]));
+        // One nobody listed is a name like any other.
+        assert!(unnamed(vec![input(
+            "names",
+            None,
+            State::directory(None, 0o755)
+        )]));
+    }
+
+    /// An argument or a variable can hold it as well.
+    #[test]
+    fn the_name_is_found_in_what_a_command_says() {
+        let said = |texts: &[&str]| mentioned(texts.iter().map(OsStr::new));
+        assert!(!said(&[]));
+        assert!(!said(&["--cfg", "feature=\"primary\"", "PRIMARY"]));
+        assert!(said(&["--cfg", "ask=\"CARGO_PRIMARY_PACKAGE\""]));
+        assert!(said(&["a", "PRIMARY_PACKAGE"]));
+    }
+
     #[test]
     fn of_a_library_the_description_counts() {
         let archive = |members: &[Vec<u8>]| [b"!<arch>\n".to_vec(), members.concat()].concat();
@@ -414,6 +583,9 @@ mod tests {
         };
         let x86 = |rest: &[u8]| holds(&program(62, rest));
         assert!(!x86(b"CARGO_PKG_NAME"));
+        // Nobody looked at how another machine does it.
+        assert!(holds(&program(243, b"CARGO_PKG_NAME")));
+        assert!(holds(b"\x7fELF"));
         assert!(x86(b"CARGO_PRIMARY_PACKAGE"));
         assert!(x86(b"CARGO_PR....IMARY_PA...._PACKAGE"));
         assert!(x86(b"_PACKAGE....PRIMARY_"));

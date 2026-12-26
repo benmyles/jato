@@ -11,7 +11,8 @@
 //! whoever finds it there leaves the settings to Cargo.
 use crate::scan::Digest;
 use anyhow::{Result, bail};
-use std::ffi::OsStr;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -261,9 +262,7 @@ fn replaced(at: &[String]) -> bool {
 fn cargo_follows() -> bool {
     static FOLLOWS: OnceLock<bool> = OnceLock::new();
     *FOLLOWS.get_or_init(|| {
-        let chosen = std::env::args_os()
-            .nth(1)
-            .filter(|arg| arg.as_bytes().starts_with(b"+"));
+        let chosen = chosen_toolchain(std::env::args_os().skip(1));
         // With `-v` it would look up the system's name and version too.
         crate::tests_cache::cargo_says(chosen.as_deref(), "-V").is_some_and(|said| follows(&said))
     })
@@ -272,6 +271,96 @@ fn cargo_follows() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn cargo_follows() -> bool {
     false
+}
+
+/// The `+toolchain` a command was given, which stands first or behind the
+/// word `cargo`.
+#[cfg(target_os = "linux")]
+fn chosen_toolchain(mut args: impl Iterator<Item = OsString>) -> Option<OsString> {
+    let first = args.next()?;
+    let first = if first == "cargo" {
+        args.next()?
+    } else {
+        first
+    };
+    first.as_bytes().starts_with(b"+").then_some(first)
+}
+
+/// Whether the settings or the environment have compilers go by the package
+/// selection: Clippy's driver is given `--no-deps` by a variable, or a
+/// program that is no toolchain's own, as `own` says of one that is named
+/// from a directory, stands in front of the compiler or in its place.
+/// Settings nobody can make out count as such.
+pub(crate) fn compilers_go_by_the_selection(
+    env: &BTreeMap<OsString, OsString>,
+    args: &[OsString],
+    cwd: &Path,
+    clippy: bool,
+    own: impl Fn(&OsStr, &Path) -> bool,
+) -> bool {
+    const SELECTS: &[u8] = b"--no-deps";
+    let selects = |text: &[u8]| memchr::memmem::find(text, SELECTS).is_some();
+    let said = |name: &str| env.get(OsStr::new(name));
+    // `cargo clippy` says itself what its driver is given, and that its
+    // driver is started.
+    if !clippy && said("CLIPPY_ARGS").is_some_and(|flags| selects(flags.as_bytes())) {
+        return true;
+    }
+    // The first to say something counts, and an empty name says that there
+    // is none.
+    let mut wrapper = (said("RUSTC_WORKSPACE_WRAPPER"))
+        .or_else(|| said("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"))
+        .map(|name| name.is_empty() || own(name, cwd));
+    let mut compiler = (said("RUSTC"))
+        .or_else(|| said("CARGO_BUILD_RUSTC"))
+        .map(|name| name.is_empty() || own(name, cwd));
+    let mut look = |text: &str, base: &Path| -> Option<()> {
+        if !["rustc", "CLIPPY_ARGS", "\\"]
+            .iter()
+            .any(|word| text.contains(word))
+        {
+            return Some(());
+        }
+        let table = text.parse::<toml::Table>().ok()?;
+        let build = table.get("build").and_then(toml::Value::as_table);
+        let named = |key: &str| {
+            let name = build?.get(key)?;
+            Some(
+                name.as_str()
+                    .is_some_and(|name| name.is_empty() || own(OsStr::new(name), base)),
+            )
+        };
+        wrapper = wrapper.or_else(|| named("rustc-workspace-wrapper"));
+        compiler = compiler.or_else(|| named("rustc"));
+        let flags = table.get("env").and_then(|env| env.get("CLIPPY_ARGS"));
+        match flags {
+            Some(flags) if selects(flags.to_string().as_bytes()) => None,
+            _ => Some(()),
+        }
+    };
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    let mut unclear = false;
+    while let Some(arg) = args.next() {
+        let value = match arg.to_str() {
+            Some("--config") => args.next().and_then(|value| value.to_str()),
+            Some(arg) => match arg.strip_prefix("--config=") {
+                Some(value) => Some(value),
+                None => continue,
+            },
+            None => continue,
+        };
+        unclear |= value.is_none_or(|value| look(value, cwd).is_none());
+    }
+    for dir in crate::cargo_config_dirs(cwd) {
+        match read(&dir) {
+            Ok(Some((_, text))) => {
+                unclear |= look(&text, dir.parent().unwrap_or(cwd)).is_none();
+            }
+            Ok(None) => (),
+            Err(_) => unclear = true,
+        }
+    }
+    unclear || compiler == Some(false) || (!clippy && wrapper == Some(false))
 }
 
 #[cfg(target_os = "linux")]
@@ -312,6 +401,87 @@ mod tests {
             .map(|file| (file.name, file.digest.is_some()))
             .collect();
         Some((table, taken))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_toolchain_can_stand_behind_the_word_cargo() {
+        let chosen = |args: &[&str]| {
+            let args = args.iter().map(OsString::from);
+            chosen_toolchain(args).map(|found| found.into_string().unwrap())
+        };
+        assert_eq!(chosen(&["+nightly", "check"]).as_deref(), Some("+nightly"));
+        let behind = chosen(&["cargo", "+1.89.0", "build"]);
+        assert_eq!(behind.as_deref(), Some("+1.89.0"));
+        for none in [&["check"][..], &["cargo", "check"], &["check", "+x"], &[]] {
+            assert_eq!(chosen(none), None);
+        }
+    }
+
+    /// Compilers go by the package selection where somebody else than Cargo
+    /// says something to them, or stands in front of them.
+    #[test]
+    fn who_goes_by_the_selection_is_seen_in_settings_and_variables() {
+        type Said<'a> = &'a [(&'a str, &'a str)];
+        let own = |program: &OsStr, _: &Path| {
+            let own = ["clippy-driver", "rustc", "/own/bin/rustc"];
+            own.iter().any(|own| program == *own)
+        };
+        let goes = |text: &str, said: Said<'_>, args: &[&str], clippy: bool| {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir(home.path().join(".cargo")).unwrap();
+            std::fs::write(home.path().join(".cargo/config.toml"), text).unwrap();
+            let env = (said.iter()).map(|(name, value)| (name.into(), value.into()));
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            compilers_go_by_the_selection(&env.collect(), &args, home.path(), clippy, own)
+        };
+        assert!(!goes("", &[], &["check"], false));
+        assert!(!goes("[build]\njobs = 2\n", &[], &["check"], false));
+        // Clippy's driver in front of every compiler, and another program.
+        let wrapper = |name: &str| format!("[build]\nrustc-workspace-wrapper = '{name}'\n");
+        assert!(!goes(&wrapper("clippy-driver"), &[], &["check"], false));
+        assert!(goes(&wrapper("lint.sh"), &[], &["check"], false));
+        // Clippy's own subcommand starts its driver whatever stands there.
+        assert!(!goes(&wrapper("lint.sh"), &[], &["clippy"], true));
+        // An empty name takes it away, and the environment comes first.
+        let none = [("RUSTC_WORKSPACE_WRAPPER", "")];
+        assert!(!goes(&wrapper("lint.sh"), &none, &["check"], false));
+        let other = [("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "lint.sh")];
+        assert!(goes(&wrapper("clippy-driver"), &other, &["check"], false));
+        // A program in the compiler's place, for Clippy as well.
+        for clippy in [false, true] {
+            let compiler = "[build]\nrustc = 'mine.sh'\n";
+            assert!(goes(compiler, &[], &["check"], clippy));
+            assert!(goes("", &[("RUSTC", "/other/rustc")], &["check"], clippy));
+            assert!(!goes(
+                "",
+                &[("RUSTC", "/own/bin/rustc")],
+                &["check"],
+                clippy
+            ));
+        }
+        // What the driver is given.
+        let given = [("CLIPPY_ARGS", "--no-deps__CLIPPY_HACKERY__")];
+        assert!(goes("", &given, &["check"], false));
+        assert!(!goes("", &given, &["clippy"], true));
+        assert!(!goes(
+            "",
+            &[("CLIPPY_ARGS", "-Dwarnings")],
+            &["check"],
+            false
+        ));
+        for clippy in [false, true] {
+            let given = "[env]\nCLIPPY_ARGS = { value = '--no-deps', force = true }\n";
+            assert!(goes(given, &[], &["check"], clippy));
+        }
+        // On the command line, in both spellings, and not behind the dashes.
+        let line = "build.rustc-workspace-wrapper='lint.sh'";
+        assert!(goes("", &[], &["check", "--config", line], false));
+        let joined = format!("--config={line}");
+        assert!(goes("", &[], &[&joined, "check"], false));
+        assert!(!goes("", &[], &["run", "--", "--config", line], false));
+        // Words nobody can make out count.
+        assert!(goes("[build\nrustc = 1\n", &[], &["check"], false));
     }
 
     #[test]

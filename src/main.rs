@@ -328,8 +328,8 @@ Environment
   JATO_SHARE_UMASK=0  Keep compiler results apart by process umask, as before
                       0.22.302
   JATO_SHARE_PRIMARY=0
-                      Keep compiler results apart by CARGO_PRIMARY_PACKAGE, as
-                      before 0.22.303
+                      Keep results apart by CARGO_PRIMARY_PACKAGE whoever may
+                      have asked for it, like JATO_KEY_ENV with that name
   JATO_STORAGE=packed Keep compressed copies even where files can be cloned
   JATO_PACK_LARGE=0   Where files can be cloned, clone the large ones too instead
                       of storing them compressed

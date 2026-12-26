@@ -4436,7 +4436,9 @@ fn supervise_once(
                 || (early && !job.test_build()))
         {
             let units = command::shared_guards(start.as_ref(), job.clippy_no_deps());
-            if matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))) {
+            if job.clippy_no_deps()
+                || matches!(crate::subcommand(&job.request.args), Some((_, "clippy")))
+            {
                 Some(observe::Recheck::ClippyUnits(units))
             } else {
                 Some(observe::Recheck::Units(units.paths))
