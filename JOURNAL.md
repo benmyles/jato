@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341 · Removing idle state during another build
+
+An automatic sweep can move an idle crate aside in the target directory. The next build can remove the files without a compiler place or a lock on that target. On a trial with 384 objects, Cargo ended in a sibling checkout with 1,843,200 bytes removed and 1,302,528 bytes still there. The next build removed the rest. The build in the first checkout hit before and after. The 0.22.339 sweep left the directory alone. A profile on a Btrfs subvolume of its own still had its files removed at once.
+
 ## 2026-12-26 · Jato 0.22.340 · One copy of a compiler session
 
 In 24 hours the shared cache saved 8,350 compiler sessions and handed 102 to a compiler. Another target directory supplied a session 9,870 times. Once a target directory says which command saved a session, the recorder now leaves it there. Removing that directory can cost the next edit its head start.

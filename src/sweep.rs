@@ -13,6 +13,17 @@
 //! by any running `rustc` or Cargo process) and expires abandoned shared
 //! `rust-analyzer` target directories.
 
+mod retired;
+
+#[cfg(target_os = "linux")]
+pub(crate) use retired::tend as drain_retired;
+
+/// Count retired state separately until a build has removed it.
+pub(crate) fn reclaimable(target: &Path) -> (u64, u64) {
+    let waiting = retired::visit(target, false, || false);
+    (waiting.removed_dirs, waiting.reclaimed_bytes)
+}
+
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -624,7 +635,7 @@ fn incremental_dirs(target: &Path) -> Vec<PathBuf> {
     };
     for e1 in level1.flatten() {
         let p1 = e1.path();
-        if !inside_target(&p1) {
+        if e1.file_name() == retired::NAME || !inside_target(&p1) {
             continue;
         }
         let inc1 = p1.join("incremental");
@@ -800,7 +811,7 @@ fn reclaim_crate_dir(
     summary: &mut SweepSummary,
     seen: SystemTime,
     measured: Option<u64>,
-    remove: fn(&Path) -> std::io::Result<()>,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Option<u64> {
     let session_locks = lock_finalized_crate_dir(path, stale_working_cutoff)?;
     // A later pass can reacquire the Cargo profile lock after a different
@@ -875,6 +886,7 @@ pub(crate) fn sweep_target_incremental_bounded_at(
         None,
         &|_, _| false,
         &Sizes::default(),
+        None,
     )
     .0
 }
@@ -890,27 +902,45 @@ fn measured_target_sweep(
     mut budget: Option<ReclaimBudget>,
     newest: &dyn Fn(&Path, SystemTime) -> bool,
     sizes: &Sizes,
+    mut batch: Option<&mut retired::Batch>,
 ) -> (SweepSummary, Duration, bool) {
     let mut reclaim_time = Duration::ZERO;
     let mut deferred = false;
-    let mut reclaim = |path: &Path, busy, cutoff, summary: &mut SweepSummary, seen, bytes| {
-        if summary.removed_dirs != 0
-            && let Some(limit) = budget.take_if(|limit| reclaim_time >= limit.duration)
-        {
-            // One space check per slow sweep. Fall back to a full pass
-            // under disk pressure or when the filesystem cannot tell us.
-            deferred = (limit.deficit)(target) == Some(0);
-        }
-        if deferred {
-            return None;
-        }
-        let started = Instant::now();
-        let removed = reclaim_crate_dir(path, busy, cutoff, summary, seen, bytes, |path| {
-            fs::remove_dir_all(path)
-        });
-        reclaim_time += started.elapsed();
-        removed
-    };
+    let mut reclaim =
+        |path: &Path, busy, locked: bool, cutoff, summary: &mut SweepSummary, seen, bytes| {
+            if summary.removed_dirs != 0
+                && let Some(limit) = budget.take_if(|limit| reclaim_time >= limit.duration)
+            {
+                // One space check per slow sweep. Fall back to a full pass
+                // under disk pressure or when the filesystem cannot tell us.
+                deferred = (limit.deficit)(target) == Some(0);
+            }
+            if deferred {
+                return None;
+            }
+            let started = Instant::now();
+            // A busy profile removes only individual sessions. A missing
+            // profile lock also keeps the old, immediate path.
+            let mut moved = false;
+            let removed = reclaim_crate_dir(path, busy, cutoff, summary, seen, bytes, |path| {
+                if locked
+                    && batch
+                        .as_ref()
+                        .is_some_and(|b| b.take(target, path).is_some())
+                {
+                    moved = true;
+                    Ok(())
+                } else {
+                    fs::remove_dir_all(path)
+                }
+            });
+            if moved && let (Some(batch), Some(bytes)) = (batch.as_deref_mut(), removed) {
+                batch.dirs += 1;
+                batch.bytes += bytes;
+            }
+            reclaim_time += started.elapsed();
+            removed
+        };
     let mut summary = SweepSummary::default();
     if !is_real_dir(target) {
         return (summary, reclaim_time, deferred);
@@ -924,7 +954,7 @@ fn measured_target_sweep(
         let Some(profile) = inc.parent() else {
             continue;
         };
-        let (_cargo_lock, busy) = try_cargo_profile_lock(profile);
+        let (cargo_lock, busy) = try_cargo_profile_lock(profile);
         crate::elsewhere::drop_old_notes(&inc, now);
         let Ok(entries) = fs::read_dir(&inc) else {
             continue;
@@ -964,8 +994,16 @@ fn measured_target_sweep(
                 let newest = !in_grace && !aged_out && newest(&path, mtime);
                 let should_reclaim = !in_grace && !newest && (excess || aged_out);
                 if should_reclaim
-                    && reclaim(&path, busy, stale_working_cutoff, &mut summary, mtime, None)
-                        .is_some()
+                    && reclaim(
+                        &path,
+                        busy,
+                        cargo_lock.is_some(),
+                        stale_working_cutoff,
+                        &mut summary,
+                        mtime,
+                        None,
+                    )
+                    .is_some()
                 {
                     if busy && is_real_dir(&path) {
                         summary.remaining_dirs += 1;
@@ -994,13 +1032,14 @@ fn measured_target_sweep(
             if summary.remaining_bytes <= cap {
                 break;
             }
-            let busy = profile_locks
+            let (cargo_lock, busy) = profile_locks
                 .entry(profile.clone())
-                .or_insert_with(|| try_cargo_profile_lock(&profile))
-                .1;
+                .or_insert_with(|| try_cargo_profile_lock(&profile));
+            let busy = *busy;
             if let Some(reclaimed) = reclaim(
                 &path,
                 busy,
+                cargo_lock.is_some(),
                 stale_working_cutoff,
                 &mut summary,
                 mtime,
@@ -1335,7 +1374,10 @@ pub fn maybe_sweep_target<'a>(
         .then(|| crate::elsewhere::Copies::of(store, target))
         .flatten();
     let sizes = counting.map(Counting::ready).unwrap_or_default();
-    let (summary, reclaim, deferred) = measured_target_sweep(
+    let mut batch = retired::Batch::default();
+    let later =
+        cfg!(target_os = "linux") && room && !interval.is_zero() && matches!(after, After::Cargo);
+    let (mut summary, reclaim, deferred) = measured_target_sweep(
         target,
         keep,
         grace,
@@ -1349,9 +1391,17 @@ pub fn maybe_sweep_target<'a>(
                 .is_some_and(|copies| copies.is_newest(crate_dir, at))
         },
         &sizes,
+        later.then_some(&mut batch),
     );
+    // Renamed crates no longer count against the live state limit,
+    // but the bytes are reclaimed only when a worker unlinks them.
+    summary.removed_dirs -= batch.dirs;
+    summary.reclaimed_bytes -= batch.bytes;
+    if !room || interval.is_zero() {
+        summary.merge(retired::visit(target, true, || false));
+    }
     let line = format!(
-        "incremental sweep scan_ms={} reclaim_ms={} removed_dirs={} reclaimed_bytes={} remaining_dirs={} remaining_bytes={} deferred={deferred} counted_sessions={}",
+        "incremental sweep scan_ms={} reclaim_ms={} removed_dirs={} reclaimed_bytes={} remaining_dirs={} remaining_bytes={} deferred={deferred} counted_sessions={} retired_dirs={} retired_bytes={}",
         started.elapsed().saturating_sub(reclaim).as_millis(),
         reclaim.as_millis(),
         summary.removed_dirs,
@@ -1359,6 +1409,8 @@ pub fn maybe_sweep_target<'a>(
         summary.remaining_dirs,
         summary.remaining_bytes,
         sizes.used.get(),
+        batch.dirs,
+        batch.bytes,
     );
     crate::why::build_event("cargo", &line);
     crate::command::log("cargo", line);
@@ -2251,14 +2303,22 @@ pub(crate) fn sweep_tracked_targets_at(
             Some(logical_bytes)
         };
 
-        let mut dirs_count = to_remove.len() as u64;
-        let mut reported_logical = logical_bytes;
+        let retired = if selected.is_none_or(|dir| dir.still_named(canon)) {
+            retired::visit(canon, !dry_run, || false)
+        } else {
+            SweepSummary::default()
+        };
+        if retired.removed_dirs > 0 {
+            exclusive_bytes = None;
+        }
+        let mut dirs_count = to_remove.len() as u64 + retired.removed_dirs;
+        let mut reported_logical = logical_bytes.saturating_add(retired.reclaimed_bytes);
         if !dry_run {
             if !limited {
                 sweep_leaked_time_probes(canon, now);
             }
-            let mut actual_removed = 0u64;
-            let mut actual_bytes = 0u64;
+            let mut actual_removed = retired.removed_dirs;
+            let mut actual_bytes = retired.reclaimed_bytes;
             for candidate in to_remove {
                 let removed = selected.is_none_or(|dir| dir.still_named(canon))
                     && candidate
@@ -2396,6 +2456,183 @@ mod tests {
         set_mtime(&lock, secs_ago, now);
         set_mtime(&dir, secs_ago, now);
         dir
+    }
+
+    #[test]
+    fn stats_counts_bytes_reclaimed_before_the_first_directory_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::cas::Store::at(tmp.path().join("cache")).unwrap();
+        store.count_now("incremental_swept_bytes", 3 << 20);
+        let text = crate::report(&store.stats(false).unwrap());
+        assert!(text.contains("3.0 MiB reclaimed"), "{text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_build_can_finish_removing_state_after_a_stop_between_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = crate::cas::Store::at(tmp.path().join("cache")).unwrap();
+        let target = tmp.path().join("target");
+        let inc = target.join("debug/incremental");
+        let idle = make_inc_session(&inc, "lib-11111111a", 8000, false, SystemTime::now());
+        let name = |dir: &Path| dir.join("s-aaa-bbb-finalhash");
+        let extra = name(&idle).join("query-cache.bin");
+        fs::write(&extra, "second").unwrap();
+        let batch = retired::Batch::default();
+        batch.take(&target, &idle).unwrap();
+        let stage = target.join(retired::NAME);
+        let old = fs::read_dir(&stage)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        // The publisher is still using its private directory.
+        assert_eq!(retired::visit(&target, true, || false).removed_dirs, 0);
+        drop(batch);
+        let stopped = || fs::read_dir(name(&old)).unwrap().count() < 2;
+        let first = retired::visit(&target, true, stopped);
+        assert_eq!(first.removed_dirs, 0);
+        assert_eq!(fs::read_dir(name(&old)).unwrap().count(), 1);
+        assert_eq!(reclaimable(&target).0, 1);
+
+        // A compiler can hold the profile and write under the old name.
+        let next = make_inc_session(&inc, "lib-11111111a", 0, true, SystemTime::now());
+        let profile = File::create(target.join("debug/.cargo-lock")).unwrap();
+        profile.lock().unwrap();
+        store.record_target_swept(&target, 1, 100);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let one = crate::ofd_lock::OfdLock::try_lock(&store.dir, "plans", 2)
+            .unwrap()
+            .unwrap();
+        retired::tend(&store, &stop);
+        assert!(stage.exists());
+        drop(one);
+        retired::tend(&store, &stop);
+        assert!(!stage.exists());
+        assert!(next.join("s-aaa-bbb-working/dep-graph.bin").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retired_name_cannot_reach_a_replacement_target_or_follow_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let inc = target.join("debug/incremental");
+        let idle = make_inc_session(&inc, "lib-11111111a", 8000, false, SystemTime::now());
+        retired::Batch::default().take(&target, &idle).unwrap();
+        let stage = target.join(retired::NAME);
+        let old = fs::read_dir(&stage)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::remove_dir_all(target.join("debug")).unwrap();
+        assert!(crate::command::target_dir_is_empty(&target));
+        let new_file = old.join("s-aaa-bbb-finalhash/dep-graph.bin");
+        let replace = std::cell::Cell::new(true);
+        retired::visit(&target, true, || {
+            if replace.replace(false) {
+                fs::remove_dir_all(&target).unwrap();
+                fs::create_dir_all(new_file.parent().unwrap()).unwrap();
+                fs::write(&new_file, "replacement").unwrap();
+            }
+            false
+        });
+        assert!(!replace.get());
+        assert_eq!(reclaimable(&target), (0, 0));
+        retired::visit(&target, true, || false);
+        assert_eq!(fs::read(&new_file).unwrap(), b"replacement");
+        let saved = tmp.path().join("saved");
+        fs::rename(&stage, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, &stage).unwrap();
+        retired::visit(&target, true, || false);
+        assert_eq!(fs::read(&new_file).unwrap(), b"replacement");
+        fs::remove_dir_all(&target).unwrap();
+        assert_eq!(retired::visit(&target, true, || false).removed_dirs, 0);
+        assert!(!target.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_locked_profile_in_the_same_tree_can_retire_a_crate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path();
+        let now = SystemTime::now();
+        let subvolume = crate::own_tree::create_dir(&target.join("separate")).unwrap();
+        for (profile, locked, separate) in [
+            ("plain", true, false),
+            ("missing", false, false),
+            ("separate", true, subvolume),
+        ] {
+            let profile = target.join(profile);
+            let inc = profile.join("incremental");
+            let idle = make_inc_session(&inc, "lib-11111111a", 8000, false, now);
+            if locked {
+                fs::write(profile.join(".cargo-lock"), "").unwrap();
+            }
+            let mut batch = retired::Batch::default();
+            let (summary, _, _) = measured_target_sweep(
+                target,
+                1,
+                Duration::ZERO,
+                None,
+                Some(1),
+                now,
+                None,
+                &|_, _| false,
+                &Sizes::default(),
+                Some(&mut batch),
+            );
+            assert_eq!(summary.removed_dirs, 1);
+            assert!(!idle.exists());
+            assert_eq!(batch.dirs, u64::from(locked && !separate));
+            drop(batch);
+            retired::visit(target, true, || false);
+            assert!(!target.join(retired::NAME).exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sweep_previews_and_removes_only_selected_retired_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = crate::cas::Store::at(tmp.path().join("cache")).unwrap();
+        let target = tmp.path().join("target");
+        let inc = target.join("debug/incremental");
+        let idle = make_inc_session(&inc, "lib-11111111a", 8000, false, SystemTime::now());
+        fs::write(target.join("debug/.cargo-lock"), "").unwrap();
+        retired::Batch::default().take(&target, &idle).unwrap();
+        store.record_target_swept(&target, 0, 0);
+        let stage = target.join(retired::NAME);
+        let mut selection = SweepTargets::default();
+        selection
+            .add(target.canonicalize().unwrap(), false)
+            .unwrap();
+        assert_eq!(
+            sweep_tracked_targets(&mut store, false, &selection)
+                .unwrap()
+                .total_dirs,
+            0
+        );
+        assert!(stage.exists());
+        let mut selection = SweepTargets::default();
+        selection.add(target.canonicalize().unwrap(), true).unwrap();
+        assert_eq!(
+            sweep_tracked_targets(&mut store, true, &selection)
+                .unwrap()
+                .total_dirs,
+            1
+        );
+        assert!(stage.exists());
+        assert_eq!(
+            sweep_tracked_targets(&mut store, false, &selection)
+                .unwrap()
+                .total_dirs,
+            1
+        );
+        assert!(!stage.exists());
     }
 
     fn write_origin_for_test(path: &Path, origin: &Path) {
@@ -3069,6 +3306,7 @@ mod tests {
                 }),
                 &|_, _| false,
                 &Sizes::default(),
+                None,
             );
             assert!(deferred);
             assert_eq!(partial.removed_dirs, 1);
@@ -3115,6 +3353,7 @@ mod tests {
                 }),
                 &|_, _| false,
                 &Sizes::default(),
+                None,
             );
             assert!(!deferred);
             assert_eq!(all.removed_dirs, 3);

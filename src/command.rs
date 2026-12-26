@@ -27853,6 +27853,7 @@ mod tests {
             "carried/musl/x86_64-unknown-linux-musl/release/leaf",
             "carried/musl/x86_64-unknown-linux-musl/release/leaf.d",
             "carried/musl/.rustc_info.json",
+            ".jato-retired/r21_e9/s-abc-def-final/dep-graph.bin",
             "carried/musl/x86_64-unknown-linux-musl/release/build/leaf/notes.txt",
             "carried/musl/x86_64-unknown-linux-musl/release/deps/libleaf.rlib",
         ] {

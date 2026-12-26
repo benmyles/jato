@@ -1885,12 +1885,26 @@ fn report(stats: &cas::Stats) -> String {
             );
         }
     }
+    if stats.retired_dirs > 0 {
+        let _ = writeln!(
+            out,
+            "Retired    {} old incremental dirs ({} reclaimable)",
+            stats.retired_dirs,
+            mib(stats.retired_bytes)
+        );
+    }
     let swept_dirs = count("incremental_swept_dirs");
     let swept_bytes = count("incremental_swept_bytes");
     if swept_dirs > 0 {
         let _ = writeln!(
             out,
             "Swept      {swept_dirs} old incremental dirs ({} reclaimed)",
+            mib(swept_bytes)
+        );
+    } else if swept_bytes > 0 {
+        let _ = writeln!(
+            out,
+            "Swept      {} reclaimed from old incremental dirs",
             mib(swept_bytes)
         );
     }

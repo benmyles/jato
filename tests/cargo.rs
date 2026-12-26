@@ -2044,6 +2044,67 @@ fn a_busy_writer_does_not_make_every_restore_sweep_the_target() {
     assert!(!later.exists(), "forced sweep was suppressed");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn an_idle_crate_is_reclaimable_until_removed_and_the_build_still_holds() {
+    use std::os::unix::fs::MetadataExt;
+
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let target = p.root.join("target");
+    let inc = target.join("debug/incremental");
+    let plant = |name: &str| {
+        let dir = inc.join(name);
+        let session = dir.join("s-abc-def-final");
+        let lock = dir.join("s-abc-def.lock");
+        let graph = session.join("dep-graph.bin");
+        write(&graph, &"x".repeat(65536));
+        fs::File::open(&graph).unwrap().sync_all().unwrap();
+        write(&lock, "");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for file in [&graph, &session, &lock, &dir] {
+            fs::File::open(file).unwrap().set_modified(old).unwrap();
+        }
+        dir
+    };
+    let idle = plant("idle_crate-00000001a");
+    let id = idle.metadata().unwrap().ino();
+    let active = plant("active_crate-00000001a");
+    let held = fs::File::open(active.join("s-abc-def.lock")).unwrap();
+    held.lock_shared().unwrap();
+    success(p.command().env("JATO_MIN_FREE", "0").arg("build"));
+    assert!(!idle.exists());
+    assert!(active.is_dir());
+    let retired = target.join(".jato-retired");
+    let moved = fs::read_dir(&retired)
+        .expect("the idle crate should have been moved aside")
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(moved.metadata().unwrap().ino(), id);
+    let graph = moved.join("s-abc-def-final/dep-graph.bin");
+    let bytes = graph.metadata().unwrap().blocks() * 512;
+    let stats = p.stats();
+    assert_eq!(stats["retired_dirs"], 1, "{stats}");
+    assert_eq!(stats["retired_bytes"], bytes, "{stats}");
+    assert_eq!(p.count("incremental_swept_dirs"), 0, "{stats}");
+    assert!(String::from_utf8_lossy(&p.run(&["stats"]).stdout).contains("reclaimable"));
+
+    // Neither the private name appearing nor going away costs a hit.
+    // An explicit sweep can take it away even when Cargo does not run.
+    success(p.command().env("JATO_SWEEP_INTERVAL", "0").arg("build"));
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    assert!(!retired.exists());
+    assert!(active.is_dir());
+    assert_eq!(p.count("incremental_swept_dirs"), 1);
+    assert_eq!(p.count("incremental_swept_bytes"), bytes);
+    success(p.command().arg("build"));
+    assert_eq!(p.count("build_hit"), 2, "{}", p.stats());
+}
+
 #[test]
 fn a_recorded_cargo_build_reclaims_an_idle_crate_directory_and_its_lock() {
     if !observes() {

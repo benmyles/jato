@@ -416,6 +416,7 @@ mod tests {
             "../dev/build/lib",
             "dev/../build/lib",
             "dev/inner/other/deps/lib",
+            ".jato-retired/r21_e9/s-abc-def-final/dep-graph.bin",
             "dev",
         ] {
             assert_eq!(profile(Path::new(file)), None, "{file}");

@@ -1141,6 +1141,11 @@ impl Server {
                         crate::attic::tend_until(&mut store, &tender.stop);
                         tender.return_store(store);
                     });
+                let _ = std::thread::Builder::new()
+                    .name("jato-retired".into())
+                    .spawn_scoped(scope, move || {
+                        crate::sweep::drain_retired(&tender.template, &tender.stop);
+                    });
                 let leftovers = std::thread::Builder::new()
                     .name("jato-leftovers".into())
                     .spawn_scoped(scope, move || {

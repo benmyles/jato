@@ -1211,6 +1211,8 @@ pub struct Stats {
     pub recent_storage: Option<storage::Recent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub targets_incremental: Vec<TargetIncremental>,
+    pub retired_dirs: u64,
+    pub retired_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub targets_storage: Option<Vec<crate::sweep::TargetStorage>>,
     pub database_bytes: u64,
@@ -9707,6 +9709,13 @@ impl Store {
         } else {
             None
         };
+        let mut retired_dirs = 0u64;
+        let mut retired_bytes = 0u64;
+        for row in &targets_incremental {
+            let (dirs, bytes) = crate::sweep::reclaimable(Path::new(&row.path));
+            retired_dirs += dirs;
+            retired_bytes = retired_bytes.saturating_add(bytes);
+        }
         targets_incremental.retain(|row| {
             let path = Path::new(&row.path);
             (row.dirs > 0 || row.bytes > 0) && path != ra_root && path.is_dir()
@@ -9723,6 +9732,8 @@ impl Store {
             disk_sample,
             recent_storage,
             targets_incremental,
+            retired_dirs,
+            retired_bytes,
             targets_storage,
             #[allow(clippy::unnecessary_cast)]
             filesystem_available_bytes: filesystem(&self.dir)
