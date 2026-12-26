@@ -1474,6 +1474,25 @@ impl Server {
             Job::unit(request, self.roots.path(crate::roots::TARGET))
         };
         job.selected_by_caller = parent.is_some_and(|pid| self.selected_by_caller(pid));
+        // A compilation under a script's Cargo goes to the whole build
+        // alone, even on a hit or a failure the script uses as an answer.
+        // Tell the script before replying. A linked unit can finish
+        // recording after the script has already exited.
+        if cargo
+            && !job.selected_by_caller
+            && let Some(source) = &job.facts.source
+            && let Mode::Watched { scopes, .. } = &self.mode
+            && let Some((script, _)) = scopes.enclosing_script(pid)
+            && let Some(children) = self
+                .script_children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&script)
+        {
+            children
+                .separate_compilation
+                .get_or_insert_with(|| source.clone());
+        }
         if job.selected_by_caller {
             // Once Cargo selects a crate, a failed compilation is
             // always a build failure, even if rustc prints probe text.

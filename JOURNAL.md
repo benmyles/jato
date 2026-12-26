@@ -51,7 +51,9 @@ A build script read `.global-cache-list`. We changed the word in it from `first`
 
 Jato now checks who used names beginning with `.global-cache` or `.package-cache`, names matching `.cargo-*lock` and directories named `incremental` in the first three levels of the target. The compiler’s own saved state is set aside in its observer. A file a script or compiler read under one of these names is an input.
 
-We kept the existing cache versions. An older build or compilation that missed such an input can still give the old answer until its record is replaced. For a project that used one of these names, `jato gc 0` clears the entire cache at once, including records for other projects that share it.
+We kept the existing versions for whole builds and compilations. An older build or compilation that missed such an input can still give the old answer until its record is replaced. For a project that used one of these names, `jato gc 0` clears the entire cache at once, including records for other projects that share it.
+
+A script ran `cargo check` and told its own compiler whether the check passed. Only the inner compiler opened the file with the error in it. After we fixed the error and cleaned the target, Jato gave the script’s old answer, `false`. The whole build accounts for that compiler, even when it fails. A separate script record cannot, so Jato now names the source and declines that record. Script records from before this change are no longer used. An older whole build that already took the wrong answer from one can still need replacing.
 
 ## 2026-12-26 · Separate metadata on Cargo 1.102 nightly
 

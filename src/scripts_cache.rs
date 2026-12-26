@@ -37,10 +37,12 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+// Older script records can lack the inputs of a compiler started by
+// the script's own Cargo, including one whose failure was the answer.
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v24 arm64 open flags"
+    "jato build script v25 arm64 open flags"
 } else {
-    "jato build script v24"
+    "jato build script v25"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -158,6 +160,9 @@ pub struct ScriptRequest {
 
 #[derive(Default)]
 pub struct ScriptChildren {
+    /// The first source compiled separately for the script's own Cargo.
+    /// Only the whole build can account for what that compiler examined.
+    pub separate_compilation: Option<PathBuf>,
     pub parts: Vec<(
         Manifest,
         Roots,
@@ -554,6 +559,12 @@ pub fn record(
     }
     if let Some(why) = &report.incomplete {
         return Err(why.clone());
+    }
+    if let Some(source) = &children.separate_compilation {
+        return Err(format!(
+            "its Cargo started a compiler for {} whose inputs only the whole build knows",
+            source.display()
+        ));
     }
     if let Some(path) = &report.during_tool {
         return Err(format!(

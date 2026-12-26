@@ -11790,6 +11790,65 @@ fn a_compiler_can_read_a_source_named_like_cargos_package_cache() {
     }
 }
 
+/// A script can take a failed compilation as its answer. Only that
+/// compiler opens the include, which determines whether the check passes.
+#[test]
+fn a_script_that_asks_cargo_whether_a_crate_compiles_depends_on_its_includes() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("inner/Cargo.toml"),
+        "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    );
+    write(p.root.join("inner/src/main.rs"), r#"include!("test.inc");"#);
+    success(p.command_with(env!("CARGO").as_ref(), &p.root).args([
+        "generate-lockfile",
+        "--offline",
+        "--manifest-path",
+        "inner/Cargo.toml",
+    ]));
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env,process::Command,path::PathBuf};
+fn main() {
+    println!("cargo:rerun-if-changed=inner/src/test.inc");
+    let answer = Command::new(env::var_os("CARGO").unwrap())
+        .args(["check","-q","--offline","--manifest-path","inner/Cargo.toml","--target-dir"])
+        .arg(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("inside"))
+        .output().unwrap();
+    println!("cargo:rustc-env=INNER={}",answer.status.success());
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("INNER"));}"#,
+    );
+    let check = |text: &str, option: &str, expected: &[u8]| {
+        write(p.root.join("inner/src/test.inc"), text);
+        let out = success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_SEED", "0")
+                .env("CARGO_INCREMENTAL", "0")
+                .env("JATO_LOG", "debug")
+                .args(["build", option]),
+        );
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(app_says(&p.root), expected, "{log}");
+        assert!(
+            log.lines().any(|line| line
+                .contains("[script:app] not stored: its Cargo started a compiler")
+                && line.contains("inner/src/main.rs")),
+            "{log}"
+        );
+    };
+    check(r#"compile_error!("bad"); fn main(){}"#, "-q", b"false");
+    p.clean();
+    check("fn main(){}", "--message-format=json", b"true");
+}
+
 #[test]
 fn a_script_can_observe_the_top_level_compiler_cache() {
     if !observes() {
