@@ -3298,10 +3298,24 @@ impl Drop for LockedTarget {
     }
 }
 
+fn sweep_root(target: &Path, unmarked: bool) -> Option<&Path> {
+    target.parent()?;
+    // Only extend automatic tracking to directories Cargo has marked.
+    // A command may have failed before creating the requested target.
+    if unmarked
+        && !std::fs::symlink_metadata(target.join("CACHEDIR.TAG")).is_ok_and(|meta| meta.is_file())
+    {
+        return None;
+    }
+    Some(target)
+}
+
 impl LockedTarget {
     fn count_sessions(&self, store: &Store) {
-        self.counting
-            .set(crate::sweep::Counting::start(&self.canonical, store));
+        self.counting.set(
+            sweep_root(&self.canonical, self.unmarked)
+                .and_then(|target| crate::sweep::Counting::start(target, store)),
+        );
     }
 
     fn sweep_usage(
@@ -3309,16 +3323,8 @@ impl LockedTarget {
         store: &mut Store,
         after: SweepAfter,
     ) -> Option<crate::cas::TargetUsage<'_>> {
-        self.canonical.parent()?;
-        // Only extend automatic tracking to directories Cargo has marked.
-        // A command may have failed before creating the requested target.
-        if self.unmarked
-            && !std::fs::symlink_metadata(self.canonical.join("CACHEDIR.TAG"))
-                .is_ok_and(|meta| meta.is_file())
-        {
-            return None;
-        }
-        crate::sweep::maybe_sweep_target(&self.canonical, store, after, self.counting.take())
+        let target = sweep_root(&self.canonical, self.unmarked)?;
+        crate::sweep::maybe_sweep_target(target, store, after, self.counting.take())
     }
 }
 
@@ -4866,6 +4872,17 @@ fn supervise_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_early_count_is_limited_to_the_same_targets_as_the_sweep() {
+        assert!(sweep_root(Path::new("/"), false).is_none());
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path();
+        assert_eq!(sweep_root(target, false), Some(target));
+        assert!(sweep_root(target, true).is_none());
+        std::fs::write(target.join("CACHEDIR.TAG"), "").unwrap();
+        assert_eq!(sweep_root(target, true), Some(target));
+    }
 
     #[test]
     fn staged_units_are_bounded_even_when_publication_stalls() {
