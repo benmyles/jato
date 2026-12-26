@@ -3677,6 +3677,9 @@ pub fn prepare_unit_plan(
     ] {
         guard_paths.insert(PathBuf::from(rel));
     }
+    for file in crate::settings::taken_in(&canon_work.join(".cargo")) {
+        guard_paths.insert(Path::new(".cargo").join(file.name));
+    }
     guard_paths.insert(package_manifest.clone());
     if let Some(pkg_dir) = package_manifest.parent() {
         let build_rs = if pkg_dir.as_os_str().is_empty() {

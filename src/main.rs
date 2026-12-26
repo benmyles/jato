@@ -57,6 +57,7 @@ mod install_lock;
 mod jobs;
 mod kept;
 mod manifest;
+mod marker;
 mod mount;
 mod observe;
 mod parallel;
@@ -104,6 +105,7 @@ mod scan;
 mod scratch;
 #[cfg(target_os = "linux")]
 mod scripts_cache;
+mod settings;
 mod sweep;
 #[cfg(not(target_os = "linux"))]
 mod scripts_cache {
@@ -704,36 +706,8 @@ pub(crate) fn cargo_program() -> Result<(OsString, bool)> {
     resolve_cargo(cargo_env.as_deref(), path_env.as_deref(), own.as_deref())
 }
 
-// Cargo prefers the extensionless file even when the setting we need
-// occurs only in config.toml. Never consume a pipe on Cargo's behalf.
 fn read_cargo_config(dir: &Path) -> Result<Option<(&'static str, String)>> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    for name in ["config", "config.toml"] {
-        let path = dir.join(name);
-        // Opening even a nonblocking FIFO could wake a waiting writer.
-        match std::fs::metadata(&path) {
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => continue,
-            Err(e) => return Err(e.into()),
-            Ok(meta) if !meta.is_file() => bail!("Cargo must read a special configuration file"),
-            Ok(_) => (),
-        }
-        let file = std::fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path)?;
-        if !file.metadata()?.is_file() {
-            bail!("Cargo must read a special configuration file");
-        }
-        const LIMIT: u64 = 1024 * 1024;
-        let mut text = String::new();
-        file.take(LIMIT + 1).read_to_string(&mut text)?;
-        if text.len() as u64 > LIMIT {
-            bail!("Cargo configuration exceeds the direct execution limit");
-        }
-        return Ok(Some((name, text)));
-    }
-    Ok(None)
+    settings::read(dir)
 }
 
 fn cargo_config_dirs(cwd: &Path) -> impl Iterator<Item = std::path::PathBuf> + '_ {
@@ -1200,8 +1174,16 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
     {
         why::begin(name);
     }
-    if caller_wraps_rustc(args, &env::current_dir()?) {
-        command::log("cargo", "leaving the caller's compiler wrapper to Cargo");
+    let cwd = env::current_dir()?;
+    if caller_wraps_rustc(args, &cwd) {
+        let unfollowed = cargo_config_dirs(&cwd).any(|dir| settings::names_a_stranger(&dir));
+        let why = if unfollowed {
+            "leaving the build to Cargo: its settings take in a file that is not beside them, or one it will turn down"
+        } else {
+            "leaving the caller's compiler wrapper to Cargo"
+        };
+        command::log("cargo", why);
+        why::event("cargo", why);
         return command::passthrough(native_cargo(args, options)?);
     }
     let cmd = cargo_command(args, options)?;

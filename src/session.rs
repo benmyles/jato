@@ -2321,7 +2321,9 @@ fn may_configure_target(request: &Request) -> bool {
         .chain(home);
     for dir in dirs {
         for name in ["config", "config.toml"] {
-            match std::fs::read(dir.join(name)) {
+            match std::fs::read(dir.join(name))
+                .map(|bytes| crate::settings::to_look_through(&dir, bytes))
+            {
                 Ok(bytes)
                     if [b"target-dir".as_slice(), b"include", b"\\"]
                         .iter()

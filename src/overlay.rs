@@ -936,7 +936,27 @@ pub(crate) fn workspace_env<'a>(
         {
             return None;
         }
-        let config = text.parse::<toml::Table>().ok()?;
+        let mut config = text.parse::<toml::Table>().ok()?;
+        if config.contains_key("include") {
+            let dir = work.join(".cargo");
+            let own = Path::new(name).file_name()?.to_str()?;
+            let (whole, taken) = crate::settings::followed(&dir, own, &text)?;
+            // The files it takes in are guarded like the one that names them.
+            let guarded = |file: &crate::settings::Taken| {
+                guards.is_none_or(|guards| {
+                    let path = Path::new(".cargo").join(&file.name);
+                    guards.iter().any(|guard| {
+                        guard.rel_path == path
+                            && guard.check == crate::diag::GuardCheck::Contents
+                            && guard.digest == file.digest
+                    })
+                })
+            };
+            if !taken.iter().all(guarded) {
+                return None;
+            }
+            config = whole;
+        }
         if let Some(settings) = config.get("env").and_then(toml::Value::as_table) {
             for (name, setting) in settings {
                 let key = name.as_bytes();

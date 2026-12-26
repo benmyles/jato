@@ -1,0 +1,498 @@
+//! Cargo's settings, with what they take in from other files.
+//!
+//! From 1.94 on a `.cargo/config.toml` can name others under `include`. A
+//! checkout can have settings of its own that way: the file they all share
+//! names one that need not be there. Whoever goes by Cargo's settings here
+//! reads them with those files in their place, as Cargo does.
+//!
+//! Only files beside the one that names them are followed, because Cargo
+//! resolves the paths in a file from where that file is. Anything else, and
+//! what Cargo itself would turn down, leaves the `include` in the text, and
+//! whoever finds it there leaves the settings to Cargo.
+use crate::scan::Digest;
+use anyhow::{Result, bail};
+use std::ffi::OsStr;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::OnceLock;
+
+const INCLUDE: &str = "include";
+
+/// Lists that a file replaces. Any other is put behind the one it finds. A
+/// star is one name of any kind.
+const REPLACED: [&[&str]; 6] = [
+    &["credential-alias", "*"],
+    &["doc", "browser"],
+    &["host", "runner"],
+    &["registries", "*", "credential-provider"],
+    &["registry", "credential-provider"],
+    &["target", "*", "runner"],
+];
+
+/// More than one set of settings names in earnest.
+const MOST: usize = 32;
+
+/// A file that the settings of a directory name, whether it is there or not.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Taken {
+    /// Its name in that directory.
+    pub name: String,
+    /// What was in it, if it was there.
+    pub digest: Option<Digest>,
+}
+
+/// The settings in one `.cargo` directory and the name of the file that
+/// holds them. Cargo prefers the one without an extension even when the
+/// setting we need occurs only in the other.
+pub(crate) fn read(dir: &Path) -> Result<Option<(&'static str, String)>> {
+    for name in ["config", "config.toml"] {
+        if let Some(text) = text_of(&dir.join(name))? {
+            let text = whole(dir, name, &text).unwrap_or(text);
+            return Ok(Some((name, text)));
+        }
+    }
+    Ok(None)
+}
+
+/// Never consume a pipe on Cargo's behalf.
+fn text_of(path: &Path) -> Result<Option<String>> {
+    // Opening even a nonblocking FIFO could wake a waiting writer.
+    match std::fs::metadata(path) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_file() => bail!("Cargo must read a special configuration file"),
+        Ok(_) => (),
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!("Cargo must read a special configuration file");
+    }
+    const LIMIT: u64 = 1024 * 1024;
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
+        bail!("Cargo configuration exceeds the direct execution limit");
+    }
+    Ok(Some(text))
+}
+
+/// The settings in `text` with those of the files it names. None where it
+/// names none, and where they are Cargo's to put together.
+fn whole(dir: &Path, name: &str, text: &str) -> Option<String> {
+    let (table, _) = followed(dir, name, text)?;
+    toml::to_string(&table).ok()
+}
+
+/// The same as a table, with the files.
+pub(crate) fn followed(dir: &Path, name: &str, text: &str) -> Option<(toml::Table, Vec<Taken>)> {
+    let table = named(text)?;
+    let mut files = Files {
+        dir,
+        first: name,
+        taken: Vec::new(),
+    };
+    let table = files.follow(table)?;
+    let there = files.taken.iter().any(|file| file.digest.is_some());
+    (!there || cargo_follows()).then_some((table, files.taken))
+}
+
+fn named(text: &str) -> Option<toml::Table> {
+    if !text.contains(INCLUDE) {
+        return None;
+    }
+    let table = text.parse::<toml::Table>().ok()?;
+    table.contains_key(INCLUDE).then_some(table)
+}
+
+/// The files beside them that the settings in `dir` name, as far as they
+/// can be followed.
+pub(crate) fn taken_in(dir: &Path) -> Vec<Taken> {
+    for name in ["config", "config.toml"] {
+        match text_of(&dir.join(name)) {
+            Ok(None) => (),
+            Ok(Some(text)) => {
+                let mut files = Files {
+                    dir,
+                    first: name,
+                    taken: Vec::new(),
+                };
+                if let Some(table) = named(&text) {
+                    files.follow(table);
+                }
+                return files.taken;
+            }
+            Err(_) => break,
+        }
+    }
+    Vec::new()
+}
+
+/// Whether the settings in `dir` name a file that isn't followed.
+pub(crate) fn names_a_stranger(dir: &Path) -> bool {
+    matches!(read(dir), Ok(Some((_, text))) if named(&text).is_some())
+}
+
+/// What a reader that looks for words in the settings of `dir` has to look
+/// through, given the bytes of one of the two files.
+pub(crate) fn to_look_through(dir: &Path, bytes: Vec<u8>) -> Vec<u8> {
+    if memchr::memmem::find(&bytes, INCLUDE.as_bytes()).is_none() {
+        return bytes;
+    }
+    match read(dir) {
+        Ok(Some((_, text))) => text.into_bytes(),
+        _ => bytes,
+    }
+}
+
+struct Files<'a> {
+    dir: &'a Path,
+    first: &'a str,
+    taken: Vec<Taken>,
+}
+
+impl Files<'_> {
+    /// The files are put together from the first to the last, a later one
+    /// over an earlier one, and the settings that name them over all.
+    fn follow(&mut self, mut own: toml::Table) -> Option<toml::Table> {
+        let Some(list) = own.remove(INCLUDE) else {
+            return Some(own);
+        };
+        let mut root = toml::Table::new();
+        for file in list.as_array()? {
+            let (name, optional) = match file {
+                toml::Value::String(name) => (name.as_str(), false),
+                toml::Value::Table(file) => (
+                    file.get("path")?.as_str()?,
+                    match file.get("optional") {
+                        Some(optional) => optional.as_bool()?,
+                        None => false,
+                    },
+                ),
+                _ => return None,
+            };
+            // Cargo takes a second look at a file for a circle.
+            if !beside(name)
+                || name == self.first
+                || self.taken.len() == MOST
+                || self
+                    .taken
+                    .iter()
+                    .any(|file| file.name == name && file.digest.is_some())
+            {
+                return None;
+            }
+            let text = text_of(&self.dir.join(name)).ok()?;
+            self.taken.push(Taken {
+                name: name.to_owned(),
+                digest: text
+                    .as_ref()
+                    .map(|text| *blake3::hash(text.as_bytes()).as_bytes()),
+            });
+            match text {
+                Some(text) => {
+                    let table = self.follow(text.parse().ok()?)?;
+                    put_over(&mut root, table, &mut Vec::new())?;
+                }
+                None if optional => (),
+                None => return None,
+            }
+        }
+        put_over(&mut root, own, &mut Vec::new())?;
+        Some(root)
+    }
+}
+
+/// Whether a file is one directly beside the settings that name it, and
+/// Cargo takes the name.
+fn beside(name: &str) -> bool {
+    Path::new(name).file_name() == Some(OsStr::new(name))
+        && Path::new(name).extension() == Some(OsStr::new("toml"))
+        && !name.contains(['*', '?', '[', ']', '{', '}'])
+}
+
+/// Put one file's settings over what others said before.
+fn put_over(old: &mut toml::Table, new: toml::Table, at: &mut Vec<String>) -> Option<()> {
+    use toml::Value::{Array, Table};
+    use toml::map::Entry;
+    for (key, value) in new {
+        at.push(key.clone());
+        match old.entry(key) {
+            Entry::Vacant(free) => {
+                free.insert(value);
+            }
+            Entry::Occupied(mut held) => match (held.get_mut(), value) {
+                (Table(held), Table(value)) => put_over(held, value, at)?,
+                (Array(held), Array(value)) => {
+                    if replaced(at) {
+                        *held = value;
+                    } else {
+                        held.extend(value);
+                    }
+                }
+                // Cargo turns such settings down.
+                (Array(_) | Table(_), _) | (_, Array(_) | Table(_)) => return None,
+                (held, value) => *held = value,
+            },
+        }
+        at.pop();
+    }
+    Some(())
+}
+
+fn replaced(at: &[String]) -> bool {
+    REPLACED.iter().any(|list| {
+        list.len() == at.len()
+            && (list.iter())
+                .zip(at)
+                .all(|(name, key)| *name == "*" || name == key)
+    })
+}
+
+/// Whether the Cargo that runs here follows an `include` without being told
+/// to by a flag. It is only asked where one names a file that is there.
+#[cfg(target_os = "linux")]
+fn cargo_follows() -> bool {
+    static FOLLOWS: OnceLock<bool> = OnceLock::new();
+    *FOLLOWS.get_or_init(|| {
+        let chosen = std::env::args_os()
+            .nth(1)
+            .filter(|arg| arg.as_bytes().starts_with(b"+"));
+        // With `-v` it would look up the system's name and version too.
+        crate::tests_cache::cargo_says(chosen.as_deref(), "-V").is_some_and(|said| follows(&said))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cargo_follows() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn follows(version: &str) -> bool {
+    version
+        .strip_prefix("cargo ")
+        .and_then(|release| {
+            let mut parts = release.split('.');
+            let major = parts.next()?.parse::<u32>().ok()?;
+            Some((major, parts.next()?.parse::<u32>().ok()?))
+        })
+        .is_some_and(|release| release >= (1, 94))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        dir
+    }
+
+    /// What the settings in `dir` come to, whatever Cargo runs here, and the
+    /// names of the files they took in.
+    fn followed(dir: &Path) -> Option<(toml::Table, Vec<(String, bool)>)> {
+        let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+        let mut files = Files {
+            dir,
+            first: "config.toml",
+            taken: Vec::new(),
+        };
+        let table = files.follow(named(&text)?)?;
+        let taken = (files.taken.into_iter())
+            .map(|file| (file.name, file.digest.is_some()))
+            .collect();
+        Some((table, taken))
+    }
+
+    #[test]
+    fn settings_are_put_together_as_cargo_does() {
+        let dir = settings(&[
+            (
+                "config.toml",
+                r#"
+include = ["one.toml", { path = "two.toml", optional = true }, { path = "gone.toml", optional = true }]
+[build]
+rustflags = ["--cfg", "own"]
+jobs = 3
+[target.x86_64-unknown-linux-gnu]
+runner = ["own", "runner"]
+[env]
+A = "own"
+C = { value = "own", force = true }
+[alias]
+b1 = ["build", "own"]
+"#,
+            ),
+            (
+                "one.toml",
+                r#"
+include = ["three.toml"]
+build.rustflags = ["--cfg", "one"]
+build.jobs = 1
+build.target-dir = "one"
+target.x86_64-unknown-linux-gnu.runner = ["one"]
+env.A = "one"
+env.B = "one"
+alias.b1 = ["build", "one"]
+"#,
+            ),
+            (
+                "two.toml",
+                r#"
+[build]
+rustflags = ["--cfg", "two"]
+target-dir = "two"
+[env]
+B = "two"
+C = { value = "two", relative = true }
+[target.x86_64-unknown-linux-gnu]
+runner = ["two"]
+[term]
+quiet = true
+"#,
+            ),
+            (
+                "three.toml",
+                r#"
+[build]
+rustflags = ["--cfg", "three"]
+target-dir = "three"
+incremental = false
+[env]
+D = "three"
+"#,
+            ),
+        ]);
+        // What `cargo config get` of 1.100 says of these files.
+        let cargo = r#"
+alias.b1 = ["build", "one", "build", "own"]
+build.incremental = false
+build.jobs = 3
+build.rustflags = ["--cfg", "three", "--cfg", "one", "--cfg", "two", "--cfg", "own"]
+build.target-dir = "two"
+env.A = "own"
+env.B = "two"
+env.C.force = true
+env.C.relative = true
+env.C.value = "own"
+env.D = "three"
+target.x86_64-unknown-linux-gnu.runner = ["own", "runner"]
+term.quiet = true
+"#;
+        let (table, taken) = followed(dir.path()).unwrap();
+        assert_eq!(table, cargo.parse::<toml::Table>().unwrap());
+        let taken: Vec<_> = taken.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(taken, ["one.toml", "three.toml", "two.toml", "gone.toml"]);
+        // Written out again it says the same.
+        let text = toml::to_string(&table).unwrap();
+        assert_eq!(text.parse::<toml::Table>().unwrap(), table);
+    }
+
+    #[test]
+    fn a_file_that_need_not_be_there_changes_nothing() {
+        let own = "[build]\njobs = 3\n";
+        let named = "include = [{ path = \"lane.toml\", optional = true }]\n";
+        let dir = settings(&[("config.toml", &format!("{named}{own}"))]);
+        // No Cargo has to be asked for it.
+        let (name, text) = read(dir.path()).unwrap().unwrap();
+        assert_eq!(name, "config.toml");
+        assert_eq!(
+            text.parse::<toml::Table>().unwrap(),
+            own.parse::<toml::Table>().unwrap()
+        );
+        assert_eq!(
+            taken_in(dir.path()),
+            [Taken {
+                name: "lane.toml".into(),
+                digest: None
+            }]
+        );
+        let bytes = std::fs::read(dir.path().join("config.toml")).unwrap();
+        let through = to_look_through(dir.path(), bytes);
+        assert!(memchr::memmem::find(&through, b"include").is_none());
+        std::fs::write(dir.path().join("lane.toml"), "[build]\njobs = 9\n").unwrap();
+        let there = taken_in(dir.path());
+        assert_eq!(there.len(), 1);
+        assert!(there[0].digest.is_some());
+    }
+
+    #[test]
+    fn what_is_cargos_to_put_together_is_left_to_it() {
+        let plain = ("lane.toml", "[build]\njobs = 9\n");
+        for (own, others) in [
+            // A file that has to be there and is not.
+            ("include = [\"gone.toml\"]\n", vec![]),
+            ("include = [{ path = \"gone.toml\" }]\n", vec![]),
+            // Files whose paths would mean another directory's.
+            ("include = [\"../lane.toml\"]\n", vec![plain]),
+            ("include = [\"./lane.toml\"]\n", vec![plain]),
+            ("include = [\"/nowhere/lane.toml\"]\n", vec![plain]),
+            // Names Cargo turns down.
+            ("include = [\"lane\"]\n", vec![("lane", plain.1)]),
+            ("include = [\"*.toml\"]\n", vec![plain]),
+            ("include = \"lane.toml\"\n", vec![plain]),
+            ("include = [3]\n", vec![plain]),
+            // A circle, and a file that is named twice.
+            (
+                "include = [\"lane.toml\"]\n",
+                vec![("lane.toml", "include = [\"config.toml\"]\n")],
+            ),
+            ("include = [\"lane.toml\", \"lane.toml\"]\n", vec![plain]),
+            // A list for a word.
+            (
+                "include = [\"lane.toml\"]\n[build]\njobs = [1]\n",
+                vec![plain],
+            ),
+            // Not a file of settings at all.
+            ("include = [\"lane.toml\"]\n", vec![("lane.toml", "= 3")]),
+        ] {
+            let dir = settings(&[&[("config.toml", own)], &others[..]].concat());
+            assert_eq!(followed(dir.path()), None, "{own}");
+            let (_, text) = read(dir.path()).unwrap().unwrap();
+            assert_eq!(text, own);
+            assert!(names_a_stranger(dir.path()));
+            assert_eq!(to_look_through(dir.path(), own.into()), own.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_word_that_names_no_file_is_no_include() {
+        let own = "# What the lanes include\n[env]\nWHAT = \"include\"\n";
+        let dir = settings(&[("config.toml", own), ("lane.toml", "[build]\njobs = 9\n")]);
+        assert_eq!(read(dir.path()).unwrap().unwrap().1, own);
+        assert!(taken_in(dir.path()).is_empty());
+        assert!(!names_a_stranger(dir.path()));
+        // Cargo reads the one without an ending where both are there.
+        std::fs::write(dir.path().join("config"), "[build]\njobs = 1\n").unwrap();
+        assert_eq!(read(dir.path()).unwrap().unwrap().0, "config");
+        assert!(read(&dir.path().join("nowhere")).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_cargo_that_follows_includes_is_taken_to() {
+        for (release, does) in [
+            ("1.89.0", false),
+            ("1.93.1", false),
+            ("1.94.0", true),
+            ("1.100.1", true),
+            ("1.101.0-nightly", true),
+            ("2.0.0", true),
+            ("unknown", false),
+        ] {
+            let said = format!("cargo {release} (3acc79c0c 2026-11-05)\n");
+            assert_eq!(follows(&said), does, "{release}");
+        }
+        assert!(!follows(""));
+    }
+}

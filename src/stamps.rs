@@ -54,6 +54,9 @@ const STATE_PROBE_DEV: u64 = 1u64 << 54;
 const LISTING_DEV: u64 = 1u64 << 53;
 /// When a target directory was last looked through for files nothing names.
 const LEFTOVERS_DEV: u64 = 1u64 << 52;
+/// Whether a file of these contents holds the name of Cargo's marker for a
+/// primary package, by the digest of the contents.
+const MARKER_DEV: u64 = 1u64 << 51;
 
 // Keep the static slots, runtime lookup and display names in one list.
 // Writers already know their slots and need no name lookup after commit.
@@ -294,6 +297,7 @@ const MORE_COUNTERS: &[&str] = &[
     "debug_leftovers_bytes",
     "programs_packed",
     "programs_packed_bytes",
+    "primary_unnamed",
 ];
 const MORE_SLOTS: usize = 24;
 const _: () = assert!(MORE_COUNTERS.len() <= MORE_SLOTS);
@@ -584,6 +588,7 @@ fn shared_key(mut stamp: Stamp) -> Option<Stamp> {
             | STATE_PROBE_DEV
             | SWEEP_DEV
             | LEFTOVERS_DEV
+            | MARKER_DEV
             | PLACED_DEV
             | MARKED_OUTPUT_DEV
     ) || multigrain(stamp.dev)
@@ -755,6 +760,14 @@ fn target_key(dev: u64, context: &str, target: &std::path::Path) -> Option<Stamp
     hash.update(&meta.ino().to_le_bytes());
     hash.update(target.as_os_str().as_encoded_bytes());
     Some(digest_stamp(dev, hash.finalize().as_bytes()))
+}
+
+/// Where `marker` keeps what it found in a file of these contents. Another
+/// name for the key where it looks for something else.
+pub(crate) fn marker_key(contents: &Digest) -> Stamp {
+    let mut hash = blake3::Hasher::new_derive_key("jato primary marker by name v1");
+    hash.update(contents);
+    digest_stamp(MARKER_DEV, hash.finalize().as_bytes())
 }
 
 fn digest_stamp(dev: u64, raw: &Digest) -> Stamp {

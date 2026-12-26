@@ -3967,26 +3967,41 @@ impl Store {
         roots: &Roots,
         prefix: &[u8],
     ) -> Result<bool> {
-        if output.size > 256 * 1024 || output.encoding == Encoding::CargoDep {
+        if output.encoding == Encoding::CargoDep {
             return Ok(false);
         }
+        self.recorded_file(output, 256 * 1024, |bytes| {
+            if output.encoding == Encoding::Text {
+                bytes.starts_with(&roots.mark(prefix))
+            } else {
+                bytes.starts_with(prefix)
+            }
+        })
+        .map(|found| found.unwrap_or(false))
+    }
+
+    /// What `look` says of a recorded file as the cache holds it, with
+    /// marks for the roots where it names one. None where the cache doesn't
+    /// hold it, or not as recorded, or where it is longer than `largest`.
+    pub(crate) fn recorded_file<T>(
+        &self,
+        output: &crate::manifest::Output,
+        largest: u64,
+        look: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>> {
+        if output.size > largest {
+            return Ok(None);
+        }
         let Some(row) = self.object_row(&output.digest)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if row.size != output.size {
-            return Ok(false);
+            return Ok(None);
         }
         let path = object_path(&self.dir, &output.digest, row.packed);
         let source = self.objects.read_object(&path)?;
         let mut scratch = RestoreScratch::new()?;
-        let Some(bytes) = scratch.verified(&source, output, row.packed)? else {
-            return Ok(false);
-        };
-        Ok(if output.encoding == Encoding::Text {
-            bytes.starts_with(&roots.mark(prefix))
-        } else {
-            bytes.starts_with(prefix)
-        })
+        Ok(scratch.verified(&source, output, row.packed)?.map(look))
     }
 
     /// Whether an object's contents are known to be at `dest` already, by

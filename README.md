@@ -88,7 +88,7 @@ From 0.22.302, a compiler also ignores the hard-link count of a library’s `.rm
 
 From 0.22.303, compilers and native tools (`rustc`, `cc`, `c++`, assemblers) no longer record an ephemeral `TMPDIR` (or its unlisted, non-symlink ancestors) as an input when the command used `TMPDIR` only to create and unlink temporary files. Deleting an old agent or session `TMPDIR` no longer invalidates cached compiler, linker, or whole-build results. If a command lists `TMPDIR`, reads or probes a pre-existing entry inside it, leaves a file behind, names `TMPDIR` on the command line, or watches `TMPDIR` in its environment, `TMPDIR` stays a normal input.
 
-From 0.22.303, plain `rustc` compilations that load a procedural macro share results across `CARGO_PRIMARY_PACKAGE=1` and unset once two runs with opposite values produce identical deterministic outputs (`.rmeta` or executables without split-debuginfo) and identical diagnostics (`stdout`/`stderr`), without `rustc` recording `CARGO_PRIMARY_PACKAGE` in dep-info. Cross-checkout runs can prove workspace independence (`WORK_AT`) and primary-package independence together, and an opposite-primary run that matches an existing portable `WORK_AT` result promotes that portable record for both values. Clippy, build scripts, crates using `option_env!("CARGO_PRIMARY_PACKAGE")`, macros whose code or warnings differ when primary, and runs with `JATO_SHARE_PRIMARY=0` keep primary and non-primary results separate. Keep existing caches; recipes did not change.
+From 0.22.303, plain `rustc` compilations that load a procedural macro share results across `CARGO_PRIMARY_PACKAGE=1` and unset once two runs with opposite values produce identical deterministic outputs (`.rmeta` or executables without split-debuginfo) and identical diagnostics (`stdout`/`stderr`), without `rustc` recording `CARGO_PRIMARY_PACKAGE` in dep-info. Cross-checkout runs can prove workspace independence (`WORK_AT`) and primary-package independence together, and an opposite-primary run that matches an existing portable `WORK_AT` result promotes that portable record for both values. Clippy, build scripts, crates using `option_env!("CARGO_PRIMARY_PACKAGE")`, macros whose code or warnings differ when primary, and runs with `JATO_SHARE_PRIMARY=0` keep primary and non-primary results separate. Keep existing caches; recipes did not change. From 0.22.339 no second run is needed where nothing a compilation read holds the variable’s name.
 
 From 0.22.304, plain `rustc` dependencies and native tools (`cc`, `c++`, assemblers) omit rustup proxy variables (`RUST_RECURSION_COUNT`, `RUSTUP_TOOLCHAIN_SOURCE`) and Clippy variables (`CLIPPY_ARGS`, `CLIPPY_TERMINAL_WIDTH`) from their canonical recipes, sharing dependency builds across `check`, `build`, `test`, `clippy`, and different `clippy -- <flags>` invocations. `clippy-driver`, `option_env!("CLIPPY_ARGS")` (tracked via dep-info), and `JATO_KEY_ENV=CLIPPY_ARGS` remain separate. Lookups also check pre-0.22.304 legacy recipes so existing caches stay warm on upgrade with no cold cliff.
 
@@ -201,6 +201,25 @@ Each `cargo build`, `check` and `test` then says what Clippy says, and nothing i
 
 Clippy’s authors advise against its driver as a general replacement for rustc, because what it makes may not be optimized as expected. It is rustc with three settings changed: rustc’s own optimizations (MIR) are off, `format!` strings aren’t folded together, and debug builds don’t check raw pointers for null and alignment. That is fine for the builds of a development loop. Build what you ship, and the tests that decide whether you ship it, without the driver: `RUSTC_WORKSPACE_WRAPPER= cargo build --release`.
 
+From 0.22.339, Jato follows Cargo where `.cargo/config.toml` takes in other files, which Cargo does from 1.94 on. One that need not be there gives a single checkout settings of its own, for example to try the lints above in one worktree while everybody else’s builds stay as they are:
+
+```toml
+# .cargo/config.toml, the same in every checkout
+include = [{ path = "lane.toml", optional = true }]
+```
+
+```toml
+# .cargo/lane.toml, kept out of git, only where you want it
+[build]
+rustc-workspace-wrapper = "clippy-driver"
+```
+
+Before, any `include` had Jato leave the build to Cargo without caching it, and quick checks and launches went to Cargo too. Now builds, `jato diag`, `jato run` and `jato test` go by the file from the moment it is there until it is gone, and checkouts without one go on sharing their builds. Jato follows files that lie beside the settings that name them. With one from elsewhere (`../shared.toml`), or one that Cargo turns down, the build is still Cargo’s alone, and `jato why` says so.
+
+From 0.22.339, asking for other packages is no reason to compile a crate again or to take its files away. Cargo tells a compiler in `CARGO_PRIMARY_PACKAGE` whether its package is one the command names. A procedural macro can read that without a word from the compiler. So after `jato build -p server`, a `jato test -p suite` had every crate that uses a macro asked for again and a few compiled again, and a Clippy run took the libraries of the last build away, which the next build had to put back. Now Jato looks for the variable’s name in what the compilation read: its macros, its sources, the libraries below it. Where it is nowhere, nobody can have asked, and the result is good for either. That holds for Clippy too, except under `--no-deps`, where Clippy itself goes by it. `jato stats` counts such results as `primary_unnamed`.
+
+Jato doesn’t see a macro that goes through all variables there are, or one that puts the name together while it runs. If you have one, say so with `JATO_KEY_ENV=CARGO_PRIMARY_PACKAGE`. `JATO_SHARE_PRIMARY=0` turns all of this off for a command.
+
 From 0.22.278, a whole build rechecks the names a compiler or procedural macro listed in a dependency’s output directory or in `OUT_DIR`. Jato can restore a missing directory when the recorded outputs supply the entire listing. If you relied on a macro that lists compiler outputs and files there changed, repeat the command in a fresh target. Earlier whole builds are retired automatically. You can keep the cache.
 
 When a build script runs Cargo inside its target, the nested Cargo can clear an output directory and fill it again. Jato checks which compiler supplied the files and whether it finished before the next one listed them. If the nested Cargo replaces a warning file without reading it, Jato can keep the rest of the build and run that script again.
@@ -309,7 +328,7 @@ If you set both `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0`, a 
 
 A procedural macro can turn the compiler's working directory or a Cargo path into a value without opening a file or embedding the path. When the compiler reads a shared library from the build, Jato keeps that result at its original checkout and target. This also covers macros re-exported through another library. Repeats at the original locations still reuse results.
 
-`CARGO_PRIMARY_PACKAGE` can change when a crate becomes a dependency or gets selected explicitly. On a change of command or a new package plan, Jato asks Cargo to revisit compilations that read the marker or load a local shared library. Those compilations may hit once Cargo supplies the new environment. If you prebuild tests with `--message-format=short` and later run them with the default format, Jato can keep dependencies from that prebuild even when one package reads the marker. It checks the files in the target before choosing between them and an older build from another checkout.
+`CARGO_PRIMARY_PACKAGE` can change when a crate becomes a dependency or gets selected explicitly. On a change of command or a new package plan, Jato asks Cargo to revisit compilations that could have read the marker: something they read holds its name, or they were recorded before 0.22.339 and loaded a local shared library. Those compilations may hit once Cargo supplies the new environment. If you prebuild tests with `--message-format=short` and later run them with the default format, Jato can keep dependencies from that prebuild even when one package reads the marker. It checks the files in the target before choosing between them and an older build from another checkout.
 
 For an integration test that starts a program through `CARGO_BIN_EXE_*`, Jato checks which executable Cargo supplied for that selection. Switching dependency features can change the program at the same path. If the matching binary plan is missing, Cargo runs again.
 

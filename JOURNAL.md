@@ -1,5 +1,24 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.339
+
+Three ways in which one command cost the next one compilations or the cache, and settings that only one checkout has.
+
+Findings (the shared host of the entries below, agents working in some 20 worktrees of one workspace, Rust and Cargo 1.100):
+
+- Cargo tells a compiler in `CARGO_PRIMARY_PACKAGE` whether the command names its package. A macro can read that and nobody would know, so since 0.22.178 what was told otherwise was asked for again. In 17 hours of decision logs that had 221 commands compile a crate again, the server’s library 176 times for 3,290 s. Another 260 commands asked the cache for 140 to 200 compilations one by one that lay in their place: 858 of them took 14 s in a trial.
+- A check or Clippy after a build took the libraries of 22 to 32 crates away for the same reason, up to 96 files with 9 GB, and the next build put them back. 306 commands did so in four days.
+- Who can ask for the marker: rustc knows its name only from a list of what Cargo sets, for its help texts. Clippy’s driver goes by it under `--no-deps` and not without. A source that asks is listed beside the output. For a macro the name has to be somewhere. None of the 1,088 descriptions of libraries and 48 macros in a target directory of that workspace holds it.
+- Compilers cut a name to compare with into pieces of 8 or 4 bytes. In an optimized macro on x86-64 it is there as `PRIMARY_`, `_PACKAGE` and the like, on ARM in the instructions that put each piece together, 16 bits at a time.
+- Six builds in 17 hours were not recorded with `a retained compiler read a missing output`. Each rested on another command’s build, of which a third command had replaced some libraries since. A program that had read them came out the same and was kept in the record, without the files it had read.
+- Cargo follows `include` in its settings from 1.94 on. With any `include` Jato left the whole build to Cargo: that word could have hidden somebody’s own compiler wrapper.
+
+Changes:
+
+- `src/marker.rs` (`unnamed`): whether anything a compilation was given or read holds the marker’s name, whole or in the pieces a compiler makes of it. Arguments, variables, macros and other programs, sources, included files and the descriptions of libraries are looked through once and remembered by the digest of their contents. The toolchain’s own files are known. Where the name is nowhere, the result is recorded without the marker (`record`), a result that differs in nothing else is used (`search`), and one from an earlier Jato is freed of it before a build or a quick check takes it in (`forget_primary`). Clippy’s recipe holds the marker under `--no-deps` alone; what 0.22.304 to 0.22.338 recorded under the old one is still found (`RecipeEnv::ClippyPrimary`). `jato stats` counts `primary_unnamed`. `JATO_SHARE_PRIMARY=0` leaves it as it was.
+- `Start::dropped` leaves out whoever read a library that was replaced before the build began, also where what it wrote is in its place.
+- `src/settings.rs` puts Cargo’s settings together with the files they take in, in Cargo’s order; a unit test holds what `cargo config get` says of the same files. Every reader of settings goes through it, and every digest of them holds one of each file they name, there or not. Files from another directory, and whatever Cargo turns down, leave the build to Cargo as before, and `jato why` says so. It also says when a build is left to Cargo for somebody’s own compiler wrapper.
+
 ## 2026-12-25 · Jato 0.22.338
 
 A workspace whose builds lint: Clippy’s driver compiles its crates every time, and no Clippy run of its own is needed.

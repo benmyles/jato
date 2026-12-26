@@ -552,6 +552,24 @@ pub struct Input {
     pub state: State,
 }
 
+impl Input {
+    /// What a lookup would compare with the digest recorded here, for the
+    /// file at `path` in the state `stamp`.
+    pub(crate) fn contents(
+        &self,
+        path: &Path,
+        stamp: Stamp,
+        roots: &Roots,
+        store: &mut Store,
+    ) -> std::io::Result<Digest> {
+        match DigestUse::for_input(self) {
+            DigestUse::Program => store.digest_known(path, stamp),
+            DigestUse::Placed => store.digest_placed(path, stamp, roots),
+            DigestUse::Raw => store.digest_seen(path, stamp),
+        }
+    }
+}
+
 /// Output and removal paths still use Reader::path, which rejects
 /// ORIGINAL. A second witness cannot be resolved from the caller's cwd.
 fn input_path<'a>(r: &mut Reader<'a>) -> Result<(u8, &'a Path)> {
@@ -2264,6 +2282,10 @@ pub struct Here<'a> {
     /// The result is looked at as one made with the opposite standard
     /// `CARGO_PRIMARY_PACKAGE`, to measure this compilation by.
     primary_elsewhere: bool,
+    /// The result's compiler was told the other thing about its package.
+    /// Whoever set this looks for the variable's name in what it read before
+    /// the result is used.
+    pub(crate) primary_unasked: bool,
     /// The result is looked at as a hidden (`MOUNT_AT`) result made with the
     /// opposite `CARGO_TARGET_DIR` presence (set vs unset), to prove
     /// `SAID_ALIKE` invariance.
@@ -2431,6 +2453,7 @@ impl<'a> Here<'a> {
             primary_alike: false,
             elsewhere: false,
             primary_elsewhere: false,
+            primary_unasked: false,
             said_elsewhere: false,
             target_dir_said: None,
             target_dir_relative: false,
@@ -2456,6 +2479,7 @@ impl<'a> Here<'a> {
             primary_alike: false,
             elsewhere: false,
             primary_elsewhere: false,
+            primary_unasked: false,
             said_elsewhere: false,
             target_dir_said: None,
             target_dir_relative: false,
@@ -4466,9 +4490,9 @@ impl Manifest {
     }
 
     /// Earlier readers of a file replaced by this selection, including
-    /// readers reached through another compiler. Test each path once
+    /// readers reached through another compiler. Test each output once
     /// even when every compiler read the same dependency.
-    pub(crate) fn displaced_readers(&self, replaced: impl Fn(&Output) -> bool) -> Vec<bool> {
+    pub(crate) fn displaced_readers(&self, replaced: impl Fn(usize) -> bool) -> Vec<bool> {
         let mut changed = vec![None; self.outputs.len()];
         let mut stale = Stale {
             again: self
@@ -4477,7 +4501,7 @@ impl Manifest {
                 .map(|part| {
                     part.reads.iter().any(|&at| {
                         let at = at as usize;
-                        *changed[at].get_or_insert_with(|| replaced(&self.outputs[at]))
+                        *changed[at].get_or_insert_with(|| replaced(at))
                     })
                 })
                 .collect(),
@@ -4613,7 +4637,13 @@ impl Manifest {
             || input
                 .path
                 .file_name()
-                .is_some_and(|name| name == "rust-toolchain" || name == "rust-toolchain.toml");
+                .is_some_and(|name| name == "rust-toolchain" || name == "rust-toolchain.toml")
+            // Settings can take in a file from anywhere. Of all that Cargo
+            // reads, a manifest alone has this ending as well.
+            || (matches!(input.state, State::File(..))
+                && input.path.extension().is_some_and(|kind| kind == "toml")
+                && input.path.file_name().is_some_and(|name| name != "Cargo.toml")
+                && self.cargos.binary_search(&difference.input).is_ok());
         if settings {
             return Err("settings");
         }
@@ -4776,6 +4806,32 @@ impl Manifest {
             });
         here.elsewhere = false;
         Some(held)
+    }
+
+    /// Whether what this result's compiler was told about its package, that
+    /// it is primary or not, is among its conditions.
+    pub(crate) fn told_primary(&self) -> bool {
+        self.env.iter().any(|(name, _)| name == PRIMARY_PACKAGE)
+    }
+
+    /// Whether its compiler was told the other one of the two things Cargo
+    /// says about a package, and nothing in the result says that it came out
+    /// the same either way.
+    pub(crate) fn told_otherwise(&self, env: &Env) -> bool {
+        let here = env
+            .get(OsStr::from_bytes(PRIMARY_PACKAGE))
+            .map(|value| value.as_bytes());
+        self.env
+            .iter()
+            .find(|(name, _)| name == PRIMARY_PACKAGE)
+            .is_some_and(|(_, told)| standard_primary(told.as_deref()) && told.as_deref() != here)
+            && !self.env.iter().any(|(name, _)| name == PRIMARY_ALIKE)
+    }
+
+    /// What its compiler was told about its package is no condition.
+    pub(crate) fn forget_primary(&mut self) {
+        self.env
+            .retain(|(name, _)| name != PRIMARY_PACKAGE && name != PRIMARY_ALIKE);
     }
 
     /// Whether this result would hold here except for having the opposite
@@ -5038,12 +5094,13 @@ impl Manifest {
             }
             let mut current = here.env.get(variable).map(|v| here.roots.mark_os(v));
             if name == PRIMARY_PACKAGE
-                && here.primary_alike
                 && standard_primary(recorded.as_deref())
                 && standard_primary(current.as_deref())
-                && (here.elsewhere
-                    || here.primary_elsewhere
-                    || self.env.iter().any(|(entry, _)| entry == PRIMARY_ALIKE))
+                && (here.primary_unasked
+                    || (here.primary_alike
+                        && (here.elsewhere
+                            || here.primary_elsewhere
+                            || self.env.iter().any(|(entry, _)| entry == PRIMARY_ALIKE))))
             {
                 current = recorded.as_deref().map(std::borrow::Cow::Borrowed);
             }
@@ -5797,9 +5854,9 @@ mod tests {
             ..Default::default()
         };
         let calls = std::cell::Cell::new(0);
-        let stale = build.displaced_readers(|file| {
+        let stale = build.displaced_readers(|at| {
             calls.set(calls.get() + 1);
-            file.digest == [0; 32]
+            build.outputs[at].digest == [0; 32]
         });
         assert_eq!(calls.get(), 2);
         assert_eq!(stale, [false, true, true, true, false]);

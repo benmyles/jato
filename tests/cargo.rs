@@ -10354,6 +10354,16 @@ fn has_matching_clippy() -> bool {
         .all(|tool| cargo.with_file_name(tool).is_file())
 }
 
+/// Whether the Cargo of these tests is 1.`minor` or a later one.
+fn cargo_is_at_least(minor: u32) -> bool {
+    let out = success(Command::new(env!("CARGO")).arg("--version"));
+    (String::from_utf8_lossy(&out.stdout)
+        .split(['.', ' '])
+        .nth(2))
+    .and_then(|minor| minor.parse::<u32>().ok())
+    .is_some_and(|release| release >= minor)
+}
+
 fn has_git() -> bool {
     Command::new("git")
         .arg("--version")
@@ -29841,6 +29851,178 @@ fn a_build_that_lints_is_answered_checked_and_run_like_any_other() {
         assert_eq!(found["source"], "clippy-direct", "{way}: {found}");
         assert_eq!(found["warnings"], 1, "{way}: {found}");
     }
+}
+
+/// Settings can take in a file that only some checkouts have, and a build,
+/// a quick check and a launch go by what is in it from the moment it is
+/// there until it is gone.
+#[test]
+fn a_checkout_takes_in_settings_of_its_own() {
+    if !observes() || !cargo_is_at_least(94) {
+        return;
+    }
+    let p = Project::whole();
+    let lints = has_matching_clippy();
+    let [one, two] = ["one", "two"].map(|name| p.temp.path().join(name));
+    let low = |value: &str| {
+        format!(
+            "#[cfg(lane)]\ncompile_error!(\"only without a lane\");\npub fn low(n: u32) -> u32 {{\n    {value}\n}}\n"
+        )
+    };
+    for root in [&one, &two] {
+        write(
+            root.join(".cargo/config.toml"),
+            "include=[{path='lane.toml',optional=true}]\n[env]\nEVERY='lane'\n",
+        );
+        write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['low','app']\nresolver='2'\n[workspace.lints.rust]\nunexpected_cfgs='allow'\n[workspace.lints.clippy]\nneedless_return='warn'\n",
+        );
+        for (name, more) in [
+            ("low", ""),
+            ("app", "[dependencies]\nlow={path='../low'}\n"),
+        ] {
+            write(
+                root.join(name).join("Cargo.toml"),
+                &format!(
+                    "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[lints]\nworkspace=true\n{more}"
+                ),
+            );
+        }
+        write(root.join("low/src/lib.rs"), &low("return n + 1;"));
+        write(
+            root.join("app/src/main.rs"),
+            "fn main() { println!(\"{} {}\", low::low(1), option_env!(\"LANE\").unwrap_or(env!(\"EVERY\"))); }\n",
+        );
+    }
+    let mut path = vec![Path::new(env!("CARGO")).parent().unwrap().to_owned()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(path).unwrap();
+    let log = p.temp.path().join("log");
+    let command = |program: &Path, root: &Path, args: &[&str]| {
+        let mut cmd = p.command_with(program, root);
+        cmd.env_remove("CARGO")
+            .env_remove("CARGO_BUILD_WARNINGS")
+            .env("PATH", &path)
+            .env("JATO_LOG", &log)
+            .args(args);
+        cmd
+    };
+    let jato =
+        |root: &Path, args: &[&str]| command(env!("CARGO_BIN_EXE_jato").as_ref(), root, args);
+    let traced = |cmd: &mut Command| {
+        fs::write(&log, "").unwrap();
+        let out = cmd.output().unwrap();
+        (out, fs::read_to_string(&log).unwrap())
+    };
+    let linted =
+        |out: &Output| String::from_utf8_lossy(&out.stderr).contains("unneeded `return` statement");
+    let check = |args: &[&str]| -> serde_json::Value {
+        let out = jato(&one, args).arg("low/src/lib.rs").output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
+    };
+    let launch = |says: &str| {
+        let mut trace = String::new();
+        for _ in 0..2 {
+            let (out, now) = traced(&mut jato(&one, &["run", "-q", "-p", "app"]));
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), says, "{now}");
+            trace = now;
+        }
+        assert!(trace.contains("verified live binary"), "{trace}");
+    };
+    // Without the file the settings are everybody's, and what one checkout
+    // builds is the other's.
+    let (out, _) = traced(&mut jato(&one, &["build"]));
+    assert!(out.status.success() && !linted(&out), "{out:?}");
+    let (out, trace) = traced(&mut jato(&two, &["build"]));
+    assert!(out.status.success(), "{out:?}");
+    assert!(trace.contains("[cargo] hit"), "{trace}");
+    launch("2 lane\n");
+    write(one.join("low/src/lib.rs"), &low("return n + 2;"));
+    let quick = ["diag", "--json", "--no-fallback"];
+    let found = check(&quick);
+    assert_eq!(found["source"], "rustc-direct", "{found}");
+    assert_eq!(found["warnings"], 0, "{found}");
+    // With it they are this checkout's alone.
+    let lane = one.join(".cargo/lane.toml");
+    if lints {
+        write(&lane, "[build]\nrustc-workspace-wrapper='clippy-driver'\n");
+        let (out, _) = traced(&mut jato(&one, &["build"]));
+        assert!(out.status.success() && linted(&out), "{out:?}");
+        let (out, trace) = traced(&mut jato(&one, &["build"]));
+        assert!(out.status.success() && linted(&out), "{out:?}");
+        assert!(trace.contains("[cargo] hit"), "{trace}");
+        launch("3 lane\n");
+        write(one.join("low/src/lib.rs"), &low("return n + 3;"));
+        let found = check(&quick);
+        assert_eq!(found["source"], "clippy-direct", "{found}");
+        assert_eq!(found["warnings"], 1, "{found}");
+        let (out, trace) = traced(&mut jato(&two, &["build"]));
+        assert!(out.status.success() && !linted(&out), "{out:?}");
+        assert!(trace.contains("[cargo] hit"), "{trace}");
+    }
+    // Whatever it says counts at once: options of the compiler, a variable
+    // for the crates, where the files go, and that a file is missing.
+    write(&lane, "[build]\nrustflags=['--cfg','lane']\n");
+    let found = check(&["diag", "--json"]);
+    assert_eq!(found["errors"], 1, "{found}");
+    assert!(!jato(&one, &["build"]).output().unwrap().status.success());
+    for word in ["left", "right"] {
+        write(&lane, &format!("[env]\nLANE='{word}'\n"));
+        success(&mut jato(&one, &["build"]));
+        launch(&format!("{} {word}\n", if lints { 4 } else { 3 }));
+    }
+    write(&lane, "[build]\ntarget-dir='elsewhere'\n");
+    for hit in [false, true] {
+        let mut cmd = jato(&one, &["build"]);
+        let (out, trace) = traced(cmd.env_remove("CARGO_TARGET_DIR"));
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(trace.contains("[cargo] hit"), hit, "{trace}");
+    }
+    assert!(one.join("elsewhere/debug/app").is_file());
+    write(&lane, "include=['gone.toml']\n");
+    let alone = command(env!("CARGO").as_ref(), &one, &["build"])
+        .output()
+        .unwrap();
+    let (out, _) = traced(&mut jato(&one, &["build"]));
+    assert_eq!(out.status.code(), alone.status.code(), "{out:?}");
+    assert_eq!(out.stderr, alone.stderr, "{out:?}\n{alone:?}");
+    // A program of the person's in front of the compiler stays theirs, and a
+    // file from anywhere else is Cargo's to put together.
+    use std::os::unix::fs::PermissionsExt;
+    let theirs = p.temp.path().join("theirs");
+    let ran = p.temp.path().join("ran");
+    write(
+        &theirs,
+        &format!("#!/bin/sh\necho ran >> '{}'\nexec \"$@\"\n", ran.display()),
+    );
+    fs::set_permissions(&theirs, fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapped = format!("[build]\nrustc-wrapper={theirs:?}\n");
+    write(one.join("shared.toml"), &wrapped);
+    for (text, why) in [
+        (wrapped.as_str(), "the caller's compiler wrapper"),
+        ("include=['../shared.toml']\n", "not beside them"),
+    ] {
+        write(&lane, text);
+        let _ = fs::remove_file(&ran);
+        write(
+            one.join("low/src/lib.rs"),
+            &format!("{}// {why}\n", low(if lints { "n + 3" } else { "n + 2" })),
+        );
+        let (out, trace) = traced(&mut jato(&one, &["build"]));
+        assert!(out.status.success(), "{out:?}");
+        assert!(trace.contains(why), "{trace}");
+        assert!(ran.is_file(), "{trace}");
+        let said = success(&mut jato(&one, &["why"])).stdout;
+        assert!(String::from_utf8_lossy(&said).contains(why), "{trace}");
+    }
+    // And gone it says nothing any more.
+    fs::remove_file(&lane).unwrap();
+    success(&mut jato(&one, &["build"]));
+    launch(&format!("{} lane\n", if lints { 4 } else { 3 }));
+    let (out, _) = traced(&mut jato(&one, &["build"]));
+    assert!(out.status.success() && !linted(&out), "{out:?}");
 }
 
 /// Another program in front of the compiler can do anything, and only Cargo
@@ -63095,6 +63277,358 @@ fn a_selection_that_differs_has_its_compilers_told_again() {
     }
 }
 
+/// A workspace of libraries that each run a macro. `quiet` runs one that
+/// nobody gave the name of Cargo's marker for a primary package. The others
+/// can say what they were told: `told` names the variable in its source,
+/// `file` in a file its macro reads, `through` in a `macro_rules!` of
+/// another crate, `listed` in a way only the compiler can read, and the
+/// macro of `asked` goes through all variables and compares.
+fn marked_libraries(root: &Path) {
+    let manifest = |name: &str, more: &str| {
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{more}")
+    };
+    let asking = r#"
+    std::env::vars_os().any(|(name, _)| name == "CARGO_PRIMARY_PACKAGE").to_string().parse().unwrap()
+}
+"#;
+    let given = r##"use proc_macro::TokenStream;
+fn is_given(name: &str) -> TokenStream {
+    std::env::var_os(name).is_some().to_string().parse().unwrap()
+}
+#[proc_macro]
+pub fn seven(_: TokenStream) -> TokenStream {
+    "7".parse().unwrap()
+}
+#[proc_macro]
+pub fn given(name: TokenStream) -> TokenStream {
+    is_given(name.to_string().trim_matches('"'))
+}
+#[proc_macro]
+pub fn given_in(file: TokenStream) -> TokenStream {
+    let dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let name = std::fs::read_to_string(dir.join(file.to_string().trim_matches('"'))).unwrap();
+    is_given(name.trim())
+}
+"##;
+    let macros = "[lib]\nproc-macro=true\n";
+    let on = |name: &str| format!("[dependencies]\n{name}={{path='../{name}'}}\n");
+    let libraries = [
+        ("macros", macros.to_owned(), given.to_owned()),
+        (
+            "asking",
+            macros.to_owned(),
+            format!(
+                "use proc_macro::TokenStream;\n#[proc_macro]\npub fn primary(_: TokenStream) -> TokenStream {{{asking}"
+            ),
+        ),
+        (
+            "rules",
+            on("macros"),
+            "pub use macros::given;\n#[macro_export]\nmacro_rules! primary { () => { $crate::given!(\"CARGO_PRIMARY_PACKAGE\") } }\n"
+                .to_owned(),
+        ),
+        (
+            "quiet",
+            on("macros"),
+            "pub const SAYS: u32 = macros::seven!();\n".to_owned(),
+        ),
+        (
+            "told",
+            on("macros"),
+            "pub const SAYS: bool = macros::given!(\"CARGO_PRIMARY_PACKAGE\");\n".to_owned(),
+        ),
+        (
+            "file",
+            on("macros"),
+            "pub const SAYS: bool = macros::given_in!(\"name.txt\");\n".to_owned(),
+        ),
+        (
+            "through",
+            on("rules"),
+            "pub const SAYS: bool = rules::primary!();\n".to_owned(),
+        ),
+        (
+            "listed",
+            on("macros"),
+            "pub const SAYS: bool = option_env!(concat!(\"CARGO_PRIMARY_\", \"PACKAGE\")).is_some();\npub const SEVEN: u32 = macros::seven!();\n"
+                .to_owned(),
+        ),
+        (
+            "asked",
+            on("asking"),
+            "pub const SAYS: bool = asking::primary!();\n".to_owned(),
+        ),
+    ];
+    let mut members = String::new();
+    for (name, more, source) in &libraries {
+        write(root.join(name).join("Cargo.toml"), &manifest(name, more));
+        write(root.join(name).join("src/lib.rs"), source);
+        members += &format!("'{name}',");
+    }
+    write(root.join("file/name.txt"), "CARGO_PRIMARY_PACKAGE\n");
+    let mut dependencies = String::new();
+    let mut says = String::new();
+    for name in MARKED {
+        dependencies += &format!("{name}={{path='{name}'}}\n");
+        says += &format!(", {name}::SAYS");
+    }
+    write(
+        root.join("Cargo.toml"),
+        &manifest(
+            "app",
+            &format!(
+                "[workspace]\nmembers=[{members}]\n[dependencies]\n{dependencies}[profile.dev.build-override]\nopt-level=3\n"
+            ),
+        ),
+    );
+    write(
+        root.join("src/main.rs"),
+        &format!("fn main() {{ print!(\"{{}} {{}} {{}} {{}} {{}} {{}}\"{says}); }}\n"),
+    );
+    write(root.join("tests/runs.rs"), "#[test]\nfn runs() {}\n");
+}
+
+const MARKED: [&str; 6] = ["quiet", "told", "file", "through", "listed", "asked"];
+
+/// Cargo tells a compiler whether its package is primary and goes by nothing
+/// of it afterwards. Where nothing a compilation read holds the name of that
+/// variable, nobody can have asked, and its result is one for both. Wherever
+/// the name can be read, the compilers stay apart.
+#[test]
+fn a_compiler_nobody_can_have_asked_if_its_package_is_primary_made_one_result() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    fs::remove_dir_all(&p.root).unwrap();
+    marked_libraries(&p.root);
+    let log = p.temp.path().join("marked.log");
+    // Each command finds an empty target directory: every compilation is
+    // asked for.
+    let run = |args: &str, extra: &[(&str, &str)]| {
+        let _ = fs::remove_file(&log);
+        let _ = fs::remove_dir_all(p.root.join("target"));
+        success(
+            p.command()
+                .env("JATO_LOG", &log)
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(args.split(' '))
+                .envs(extra.iter().copied()),
+        );
+        let log = fs::read_to_string(&log).unwrap();
+        let answered = |name: &str| logged(&log, name).iter().any(|line| line == "hit");
+        let answered: Vec<&str> = MARKED.into_iter().filter(|name| answered(name)).collect();
+        (answered, log)
+    };
+    run("build --workspace", &[]);
+    assert_eq!(app_says(&p.root), b"7 true true true true true");
+    // The compiler of each library is told the other thing.
+    let (answered, log) = run("build -p app", &[]);
+    assert_eq!(answered, ["quiet"], "{log}");
+    assert_eq!(app_says(&p.root), b"7 false false false false false");
+    // Both kinds of the others are there now.
+    for (args, says) in [
+        (
+            "build --workspace",
+            b"7 true true true true true".as_slice(),
+        ),
+        ("build -p app", b"7 false false false false false"),
+    ] {
+        let (answered, log) = run(args, &[]);
+        assert_eq!(answered, MARKED, "{log}");
+        assert_eq!(app_says(&p.root), says);
+    }
+    // Clippy's driver goes by the variable under `--no-deps` alone, where it
+    // lints no package that isn't primary.
+    let (answered, log) = run("clippy --workspace", &[]);
+    assert_eq!(answered, [""; 0], "{log}");
+    let (answered, log) = run("clippy -p app", &[]);
+    assert_eq!(answered, ["quiet"], "{log}");
+    run("clippy --workspace --no-deps", &[]);
+    let (answered, log) = run("clippy -p app --no-deps", &[]);
+    assert_eq!(answered, [""; 0], "{log}");
+    // Whoever knows better says so.
+    let known = [("JATO_KEY_ENV", "CARGO_PRIMARY_PACKAGE")];
+    run("build --workspace", &known);
+    let (answered, log) = run("build -p app", &known);
+    assert_eq!(answered, [""; 0], "{log}");
+}
+
+/// Results of an earlier Jato say of every compilation that ran a macro what
+/// it was told about its package, and Clippy's were kept under another name
+/// where the package was primary. Both are found and used.
+#[test]
+fn an_earlier_result_says_what_its_compiler_was_told_and_is_used_all_the_same() {
+    if !observes() {
+        return;
+    }
+    for (first, second) in [
+        ("build --workspace", "build -p app"),
+        ("build -p app", "build --workspace"),
+        ("clippy --workspace", "clippy -p app"),
+        ("clippy -p app", "clippy --workspace"),
+        ("clippy --workspace", "clippy --workspace --all-targets"),
+    ] {
+        let p = Project::new();
+        fs::remove_dir_all(&p.root).unwrap();
+        marked_libraries(&p.root);
+        let log = p.temp.path().join("earlier.log");
+        for (command, earlier) in [(first, true), (second, false), (second, false)] {
+            let _ = fs::remove_file(&log);
+            let _ = fs::remove_dir_all(p.root.join("target"));
+            let mut cmd = p.command();
+            cmd.env("JATO_LOG", &log)
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(command.split(' '));
+            if earlier {
+                cmd.env("JATO_SHARE_PRIMARY", "0");
+            }
+            success(&mut cmd);
+            let log = fs::read_to_string(&log).unwrap();
+            let answered = logged(&log, "quiet").iter().any(|line| line == "hit");
+            assert_eq!(answered, !earlier, "{command} {earlier}: {log}");
+        }
+    }
+}
+
+/// The second checkout measures its library by the first one's, whose
+/// compiler was told the other thing about the package, and the third is
+/// answered whatever it asks for.
+#[test]
+fn a_library_nobody_can_have_asked_is_every_checkouts_whatever_is_selected() {
+    if !observes() {
+        return;
+    }
+    for mode in ["units", "whole", "wrapper"] {
+        let p = if mode == "whole" {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let log = p.temp.path().join("marked.log");
+        let run = |root: &Path, args: &str| {
+            let mut cmd = if mode == "wrapper" {
+                let mut cmd = p.command_with(env!("CARGO").as_ref(), root);
+                cmd.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
+                cmd
+            } else {
+                p.command_in(root)
+            };
+            let _ = fs::remove_file(&log);
+            success(
+                cmd.env("JATO_LOG", &log)
+                    .env("GIT_CEILING_DIRECTORIES", p.temp.path())
+                    .env_remove("CARGO_PRIMARY_PACKAGE")
+                    .args(args.split(' ')),
+            );
+            fs::read_to_string(&log).unwrap()
+        };
+        let decided = |log: &str, start: &str| {
+            (logged(log, "quiet").iter())
+                .filter(|line| line.starts_with(start))
+                .count()
+        };
+        let [first, second, third] = ["one", "two/further", "three/down/the/road"]
+            .map(|dir| p.temp.path().join(dir).join("checkout"));
+        for root in [&first, &second, &third] {
+            marked_libraries(root);
+        }
+        run(&first, "build --workspace");
+        assert_eq!(app_says(&first), b"7 true true true true true", "{mode}");
+        let log = run(&second, "build -p app");
+        assert_eq!(app_says(&second), b"7 false false false false false");
+        let hid = hid_the_workspace(&log);
+        assert!(
+            hid || std::env::var_os("JATO_TEST_HIDE").is_none(),
+            "{mode}: {log}"
+        );
+        if hid {
+            assert_eq!(decided(&log, "stored"), 1, "{mode}: {log}");
+            for (args, says) in [
+                (
+                    "build --workspace",
+                    b"7 true true true true true".as_slice(),
+                ),
+                ("build -p app", b"7 false false false false false"),
+            ] {
+                let _ = fs::remove_dir_all(third.join("target"));
+                let log = run(&third, args);
+                assert_eq!(decided(&log, "stored"), 0, "{mode} {args}: {log}");
+                // Or put back with a build that starts from the second's.
+                let asked = mode != "whole" || args == "build --workspace";
+                assert_eq!(decided(&log, "hit"), usize::from(asked), "{log}");
+                assert_eq!(app_says(&third), says, "{mode} {args}");
+            }
+        }
+    }
+}
+
+/// In one target directory a compilation that nobody asked about its package
+/// stays where it is, whatever the next command makes primary, and so it does
+/// where Cargo plans the build again. The others are told again.
+#[test]
+fn another_selection_leaves_compilers_in_place_that_nobody_asked() {
+    if !observes() {
+        return;
+    }
+    for earlier in [false, true] {
+        let p = Project::whole();
+        fs::remove_dir_all(&p.root).unwrap();
+        marked_libraries(&p.root);
+        let log = p.temp.path().join("placed.log");
+        let run = |args: &str, extra: &[(&str, &str)]| {
+            let _ = fs::remove_file(&log);
+            success(
+                p.command()
+                    .env("JATO_LOG", &log)
+                    .env_remove("CARGO_PRIMARY_PACKAGE")
+                    .args(args.split(' '))
+                    .envs(extra.iter().copied()),
+            );
+            let log = fs::read_to_string(&log).unwrap();
+            assert_eq!(p.count("build_uncacheable"), 0, "{args} {log}");
+            let asked = |name: &str| !logged(&log, name).is_empty();
+            let asked: Vec<&str> = MARKED.into_iter().filter(|name| asked(name)).collect();
+            (asked, log)
+        };
+        let old = [("JATO_SHARE_PRIMARY", "0")];
+        // An earlier record says of this one too that it was told. It is
+        // asked for once more, and what answers says no such thing.
+        let told = &MARKED[usize::from(!earlier)..];
+        run("build --workspace", if earlier { &old } else { &[] });
+        assert_eq!(app_says(&p.root), b"7 true true true true true");
+        let (asked, log) = run("build -p app", &[]);
+        assert_eq!(asked, told, "{log}");
+        assert_eq!(app_says(&p.root), b"7 false false false false false");
+        // Cargo plans the build again for a target that is new.
+        write(p.root.join("src/bin/other.rs"), "fn main() {}\n");
+        let (asked, log) = run("build --workspace", &[]);
+        assert_eq!(asked, told, "{log}");
+        assert_eq!(app_says(&p.root), b"7 true true true true true");
+        let (asked, log) = run("test --no-run", &[]);
+        assert_eq!(asked, MARKED[1..], "{log}");
+        assert_eq!(app_says(&p.root), b"7 false false false false false");
+        // The libraries of the last build but one are others now, and the
+        // program that read them holds what it held. It is no part of what
+        // is recorded of the next command.
+        let (asked, log) = run("clippy --workspace", &[]);
+        assert_eq!(asked, MARKED, "{log}");
+        let (asked, log) = run("clippy -p app", &[]);
+        assert_eq!(asked, MARKED[1..], "{log}");
+        // Nothing the test build made has been taken away for all that.
+        let (asked, log) = run("test --no-run", &[]);
+        assert_eq!(asked, [""; 0], "{log}");
+        assert_eq!(app_says(&p.root), b"7 false false false false false");
+        // The whole of it is put back in an empty target, each as it was.
+        for args in ["build --workspace", "test --no-run"] {
+            fs::remove_dir_all(p.root.join("target")).unwrap();
+            let hits = p.count("build_hit");
+            run(args, &[]);
+            assert_eq!(p.count("build_hit"), hits + 1, "{args}");
+        }
+    }
+}
+
 /// Compilers and linkers create and unlink temporary files in `TMPDIR`. Once
 /// an ephemeral agent or session `TMPDIR` is deleted, later builds with a new
 /// `TMPDIR` must still hit the cached compiler, linker, and whole-build
@@ -63391,9 +63925,9 @@ pub fn check_tmp(_: TokenStream) -> TokenStream {
     }
 }
 
-/// Helper workspace whose proc macro ignores `CARGO_PRIMARY_PACKAGE`, so `leaf`
-/// compiles identically whether requested directly or built as a dependency of
-/// `app`.
+/// Helper workspace whose proc macro asks for `CARGO_PRIMARY_PACKAGE` and makes
+/// nothing of the answer, so `leaf` compiles identically whether requested
+/// directly or built as a dependency of `app`, which only a comparison shows.
 fn checkout_primary_invariant(root: &Path, kept: &Path) {
     let manifest = |name: &str, more: &str| {
         format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{more}")
@@ -63411,6 +63945,7 @@ fn checkout_primary_invariant(root: &Path, kept: &Path) {
         r#"use proc_macro::TokenStream;
 #[proc_macro]
 pub fn value(_: TokenStream) -> TokenStream {
+    let _asked = std::env::var_os("CARGO_PRIMARY_PACKAGE");
     "7".parse().unwrap()
 }
 "#,

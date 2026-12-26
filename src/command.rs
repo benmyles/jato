@@ -1283,6 +1283,10 @@ pub struct Job {
     pub salt: Vec<u8>,
 }
 
+/// Why a result is not one for this command where somebody can have asked
+/// whether the package is primary.
+const PRIMARY_CHANGED: &str = "the environment variable CARGO_PRIMARY_PACKAGE changed";
+
 pub(crate) fn is_clippy_program(program: &Path) -> bool {
     program
         .file_name()
@@ -1300,6 +1304,9 @@ enum RecipeEnv {
     /// Pre-0.22.304 plain-check unit recipe (`RUST_RECURSION_COUNT=1`,
     /// `RUSTUP_TOOLCHAIN_SOURCE=<source>`, no `CLIPPY_ARGS`).
     LegacyCheck(&'static [u8]),
+    /// What Clippy's recipe was up to 0.22.338 for a primary package. For
+    /// any other it is still the same.
+    ClippyPrimary,
 }
 
 /// Environment variables that never change what a plain `rustc`, `cc`, `c++`,
@@ -1676,7 +1683,12 @@ impl Job {
                 if !legacy_unit_env && unit_omitted_env(clippy, name) {
                     return false;
                 }
-                keyed(name) || (name == b"CARGO_PRIMARY_PACKAGE" && clippy)
+                // Clippy's driver goes by the marker under `--no-deps` alone.
+                // Up to 0.22.338 it was part of every one of its recipes.
+                keyed(name)
+                    || (name == crate::manifest::PRIMARY_PACKAGE
+                        && clippy
+                        && (legacy_unit_env || !self.primary_is_cargos()))
             }
             // Cargo reads its configuration from variables that never reach
             // the compiler except as arguments.
@@ -1841,9 +1853,6 @@ impl Job {
             .env
             .keys()
             .any(|k| unit_omitted_env(clippy, k.as_bytes()));
-        if !has_omitted {
-            return Vec::new();
-        }
         let mut out: Vec<(u32, Digest)> = Vec::new();
         let mut push = |mask: u32, mode: RecipeEnv| {
             let digest = self.recipe_and(mask, mode, None);
@@ -1851,6 +1860,15 @@ impl Job {
                 out.push((mask, digest));
             }
         };
+        if clippy && self.primary_is_cargos() {
+            push(own_mask, RecipeEnv::ClippyPrimary);
+            for &mask in other_masks {
+                push(mask, RecipeEnv::ClippyPrimary);
+            }
+        }
+        if !has_omitted {
+            return out;
+        }
         push(own_mask, RecipeEnv::LegacyOwn);
         for &mask in other_masks {
             push(mask, RecipeEnv::LegacyOwn);
@@ -2019,6 +2037,23 @@ impl Job {
                 );
                 entries.insert(b"RUST_RECURSION_COUNT", std::borrow::Cow::Borrowed(b"1"));
                 for (name, value) in entries {
+                    field(&mut hash, name);
+                    field(&mut hash, &value);
+                }
+            }
+            RecipeEnv::ClippyPrimary => {
+                let primary = crate::manifest::PRIMARY_PACKAGE;
+                let keyed = |(name, value): &(&OsString, &OsString)| {
+                    self.keyed_env(name.as_bytes(), false)
+                        && !(name.as_bytes() == b"CARGO_SBOM_PATH" && value.is_empty())
+                };
+                // In the order of their names, as the variables are kept.
+                let (before, after): (Vec<_>, Vec<_>) = (self.request.env.iter())
+                    .filter(keyed)
+                    .map(|(name, value)| (name.as_bytes(), roots.mark_os(value)))
+                    .partition(|(name, _)| *name < primary);
+                let marker = (primary, std::borrow::Cow::Borrowed(b"1".as_slice()));
+                for (name, value) in before.into_iter().chain([marker]).chain(after) {
                     field(&mut hash, name);
                     field(&mut hash, &value);
                 }
@@ -2854,6 +2889,64 @@ impl Job {
                     .get(OsStr::from_bytes(crate::manifest::PRIMARY_PACKAGE))
                     .map(|v| v.as_bytes()),
             )
+    }
+
+    /// Whether Clippy's driver goes by the marker of a primary package
+    /// itself: under `--no-deps` it lints no other.
+    fn lints_primary_only(&self) -> bool {
+        is_clippy_program(Path::new(&self.request.program))
+            && self
+                .request
+                .env
+                .get(OsStr::new("CLIPPY_ARGS"))
+                .is_some_and(|args| memchr::memmem::find(args.as_bytes(), b"--no-deps").is_some())
+    }
+
+    /// Whether Cargo's marker for a primary package can be nothing to this
+    /// compilation as far as the command goes: it is one of Cargo's two
+    /// values, nobody declared the variable, and the compiler itself
+    /// doesn't go by it.
+    fn primary_is_cargos(&self) -> bool {
+        self.scope == Scope::Unit
+            && !self.tool
+            && self.facts.compiles()
+            && !self.lints_primary_only()
+            && env::var_os("JATO_SHARE_PRIMARY").is_none_or(|v| v != "0")
+            && !declares_env_name(&self.request.env, crate::manifest::PRIMARY_PACKAGE)
+            && crate::manifest::standard_primary(
+                self.request
+                    .env
+                    .get(OsStr::from_bytes(crate::manifest::PRIMARY_PACKAGE))
+                    .map(|v| v.as_bytes()),
+            )
+    }
+
+    /// The same, and neither an argument nor a variable holds the name.
+    /// What is left are the files the compilation read: `marker` looks
+    /// through those.
+    fn primary_by_name(&self) -> bool {
+        self.primary_is_cargos()
+            && !crate::marker::mentioned(
+                self.request
+                    .args
+                    .iter()
+                    .chain(self.request.env.values())
+                    .map(|text| text.as_os_str()),
+            )
+    }
+
+    /// Whether a recorded result of this command line came out as it did
+    /// without anybody asking whether its package is primary: the compiler
+    /// doesn't list the variable among those its source asked for, and no
+    /// file it read holds the name.
+    fn primary_unasked(&self, manifest: &Manifest, store: &mut Store) -> bool {
+        const LARGEST_LIST: u64 = 16 << 20;
+        crate::marker::dep_info(manifest).is_some_and(|list| {
+            matches!(
+                store.recorded_file(list, LARGEST_LIST, crate::marker::listed),
+                Ok(Some(false))
+            )
+        }) && crate::marker::unnamed(manifest, &self.roots, store)
     }
 
     /// Record the detail digest of a cross-checkout told result used as
@@ -4887,6 +4980,7 @@ fn search(
     );
     here.compiler = job.scope == Scope::Unit;
     here.primary_alike = !tree && job.primary_alike_enabled();
+    let primary_by_name = !tree && job.primary_by_name();
     job.apply_target_dir_said(&mut here);
     let mut nearest = None;
     let mut input_mismatch = None;
@@ -4988,6 +5082,11 @@ fn search(
         // workspace. Try the locked check first for this checkout's
         // current result. A failed attempt restores the original probes.
         let current = tree && idx == 0;
+        // Its compiler was told the other thing about its package. That is
+        // nothing to a result nobody asked for it, which takes a look at the
+        // files its compiler read, once they are known to be these.
+        let told_otherwise = primary_by_name && manifest.told_otherwise(&given);
+        here.primary_unasked = told_otherwise;
         let first = if current
             && manifest.inputs.len() >= 512
             && job.mixed_target.is_none()
@@ -5053,6 +5152,16 @@ fn search(
                 result
             }
         };
+        let unasked = matched.is_ok()
+            && primary_by_name
+            && manifest.told_primary()
+            && job.primary_unasked(&manifest, store);
+        let matched = if matched.is_ok() && told_otherwise && !unasked {
+            here.primary_unasked = false;
+            Err((PRIMARY_CHANGED.to_owned(), None))
+        } else {
+            matched
+        };
         let in_flight_rlib_miss = !tree
             && !job.tool
             && !in_flight.is_empty()
@@ -5109,6 +5218,18 @@ fn search(
                     || upgrading_proof)
                 && let Some(held) = manifest.holds_but_for_its_place(&mut here, store)
             {
+                // A Clippy that was told the other thing about its package
+                // is no measure where somebody can have asked. For rustc
+                // the comparison itself settles that.
+                let held = held.and_then(|()| {
+                    if told_otherwise
+                        && !here.primary_alike
+                        && !job.primary_unasked(&manifest, store)
+                    {
+                        return Err(PRIMARY_CHANGED.to_owned());
+                    }
+                    Ok(())
+                });
                 let same_place = manifest.placed(&job.roots).is_ok();
                 let pinned_by = || {
                     let pinned = |root| manifest.pins.iter().any(|(pin, _)| *pin == root);
@@ -5238,6 +5359,7 @@ fn search(
                     }
                 }
             }
+            here.primary_unasked = false;
             let want_primary = !tree
                 && here.primary_alike
                 && primary_proof.as_ref().is_none_or(|p| {
@@ -5436,6 +5558,18 @@ fn search(
             );
         } else {
             log(job.name(), "hit");
+        }
+        if unasked {
+            // Whoever takes this result in, a build or a quick check, has no
+            // condition to keep.
+            manifest.forget_primary();
+            if told_otherwise {
+                store.count("primary_unnamed", 1);
+                log(
+                    job.name(),
+                    "its compiler was told otherwise whether its package is primary, and nothing it read holds the name of that variable",
+                );
+            }
         }
         if !tree
             && manifest
@@ -12110,17 +12244,19 @@ impl Start {
     /// prints reaches compilers through Cargo, which made again every one
     /// it asked about that the script has a say in. One of another
     /// command's that it did not ask about may be one of those, and
-    /// nothing says which.
+    /// nothing says which. A library can have been replaced before this
+    /// build began, by a command after the one it rests on: whoever read
+    /// it is no part of this build either, though what it wrote is there.
     fn dropped(&self, roots: &Roots, report: &Report, parts: &Parts) -> (Vec<bool>, bool) {
         let fresh_selection = self.fresh_selection(parts) && report.programs.is_empty();
         let borrowing = self.replanned.is_empty() && !self.prune_unused;
         let mut candidates = if borrowing {
-            let mut readers = if self.other && !parts.outputs.is_empty() {
-                self.manifest.displaced_readers(|prior| {
-                    parts
-                        .outputs
-                        .get(&(prior.root, prior.path.clone()))
-                        .is_some_and(|now| now.digest != prior.digest)
+            let replaced = !parts.outputs.is_empty() || self.placed.contains(&false);
+            let mut readers = if self.other && replaced {
+                self.manifest.displaced_readers(|at| {
+                    let prior = &self.manifest.outputs[at];
+                    (parts.outputs.get(&(prior.root, prior.path.clone())))
+                        .map_or(!self.placed[at], |now| now.digest != prior.digest)
                 })
             } else {
                 vec![fresh_selection; self.manifest.parts.len()]
@@ -15935,6 +16071,7 @@ fn clippy_unaliased(request: &Request, args: &[OsString]) -> bool {
         for name in ["config.toml", "config"] {
             match fs::read(dir.join(name)) {
                 Ok(text) => {
+                    let text = crate::settings::to_look_through(&dir, text);
                     if memchr::memchr(b'\\', &text).is_some()
                         || memchr::memmem::find(&text, b"alias").is_some()
                         || memchr::memmem::find(&text, b"include").is_some()
@@ -22055,8 +22192,18 @@ fn record(
     );
     manifest.detail = *blake3::hash(&detail).as_bytes();
     let mut promote_primary: Option<PrimaryPromote> = None;
+    // A macro can have asked whether its package is primary. Where nothing
+    // the compilation read holds the name of that variable, none has.
+    let unasked = plugins
+        && !explicit_primary
+        && job.primary_by_name()
+        && crate::marker::unnamed(&manifest, roots, store);
+    if unasked {
+        manifest.forget_primary();
+    }
     if job.scope == Scope::Unit
         && plugins
+        && !unasked
         && !explicit_primary
         && job.primary_alike_enabled()
         && !job.first_look.load(HIDDEN_ORDER)

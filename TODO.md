@@ -4,7 +4,14 @@
 
 - [x] Serve a workspace whose builds lint (`rustc-workspace-wrapper = "clippy-driver"`): start it in a new target directory, check its files directly, launch its programs and answer `CARGO_BUILD_WARNINGS=deny` without compiling (0.22.338).
 - [ ] Run a single test directly where Clippy’s driver compiles the workspace: it goes to Cargo today (`src/direct_test.rs`).
-- [ ] Leave the code of a build’s libraries in its place when a check or Clippy goes on from that build. They are taken away today, because the new command tells those packages otherwise whether they are primary, and the next build puts them back: 96 files with 9 GB and 20 s in one trial, 306 commands with such removals in four days on one host.
+- [x] Leave the code of a build’s libraries in its place when a check or Clippy goes on from that build. They were taken away, because the new command tells those packages otherwise whether they are primary, and the next build put them back: 96 files with 9 GB and 20 s in one trial, 306 commands with such removals in four days on one host (0.22.339).
+- [x] Use what a compiler made whatever packages the command names, where nothing the compilation read holds the name of Cargo’s marker: 221 commands compiled a crate again only for the marker within 17 hours on one host, 3,290 s for one crate alone (0.22.339).
+- [x] Record a build that rests on another one, some of whose libraries a third command has replaced since: six in 17 hours were not (0.22.339).
+- [x] Follow Cargo where settings take in other files (`include`), so that one checkout can have settings of its own (0.22.339).
+- [x] Say in `jato why`, too, that a build was left to Cargo for a compiler wrapper or a setting (0.22.339).
+- [ ] Give a command its result before the record of its build is written. On one host 888 commands ran Cargo within 7.5 hours for 145,184 s, and another 2,943 s after it had ended: 1,299 s writing the record, 1,276 s waiting for the last results of single compilers, 292 s sweeping. What a build still has to know from those results it could learn first.
+- [ ] Find what holds the index’s writer for seconds while plans are written: 7.05 s once, with two other builds waiting 2.0 and 1.8 s behind it.
+- [ ] Choose the build that a first command of its kind in a target rests on by the compilations it needs and not by the number of files: after `clippy -p app` a first `test --no-run` rested on Clippy’s 79 files and not on those of the build before.
 - [ ] Start a quick check from the state that a build saved, where no check has any near enough. Its option bytes are another command’s for a good reason: it holds what the code needed as well, and a compiler that writes metadata alone looks for the code of the crates below and doesn’t find it (“missing optimized MIR”). The check would have to run the build’s own command as far as the metadata and leave no state behind. rustc divides the crate into units before that, 6 to 9 s for a crate of 386,000 lines. After a build that lints, the state of the last check or of another checkout’s serves for now.
 - [x] Don’t wait for another checkout’s compiler where its result is that checkout’s alone: two commands stood 98 and 206 s behind one, 7% of what a host’s agents waited for in that half hour (0.22.337).
 - [x] Say in `jato why` that a compilation waited for another one, and for how long (0.22.337).
@@ -309,7 +316,8 @@
 
 - [x] Keep a build in which a Cargo that a build script started read a file in the target directory and wrote it anew with other bytes. Leave the file in place and have that script run again where a build starts from the record. Exercise a replaced Jato, an edit and a repeat after it, and a script that read the file itself.
 
-- [ ] Measure how many builds a day another program’s refresh of the registry index leaves unrecorded, now that Jato’s own installs no longer cause it. Decide then whether a file only Cargo read may be rewritten with the same bytes while a build runs.
+- [x] Measure how many builds a day another program’s refresh of the registry index leaves unrecorded, now that Jato’s own installs no longer cause it: one refresh rewrote 92 index files, left ten running builds unrecorded and sent about 15 commands to Cargo. There are one or two a day, 0.2 to 0.4% of what agents wait for.
+- [ ] Compare a file of the registry’s index by the versions a lock file names, and the index’s `config.json` by its contents, so that a refresh leaves the builds that run beside it recorded.
 
 - [ ] Measure what a build that starts from a record with a replaced script input costs over one put back whole, on a workspace whose build script builds another target with Cargo.
 

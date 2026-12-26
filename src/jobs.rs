@@ -1391,7 +1391,8 @@ fn says_how_many(cmd: &Command) -> bool {
     let dirs = cwd.ancestors().map(|dir| dir.join(".cargo")).chain(home);
     for dir in dirs {
         for file in ["config.toml", "config"] {
-            match fs::read(dir.join(file)) {
+            let text = fs::read(dir.join(file));
+            match text.map(|text| crate::settings::to_look_through(&dir, text)) {
                 Ok(text) if settings_say_how_many(&text) => return true,
                 Ok(_) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),

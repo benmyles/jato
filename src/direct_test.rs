@@ -701,6 +701,7 @@ const SELECTION_FILES: &[&str] = &[
 // binding to the manifests and settings in its verified compiler plan.
 fn selection_configuration(
     manifest: &Path,
+    taken: &[crate::settings::Taken],
     mut read: impl FnMut(&Path) -> Option<Digest>,
 ) -> Option<Digest> {
     let mut h = blake3::Hasher::new();
@@ -718,11 +719,26 @@ fn selection_configuration(
             }
         }
     }
+    // What the settings take in counts as much as they do. Which files
+    // those are they say themselves.
+    for file in taken {
+        crate::command::field(&mut h, file.name.as_bytes());
+        match read(&Path::new(".cargo").join(&file.name)) {
+            Some(digest) => {
+                h.update(&[1]);
+                h.update(&digest);
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
     Some(*h.finalize().as_bytes())
 }
 
 fn capture_configuration(work: &Path, package: &Path, store: &Store) -> Option<Digest> {
-    selection_configuration(&package.join("Cargo.toml"), |rel| {
+    let taken = crate::settings::taken_in(&work.join(".cargo"));
+    selection_configuration(&package.join("Cargo.toml"), &taken, |rel| {
         digest_file_fast(&work.join(rel), store.stamps())
     })
 }
@@ -4508,13 +4524,15 @@ pub fn try_run_direct_test(
     );
     let mut matched = None;
     let mut stale = None;
+    let taken = crate::settings::taken_in(&workspace_root.join(".cargo"));
     for (i, candidate) in loaded.iter().enumerate() {
         if candidate.plan.produced_stem != bind.target_stem
             || profile_dir_of(&candidate.plan.profile_deps_rel) != Path::new(&parsed.profile_dir)
         {
             continue;
         }
-        let configuration = selection_configuration(&candidate.plan.package_manifest, |rel| {
+        let manifest = &candidate.plan.package_manifest;
+        let configuration = selection_configuration(manifest, &taken, |rel| {
             candidate
                 .plan
                 .guard_files

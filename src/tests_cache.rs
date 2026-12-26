@@ -83,13 +83,14 @@ fn target_triple(args: &[OsString]) -> Option<String> {
 }
 
 fn cargo_host_triple(toolchain: Option<&OsStr>) -> Option<String> {
-    cargo_details(toolchain)?
+    cargo_says(toolchain, "-vV")?
         .lines()
         .find_map(|line| line.strip_prefix("host:"))
         .map(|s| s.trim().to_owned())
 }
 
-fn cargo_details(toolchain: Option<&OsStr>) -> Option<String> {
+/// What the Cargo that would run here says of itself.
+pub(crate) fn cargo_says(toolchain: Option<&OsStr>, asked: &str) -> Option<String> {
     let (cargo, unset_cargo) = crate::cargo_program().ok()?;
     let mut cmd = Command::new(cargo);
     if unset_cargo {
@@ -99,7 +100,7 @@ fn cargo_details(toolchain: Option<&OsStr>) -> Option<String> {
         cmd.arg(tc);
     }
     let out = cmd
-        .arg("-vV")
+        .arg(asked)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -912,7 +913,7 @@ fn capture_hint(
     let toolchain = cargo_args
         .first()
         .filter(|arg| arg.as_bytes().starts_with(b"+"));
-    let details = cargo_details(toolchain.map(OsString::as_os_str))?;
+    let details = cargo_says(toolchain.map(OsString::as_os_str), "-vV")?;
     let minor = details
         .lines()
         .find_map(|line| line.strip_prefix("release: 1."))?
