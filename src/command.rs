@@ -15887,9 +15887,10 @@ impl NotRested {
 /// one now, or one where Cargo keeps what they said. Cargo makes again what
 /// is missing. What somebody replaced it can take for right by its times, a
 /// source put back with an old time for one, and a record of that would
-/// hold the other file. What Cargo itself tells fresh from stale by may
-/// differ, and so may a second name it gave a file: it sees to both. The
-/// messages of a compiler it never misses: without them it says nothing.
+/// hold the other file. What this command's own Cargo tells fresh from
+/// stale by may differ, and so may a second name it gave a file: it sees to
+/// both. The messages of a compiler it never misses: without them it says
+/// nothing.
 fn replaced_since(job: &Job, manifest: &Manifest, placed: &[bool]) -> Option<PathBuf> {
     if placed.iter().all(|placed| *placed) {
         return None;
@@ -15906,7 +15907,7 @@ fn replaced_since(job: &Job, manifest: &Manifest, placed: &[bool]) -> Option<Pat
         let unit = said_by_a_compiler(&output.path);
         if unit.is_none()
             && script_transcript(&output.path) != Some("script_stdout")
-            && (!theirs.contains(&(at as u32)) || is_nested_cargo_metadata(&output.path))
+            && !theirs.contains(&(at as u32))
         {
             return None;
         }

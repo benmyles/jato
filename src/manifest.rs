@@ -1411,16 +1411,12 @@ impl Output {
     /// Whether a compiler leaves such a file under `mask`. rustc and the
     /// linkers keep the mode a file was made with, so it says which mask
     /// that was. Masks that differ only in who may run a file show in
-    /// programs alone. A linker of somebody's own that gives programs
-    /// another mode is taken for another mask: its builds are then put
-    /// back compilation by compilation.
+    /// programs alone. Of any other mode, as a linker of somebody's own may
+    /// give its programs, nobody knows whether it goes by the mask: such a
+    /// build is put back compilation by compilation.
     pub(crate) fn fits_umask(&self, mask: u32) -> bool {
-        let mode = self.mode & 0o777;
-        match mode & 0o700 {
-            0o600 => mode == 0o666 & !mask,
-            0o700 => mode == 0o777 & !mask,
-            _ => true,
-        }
+        let mode = self.mode & 0o7777;
+        mode == 0o666 & !mask || mode == 0o777 & !mask
     }
 
     /// Translate an output's recorded permission bits from `from_mask` to

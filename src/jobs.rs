@@ -1422,12 +1422,12 @@ fn args_say_how_many(args: &[&OsStr]) -> bool {
 
 /// Whether a configuration file of Cargo's says how many, or might: a
 /// line that is no comment and has `jobs` in it, which is also how an
-/// alias would say it in full, or `-j`.
+/// alias would say it in full, or `-j`, or a letter written by its number.
 fn settings_say_how_many(text: &[u8]) -> bool {
     text.split(|byte| *byte == b'\n').any(|line| {
         let line = line.trim_ascii_start();
         !line.starts_with(b"#")
-            && [&b"jobs"[..], b"-j"]
+            && [&b"jobs"[..], b"-j", b"\\"]
                 .iter()
                 .any(|word| memchr::memmem::find(line, word).is_some())
     })
@@ -1519,6 +1519,7 @@ mod tests {
         assert!(settings("[build]\njobs = 4\n"));
         assert!(settings("build.jobs = \"default\"\n"));
         assert!(settings("[alias]\nb = \"build -j2\"\n"));
+        assert!(settings("[build]\n\"jo\\u0062s\" = 2\n"));
         assert!(!settings("[alias]\nlint = \"test -- --include-ignored\"\n"));
         assert!(!settings(""));
     }
