@@ -705,8 +705,24 @@ impl Access {
     /// wrote to it under its one name. Nothing else of the build examined
     /// it, and it was neither moved there nor run.
     pub(crate) fn changed_outside_by_one_script(&self) -> bool {
+        self.read && self.changed_by_one_script()
+    }
+
+    /// An in-place write can be an append without a read. It still
+    /// depends on the old file, even if we cannot compare its bytes.
+    pub(crate) fn updated_by_one_script(&self) -> bool {
+        self.written
+            && self.updated
+            && !self.created
+            && !self.exclusive_create
+            && !self.tried_removal
+            && !self.nested_cargo
+            && !self.mixed_owner
+            && self.changed_by_one_script()
+    }
+
+    fn changed_by_one_script(&self) -> bool {
         self.kind == Kind::File
-            && self.read
             && self.link.is_none()
             && self.origin.is_none()
             && !self.removed
@@ -798,15 +814,9 @@ impl Access {
             && !self.removed
     }
 
-    /// Only external files opened for update use this proof. Never
-    /// recheck a path or spend more of the shared budget to explain it.
-    pub(crate) fn update_detail(
-        &self,
-        root: u8,
-        scope: &'static str,
-        proof: &'static str,
-    ) -> String {
-        if !self.updated || root == crate::roots::TARGET {
+    /// Never recheck a path or spend more of the shared budget to explain it.
+    pub(crate) fn update_detail(&self, scope: &'static str, proof: &'static str) -> String {
+        if !self.updated {
             return String::new();
         }
         let bytes = self
@@ -5708,6 +5718,40 @@ mod tests {
     }
 
     #[test]
+    fn an_update_or_append_needs_one_script_and_one_name() {
+        let mut one = Access {
+            others: true,
+            by: vec![2],
+            wrote: 2,
+            written: true,
+            updated: true,
+            ..seen(4, true)
+        };
+        assert!(one.updated_by_one_script());
+        one.read = true;
+        assert!(one.updated_by_one_script());
+        for change in [
+            (|a: &mut Access| a.by.push(1)) as fn(&mut Access),
+            |a| a.wrote = 1,
+            |a| a.stray = true,
+            |a| a.mixed_owner = true,
+            |a| a.own_read = true,
+            |a| a.own_wrote = true,
+            |a| a.nested_cargo = true,
+            |a| a.created = true,
+            |a| a.links = 2,
+            |a| a.link = Some("alias".into()),
+            |a| a.origin = Some("alias".into()),
+            |a| a.executed = true,
+            |a| a.tried_removal = true,
+        ] {
+            let mut access = one.clone();
+            change(&mut access);
+            assert!(!access.updated_by_one_script(), "{access:?}");
+        }
+    }
+
+    #[test]
     fn a_replacement_after_reading_needs_a_single_script_and_a_single_name() {
         let from_script = || Access {
             read: true,
@@ -6182,7 +6226,15 @@ mod tests {
             ..Report::default()
         };
         let check = |r: &Report, a: &Access| {
-            State::unchanged_update(UpdateScope::Whole, r, a, &path, &now, &store)
+            State::unchanged_update(
+                UpdateScope::Whole,
+                r,
+                a,
+                crate::roots::ABSOLUTE,
+                &path,
+                &now,
+                &store,
+            )
         };
         assert_eq!(check(&report, &access), Err("no_predecessor"));
         report.predecessors.insert(stamp, [0; 32]);

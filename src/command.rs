@@ -20412,16 +20412,29 @@ fn record(
                 continue;
             }
         }
+        // Only this script can have used the old contents. A compiler
+        // reading or writing the file has its own record in parts.
+        let output_update = root == roots::TARGET
+            && job.scope == Scope::Build
+            && !prior_absence
+            && tool.is_none()
+            && access.updated_by_one_script()
+            && Manifest::is_build_script_out_path(rel)
+            && !parts.is_some_and(|p| {
+                let place = (root, rel.to_owned());
+                p.inputs.contains_key(&place) || p.outputs.contains_key(&place)
+            })
+            && crate::target_cleanup::link_free_metadata(path).is_some();
         let update = if access.written
             && !access.stray
             && access.wrote != 0
             && job.scope == Scope::Build
-            && root != roots::TARGET
+            && (root != roots::TARGET || output_update)
             && !prior_absence
             && tool.is_none()
             && !made.contains(&(root, rel.to_owned()))
         {
-            State::unchanged_update(UpdateScope::Whole, report, access, path, &now, store)
+            State::unchanged_update(UpdateScope::Whole, report, access, root, path, &now, store)
         } else {
             Err("ownership_or_order")
         };
@@ -20716,7 +20729,7 @@ fn record(
                     (_, true) => "tool",
                     _ => "compiler",
                 };
-                access.update_detail(root, scope, reason)
+                access.update_detail(scope, reason)
             };
             if access.wrote != 0
                 && !report.cargo_links.contains(path)
@@ -20736,7 +20749,7 @@ fn record(
                     update_detail("links")
                 ));
             }
-            if access.read
+            if (access.read || output_update)
                 && !stale
                 && let Some(reason) = rewrite_failure
             {
@@ -20777,7 +20790,7 @@ fn record(
                     && replaced_output
                     && matches!(reason, "size_or_mode" | "changed_bytes")
                     && !parts.is_some_and(|parts| parts.inputs.contains_key(&place));
-                if (nested || outside || changed_output)
+                if (nested || outside || changed_output || output_update)
                     && one_link
                     && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
                     && let Some(did) =
@@ -20796,7 +20809,13 @@ fn record(
                     });
                     rerun_note.0 += 1;
                     rerun_note.1.get_or_insert_with(|| {
-                        let detail = if root == roots::TARGET {
+                        if !access.read {
+                            return format!(
+                                "{writer} wrote into {} as it found it",
+                                path.display()
+                            );
+                        }
+                        let detail = if root == roots::TARGET && !output_update {
                             rewrites.read_detail(job, rel, access, reason)
                         } else {
                             update_detail(proof)

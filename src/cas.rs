@@ -5650,9 +5650,10 @@ impl Predecessors {
         path: &Path,
         stamp: Stamp,
     ) -> Option<Digest> {
+        let (root, rel) = roots.split(path);
         if stamp.size > 128 * 1024
             || !stamp_at_rest(stamp)
-            || roots.split(path).0 == crate::roots::TARGET
+            || (root == crate::roots::TARGET && !Manifest::is_build_script_out_path(rel))
             || !path.is_absolute()
         {
             return None;

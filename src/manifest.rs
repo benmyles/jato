@@ -361,6 +361,7 @@ impl State {
         scope: UpdateScope,
         report: &crate::observe::Report,
         access: &crate::observe::Access,
+        root: u8,
         path: &Path,
         now: &io::Result<fs::Metadata>,
         store: &Store,
@@ -384,7 +385,15 @@ impl State {
         }
         let stamp = access.stamp.ok_or("no_stamp")?;
         let &before = report.predecessors.get(&stamp).ok_or("no_predecessor")?;
-        if !meta.is_file() || Stamp::of(meta) != stamp {
+        // A script can empty its list in OUT_DIR and write the same
+        // bytes again. Check the same inode and size, and read it under
+        // its final stamp even when the times have moved.
+        let after = Stamp::of(meta);
+        if !meta.is_file()
+            || (after != stamp
+                && (root != crate::roots::TARGET
+                    || (after.dev, after.ino, after.size) != (stamp.dev, stamp.ino, stamp.size)))
+        {
             return Err("stamp");
         }
         if crate::observe::file_mode(meta) != access.mode {
@@ -400,10 +409,10 @@ impl State {
             scope,
             store.stamps(),
             path,
-            stamp,
+            after,
             before,
         )?;
-        if !fs::symlink_metadata(path).is_ok_and(|m| Stamp::of(&m) == stamp) {
+        if !fs::symlink_metadata(path).is_ok_and(|m| Stamp::of(&m) == after) {
             return Err("restat");
         }
         Ok(Self::Update(before, access.mode, access.links))

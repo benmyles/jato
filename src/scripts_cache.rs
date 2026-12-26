@@ -995,8 +995,24 @@ pub fn record(
         if access.written {
             // Only accept an unchanged file. A script scope attributes
             // its children to the script when the parent absorbs it.
-            let update = if root != roots::TARGET && !prior_absence.contains(&place) {
-                State::unchanged_update(UpdateScope::Script, report, access, path, &now, store)
+            let update = if !prior_absence.contains(&place)
+                && (root != roots::TARGET
+                    || (access.updated
+                        && !access.nested_cargo
+                        && !writers.contains_key(&place)
+                        && !child_inputs.contains_key(&place)
+                        && Manifest::is_build_script_out_path(rel)
+                        && in_out_dir(path)))
+            {
+                State::unchanged_update(
+                    UpdateScope::Script,
+                    report,
+                    access,
+                    root,
+                    path,
+                    &now,
+                    store,
+                )
             } else {
                 Err("ownership_or_order")
             };
@@ -1060,7 +1076,7 @@ pub fn record(
                     path,
                     &now,
                     report,
-                    access.update_detail(root, "script", proof),
+                    access.update_detail("script", proof),
                 ));
             }
             if access.updated && !access.created && now.as_ref().is_ok_and(|m| !m.is_dir()) {

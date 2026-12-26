@@ -15202,6 +15202,128 @@ fn main() {
     assert_eq!(changed.status.code(), Some(2), "{changed:?}");
 }
 
+/// A script opens the list left by its last run. It can leave the bytes
+/// alone, write them again, change them in place or append to a log.
+fn script_update_in_out_dir(op: &str, unchanged: bool) {
+    if !observes() {
+        return;
+    }
+    for scripts in ["1", "0"] {
+        let p = Project::whole();
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}", env!("OLD"));}"#,
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,io::{Read,Seek,Write},path::PathBuf};
+fn main() {
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("list.txt");
+    println!("cargo:rerun-if-env-changed=OP");
+    let op = env::var("OP").unwrap();
+    if op == "seed" {
+        fs::write(path, "first").unwrap();
+        println!("cargo:rustc-env=OLD=seed");
+    } else if op == "append" {
+        fs::OpenOptions::new().append(true).create(true).open(path).unwrap().write_all(b"+").unwrap();
+        println!("cargo:rustc-env=OLD=append");
+    } else {
+        let mut f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).unwrap();
+        let mut old = String::new();
+        f.read_to_string(&mut old).unwrap();
+        if op != "keep" {
+            f.rewind().unwrap();
+            f.set_len(0).unwrap();
+            f.write_all(op.as_bytes()).unwrap();
+        }
+        println!("cargo:rustc-env=OLD={old}");
+    }
+}"#,
+        );
+        let run = |op: &str, cache: &str| {
+            let out = success(
+                p.command()
+                    .env("OP", op)
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-q"]),
+            );
+            String::from_utf8(out.stderr).unwrap()
+        };
+        run("seed", "prior");
+        let target = p.root.join("target");
+        let list = target.join(
+            files_of(&target)
+                .into_iter()
+                .find(|f| f.ends_with("out/list.txt"))
+                .unwrap(),
+        );
+        let log = run(op, "cache");
+        assert_eq!(p.count("build_stored"), 1, "{op} scripts={scripts}\n{log}");
+        let old = if op == "append" { "append" } else { "first" };
+        let after = if op == "append" {
+            "first+"
+        } else if unchanged {
+            "first"
+        } else {
+            op
+        };
+        assert_eq!(app_says(&p.root), old.as_bytes(), "{log}");
+        assert_eq!(fs::read_to_string(&list).unwrap(), after);
+        assert_eq!(
+            log.contains("a build script runs again wherever"),
+            !unchanged,
+            "{log}"
+        );
+        if scripts == "1" {
+            assert_eq!(p.count("script_stored"), u64::from(unchanged), "{log}");
+        }
+        let repeat = run(op, "cache");
+        assert_eq!(app_says(&p.root), old.as_bytes(), "{repeat}");
+        assert_eq!(fs::read_to_string(&list).unwrap(), after, "{repeat}");
+        if unchanged {
+            assert_eq!(p.count("build_hit"), 1, "{repeat}");
+        }
+        write(&list, "other");
+        let changed = run(op, "cache");
+        if op == "append" {
+            assert_eq!(fs::read_to_string(&list).unwrap(), "other+", "{changed}");
+        } else {
+            assert_eq!(app_says(&p.root), b"other", "{changed}");
+        }
+        // A record made in a populated target must not supply the
+        // file the script found there to a run in an empty one.
+        p.clean();
+        let fresh = run(op, "cache");
+        if op == "append" {
+            assert_eq!(fs::read_to_string(&list).unwrap(), "+", "{fresh}");
+        } else {
+            assert_eq!(app_says(&p.root), b"", "{fresh}");
+        }
+    }
+}
+
+#[test]
+fn a_script_can_open_its_list_in_out_dir_for_update_without_writing() {
+    script_update_in_out_dir("keep", true);
+}
+
+#[test]
+fn a_script_can_rewrite_its_list_in_out_dir_with_the_same_bytes() {
+    script_update_in_out_dir("first", true);
+}
+
+#[test]
+fn a_script_can_change_its_list_in_out_dir_in_place() {
+    script_update_in_out_dir("after", false);
+}
+
+#[test]
+fn a_script_can_append_to_its_list_in_out_dir() {
+    script_update_in_out_dir("append", false);
+}
+
 #[test]
 fn a_target_file_read_or_updated_by_a_script_is_not_cargos_own_metadata() {
     if !observes() {
