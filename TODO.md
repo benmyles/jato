@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [x] Check the observed sources of a build script and its local build dependencies before a direct test or `jato diag` uses the script’s directives (0.22.341).
 - [x] Make room for new results while Cargo runs. Finish interrupted removals during another build and spare files a new record holds (0.22.341).
 - [x] Share library compilations when Cargo’s `-L dependency` search moves with the host profile beside a named target. Check files read there under both names and keep results that name the profile in place (0.22.341).
 

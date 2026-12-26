@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341 · What made a build script
+
+After an edit to a module of `build.rs`, a direct test still printed the old value. A build or check could run the script again without changing the plan of that test. After an edit to a build dependency, `jato diag` reported no errors in a crate that no longer compiled.
+
+A script’s record now names the executable by its unit directory and digest. Direct tests and checks follow that pair to the compiler’s observations, then follow the local libraries and macros it read by file name and digest. Each checkout keeps its own observations as well as a copy for a checkout that restored the build. A comment in one checkout can leave the program unchanged without displacing another checkout’s plan. Only plans that take a script’s output need the new guard. An unchanged whole build from an earlier Jato still works.
+
+After Clippy alone, a script that links a local crate compiled by `clippy-driver` still needs Cargo. Jato has no plan for the linked library.
+
 ## 2026-12-26 · Jato 0.22.341 · Cargo’s saved compiler answers
 
 Cargo writes `.rustc_info.json` anew whenever the program in front of the compiler is another one, so each time Clippy and a build take turns. In two and a half hours on 0.22.339 this file was all that kept 104 builds of two large workspaces from going on in their targets. Of ShiftUp’s, 45 put files back from an earlier record and 21 asked for some 1,200 compilations one at a time, a median of 146 and 204 seconds.

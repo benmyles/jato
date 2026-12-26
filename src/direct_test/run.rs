@@ -337,7 +337,7 @@ fn load_plan(store: &Store, roots: &Roots, t: &ExecTarget, quiet: bool) -> Resul
     );
     standard_compiler(work, &plan, quiet)?;
     ensure!(
-        check_plan_guards(&plan, work, store.stamps(), false, &mut Default::default()).is_ok(),
+        check_plan_guards(&plan, work, store, false, &mut Default::default()).is_ok(),
         "compiler guard changed"
     );
     Ok(plan)

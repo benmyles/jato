@@ -167,6 +167,9 @@ pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 75;
 pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 76;
 // Keep Cargo’s unused dependency reporting mode with the compiler arguments.
 pub(crate) const DIAG_EXTERN_EPOCH: u32 = 77;
+// Earlier plans could keep directives after an edit to a build script's
+// modules or build dependencies. Only relearn plans with a script.
+pub(crate) const SCRIPT_PLAN: u32 = 1 << 8;
 // Direct compiler plans include the manifest at each declared path
 // even when the dependency has changed its library name.
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";

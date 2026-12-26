@@ -92,6 +92,9 @@ const SCOPE_TEST_BIND_REPO: u8 = 10;
 // A second key for the most recent discovery on this checkout. It is
 // never consulted for selecting an executable, only to reuse guards.
 const SCOPE_DISCOVERY: u8 = 11;
+// A build script has an ordinary linked compiler plan but cannot be
+// selected as a test or a library. Cargo can give it another file name.
+pub(crate) const SCOPE_SCRIPT: u8 = 12;
 
 const REPO_BUILD_VARIANTS: usize = 24;
 const PLAN_MAX_AGE_SECS: u64 = crate::plans::KEPT_FOR;
@@ -594,8 +597,12 @@ impl BuildPlan {
     fn decode_body(rest: &[u8]) -> Option<Self> {
         let raw = crate::wire::decompress_record(rest, 16 << 20).ok()?;
         let plan = Self::from_body(&raw)?;
-        let expected = plan_version(&plan.args, &plan.required_overrides);
-        (plan.version == expected).then_some(plan)
+        let expected = plan_version(&plan.args, &plan.required_overrides)
+            | crate::diag::script_version(plan.out_dir_rel.as_deref());
+        (plan.version == expected
+            && (plan.out_dir_rel.is_none()
+                || crate::diag::has_script_guard(&plan.guard_files, &plan.package_manifest)))
+        .then_some(plan)
     }
 }
 
@@ -1395,15 +1402,11 @@ pub fn prepare_unit_plan(
     let crate_root_rel = crate_root_rel.to_path_buf();
 
     let crate_name = job.facts.name.clone();
-    if crate_name == "build_script_build"
-        || crate_name.starts_with("build_script_")
-        || crate_root_rel.file_name() == Some(OsStr::new("build.rs"))
-    {
-        return;
-    }
+    let script = crate_name.starts_with("build_script_")
+        || crate_root_rel.file_name() == Some(OsStr::new("build.rs"));
 
     let program = resolve_program_path(&job.request.program, &job.request.cwd, &job.request.env);
-    if is_clippy_program(&program) {
+    if !script && is_clippy_program(&program) {
         return;
     }
     let Some(rustc_stamp) = program_stamp(&program) else {
@@ -1668,6 +1671,15 @@ pub fn prepare_unit_plan(
         if kb == b"OUT_DIR" {
             let p = Path::new(v);
             let (r, rel) = job.roots.split(p);
+            // Cargo has not run this package's build script while
+            // compiling the script itself. An inherited OUT_DIR is
+            // never evidence of a script for the script compiler.
+            if script {
+                if watched_env_keys.contains(kb) {
+                    return;
+                }
+                continue;
+            }
             if r == roots::TARGET {
                 out_dir_rel = Some(rel.to_path_buf());
             } else if watched_env_keys.contains(kb)
@@ -1772,7 +1784,7 @@ pub fn prepare_unit_plan(
     let Ok(script_env) = observed_plan_guards(
         &mut guard_files,
         &canon_work,
-        out.as_deref(),
+        out.as_deref().map(|dir| (dir, package_manifest.as_path())),
         &bs_meta,
         manifest,
         store,
@@ -1826,7 +1838,8 @@ pub fn prepare_unit_plan(
         // Unit recording sets this only for rendered diagnostics.
         compiler_messages: manifest.ansi.is_some(),
         script_warnings: bs_meta.emits_warning,
-        version: plan_version(&cleaned_args, &required_overrides),
+        version: plan_version(&cleaned_args, &required_overrides)
+            | crate::diag::script_version(out_dir_rel.as_deref()),
         recorded_at_secs: now_secs(),
         package_name,
         package_manifest,
@@ -1873,6 +1886,36 @@ pub fn prepare_unit_plan(
         exec_target,
     };
 
+    if script {
+        if plan.target_kind != "bin" {
+            return;
+        }
+        let program = crate::scripts_cache::script_program(&primary_out.path, &primary_out.digest);
+        let mut keys = Vec::new();
+        for key in script_keys(&canon_work, &program) {
+            if let Some(previous) = store
+                .get_check_plan(&key)
+                .and_then(|v| PlanRecord::read(&v)?.into_plan())
+            {
+                if report.is_none() {
+                    enrich_plan_from_existing(&mut plan, &previous);
+                }
+                if crate::plans::fresh_enough(previous.recorded_at_secs, plan.recorded_at_secs)
+                    && previous.same_content(&plan)
+                {
+                    continue;
+                }
+            }
+            keys.push(key);
+        }
+        if !keys.is_empty()
+            && let Some(encoded) = plan.into_record()
+        {
+            write.keys = keys;
+            write.encoded = encoded;
+        }
+        return;
+    }
     // Only a hit needs observations from a previous workspace plan.
     // A fresh compilation already has the full report. Both still check
     // the matching repository variant before replacing its record.
@@ -1893,7 +1936,7 @@ pub fn prepare_unit_plan(
                 && check_plan_guards(
                     &existing,
                     &canon_work,
-                    stamps,
+                    store,
                     false,
                     &mut Default::default(),
                 )
@@ -2544,17 +2587,247 @@ impl PlanMismatch {
     }
 }
 
+struct BuildHeaders {
+    git_dir: Option<PathBuf>,
+    lock_hash: Option<[u8; 8]>,
+    local: Vec<PlanHeader>,
+    repo: Vec<PlanHeader>,
+}
+
+impl BuildHeaders {
+    fn load(store: &Store, work: &Path) -> Option<Self> {
+        let git_dir = crate::ra::git_common_dir(work);
+        let lock_hash = git_dir
+            .as_ref()
+            .and_then(|_| workspace_lock_hash(work, store.stamps()));
+        let local = PlanHeader::list(store, &build_ws_prefix(work))?;
+        let repo = match (git_dir.as_deref(), lock_hash) {
+            (Some(git), Some(hash)) => {
+                PlanHeader::list(store, &build_repo_epoch_prefix(git, &hash))?
+            }
+            (Some(git), None) => PlanHeader::list(store, &build_repo_mode_prefix(git))?,
+            (None, _) => Vec::new(),
+        };
+        Some(Self {
+            git_dir,
+            lock_hash,
+            local,
+            repo,
+        })
+    }
+}
+
+/// Only a script that read a local library needs this index. Share it
+/// across the scripts checked in one workspace, including nested ones.
+#[derive(Default)]
+pub(crate) struct ScriptLibraries {
+    git: Option<PathBuf>,
+    producers: HashMap<String, Vec<(bool, PlanHeader)>>,
+}
+
+impl ScriptLibraries {
+    fn load(store: &Store, work: &Path) -> Option<Self> {
+        let BuildHeaders {
+            local,
+            repo,
+            git_dir,
+            ..
+        } = BuildHeaders::load(store, work)?;
+        let mut producers = HashMap::<_, Vec<_>>::new();
+        for (other, root, records) in [
+            (false, work, local),
+            (true, git_dir.as_deref().unwrap_or(work), repo),
+        ] {
+            for header in records {
+                if let Some(record) = header.indexed(root, store)
+                    && record.summary.library
+                {
+                    producers
+                        .entry(record.summary.produced_stem)
+                        .or_default()
+                        .push((other, header));
+                }
+            }
+        }
+        Some(Self {
+            git: git_dir,
+            producers,
+        })
+    }
+
+    fn producer(
+        &self,
+        store: &Store,
+        work: &Path,
+        dep: &TargetDep,
+        stem: &str,
+        name: &str,
+    ) -> Option<(BuildPlan, bool)> {
+        self.producers
+            .get(stem)?
+            .iter()
+            .find_map(|(other, header)| {
+                let root = if *other { self.git.as_deref()? } else { work };
+                let plan = header.indexed(root, store)?.into_plan()?;
+                let output = (plan.primary_artifact_rel == dep.rel_path
+                    && plan.primary_artifact_digest == Some(dep.digest))
+                    || (plan.produced_rmeta_rel.as_ref() == Some(&dep.rel_path)
+                        && plan.produced_rmeta_digest == Some(dep.digest));
+                (output && plan.crate_name == name).then_some((plan, *other))
+            })
+    }
+}
+
+// A comment can change the program's sources without changing its
+// bytes. Keep each checkout's own observations as well as a copy for
+// another checkout that only restored the whole build.
+fn script_keys(work: &Path, program: &Digest) -> [Vec<u8>; 2] {
+    let shared = [&[SCOPE_SCRIPT][..], program].concat();
+    let local = [
+        shared.as_slice(),
+        &root_hash("jato script workspace v1", work),
+    ]
+    .concat();
+    [local, shared]
+}
+
+/// Match the program Cargo ran to the compiler output in that unit’s
+/// directory. The recorders need only finish before the next command.
+pub(crate) fn script_holds(
+    store: &Store,
+    work: &Path,
+    package: &Path,
+    program: Digest,
+    relocated: bool,
+    shared: &mut crate::diag::SharedGuards,
+) -> Option<()> {
+    let start = std::time::Instant::now();
+    let mut rejected = None;
+    for key in script_keys(work, &program) {
+        let Some(bytes) = store.get_check_plan(&key) else {
+            continue;
+        };
+        if rejected.as_ref() == Some(&bytes) {
+            continue;
+        }
+        if let Some(script) = PlanRecord::read(&bytes).and_then(PlanRecord::into_plan)
+            && check_script_plan(store, work, package, program, relocated, shared, script).is_some()
+        {
+            crate::command::log(
+                "script-plan",
+                format_args!("verified in {:?}", start.elapsed()),
+            );
+            return Some(());
+        }
+        rejected = Some(bytes);
+    }
+    None
+}
+
+fn check_script_plan(
+    store: &Store,
+    work: &Path,
+    package: &Path,
+    program: Digest,
+    relocated: bool,
+    shared: &mut crate::diag::SharedGuards,
+    script: BuildPlan,
+) -> Option<()> {
+    if crate::scripts_cache::script_program(
+        &script.primary_artifact_rel,
+        &script.primary_artifact_digest?,
+    ) != program
+        || script.target_kind != "bin"
+        || script.package_manifest != package
+        || script.out_dir_rel.is_some()
+    {
+        return None;
+    }
+    let mut pending = vec![(script, relocated)];
+    let mut checked = HashSet::new();
+    let mut declared = None;
+    while let Some((plan, moved)) = pending.pop() {
+        if plan.sources.is_empty()
+            || now_secs().saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS
+            || check_plan_guards(&plan, work, store, moved, shared).is_err()
+            || shared.script_sources_changed(&plan.sources, work, store)
+        {
+            return None;
+        }
+        // Consider artifacts the compiler actually read, including
+        // transitive dependencies and procedural macros. As in the
+        // ordinary test graph a local name can only demand proof.
+        for dep in &plan.target_deps {
+            let Some((stem, name)) = artifact_crate_name(&dep.rel_path) else {
+                continue;
+            };
+            // The linker can examine its own previous output before
+            // replacing it. That is not a second producer of this unit.
+            if dep.rel_path == plan.primary_artifact_rel
+                || plan.produced_rmeta_rel.as_ref() == Some(&dep.rel_path)
+            {
+                continue;
+            }
+            if declared.is_none() {
+                let config = crate::overlay::cargo_config(&std::env::current_dir().ok()?)?;
+                declared = Some(discover_local_repo_crates(
+                    work,
+                    &config.local_paths,
+                    std::iter::once(work.join(package.parent()?)),
+                    &BTreeMap::new(),
+                ));
+            }
+            if !declared.as_ref()?.contains(name)
+                || !checked.insert((dep.rel_path.clone(), dep.digest))
+            {
+                continue;
+            }
+            if checked.len() > 4096 {
+                return None;
+            }
+            if shared.script_libraries.is_none() {
+                shared.script_libraries = Some(ScriptLibraries::load(store, work)?);
+            }
+            let Some(producer) = shared
+                .script_libraries
+                .as_ref()?
+                .producer(store, work, dep, stem, name)
+            else {
+                log(
+                    "script-plan",
+                    format_args!("no matching compiler plan for {stem}"),
+                );
+                return None;
+            };
+            // A compiler can open both the metadata and the archive.
+            // The same producer proves the second file only by its digest.
+            let library = &producer.0;
+            if let Some(d) = library.primary_artifact_digest {
+                checked.insert((library.primary_artifact_rel.clone(), d));
+            }
+            if let (Some(path), Some(d)) =
+                (&library.produced_rmeta_rel, library.produced_rmeta_digest)
+            {
+                checked.insert((path.clone(), d));
+            }
+            pending.push(producer);
+        }
+    }
+    Some(())
+}
+
 fn check_plan_guards(
     plan: &BuildPlan,
     workspace_root: &Path,
-    stamps: &crate::stamps::StampCache,
+    store: &Store,
     relocated: bool,
     shared: &mut crate::diag::SharedGuards,
 ) -> Result<(), PlanMismatch> {
+    let stamps = store.stamps();
     if shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp) {
         return Err(PlanMismatch::Compiler);
     }
-    if let Some(i) = shared.first_changed(&plan.guard_files, workspace_root, stamps, relocated) {
+    if let Some(i) = shared.first_changed(&plan.guard_files, workspace_root, store, relocated) {
         return Err(PlanMismatch::Input(i));
     }
     for guard in &plan.external_guards {
@@ -2603,19 +2876,13 @@ fn load_workspace_build_plans(
     let now = now_secs();
     let stamps = store.stamps();
     let mut candidates: Vec<(bool, BuildPlan)> = Vec::new();
-    let git_dir = crate::ra::git_common_dir(workspace_root);
-    let lock_hash = git_dir
-        .as_ref()
-        .and_then(|_| workspace_lock_hash(workspace_root, stamps));
-    let Some(local) = PlanHeader::list(store, &build_ws_prefix(workspace_root)) else {
-        return Vec::new();
-    };
-    let repo = match (git_dir.as_deref(), lock_hash) {
-        (Some(git), Some(hash)) => PlanHeader::list(store, &build_repo_epoch_prefix(git, &hash)),
-        (Some(git), None) => PlanHeader::list(store, &build_repo_mode_prefix(git)),
-        (None, _) => Some(Vec::new()),
-    };
-    let Some(repo) = repo else {
+    let Some(BuildHeaders {
+        local,
+        repo,
+        git_dir,
+        lock_hash,
+    }) = BuildHeaders::load(store, workspace_root)
+    else {
         return Vec::new();
     };
     let mut local_records = HashSet::new();
@@ -2723,7 +2990,7 @@ fn load_workspace_build_plans(
         let mismatch = if plan.target_alias != location.for_unit(plan.out_dir_rel.is_some()) {
             Some(PlanMismatch::Location)
         } else {
-            check_plan_guards(&plan, workspace_root, stamps, relocated, &mut shared).err()
+            check_plan_guards(&plan, workspace_root, store, relocated, &mut shared).err()
         };
         // The live file checks here only break ties. A unique stem has
         // no competitor in either the target or library index. The
@@ -3923,7 +4190,7 @@ fn verified_external_library(
     if check_plan_guards(
         &plan,
         dir,
-        stamps,
+        store,
         false,
         &mut crate::diag::SharedGuards::default(),
     )
@@ -5143,7 +5410,7 @@ pub fn try_run_direct_test(
         (!dirty.contains(idx) && plans[*idx].compiler_messages)
             || (!parsed.quiet && plans[*idx].script_warnings)
             // Only Cargo can aggregate dependency warnings across a package.
-            || (plans[*idx].version == crate::command::TEST_EXTERN_EPOCH && plans[*idx].args.iter().any(|a| a == b"--json=unused-externs"))
+            || (plans[*idx].version & !crate::command::SCRIPT_PLAN == crate::command::TEST_EXTERN_EPOCH && plans[*idx].args.iter().any(|a| a == b"--json=unused-externs"))
     }) {
         fallback_log(
             &mut store,
@@ -7580,6 +7847,22 @@ mod tests {
             .into_plan()
             .unwrap();
         assert_eq!(loaded.captured_target_dir, plan.captured_target_dir);
+    }
+
+    #[test]
+    fn only_a_test_plan_without_a_script_can_predate_the_program_guard() {
+        let mut plan = sample_build_plan();
+        assert!(BuildPlan::decode(&plan.encode().unwrap()).is_some());
+        plan.out_dir_rel = Some("debug/build/demo-abc/out".into());
+        assert!(BuildPlan::decode(&plan.encode().unwrap()).is_none());
+        plan.version |= crate::command::SCRIPT_PLAN;
+        assert!(BuildPlan::decode(&plan.encode().unwrap()).is_none());
+        plan.guard_files.push(GuardFile {
+            check: GuardCheck::Script,
+            rel_path: plan.package_manifest.clone(),
+            digest: Some([8; 32]),
+        });
+        assert!(BuildPlan::decode(&plan.encode().unwrap()).is_some());
     }
 
     #[test]

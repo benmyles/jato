@@ -59109,6 +59109,232 @@ fn direct_test_distinguishes_missing_extern_and_transitive_producers() {
 }
 
 #[cfg(target_os = "linux")]
+/// The script reads no source file itself. Its compiler and the compilers
+/// of its dependencies do, including a macro and a library built twice.
+fn script_program_inputs(script: &str) -> Project {
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        &format!(
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\nbuild='{script}'\n\
+             [workspace]\nmembers=['leaf','seed','maker']\nresolver='2'\n\
+             [build-dependencies]\nleaf={{path='leaf'}}\nmaker={{path='maker'}}\n\
+             [dependencies]\nleaf={{path='leaf',features=['plain']}}\n"
+        ),
+    );
+    write(
+        p.root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n\
+         [features]\nplain=[]\n[dependencies]\nseed={path='../seed'}\n",
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"#[cfg(feature="plain")] pub const VALUE: &str = "ordinary";
+           #[cfg(not(feature="plain"))] pub const VALUE: &str = include_str!("code");
+           pub const SEED: &str = seed::VALUE;"#,
+    );
+    write(p.root.join("leaf/src/code"), "a");
+    write(
+        p.root.join("seed/Cargo.toml"),
+        "[package]\nname='seed'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("seed/src/lib.rs"),
+        r#"pub const VALUE: &str = "a";"#,
+    );
+    write(
+        p.root.join("maker/Cargo.toml"),
+        "[package]\nname='maker'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        p.root.join("maker/src/lib.rs"),
+        r#"extern crate proc_macro;
+           #[proc_macro] pub fn value(_:proc_macro::TokenStream)->proc_macro::TokenStream {
+               format!("{:?}", include_str!("code")).parse().unwrap()
+           }"#,
+    );
+    write(p.root.join("maker/src/code"), "a");
+    write(
+        p.root.join("tools/helper.rs"),
+        r#"pub const VALUE: &str = "a";"#,
+    );
+    write(p.root.join("tools/text"), "a");
+    write(
+        p.root.join(script),
+        r#"#[path="tools/helper.rs"] mod helper;
+           fn main() {
+               println!("cargo:rerun-if-changed=Cargo.toml");
+               println!("cargo:rustc-env=ANSWER={}{}{}{}{}", helper::VALUE,
+                   include_str!("tools/text"), leaf::VALUE, leaf::SEED, maker::value!());
+           }"#,
+    );
+    write(
+        p.root.join("src/lib.rs"),
+        r#"const _: () = assert!(env!("ANSWER").as_bytes()[1] != b'9', "nine");
+           #[test] fn answer() { println!("answer {} {}", env!("ANSWER"), leaf::VALUE); }"#,
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    p
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_direct_test_depends_on_what_made_its_build_script() {
+    if !observes() {
+        return;
+    }
+    let p = script_program_inputs("build.rs");
+    let run = |want: &str| {
+        let result = success(p.command().env("JATO_CACHE_TESTS", "0").args([
+            "test",
+            "-p",
+            "app",
+            "--lib",
+            "--",
+            "--nocapture",
+        ]));
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains(&format!("answer {want} ordinary")),
+            "expected {want}, got {result:?}"
+        );
+    };
+    let again = |want| {
+        let before = p.count("direct_test_direct");
+        run(want);
+        assert_eq!(p.count("direct_test_direct"), before + 1, "{}", p.stats());
+    };
+    run("aaaaa");
+    again("aaaaa");
+    write(
+        p.root.join("tools/helper.rs"),
+        r#"pub const VALUE: &str = "b";"#,
+    );
+    run("baaaa");
+    again("baaaa");
+    write(p.root.join("tools/text"), "b");
+    p.run(&["build", "-p", "app"]);
+    run("bbaaa");
+    write(p.root.join("leaf/src/code"), "b");
+    run("bbbaa");
+    write(
+        p.root.join("seed/src/lib.rs"),
+        r#"pub const VALUE: &str = "b";"#,
+    );
+    run("bbbba");
+    write(p.root.join("maker/src/code"), "b");
+    p.run(&["check", "-p", "app"]);
+    run("bbbbb");
+    again("bbbbb");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_comment_in_another_checkout_keeps_this_scripts_compilation() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project {
+        whole: true,
+        ..Project::named("copies/first")
+    };
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[profile.dev]\ndebug=0\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[test] fn value() { println!("answer {}", env!("ANSWER")); }"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"#[path="tools/code.rs"] mod code;
+           fn main() {
+               println!("cargo:rerun-if-changed=Cargo.toml");
+               println!("cargo:rustc-env=ANSWER={}", code::VALUE);
+           }"#,
+    );
+    let module = "tools/code.rs";
+    let initial = r#"pub const VALUE: &str = "one";"#;
+    write(p.root.join(module), initial);
+    write(p.root.join(".gitignore"), "/target\n");
+    p.run(&["cargo", "generate-lockfile"]);
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "initial"]);
+    let other = p.temp.path().join("copies/other");
+    git(
+        &p.root,
+        &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+    );
+    let run = |work: &Path, want: &str, direct: bool| {
+        let before = p.count("direct_test_direct");
+        let result = success(
+            p.command_in(work)
+                .env("JATO_CACHE_TESTS", "0")
+                .env("JATO_LOG", "debug")
+                .args(["test", "-p", "app", "--lib", "--", "--nocapture"]),
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains(&format!("answer {want}")),
+            "{result:?}"
+        );
+        if direct {
+            assert_eq!(p.count("direct_test_direct"), before + 1, "{result:?}");
+        }
+    };
+    for work in [&p.root, &other] {
+        run(work, "one", false);
+        run(work, "one", true);
+    }
+    // Same program, different observed bytes in its module.
+    write(other.join(module), &format!("{initial} // note\n"));
+    success(p.command_in(&other).args(["build", "-p", "app"]));
+    run(&p.root, "one", true);
+    write(p.root.join(module), r#"pub const VALUE: &str = "two";"#);
+    run(&p.root, "two", false);
+    run(&p.root, "two", true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_direct_check_depends_on_what_made_a_script_with_another_name() {
+    if !observes() {
+        return;
+    }
+    let p = script_program_inputs("other.rs");
+    p.run(&["diag", "src/lib.rs"]);
+    p.run(&["diag", "-p", "app"]);
+    let direct = |want| {
+        for selection in [&["src/lib.rs"][..], &["-p", "app"]] {
+            let output = p
+                .command()
+                .args(["diag", "--json", "--no-fallback"])
+                .args(selection)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(want),
+                "{selection:?}: {output:?}"
+            );
+        }
+    };
+    direct(0);
+    write(p.root.join("tools/text"), "9");
+    direct(2);
+    let output = p.command().args(["diag", "-p", "app"]).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(format!("{output:?}").contains("nine"), "{output:?}");
+    write(p.root.join("tools/text"), "b");
+    p.run(&["diag", "src/lib.rs"]);
+    p.run(&["diag", "-p", "app"]);
+    direct(0);
+    write(p.root.join("leaf/src/code"), "b");
+    direct(2);
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn direct_test_reports_the_failed_guard_of_a_dependency_script() {
     if !observes() {

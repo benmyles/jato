@@ -151,7 +151,7 @@ pub fn withdraw(cmd: &mut Command) {
 pub struct ScriptRequest {
     /// A compiler plan in the caller's workspace can consult a script
     /// binding only under that workspace's name.
-    pub bind_plan: bool,
+    pub bind_plan: Option<Digest>,
     pub cwd: PathBuf,
     pub binary: PathBuf,
     pub args: Vec<OsString>,
@@ -366,13 +366,36 @@ fn script_plan_key(req: &ScriptRequest, roots: &Roots) -> Option<Digest> {
     plan_input_key(roots.path(roots::WORK)?, &out_dir_of(req)?)
 }
 
+/// Cargo 1.89 gives the executable a second name beside the compiler
+/// output. Both layouts keep each unit in its own directory. Identical
+/// executable bytes under different feature sets can have different inputs.
+pub(crate) fn script_program(binary: &Path, digest: &Digest) -> Digest {
+    let mut key = blake3::Hasher::new_derive_key("jato build script compilation v1");
+    field(
+        &mut key,
+        binary
+            .parent()
+            .unwrap_or(Path::new(""))
+            .as_os_str()
+            .as_bytes(),
+    );
+    key.update(digest);
+    *key.finalize().as_bytes()
+}
+
 /// Bind Cargo's stdout to the precise recipe and verified manifest. Use
 /// the same bytes for a local publication and a restored script.
-pub(crate) fn plan_input_value(stdout: &Digest, recipe: &Digest, key: &Digest) -> [u8; 96] {
-    let mut value = [0; 96];
+pub(crate) fn plan_input_value(
+    stdout: &Digest,
+    recipe: &Digest,
+    key: &Digest,
+    program: &Digest,
+) -> [u8; 128] {
+    let mut value = [0; 128];
     value[..32].copy_from_slice(stdout);
     value[32..64].copy_from_slice(recipe);
-    value[64..].copy_from_slice(key);
+    value[64..96].copy_from_slice(key);
+    value[96..].copy_from_slice(program);
     value
 }
 
@@ -397,15 +420,20 @@ pub(crate) fn plan_inputs(
     out: &Path,
     stdout: &Digest,
     store: &Store,
-) -> Option<Manifest> {
+) -> Option<(Manifest, Digest)> {
     let key = plan_input_key(work, out)?;
     let (_, value) = store.get_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &key)?;
     let (recipe, key) = value
         .strip_prefix(stdout.as_slice())?
         .split_at_checked(32)?;
+    // Older bindings lack the identity of the program that supplied the directives.
+    let (key, program) = key.split_at_checked(32)?;
     let key = key.try_into().ok()?;
     let record = store.record(&store.entry(key).ok()??)?;
-    Manifest::decode_verified(&record, recipe.try_into().ok()?, key).ok()
+    Some((
+        Manifest::decode_verified(&record, recipe.try_into().ok()?, key).ok()?,
+        program.try_into().ok()?,
+    ))
 }
 
 /// Look up a cached passing build-script execution.
@@ -461,7 +489,11 @@ pub fn lookup(
                 // even if the restore fails part way through.
                 if let Some((out, _)) = previous.take_if(|(_, old)| {
                     old.get(32..64) != Some(recipe.as_slice())
-                        || old.get(64..) != Some(candidate.key.as_slice())
+                        || old.get(64..96) != Some(candidate.key.as_slice())
+                        || req
+                            .bind_plan
+                            .as_ref()
+                            .is_none_or(|program| old.get(96..) != Some(program.as_slice()))
                 }) {
                     store.refresh_script_inputs(out, None);
                 }
@@ -508,13 +540,14 @@ pub fn lookup(
         // from its own build. Keep invalidation on both hits and misses
         // even when there is no use for a new binding here.
         if let Some((outcome, manifest)) = &matched
-            && req.bind_plan
+            && let Some(program) = req.bind_plan
             && let Some(out) = script_plan_key(req, roots)
         {
             let value = plan_input_value(
                 blake3::hash(&outcome.stdout).as_bytes(),
                 recipe,
                 &manifest.key(recipe),
+                &program,
             );
             // Only a fully verified restore with identical relocated
             // stdout can leave the existing lookup in place.
@@ -1437,12 +1470,13 @@ pub fn record(
     manifest.check_repopulated_files(roots, report, &repopulated)?;
     // Publish the script and its input lookup under one writer lease.
     // The next compiler must see the lookup before it prepares a plan.
-    let secondary = if req.bind_plan
+    let secondary = if let Some(program) = req.bind_plan
         && let Some(out) = script_plan_key(req, roots)
     {
         RecordIndex::Script {
             out,
             stdout: *blake3::hash(stdout).as_bytes(),
+            program,
         }
     } else {
         RecordIndex::Plans(&[])
@@ -1664,6 +1698,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_program_can_have_two_names_and_two_units_can_make_the_same_program() {
+        let id = |path: &str, byte| script_program(Path::new(path), &[byte; 32]);
+        let run = id("debug/build/app-aa/build-script-build", 1);
+        assert_eq!(run, id("debug/build/app-aa/build_script_build-aa", 1));
+        assert_ne!(run, id("debug/build/app-aa/build_script_build-aa", 2));
+        assert_ne!(run, id("debug/build/app-bb/build_script_build-bb", 1));
+    }
+
+    #[test]
     fn script_and_plan_inputs_share_one_commit_even_on_duplicate_publication() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("work");
@@ -1675,7 +1718,7 @@ mod tests {
             target: Some(crate::roots::Root::at(target.clone())),
         };
         let req = ScriptRequest {
-            bind_plan: true,
+            bind_plan: Some([9; 32]),
             cwd: work.clone(),
             binary: target.join("build-script-build"),
             args: vec![],
@@ -1731,6 +1774,7 @@ mod tests {
             assert_eq!(
                 plan_inputs(&work, &out, &hash, &store)
                     .unwrap()
+                    .0
                     .key(&recipe),
                 manifest.key(&recipe)
             );
@@ -1749,13 +1793,13 @@ mod tests {
         let mut req = req;
         assert!(lookup(&req, &roots, &recipe, &mut store).unwrap().is_some());
         assert!(plan_inputs(&work, &out, &hash, &store).is_some());
-        req.bind_plan = false;
+        req.bind_plan = None;
         assert!(lookup(&req, &roots, &recipe, &mut store).unwrap().is_some());
         assert!(plan_inputs(&work, &out, &hash, &store).is_none());
-        req.bind_plan = true;
+        req.bind_plan = Some([9; 32]);
         assert!(lookup(&req, &roots, &recipe, &mut store).unwrap().is_some());
         assert!(plan_inputs(&work, &out, &hash, &store).is_some());
-        req.bind_plan = false;
+        req.bind_plan = None;
         assert!(
             lookup(&req, &roots, &[44; 32], &mut store)
                 .unwrap()

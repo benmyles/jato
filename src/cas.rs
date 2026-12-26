@@ -637,7 +637,7 @@ impl Submission<'_> {
         let extra = match self.secondary {
             RecordIndex::Plans(plans) if plans.len() <= 2 => PlanWrite::size(plans),
             #[cfg(target_os = "linux")]
-            RecordIndex::Script { .. } => 140,
+            RecordIndex::Script { .. } => 172,
             // Saved sessions often produce the same objects concurrently.
             // A collision can require installing the recorder's private
             // copy while a peer's link is still unindexed. Keep that case
@@ -684,6 +684,7 @@ impl Submission<'_> {
             Script {
                 out: Digest,
                 stdout: Digest,
+                program: Digest,
             },
             State {
                 replace: Vec<Candidate>,
@@ -693,7 +694,15 @@ impl Submission<'_> {
         let index = match self.secondary {
             RecordIndex::Plans(plans) => OfferedIndex::Plans(plans.to_vec()),
             #[cfg(target_os = "linux")]
-            RecordIndex::Script { out, stdout } => OfferedIndex::Script { out, stdout },
+            RecordIndex::Script {
+                out,
+                stdout,
+                program,
+            } => OfferedIndex::Script {
+                out,
+                stdout,
+                program,
+            },
             RecordIndex::State { replace, origin } => OfferedIndex::State {
                 replace: replace.to_vec(),
                 origin: origin.map(Path::to_owned),
@@ -721,7 +730,12 @@ impl Submission<'_> {
                 secondary: match &index {
                     OfferedIndex::Plans(plans) => RecordIndex::Plans(plans),
                     #[cfg(target_os = "linux")]
-                    OfferedIndex::Script { out, stdout } => RecordIndex::Script {
+                    OfferedIndex::Script {
+                        out,
+                        stdout,
+                        program,
+                    } => RecordIndex::Script {
+                        program: *program,
                         out: *out,
                         stdout: *stdout,
                     },
@@ -1676,7 +1690,7 @@ enum PlanRefresh {
     Unit([PlanWrite; 2]),
     Script {
         out: Digest,
-        value: Option<[u8; 96]>,
+        value: Option<[u8; 128]>,
     },
 }
 
@@ -1686,7 +1700,7 @@ impl PlanRefresh {
         match self {
             Self::Unit(plans) => PlanWrite::size(plans),
             // Include the aux table's kind byte and timestamp.
-            Self::Script { .. } => 1 + 32 + 8 + 96,
+            Self::Script { .. } => 1 + 32 + 8 + 128,
         }
     }
 
@@ -1854,6 +1868,7 @@ pub enum RecordIndex<'a> {
     Script {
         out: Digest,
         stdout: Digest,
+        program: Digest,
     },
     Build {
         env_tag: Digest,
@@ -3719,7 +3734,7 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn refresh_script_inputs(&self, out: Digest, value: Option<[u8; 96]>) {
+    pub fn refresh_script_inputs(&self, out: Digest, value: Option<[u8; 128]>) {
         self.refresh_plans(PlanRefresh::Script { out, value });
     }
 
@@ -8818,9 +8833,14 @@ impl Store {
         let write_secondary = |tx: &mut crate::mdbx::RwTxn<'_>| match secondary {
             RecordIndex::Plans(plans) => self.write_plans(tx, plans),
             #[cfg(target_os = "linux")]
-            RecordIndex::Script { out, stdout } => {
+            RecordIndex::Script {
+                out,
+                stdout,
+                program,
+            } => {
                 if tx.exists(self.tables.entries, &key)? {
-                    let value = crate::scripts_cache::plan_input_value(&stdout, recipe, &key);
+                    let value =
+                        crate::scripts_cache::plan_input_value(&stdout, recipe, &key, &program);
                     index::aux_put(
                         tx,
                         &self.tables,
@@ -14662,7 +14682,11 @@ mod tests {
                     replace: &[],
                 }
             } else {
-                RecordIndex::Script { out, stdout }
+                RecordIndex::Script {
+                    out,
+                    stdout,
+                    program: [5; 32],
+                }
             };
             let mut writer = store.for_worker();
             // Do not move the next deadline while a sync is in progress.
@@ -14937,6 +14961,7 @@ mod tests {
                             RecordIndex::Script {
                                 out: recipe,
                                 stdout: [35; 32],
+                                program: [45; 32],
                             }
                         } else {
                             RecordIndex::Plans(&plans)
@@ -15097,7 +15122,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(
                         value,
-                        crate::scripts_cache::plan_input_value(&[35; 32], &recipe, &key)
+                        crate::scripts_cache::plan_input_value(&[35; 32], &recipe, &key, &[45; 32])
                     );
                 } else {
                     assert_eq!(
@@ -15411,7 +15436,7 @@ mod tests {
                         }
                         if mixed && (id % 2 == 1 || id == 0) {
                             let out = [id as u8; 32];
-                            let value = (id % 4 == 1).then_some([id as u8; 96]);
+                            let value = (id % 4 == 1).then_some([id as u8; 128]);
                             peer.refresh_script_inputs(out, value);
                             let (_, actual) =
                                 peer.get_aux(index::AUX_KIND_SCRIPT_INPUTS, &out).unwrap();

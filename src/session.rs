@@ -1224,7 +1224,7 @@ impl Server {
             env.insert(name, os(r.bytes()?));
         }
         let mut req = crate::scripts_cache::ScriptRequest {
-            bind_plan: true,
+            bind_plan: None,
             cwd,
             binary,
             args,
@@ -1249,15 +1249,9 @@ impl Server {
         {
             script_roots.work = Some(work.clone());
         }
-        if let (Some(work), Some(package)) = (&self.roots.work, &script_roots.work)
-            && !package.resolved().starts_with(work.resolved())
-            && crate::command::in_cargo_sources(package.resolved(), &req.env)
-        {
-            // This association would be indexed by the dependency's
-            // directory. The project's direct compiler plans cannot
-            // look it up. Keep the full script result and observations.
-            req.bind_plan = false;
-        }
+        let fetched = matches!((&self.roots.work, &script_roots.work), (Some(work), Some(package))
+            if !package.resolved().starts_with(work.resolved())
+            && crate::command::in_cargo_sources(package.resolved(), &req.env));
         let Some(binary_digest) = std::fs::metadata(&req.binary).ok().and_then(|meta| {
             store
                 .digest_known(&req.binary, observe::Stamp::of(&meta))
@@ -1267,6 +1261,11 @@ impl Server {
             self.return_store(store);
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         };
+        // A fetched package's binding would be indexed under its own
+        // directory, where the project's plans cannot look it up.
+        if !fetched && let (crate::roots::TARGET, rel) = script_roots.split(&req.binary) {
+            req.bind_plan = Some(crate::scripts_cache::script_program(rel, &binary_digest));
+        }
         let recipe = crate::scripts_cache::script_recipe(&req, &script_roots, &binary_digest);
         let (under, before) = match &self.mode {
             Mode::Watched { scopes, .. } => (scopes.under_program(pid), scopes.events()),

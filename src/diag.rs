@@ -68,6 +68,20 @@ fn plan_version(env: &[(Vec<u8>, Vec<u8>)], overrides: &[Vec<u8>], args: &[Vec<u
     }
 }
 
+pub(crate) fn script_version(out: Option<&Path>) -> u32 {
+    if out.is_some() {
+        crate::command::SCRIPT_PLAN
+    } else {
+        0
+    }
+}
+
+pub(crate) fn has_script_guard(guards: &[GuardFile], manifest: &Path) -> bool {
+    guards
+        .iter()
+        .any(|g| g.check == GuardCheck::Script && g.rel_path == manifest && g.digest.is_some())
+}
+
 /// A plain diagnostic can't request a different Cargo profile, target,
 /// feature set or command-line configuration. Don't let such a build
 /// replace the ordinary plan, even on a compiler cache hit. Only accept
@@ -302,6 +316,8 @@ pub(crate) enum GuardCheck {
     /// What the search path finds for a name. Only in plans that go by
     /// what it finds.
     Found,
+    /// The compiler that made the build script for this package.
+    Script,
 }
 
 impl GuardCheck {
@@ -318,6 +334,7 @@ impl GuardCheck {
             8 => GuardCheck::Probed,
             9 => GuardCheck::LinkProbed,
             10 => GuardCheck::Found,
+            11 => GuardCheck::Script,
             _ => return None,
         })
     }
@@ -970,7 +987,7 @@ impl CheckPlan {
             push_bytes(&mut buf, k);
         }
         if matches!(
-            self.version,
+            self.version & !crate::command::SCRIPT_PLAN,
             DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH | DIAG_EXTERN_EPOCH
         ) {
             buf.extend_from_slice(&(self.required_overrides.len() as u32).to_le_bytes());
@@ -1024,7 +1041,7 @@ impl CheckPlan {
 
         let version = u32_v(&mut cur)?;
         if !matches!(
-            version,
+            version & !crate::command::SCRIPT_PLAN,
             CHECK_PLAN_VERSION | DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH | DIAG_EXTERN_EPOCH
         ) {
             return None;
@@ -1164,7 +1181,7 @@ impl CheckPlan {
         }
         let mut required_overrides = Vec::new();
         if matches!(
-            version,
+            version & !crate::command::SCRIPT_PLAN,
             DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH | DIAG_EXTERN_EPOCH
         ) {
             for _ in 0..u32_v(&mut cur)? {
@@ -1254,13 +1271,18 @@ impl CheckPlan {
         {
             return None;
         }
-        let expected = plan_version(&plan.env, &plan.required_overrides, &plan.args);
+        let expected = plan_version(&plan.env, &plan.required_overrides, &plan.args)
+            | script_version(plan.out_dir_rel.as_deref());
         let matches = match interest {
             PlanInterest::All => true,
             PlanInterest::Enrich(hit) => hit.can_enrich_from(&plan),
             PlanInterest::Upstream(wanted) => wanted.contains(&plan.produced_stem),
         };
-        (plan.version == expected && matches).then_some(plan)
+        (plan.version == expected
+            && matches
+            && (plan.out_dir_rel.is_none()
+                || has_script_guard(&plan.guard_files, &plan.package_manifest)))
+        .then_some(plan)
     }
 
     // A well-formed record found under a prefix can still belong to a
@@ -2603,6 +2625,7 @@ impl GuardFile {
                 });
             }
             GuardCheck::Link | GuardCheck::Found => unreachable!(),
+            GuardCheck::Script => return Err(io::Error::other("script needs its compiler plan")),
             GuardCheck::Program if !crate::manifest::executable(path) => {
                 return Err(io::Error::other("program is not executable"));
             }
@@ -2668,7 +2691,7 @@ impl GuardFile {
 /// every expected digest. Keep the scope to one unit and one root.
 pub(crate) struct UnitGuards<'a> {
     work: &'a Path,
-    shared: SharedGuards,
+    shared: SharedGuards<'a>,
 }
 
 impl<'a> UnitGuards<'a> {
@@ -2726,7 +2749,7 @@ fn go_by_finds(
 pub(crate) fn observed_plan_guards(
     files: &mut Vec<GuardFile>,
     work: &Path,
-    out: Option<&Path>,
+    out: Option<(&Path, &Path)>,
     meta: &BuildScriptMeta,
     unit: &Manifest,
     store: &Store,
@@ -2734,21 +2757,21 @@ pub(crate) fn observed_plan_guards(
     along: Option<&[PathBuf]>,
 ) -> Result<WatchedEnv, &'static str> {
     let mut shared = guards.filter(|g| g.work.as_os_str() == work.as_os_str());
-    let script = match out {
-        Some(out) => Some(
-            crate::scripts_cache::plan_inputs(
+    let binding = match out {
+        Some((out, package)) => {
+            let (script, program) = crate::scripts_cache::plan_inputs(
                 work,
                 out,
                 &meta.stdout_digest.ok_or("script_output")?,
                 store,
             )
-            .ok_or("script_inputs")?,
-        ),
+            .ok_or("script_inputs")?;
+            Some((script, package, program))
+        }
         None => None,
     };
-    for (record, is_script) in
-        std::iter::once((unit, false)).chain(script.as_ref().map(|s| (s, true)))
-    {
+    let script = binding.as_ref().map(|(record, _, _)| record);
+    for (record, is_script) in std::iter::once((unit, false)).chain(script.map(|s| (s, true))) {
         for input in &record.inputs {
             // The overlay can relocate target files. A direct plan cannot
             // certify the execution of a helper from the original target.
@@ -2849,7 +2872,7 @@ pub(crate) fn observed_plan_guards(
     if let Some(dirs) = along {
         let mut names = BTreeSet::new();
         for (name, place) in std::iter::once(unit)
-            .chain(script.as_ref())
+            .chain(script)
             .flat_map(|record| &record.which)
         {
             let name = OsStr::from_bytes(name);
@@ -2869,11 +2892,21 @@ pub(crate) fn observed_plan_guards(
     }
     files.sort_by(|a, b| (&a.rel_path, a.check as u8).cmp(&(&b.rel_path, b.check as u8)));
     files.dedup_by(|a, b| a.rel_path == b.rel_path && a.check == b.check && a.digest == b.digest);
-    Ok(script
-        .into_iter()
-        .flat_map(|m| m.env)
-        .filter(|(k, _)| k != crate::manifest::LIBRARY_PATH)
-        .collect())
+    // Check the named files first so that an edit to build.rs still
+    // names that file. The script compiler may still be recording.
+    // Follow the reference on use, after the recorders have joined.
+    if let Some((mut script, package, program)) = binding {
+        files.push(GuardFile {
+            check: GuardCheck::Script,
+            rel_path: package.to_owned(),
+            digest: Some(program),
+        });
+        script
+            .env
+            .retain(|(k, _)| k != crate::manifest::LIBRARY_PATH);
+        return Ok(script.env);
+    }
+    Ok(Vec::new())
 }
 
 /// Normalize a `rustc` path from `--error-format=json` or `.d` depfiles,
@@ -3045,7 +3078,7 @@ pub fn adopt_plans_after_whole_build_restore(
         |plan| {
             canon_work.join(&plan.crate_root).is_file()
                 && canon_work.join(&plan.package_manifest).is_file()
-                && plan_guard_failure(plan, &canon_work, stamps, true, Some(&mut shared)).is_none()
+                && plan_guard_failure(plan, &canon_work, store, true, &mut shared).is_none()
                 && !plan_sources_changed_cached(
                     plan,
                     &canon_work,
@@ -3069,8 +3102,7 @@ pub fn adopt_plans_after_whole_build_restore(
             && existing.target_alias == plan.target_alias
             && existing.marker == plan.marker
             && existing.supports_primary() == plan.supports_primary()
-            && plan_guard_failure(&existing, &canon_work, stamps, false, Some(&mut shared))
-                .is_none()
+            && plan_guard_failure(&existing, &canon_work, store, false, &mut shared).is_none()
             && !plan_sources_changed_cached(
                 &existing,
                 &canon_work,
@@ -3715,7 +3747,7 @@ pub fn prepare_unit_plan(
     let script_env = match observed_plan_guards(
         &mut guard_files,
         &canon_work,
-        out.as_deref(),
+        out.as_deref().map(|dir| (dir, package_manifest.as_path())),
         &bs_meta,
         manifest,
         store,
@@ -3771,7 +3803,8 @@ pub fn prepare_unit_plan(
         return selection.skip(&crate_name, "cargo_selection");
     };
     let mut plan = CheckPlan {
-        version: plan_version(&env_pairs, &required_overrides, &cleaned_args),
+        version: plan_version(&env_pairs, &required_overrides, &cleaned_args)
+            | script_version(out_dir_rel.as_deref()),
         recorded_at_secs: now_secs(),
         is_clippy,
         package_name,
@@ -3843,7 +3876,7 @@ pub fn prepare_unit_plan(
             && existing.produced_rlib_digest == plan.produced_rlib_digest
                 && existing.is_metadata_only == plan.is_metadata_only
                 && existing.target_deps.len() >= plan.target_deps.len()
-                && plan_guard_failure(&existing, &canon_work, stamps, false, None).is_none()
+                && plan_guard_failure(&existing, &canon_work, store, false, &mut Default::default()).is_none()
             {
                 return;
             }
@@ -7978,6 +8011,7 @@ fn lookup_candidates<'s>(
     let _ = thread::Builder::new().spawn(move || plans.into_iter().for_each(drop));
     let mut shared = SharedGuards {
         // Editor buffers take precedence over every file on disk.
+        editor: Some(editor_buffers),
         cache_source_stamps: editor_buffers.is_empty(),
         ..SharedGuards::default()
     };
@@ -7992,7 +8026,7 @@ fn lookup_candidates<'s>(
         let guard_failure = if !relevant {
             Some(GuardFailure::OutsideSelection)
         } else if plan.target_alias == location.for_unit(plan.out_dir_rel.is_some()) {
-            plan_guard_failure(&plan, workspace_root, stamps, relocated, Some(&mut shared))
+            plan_guard_failure(&plan, workspace_root, store, relocated, &mut shared)
         } else {
             Some(GuardFailure::CargoEnvironment)
         };
@@ -8238,7 +8272,10 @@ fn extend_upstream_plans<'a>(
     let location = PlanLocation::new(work, Root::target(target).as_ref());
     let mut checked = HashSet::new();
     let mut probes = HashSet::new();
-    let mut shared = SharedGuards::default();
+    let mut shared = SharedGuards {
+        editor: Some(editor),
+        ..Default::default()
+    };
     // Reserve at most one focused batch of supplementary metadata.
     // Unbounded or concatenated frames can still use the ordinary lookup.
     let mut remaining = 16_u64 << 20;
@@ -8262,7 +8299,7 @@ fn extend_upstream_plans<'a>(
             || plan.crate_name != name
             || plan.pinned
             || plan.target_alias != location.for_unit(plan.out_dir_rel.is_some())
-            || plan_guard_failure(&plan, work, store.stamps(), true, Some(&mut shared)).is_some()
+            || plan_guard_failure(&plan, work, store, true, &mut shared).is_some()
             || plan_sources_changed_cached(&plan, work, store.stamps(), editor, &mut shared.sources)
         {
             return None;
@@ -8424,7 +8461,10 @@ pub(crate) fn watched_env_valid(watched: &WatchedEnv, compiler_env: &[(Vec<u8>, 
 /// A build script can read the same files or list the same directory
 /// across all of them. Keep each kind separate within this root.
 #[derive(Default)]
-pub(crate) struct SharedGuards {
+pub(crate) struct SharedGuards<'a> {
+    editor: Option<&'a BTreeMap<PathBuf, String>>,
+    script_depth: u8,
+    pub(crate) script_libraries: Option<crate::direct_test::ScriptLibraries>,
     cache_source_stamps: bool,
     sources: SourceDigests,
     search: Option<SearchPaths>,
@@ -8438,6 +8478,7 @@ pub(crate) struct SharedGuards {
     probed: HashMap<OsString, Option<Digest>>,
     link_probed: HashMap<OsString, Option<Digest>>,
     found: HashMap<OsString, Option<Digest>>,
+    scripts: HashMap<(PathBuf, Digest, bool), bool>,
     directories: HashMap<OsString, Option<Digest>>,
     links: HashMap<OsString, Option<Digest>>,
     returns_to_root: HashMap<OsString, bool>,
@@ -8610,7 +8651,7 @@ fn ignores_search_path(plan: &CheckPlan, target: &Path) -> bool {
     })
 }
 
-impl SharedGuards {
+impl SharedGuards<'_> {
     fn search(&mut self) -> &mut SearchPaths {
         self.search.get_or_insert_with(SearchPaths::here)
     }
@@ -8696,6 +8737,49 @@ impl SharedGuards {
         }
     }
 
+    pub(crate) fn script_sources_changed(
+        &mut self,
+        sources: &[SourceEntry],
+        work: &Path,
+        store: &Store,
+    ) -> bool {
+        sources_changed(
+            sources,
+            work,
+            store.stamps(),
+            self.editor.unwrap_or(&BTreeMap::new()),
+            Some(&mut self.sources),
+        )
+    }
+
+    fn script_holds(
+        &mut self,
+        work: &Path,
+        store: &Store,
+        package: &Path,
+        digest: Digest,
+        relocated: bool,
+    ) -> bool {
+        let key = (package.to_owned(), digest, relocated);
+        if let Some(&known) = self.scripts.get(&key) {
+            return known;
+        }
+        // A compiler of a build dependency can have a script of its
+        // own. A cycle or missing observation gives the build to Cargo.
+        // Keep refusals at the bounds too, even if a shorter path to
+        // the same script would fit. This bounds work across callers.
+        if self.scripts.len() >= 4096 || self.script_depth >= 16 {
+            return false;
+        }
+        self.scripts.insert(key.clone(), false);
+        self.script_depth += 1;
+        let valid = crate::direct_test::script_holds(store, work, package, digest, relocated, self)
+            .is_some();
+        self.script_depth -= 1;
+        self.scripts.insert(key, valid);
+        valid
+    }
+
     // Use lookahead only for metadata. Reads of directories, contents
     // and executable paths still wait for all preceding checks. Consume
     // results in plan order, including the very first failing input.
@@ -8703,9 +8787,10 @@ impl SharedGuards {
         &mut self,
         guards: &[GuardFile],
         root: &Path,
-        stamps: &crate::stamps::StampCache,
+        store: &Store,
         relocated: bool,
     ) -> Option<usize> {
+        let stamps = store.stamps();
         for (batch, chunk) in guards.chunks(PLAN_BATCH).enumerate() {
             let mut reads = read_plan_batch(
                 chunk,
@@ -8728,6 +8813,14 @@ impl SharedGuards {
             .into_iter()
             .peekable();
             for (i, guard) in chunk.iter().enumerate() {
+                if guard.check == GuardCheck::Script {
+                    if guard.digest.is_some_and(|digest| {
+                        self.script_holds(root, store, &guard.rel_path, digest, relocated)
+                    }) {
+                        continue;
+                    }
+                    return Some(batch * PLAN_BATCH + i);
+                }
                 let actual = if let Some((_, read)) = reads.next_if(|(at, _)| *at == i) {
                     self.current_named(guard, root, stamps, guard.rel_path.as_os_str(), Some(read))
                 } else {
@@ -8784,6 +8877,7 @@ impl SharedGuards {
             GuardCheck::Probed => &mut self.probed,
             GuardCheck::LinkProbed => &mut self.link_probed,
             GuardCheck::Found => &mut self.found,
+            GuardCheck::Script => return Err(io::Error::other("script needs its compiler plan")),
             // Permission checks differ even on the same regular file.
             // Only share a successful observation of the same kind.
             GuardCheck::Program => &mut self.programs,
@@ -8848,11 +8942,8 @@ fn can_seed_without_original_target(plan: &CheckPlan, target: &Path) -> bool {
 // another Cargo selection replaces that metadata or archive, the old observation
 // no longer proves anything. A direct compiler can take a new one,
 // but only for its own reads, never those of a build script.
-fn recheck_extern_guard(
-    item: &mut LoadedPlan,
-    work: &Path,
-    stamps: &crate::stamps::StampCache,
-) -> bool {
+fn recheck_extern_guard(item: &mut LoadedPlan, work: &Path, store: &Store) -> bool {
+    let stamps = store.stamps();
     let Some(GuardFailure::Input(index)) = item.guard_failure else {
         return false;
     };
@@ -8890,7 +8981,10 @@ fn recheck_extern_guard(
             changed = true;
         }
     }
-    if !changed || plan_guard_failure(&fresh, work, stamps, item.relocated, None).is_some() {
+    if !changed
+        || plan_guard_failure(&fresh, work, store, item.relocated, &mut Default::default())
+            .is_some()
+    {
         return false;
     }
     item.guard_failure = None;
@@ -8904,33 +8998,17 @@ fn recheck_extern_guard(
 fn plan_guard_failure(
     plan: &CheckPlan,
     workspace_root: &Path,
-    stamps: &crate::stamps::StampCache,
+    store: &Store,
     relocated: bool,
-    mut shared: Option<&mut SharedGuards>,
+    shared: &mut SharedGuards,
 ) -> Option<GuardFailure> {
-    let stamp = match &mut shared {
-        Some(cache) => cache.compiler_stamp(&plan.program),
-        None => program_stamp(&plan.program),
-    };
-    if stamp != Some(plan.rustc_stamp) {
+    if shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp) {
         return Some(GuardFailure::Compiler);
     }
-    let admitted = match &mut shared {
-        Some(cache) => cache.search().admits(plan),
-        None => SearchPaths::here().admits(plan),
-    };
-    if !admitted {
+    if !shared.search().admits(plan) {
         return Some(GuardFailure::CargoEnvironment);
     }
-    let changed = match shared {
-        Some(cache) => cache.first_changed(&plan.guard_files, workspace_root, stamps, relocated),
-        None => plan.guard_files.iter().position(|guard| {
-            !guard.matches_live(
-                guard.current(&workspace_root.join(&guard.rel_path), stamps),
-                relocated,
-            )
-        }),
-    };
+    let changed = shared.first_changed(&plan.guard_files, workspace_root, store, relocated);
     if let Some(index) = changed {
         return Some(GuardFailure::Input(index));
     }
@@ -9020,7 +9098,7 @@ pub(crate) fn refresh_replanned_tests(
         guard.digest = Some(new);
         // Validate even the replacement guard against disk. Keep all
         // source, compiler, environment and build script checks intact.
-        if plan_guard_failure(&plan, work, stamps, false, Some(&mut shared)).is_some()
+        if plan_guard_failure(&plan, work, store, false, &mut shared).is_some()
             || plan_sources_changed_cached(&plan, work, stamps, &buffers, &mut shared.sources)
             || digest_file_fast(&target.join(&rel), stamps) != Some(digest)
         {
@@ -10409,7 +10487,7 @@ fn try_direct_diag(
     let mut reobserve = BTreeSet::new();
     let mut fresh_incremental = BTreeSet::new();
     for (idx, item) in loaded.iter_mut().enumerate() {
-        if recheck_extern_guard(item, workspace_root, store.stamps()) {
+        if recheck_extern_guard(item, workspace_root, store) {
             reobserve.insert(idx);
             if !can_seed_without_original_target(&item.plan, &effective_target) {
                 fresh_incremental.insert(idx);
@@ -11053,6 +11131,11 @@ fn try_direct_diag(
                     DirectOutcome::fallback("Cargo build environment changed")
                 }
                 GuardFailure::Environment => DirectOutcome::fallback("watched environment changed"),
+                GuardFailure::Input(index)
+                    if plans[idx].guard_files[index].check == GuardCheck::Script =>
+                {
+                    DirectOutcome::fallback("could not verify build script compilation")
+                }
                 GuardFailure::Input(index) => {
                     let path = &plans[idx].guard_files[index].rel_path;
                     crate::command::log(
@@ -14462,6 +14545,7 @@ fn fallback_counter(reason: &str) -> &'static str {
         "Clippy arguments require Cargo"
         | "extra compiler flags require Cargo"
         | "Cargo must resolve the configured package environment"
+        | "could not verify build script compilation"
         | "structural guard file changed"
         | "Cargo build environment changed"
         | "compiler stamp changed"
@@ -16748,6 +16832,22 @@ name = "unrelated"
     }
 
     #[test]
+    fn only_a_check_plan_without_a_script_can_predate_the_program_guard() {
+        let mut plan = example_plan(Path::new("ws"));
+        assert!(CheckPlan::decode(&plan.encode().unwrap()).is_some());
+        plan.out_dir_rel = Some("debug/build/demo-abc/out".into());
+        assert!(CheckPlan::decode(&plan.encode().unwrap()).is_none());
+        plan.version |= crate::command::SCRIPT_PLAN;
+        assert!(CheckPlan::decode(&plan.encode().unwrap()).is_none());
+        plan.guard_files.push(GuardFile {
+            check: GuardCheck::Script,
+            rel_path: plan.package_manifest.clone(),
+            digest: Some([8; 32]),
+        });
+        assert!(CheckPlan::decode(&plan.encode().unwrap()).is_some());
+    }
+
+    #[test]
     fn check_plan_round_trips_compressed_in_mdbx() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::at(tmp.path().join("cache")).unwrap();
@@ -17242,7 +17342,7 @@ name = "unrelated"
         let path = root.join(later);
         crate::stamps::wait_for_stable_stamp(&path);
         let digest = digest_file_fast(&path, stamps).unwrap();
-        let verify = |cache: &mut SharedGuards| cache.first_changed(&guards, &root, stamps, false);
+        let verify = |cache: &mut SharedGuards| cache.first_changed(&guards, &root, &store, false);
         let mut editor = SharedGuards::default();
         assert_eq!(verify(&mut editor), None);
         assert!(editor.sources.values.is_empty());
@@ -17827,12 +17927,12 @@ name = "unrelated"
         };
         let store = Store::at(ws.join("cache")).unwrap();
         assert_eq!(
-            plan_guard_failure(&plan, &ws, store.stamps(), false, None),
+            plan_guard_failure(&plan, &ws, &store, false, &mut Default::default()),
             Some(GuardFailure::Environment)
         );
         fs::remove_file(&fake_bin).unwrap();
         assert_eq!(
-            plan_guard_failure(&plan, &ws, store.stamps(), false, None),
+            plan_guard_failure(&plan, &ws, &store, false, &mut Default::default()),
             Some(GuardFailure::Compiler)
         );
     }

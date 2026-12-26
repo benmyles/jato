@@ -151,9 +151,9 @@ pub struct Seen {
 /// When a plan an earlier Jato wrote says it was made.
 fn made_at(key: &[u8], value: &[u8], now: u64) -> u64 {
     #[cfg(target_os = "linux")]
-    let said = match key.first() {
+    let said = match key.first().copied() {
         Some(3..=5) => crate::diag::plan_made_at(value),
-        Some(7 | 8) => crate::direct_test::plan_made_at(value),
+        Some(7 | 8 | crate::direct_test::SCOPE_SCRIPT) => crate::direct_test::plan_made_at(value),
         // Small records that are read whole to say anything.
         _ => Some(now),
     };
