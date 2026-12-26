@@ -15,6 +15,8 @@ In four alternating pairs against a458a65, two checks started together at the li
 
 The large trims forced four syncs totalling 24.12 s. The workers left the sync to the ordinary deadline. Some of the cost came back on edits. Including the flush before a sync, from the checks through the next scheduled sync in each cache, 29.34 s fell to 10.24 s. The number of edits varied from one to three and load on the host varied too.
 
+With 51 files per trim neither side forced a sync. In four more pairs foreground removals fell from 204 to zero, time holding the writer from 9.31 s to 58 ms, and time waiting for it from 674 ms to under a millisecond. Flushes and syncs through the second edit cost 9.37 s before and 13.49 s after. Taking the slower check of each pair, wall times summed to 33.28 s before and 40.99 s after. Including both edits each time they summed to 76.69 s and 55.21 s. These runs show which work moved. Wall times varied too much to tell how much faster a build would be. Across both sets the last removal finished at most 132 ms after Cargo exited.
+
 ## 2026-12-26 · Jato 0.22.341 · Index sync after Cargo
 
 When a compiler result commits after Cargo exits, the next ordinary writer can take its scheduled sync. Its sweep of stray files follows the same rule. The cache syncs on the 512th commit or the first commit after a minute, even during a flush. A failed sync stays due.
