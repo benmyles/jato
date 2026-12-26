@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Run once per timer tick, optionally naming the checkout to update.
+set -euo pipefail
+cd -- "${1:-$(dirname -- "$0")/..}"
+export GIT_TERMINAL_PROMPT=0
+
+stamp=$(git rev-parse --git-path jato-update-head)
+exec 9>"$stamp.lock"
+flock -n 9 || exit 0
+
+require_clean_main() {
+    local tracking changes
+    tracking=$(git for-each-ref --format='%(HEAD) %(upstream:remotename) %(upstream:remoteref)' refs/heads/main)
+    [[ $tracking == '* origin refs/heads/main' ]] || exit 0
+    changes=$(git --no-optional-locks status --porcelain --untracked-files=normal)
+    [[ -z $changes ]] || exit 0
+}
+
+remember() {
+    printf '%s\n' "$1" > "$stamp.new"
+    mv -- "$stamp.new" "$stamp"
+}
+
+require_clean_main
+# Start at the last shared commit, excluding any unpushed work. Save it
+# before pulling so a failed first install is retried even after a fast-forward.
+if [[ ! -s $stamp ]]; then
+    base=$(git merge-base HEAD refs/remotes/origin/main)
+    remember "$base"
+fi
+ref=$(git ls-remote --exit-code origin refs/heads/main)
+tip=${ref%%$'\t'*}
+[[ $tip != "$(<"$stamp")" ]] || exit 0
+
+require_clean_main
+git pull --ff-only
+require_clean_main
+# An ahead branch also gives a successful pull. Only install the polled tip.
+[[ $(git rev-parse HEAD) == "$tip" ]] || exit 0
+just install
+jato install-agent-kit
+remember "$tip"

@@ -1,5 +1,12 @@
 # Work journal
 
+## 2026-12-26 · Automatic updates
+
+Tested `scripts/update-from-origin` with a local Git remote. It installed
+once per new tip, including after a manual pull, and retried both install
+steps after failures. A dirty checkout, another branch, a concurrent run
+and diverged history all left the installation alone.
+
 ## 2026-12-26 · Two build modes
 
 The build interface for 0.23.0 has two modes and six actions. Cargo selects and runs
