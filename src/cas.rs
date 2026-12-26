@@ -2627,6 +2627,10 @@ fn place(
         } else {
             None
         };
+        #[cfg(test)]
+        if let Some(meanwhile) = tests::WHILE_WRITING.take() {
+            meanwhile();
+        }
         Ok(Some(stamp))
     })();
     let staging = (!is_direct).then_some(target_path);
@@ -2639,6 +2643,55 @@ fn place(
         Err(e) if e.to_string() == "__jato_missing_root__" => (staging, None, Ok(None)),
         Err(e) => (staging, None, Err(e)),
     }
+}
+
+/// Waits until nobody has one of these programs open for writing. Nobody can
+/// start it before then (`ETXTBSY`), and it isn't enough that Jato closed the
+/// file it wrote: a process that another thread starts meanwhile, a compiler
+/// that is asked for its options, has a copy of the descriptor until it runs
+/// its own program, and where many wait for a processor that takes a while.
+fn until_nobody_writes<'a>(programs: impl Iterator<Item = &'a Path>) {
+    const PATIENCE: Duration = Duration::from_secs(5);
+    let mut until = None;
+    for program in programs {
+        let Ok(file) = File::open(program) else {
+            continue;
+        };
+        let mut pause = Duration::from_micros(50);
+        while is_open_for_writing(&file) {
+            let until = *until.get_or_insert_with(|| std::time::Instant::now() + PATIENCE);
+            if std::time::Instant::now() >= until {
+                return;
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Whether somebody has this file open for writing: nobody can take a lease
+/// to read it then. The lease goes back at once. Somebody who opens the file
+/// for writing in between would have the kernel send this process a signal,
+/// and unless it is told another one, one that ends the process.
+#[cfg(target_os = "linux")]
+fn is_open_for_writing(file: &File) -> bool {
+    const F_SETSIG: libc::c_int = 10;
+    let fd = file.as_raw_fd();
+    unsafe {
+        if libc::fcntl(fd, F_SETSIG, libc::SIGURG) != 0 {
+            return false;
+        }
+        if libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) == 0 {
+            libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK);
+            return false;
+        }
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_open_for_writing(_: &File) -> bool {
+    false
 }
 
 /// Link and rename can bump ctime while Cargo publishes an artifact.
@@ -3486,6 +3539,10 @@ impl Store {
         // the digest of the bytes we just verified.
         let written = Stamp::of(&placed.metadata().ok()?);
         self.stamps.put(&written, digest);
+        if mode.is_some_and(|mode| mode & 0o111 != 0) {
+            drop(placed);
+            until_nobody_writes(std::iter::once(dst));
+        }
         Some(())
     }
 
@@ -4079,6 +4136,9 @@ impl Store {
                     if let Ok(meta) = fs::metadata(dest) {
                         let stamp = Stamp::of(&meta);
                         self.stamps.put(&stamp, *digest);
+                    }
+                    if mode & 0o111 != 0 {
+                        until_nobody_writes(std::iter::once(dest));
                     }
                     return Ok(true);
                 }
@@ -7253,6 +7313,11 @@ impl Store {
                 self.remember_output(stamp, &manifest.outputs[at]);
             }
         }
+        until_nobody_writes(
+            (todo.iter())
+                .filter(|&&at| manifest.outputs[at].mode & 0o111 != 0)
+                .map(|&at| dests[at].as_path()),
+        );
         // No record holds the lock file Cargo keeps in a profile, and a
         // Cargo that a build script started has profiles of its own.
         if tree && let Some(target) = target_root {
@@ -12704,6 +12769,80 @@ mod tests {
         }
         bytes.truncate(len);
         bytes
+    }
+
+    thread_local! {
+        /// Done once while the next file is put back, before it is closed.
+        pub(super) static WHILE_WRITING: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A process that starts while a program is put back has a copy of the
+    /// descriptor it is written through until it runs its own program. The
+    /// one put back can't be started before that.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_was_put_back_can_be_started_at_once() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (src, out) = (dir.join("src"), dir.join("program"));
+        fs::write(&src, "#!/bin/sh\nexit 7\n").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut store = Store::at(dir.join("cache")).unwrap();
+        let recipe = [7; 32];
+        let mut manifest = commit_one(&mut store, &src, &out, recipe);
+        let (wait, go) = io::pipe().unwrap();
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let other = Arc::new(Mutex::new(None));
+        let (begins, kept) = (Arc::clone(&started), Arc::clone(&other));
+        let holds = wait.as_raw_fd();
+        WHILE_WRITING.set(Some(Box::new(move || {
+            let mut slow = std::process::Command::new("true");
+            // This has the child wait before it runs its program, and no
+            // longer than a minute if this process is gone by then.
+            unsafe {
+                slow.pre_exec(move || {
+                    libc::alarm(60);
+                    let mut byte = [0u8; 1];
+                    match libc::read(holds, byte.as_mut_ptr().cast(), 1) {
+                        1 => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                });
+            }
+            let before = own_children();
+            *kept.lock().unwrap() = Some(std::thread::spawn(move || slow.status().unwrap()));
+            while own_children() == before {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            begins.wait();
+        })));
+        let release = std::thread::spawn(move || {
+            started.wait();
+            std::thread::sleep(Duration::from_millis(300));
+            (&go).write_all(b"x").unwrap();
+        });
+        assert_eq!(
+            restore_one(&mut store, &mut manifest, recipe),
+            (true, false)
+        );
+        let ended = std::process::Command::new(&out).status().unwrap();
+        assert_eq!(ended.code(), Some(7));
+        release.join().unwrap();
+        let slow = other.lock().unwrap().take().unwrap();
+        assert!(slow.join().unwrap().success());
+        drop(wait);
+    }
+
+    /// How many processes this one has started that haven't been waited for.
+    #[cfg(target_os = "linux")]
+    fn own_children() -> usize {
+        let tasks = fs::read_dir("/proc/self/task").unwrap();
+        tasks
+            .filter_map(|task| fs::read_to_string(task.ok()?.path().join("children")).ok())
+            .map(|children| children.split_whitespace().count())
+            .sum()
     }
 
     /// Commits one file and gives back what its record says.

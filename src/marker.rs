@@ -26,7 +26,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// What the name is known by in a source, a script or the description of a
 /// library. A macro that goes through the variables may well take off
@@ -231,7 +231,9 @@ fn threads(files: &[(&Input, PathBuf, &Digest)]) -> usize {
 }
 
 /// The directories of the toolchains that compiled, each told by the library
-/// that is the compiler.
+/// that is the compiler. A compiler that is started by its own name, without
+/// rustup in front of it, has the loader look for that library from where the
+/// program is, as `bin/../lib`, and names its other files without the detour.
 fn toolchains<'a>(files: impl Iterator<Item = &'a Path>) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
     for path in files {
@@ -243,9 +245,18 @@ fn toolchains<'a>(files: impl Iterator<Item = &'a Path>) -> Vec<PathBuf> {
             && let Some(lib) = path.parent()
             && lib.file_name() == Some(OsStr::new("lib"))
             && let Some(dir) = lib.parent()
-            && !found.iter().any(|known| known == dir)
         {
-            found.push(dir.to_owned());
+            let bin = (dir.components().next_back() == Some(Component::ParentDir))
+                .then(|| dir.parent())
+                .flatten()
+                .filter(|bin| bin.file_name() == Some(OsStr::new("bin")));
+            for dir in [Some(dir), bin.and_then(Path::parent)] {
+                if let Some(dir) = dir
+                    && !found.iter().any(|known| known == dir)
+                {
+                    found.push(dir.to_owned());
+                }
+            }
         }
     }
     found
@@ -538,6 +549,41 @@ mod tests {
             None,
             State::directory(None, 0o755)
         )]));
+    }
+
+    /// rustup says where the libraries are, and the loader finds the
+    /// compiler's there. Without it the loader goes by the program's place.
+    #[test]
+    fn a_toolchain_is_known_by_either_way_to_its_compiler() {
+        let library = "librustc_driver-0123456789abcdef.so";
+        for way in ["lib", "bin/../lib"] {
+            let dirs = toolchains(
+                [Path::new("/tools/one").join(way).join(library)]
+                    .iter()
+                    .map(PathBuf::as_path),
+            );
+            let of_it = |path: &str| {
+                let path = Path::new("/tools/one").join(path);
+                dirs.iter().any(|dir| part_of(&path, dir))
+            };
+            for path in [
+                &format!("{way}/{library}"),
+                "bin/rustc",
+                "lib/rustlib/x86_64-unknown-linux-gnu/lib/libstd-0123456789abcdef.so",
+            ] {
+                assert!(of_it(path), "{way}: {path}");
+            }
+            assert!(!of_it("bin/miri"), "{way}");
+            assert!(!of_it("../two/lib/other.so"), "{way}");
+        }
+        // Neither a library in another place nor another detour says so.
+        for path in ["/tools/one/lib64", "/tools/one/other/../lib"] {
+            let dirs = toolchains([Path::new(path).join(library)].iter().map(PathBuf::as_path));
+            assert!(
+                !dirs.iter().any(|dir| dir == Path::new("/tools/one")),
+                "{path}"
+            );
+        }
     }
 
     /// An argument or a variable can hold it as well.

@@ -9,6 +9,7 @@
 - [x] Record a build that rests on another one, some of whose libraries a third command has replaced since: six in 17 hours were not (0.22.339).
 - [x] Follow Cargo where settings take in other files (`include`), so that one checkout can have settings of its own (0.22.339).
 - [x] Say in `jato why`, too, that a build was left to Cargo for a compiler wrapper or a setting (0.22.339).
+- [x] Hand out a program that was put back only once it can be started: `Text file busy` ended one build of 200 random ones (0.22.339).
 - [x] Go on from no build one of whose files something else has replaced since, a program or what a compiler said, and put no build back whole that was made under two umasks (0.22.339).
 - [ ] Measure a fetched crate that runs macros by what another checkout’s compiler made of it, as a checkout’s own crates are: its macro gets the length or a hash of the place Jato shows and not of the target directory. `JATO_HIDE=0` gives it the directory.
 - [ ] Give a command its result before the record of its build is written. On one host 888 commands ran Cargo within 7.5 hours for 145,184 s, and another 2,943 s after it had ended: 1,299 s writing the record, 1,276 s waiting for the last results of single compilers, 292 s sweeping. What a build still has to know from those results it could learn first.

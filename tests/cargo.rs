@@ -63989,7 +63989,10 @@ fn a_library_nobody_can_have_asked_is_every_checkouts_whatever_is_selected() {
     if !observes() {
         return;
     }
-    for mode in ["units", "whole", "wrapper"] {
+    // The last time with a compiler that is named by its place, so that no
+    // variable of rustup's says where its libraries are.
+    let by_place = Path::new(env!("CARGO")).with_file_name("rustc");
+    for mode in ["units", "whole", "wrapper", "named"] {
         let p = if mode == "whole" {
             Project::whole()
         } else {
@@ -64004,6 +64007,9 @@ fn a_library_nobody_can_have_asked_is_every_checkouts_whatever_is_selected() {
             } else {
                 p.command_in(root)
             };
+            if mode == "named" {
+                cmd.env("RUSTC", &by_place).env_remove("LD_LIBRARY_PATH");
+            }
             let _ = fs::remove_file(&log);
             success(
                 cmd.env("JATO_LOG", &log)
@@ -64013,11 +64019,12 @@ fn a_library_nobody_can_have_asked_is_every_checkouts_whatever_is_selected() {
             );
             fs::read_to_string(&log).unwrap()
         };
-        let decided = |log: &str, start: &str| {
-            (logged(log, "quiet").iter())
+        let decided_of = |log: &str, name: &str, start: &str| {
+            (logged(log, name).iter())
                 .filter(|line| line.starts_with(start))
                 .count()
         };
+        let decided = |log: &str, start: &str| decided_of(log, "quiet", start);
         let [first, second, third] = ["one", "two/further", "three/down/the/road"]
             .map(|dir| p.temp.path().join(dir).join("checkout"));
         for root in [&first, &second, &third] {
@@ -64027,6 +64034,9 @@ fn a_library_nobody_can_have_asked_is_every_checkouts_whatever_is_selected() {
         assert_eq!(app_says(&first), b"7 true true true true true", "{mode}");
         let log = run(&second, "build -p app");
         assert_eq!(app_says(&second), b"7 false false false false false");
+        // Its linker read the toolchain's own library, which holds pieces
+        // of the name for reasons of its own.
+        assert_eq!(decided_of(&log, "macros", "stored"), 0, "{mode}: {log}");
         let hid = hid_the_workspace(&log);
         assert!(
             hid || std::env::var_os("JATO_TEST_HIDE").is_none(),

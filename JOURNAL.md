@@ -16,6 +16,7 @@ Findings (the shared host of the entries below, agents working in some 20 worktr
 - A first command in an empty target directory started from another command’s build whatever mask that was made under, so files came out as 0600 under `umask 022` and as 0644 under `umask 077`. In 0.22.338 it needed two commands; one more way to start from a build brought it into a test that had passed. A third reader found the same by another way within three minutes: a build that goes on under one mask from files made under another was put back elsewhere with the modes of both.
 - The same reader had a wrong program run. A plain Cargo replaces a program, its source goes back with an old time, and Cargo takes the program for right. The build that recorded it lacked 4 of its 28 files, and Jato rested on it all the same because any missing file is Cargo’s to make: a replaced one it isn’t. 0.22.338 did so too. The warnings Cargo keeps beside a unit went the same way, and with `CARGO_BUILD_WARNINGS=deny` they are the answer.
 - `CARGO_TARGET_DIR` beside `--target-dir` names another place in the checkout, and a fetched crate that kept its length was taken along to the next checkout.
+- Random commands with this version had one build of 200 end in `could not execute process …/build_script_build (never executed)`, `Text file busy`. Jato had just put the program back. At the same moment it had started a compiler to learn an option mark, and until that ran it had a copy of the descriptor the program was written through. Nothing in it is new.
 - One of the workspaces here has `--include-ignored` in an alias. For that word Jato asked `cargo metadata` before every command, didn’t give its Cargo the pipe of tokens and took its check and Clippy for two kinds of command.
 
 Changes:
@@ -25,6 +26,7 @@ Changes:
 - An empty target directory is started only from a build of the same mask (`build_profile_tag`, `made_under`), and a record with a file of a compiler that this mask wouldn’t make so is not put back (`fits_umask`).
 - A command rests on another’s build only where none of its files is another one now (`replaced_since`).
 - A variable that names another place in the checkout ties a build to it (`assigned_target`, `pin_build_env`).
+- A program that was put back is handed out only once nobody has it open for writing (`until_nobody_writes`): the kernel refuses a lease for reading until then.
 - Settings are read as what they are where a word was looked for: an `include` that isn’t followed, an alias of Clippy’s name.
 - `Start::dropped` leaves out whoever read a library that was replaced before the build began, also where what it wrote is in its place.
 - `src/settings.rs` puts Cargo’s settings together with the files they take in, in Cargo’s order; a unit test holds what `cargo config get` says of the same files. Every reader of settings goes through it, and every digest of them holds one of each file they name, there or not. Files from another directory, and whatever Cargo turns down, leave the build to Cargo as before, and `jato why` says so. It also says when a build is left to Cargo for somebody’s own compiler wrapper.
