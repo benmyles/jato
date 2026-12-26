@@ -12,7 +12,7 @@ After Clippy alone, a script that links a local crate compiled by `clippy-driver
 
 Cargo writes `.rustc_info.json` anew whenever the program in front of the compiler is another one, so each time Clippy and a build take turns. In two and a half hours on 0.22.339 this file was all that kept 104 builds of two large workspaces from going on in their targets. Of ShiftUp’s, 45 put files back from an earlier record and 21 asked for some 1,200 compilations one at a time, a median of 146 and 204 seconds.
 
-Nothing but Cargo reads the file, and Cargo goes by it only where it names the compiler in use. A build now goes on without it, as it does without the output of a compiler that has to run again, and Cargo writes it anew. A command that rests on another’s build only where every file of that build is in its place no longer counts this one. The answers the last recorded command left, beside a source edit, stay as before.
+Where only Cargo examined the file, a build now goes on without counting on the old answers. A regular file with one name stays in place. A build script can start reading it on this run. After a check in another profile added answers, removing them let the script see the file it left in `OUT_DIR` beside the answers of a build from nothing. Cargo alone never gave that combination. A command that rests on another’s build only where every file of that build is in its place no longer counts this one. The answers the last recorded command left, beside a source edit, stay as before.
 
 ## 2026-12-26 · Jato 0.22.341 · Time spent checking inputs after Cargo
 

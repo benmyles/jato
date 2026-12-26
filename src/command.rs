@@ -16308,8 +16308,8 @@ fn continue_checked(
         return Err(decline("left_to_cargo_diverged"));
     }
     if let Some(index) = answers {
-        // Nothing says what is in the file now. Cargo asks the compiler
-        // again and writes it anew, as in an empty target.
+        // Leave these answers out of the record we start from. Cargo
+        // decides whether to ask again and what to write in their place.
         leave[index] = true;
         owed[index] = false;
         let line =
@@ -16339,6 +16339,16 @@ fn continue_checked(
             && output.root == roots::TARGET
             && let Some(path) = job.roots.join(output.root, &output.path)
         {
+            // A script can start reading Cargo's answers on this run.
+            // It must find them beside the files it left in OUT_DIR.
+            // Do not let Cargo write through a link to another file.
+            if Some(at) == answers
+                && path.symlink_metadata().is_ok_and(|meta| {
+                    meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) == 1
+                })
+            {
+                continue;
+            }
             if probed.contains(&path)
                 || crate::split_debug::unit_name(&output.path).is_some()
                 || marks.contains(&at)
