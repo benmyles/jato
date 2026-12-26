@@ -10,10 +10,20 @@ use std::path::Path;
 use std::process::Command;
 
 fn configured(env: &Env, args: &[OsString], cwd: &Path) -> bool {
-    cfg!(target_os = "linux")
-        && (crate::settings::configured_compiler(env, args, cwd)
-            || which(OsStr::new("rustc"), &path_dirs(cwd, env))
-                .is_none_or(|path| !command::is_toolchains_own(&path)))
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    // A toolchain's rustc can be named explicitly, e.g. the pinned
+    // nightly. Keep its environment the same as under Cargo alone.
+    let dirs = path_dirs(cwd, env);
+    let own = |program: &OsStr, base: &Path| {
+        if program.as_encoded_bytes().contains(&b'/') {
+            command::is_toolchains_own(&base.join(program))
+        } else {
+            which(program, &dirs).is_some_and(|path| command::is_toolchains_own(&path))
+        }
+    };
+    !own(OsStr::new("rustc"), cwd) || crate::settings::custom_compiler(env, args, cwd, own)
 }
 
 /// Leave any existing .rustc_info.json where a build script can read

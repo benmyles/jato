@@ -21,19 +21,57 @@ pub(crate) fn active() -> bool {
 
 pub const HELP: &str = "\
 Usage
-  jato managed [dev] build|check|clippy|test|run|bench [CARGO ARGS...]
+  jato managed [--shared] [dev] build|check|clippy|test|run|bench [CARGO ARGS...]
   jato managed cargo [+TOOLCHAIN] COMMAND [ARGS...]
+  jato managed diag [OPTIONS] [FILES...]   Check through Cargo in a private target
   jato managed path      Print this checkout's private target directory
   jato managed clean     Remove its working files, keeping cached results
 
+With --shared, self-contained projects see fixed workspace and output names
+in a private Linux mount namespace. Use the same option for run and test.
 Each command starts with an empty private target. A matching build restores
-from the cache. Cargo plans an edit and runs programs and tests live.
+from the cache. On an edit Cargo plans the build and Jato reuses individual
+compiler results. Cargo runs programs and tests live.
 JATO_MANAGED=1 selects this policy for ordinary build commands. Omit
 --target-dir. The private target takes precedence over build directories
 set in the environment and Cargo configuration.
 ";
 
-fn workspace(args: &[OsString]) -> Result<PathBuf> {
+/// Cargo always owns the plan on a miss. A command that executes user
+/// code can still reuse the compilers Cargo starts to build that code.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reuse {
+    Live,
+    Compilers,
+    BuildAndCompilers,
+}
+
+impl Reuse {
+    fn for_command(args: &[OsString], at: usize, name: &str) -> Result<Self> {
+        let only_builds = match name {
+            "test" | "t" | "bench" => args[at + 1..]
+                .iter()
+                .take_while(|a| *a != "--")
+                .any(|a| a == "--no-run"),
+            "run" | "r" => false,
+            _ => true,
+        };
+        if env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
+            || crate::caller_wraps_rustc(args, &env::current_dir()?)
+        {
+            Ok(Self::Live)
+        } else if only_builds
+            && env::var_os("JATO_WHOLE_BUILDS").is_none_or(|v| v != "0")
+            && !crate::requires_original_command(args, at, name)
+        {
+            Ok(Self::BuildAndCompilers)
+        } else {
+            Ok(Self::Compilers)
+        }
+    }
+}
+
+fn workspace(args: &[OsString], shared: bool) -> Result<PathBuf> {
     let cwd = env::current_dir()?;
     let mut start = cwd.clone();
     let mut words = args.iter().take_while(|a| *a != "--");
@@ -52,6 +90,10 @@ fn workspace(args: &[OsString]) -> Result<PathBuf> {
                 let path = value
                     .or_else(|| words.next().map(OsString::as_os_str))
                     .context("--manifest-path needs a file")?;
+                ensure!(
+                    !shared || !Path::new(path).is_absolute(),
+                    "use a workspace-relative --manifest-path with --shared"
+                );
                 start = cwd.join(path);
                 start.pop();
             }
@@ -96,6 +138,7 @@ fn remove(dir: &Path) -> io::Result<()> {
 pub(crate) struct Checkout {
     root: PathBuf,
     lock: File,
+    view: Option<PathBuf>,
 }
 
 impl Checkout {
@@ -152,7 +195,23 @@ impl Checkout {
             "managed directory is not private: {}",
             root.display()
         );
-        lock.lock()?;
+        if let Err(error) = lock.try_lock() {
+            if let std::fs::TryLockError::Error(error) = error {
+                return Err(error.into());
+            }
+            // A program launched inside this build can ask Jato to build
+            // again. Its parent cannot finish until that program returns.
+            for entry in fs::read_dir("/proc/self/fd")?.flatten() {
+                if entry.file_name() != OsStr::new(&lock.as_raw_fd().to_string())
+                    && fs::metadata(entry.path())
+                        .is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino())
+                {
+                    bail!("this process already holds the managed checkout lock");
+                }
+            }
+            command::log("managed", "waiting for another writer in this checkout");
+            lock.lock()?;
+        }
         let current = fs::symlink_metadata(&root)?;
         ensure!(
             current.dev() == meta.dev() && current.ino() == meta.ino() && current.is_dir(),
@@ -166,7 +225,11 @@ impl Checkout {
             "unrecognized managed directory {}",
             root.display()
         );
-        let this = Self { root, lock };
+        let this = Self {
+            root,
+            lock,
+            view: None,
+        };
         this.recover()?;
         Ok(this)
     }
@@ -174,22 +237,86 @@ impl Checkout {
     fn current(&self) -> PathBuf {
         self.root.join("current")
     }
-    pub(crate) fn target(&self) -> PathBuf {
+    pub(crate) fn physical_target(&self) -> PathBuf {
         self.current().join("target")
+    }
+
+    pub(crate) fn target(&self) -> PathBuf {
+        self.view
+            .as_ref()
+            .map_or_else(|| self.physical_target(), |dir| dir.join("target"))
+    }
+
+    /// Bind the generation's *parent of target* so target can still be
+    /// installed by rename on an exact hit. Both the observer and Cargo
+    /// enter this view. Nothing is translated after a hit. Even a macro
+    /// taking a hash of its working directory sees exactly the same path.
+    fn share(&mut self, work: &Path) -> Result<()> {
+        use crate::mount::{Plan, Shown};
+        use std::os::unix::fs::DirBuilderExt;
+        let cache = crate::cache_dir()?.canonicalize()?;
+        ensure!(
+            !cache.starts_with(work),
+            "put JATO_CACHE_DIR outside the workspace for --shared"
+        );
+        ensure!(
+            env::var_os("JATO_CACHE_DIR")
+                .is_none_or(|p| p.is_empty() || Path::new(&p).is_absolute()),
+            "use an absolute JATO_CACHE_DIR for --shared"
+        );
+        let cwd = env::current_dir()?;
+        ensure!(cwd.starts_with(work), "start --shared inside the workspace");
+        let name = blake3::hash(cache.as_os_str().as_bytes()).to_hex();
+        let root = self
+            .root
+            .with_file_name(format!(".jato-view-{}", &name[..32]));
+        let source = root.join("work");
+        let build = root.join("build");
+        for dir in [&root, &source, &build] {
+            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(dir)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e.into());
+            }
+            let meta = fs::symlink_metadata(dir)?;
+            ensure!(
+                meta.is_dir()
+                    && meta.uid() == unsafe { libc::geteuid() }
+                    && meta.mode() & 0o077 == 0,
+                "invalid shared mountpoint {}",
+                dir.display()
+            );
+        }
+        let plan = Plan::shown(
+            &self.current(),
+            &build,
+            Shown {
+                real: work,
+                mp: &source,
+                cwd: &cwd,
+            },
+        )?;
+        // SAFETY: run before starting the command or any of its workers.
+        // The namespace and current directory last until this process exits.
+        unsafe { plan.enter() }
+            .context("managed --shared needs Linux user and mount namespaces")?;
+        self.view = Some(build);
+        Ok(())
     }
 
     // A rename is the commit point. Before it, even if the supervisor
     // was killed, 'previous' says to discard the interrupted generation.
     fn recover(&self) -> Result<()> {
         let previous = self.root.join("previous");
-        if previous.try_exists()? {
-            ensure!(
-                fs::symlink_metadata(&previous)?.is_dir(),
-                "invalid managed backup"
-            );
-            remove(&self.current())?;
-            fs::rename(previous, self.current())?;
-            self.lock.sync_all()?;
+        match fs::symlink_metadata(&previous) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+            Ok(meta) => {
+                ensure!(meta.is_dir(), "invalid managed backup");
+                remove(&self.current())?;
+                fs::rename(previous, self.current())?;
+                self.lock.sync_all()?;
+            }
         }
         remove(&self.root.join("retired"))?;
         Ok(())
@@ -206,14 +333,17 @@ impl Checkout {
         );
         fs::rename(&current, self.root.join("previous"))?;
         self.lock.sync_all()?;
-        fs::create_dir(&current)?;
+        // The generation can have its own filesystem tree, but Cargo
+        // must create target and its tag inside the observed execution.
+        crate::own_tree::create_dir(&current)?;
         Ok(())
     }
 
     pub(crate) fn reset(&self) -> Result<()> {
         // An interrupted CAS restore may have staged siblings of target.
-        remove(&self.current())?;
-        fs::create_dir(self.current())?;
+        for entry in fs::read_dir(self.current())? {
+            remove(&entry?.path())?;
+        }
         Ok(())
     }
 
@@ -249,9 +379,17 @@ pub fn run(args: &[OsString], options: CargoOptions) -> Result<i32> {
     if args.is_empty() || matches!(args[0].to_str(), Some("help" | "--help" | "-h")) {
         return crate::say(HELP);
     }
-    let args = args
-        .strip_prefix(&[OsString::from("cargo")])
-        .unwrap_or(args);
+    if args[0] == "diag" {
+        crate::install_lock::enter()?;
+        return crate::diag::cli_diag(&args[1..]);
+    }
+    let shared = args[0] == "--shared";
+    let args = &args[usize::from(shared)..];
+    let args = if args.first().is_some_and(|a| a == "cargo") {
+        &args[1..]
+    } else {
+        args
+    };
     let mut options = options;
     let args = if args.first().is_some_and(|a| a == "dev") {
         options.dev = true;
@@ -263,8 +401,8 @@ pub fn run(args: &[OsString], options: CargoOptions) -> Result<i32> {
         env::var_os("JATO_SESSION").is_none(),
         "cannot start a managed build inside another build"
     );
-    let work = workspace(args)?;
-    let checkout = Checkout::acquire(&work)?;
+    let work = workspace(args, shared)?;
+    let mut checkout = Checkout::acquire(&work)?;
     if args.len() == 1 && args[0] == "path" {
         let mut stdout = io::stdout().lock();
         stdout.write_all(checkout.target().as_os_str().as_bytes())?;
@@ -276,29 +414,41 @@ pub fn run(args: &[OsString], options: CargoOptions) -> Result<i32> {
         return Ok(0);
     }
     let (at, name) = crate::subcommand(args).context(HELP)?;
-    let replay = match name {
-        "build" | "b" | "check" | "c" | "clippy" => true,
-        "test" | "t" | "bench" => args[..args.iter().position(|a| a == "--").unwrap_or(args.len())]
-            .iter()
-            .any(|a| a == "--no-run"),
-        "run" | "r" => false,
-        _ => bail!("{HELP}"),
-    };
+    ensure!(
+        matches!(
+            name,
+            "build" | "b" | "check" | "c" | "clippy" | "test" | "t" | "bench" | "run" | "r"
+        ),
+        "{HELP}"
+    );
     crate::install_lock::enter()?;
     crate::why::begin(name);
-    let mut cmd = crate::native_cargo(args, options)?;
-    let wrap = !crate::caller_wraps_rustc(args, &env::current_dir()?)
-        && !env::var_os("JATO_DISABLE").is_some_and(|v| v == "1");
-    if wrap {
-        cmd.env("RUSTC_WRAPPER", crate::install_lock::executable()?);
+    if args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--help" || a == "-h")
+    {
+        return command::passthrough(crate::native_cargo(args, options)?);
     }
-    let target = checkout.target();
-    cmd.env("CARGO_TARGET_DIR", &target)
-        .env("CARGO_BUILD_TARGET_DIR", &target)
-        .env("CARGO_BUILD_BUILD_DIR", &target);
-    let exact = wrap && replay && !crate::requires_original_command(args, at, name);
-    checkout.begin()?;
-    let result = crate::session::managed(cmd, &checkout, exact);
+    let result = (|| {
+        checkout.begin()?;
+        if shared {
+            checkout.share(&work)?;
+        }
+        let mut cmd = crate::native_cargo(args, options)?;
+        if shared {
+            cmd.env("PWD", env::current_dir()?);
+        }
+        let reuse = Reuse::for_command(args, at, name)?;
+        if reuse != Reuse::Live {
+            cmd.env("RUSTC_WRAPPER", crate::install_lock::executable()?);
+        }
+        let target = checkout.target();
+        cmd.env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target);
+        crate::session::managed(cmd, &checkout, reuse)
+    })();
     if matches!(result, Ok(0)) {
         checkout.commit()?;
     } else {

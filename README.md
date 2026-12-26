@@ -6,9 +6,15 @@ Jato works with Cargo on Linux. Each Git worktree keeps its own `target/`, but y
 
 ## Isolated builds
 
-Use `jato managed build` to start with a clean, private target, replay only a
-matching whole build and leave edits to Cargo. `jato managed path` prints the
-target. A failed command restores the previous successful build. See
+With `jato managed build`, a matching command restores a complete build into
+a private target. On an edit, Cargo plans the build in an empty target and
+Jato reuses individual compilations whose inputs still match. A failed
+command restores the previous successful build. `jato managed path` prints
+the target.
+
+For self-contained worktrees, run `jato managed --shared check --workspace`
+in each checkout. This gives Cargo identical paths inside a private Linux
+mount namespace while each checkout keeps its own writable files. See
 [managed builds](docs/managed.md) for the execution contract and limits.
 
 Tests run live by default. Only opt deterministic suites into result reuse

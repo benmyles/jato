@@ -175,7 +175,7 @@ int jato_mdbx_open(
 }
 
 extern int jato_mdbx_closes_as_before;
-extern unsigned jato_mdbx_lingers;
+extern void (*jato_mdbx_lingers)(void);
 
 /* For tests: close as an earlier Jato did, which destroyed the mutexes of
  * a lock file it left in place, and kept the data file locked until it had
@@ -184,10 +184,10 @@ void jato_mdbx_test_close_as_before(int on) {
     jato_mdbx_closes_as_before = on;
 }
 
-/* For tests: how long to stay between giving up the locks and unmapping
- * the data file, in milliseconds. */
-void jato_mdbx_test_linger(unsigned ms) {
-    jato_mdbx_lingers = ms;
+/* For tests: on the next close only, pause between giving up the locks
+ * and unmapping the data file. */
+void jato_mdbx_test_linger(void (*pause)(void)) {
+    jato_mdbx_lingers = pause;
 }
 
 /* A transaction that could not start because the mutexes in the lock file

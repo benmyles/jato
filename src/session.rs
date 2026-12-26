@@ -1468,6 +1468,14 @@ impl Server {
         }
         let parent = if tool { None } else { self.cargo_parent(pid) };
         let cargo = parent.is_some();
+        // A compiler a script invokes directly is part of that script.
+        // It may see a temporary probe directory between creation and
+        // removal. Its own manifest would mistake that intermediate state
+        // for a prerequisite of the whole build. Keep one observation of
+        // the complete sequence, with no separately replayable answer.
+        if crate::managed::active() && !cargo {
+            return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
+        }
         let enclosing_script = match &self.mode {
             Mode::Watched { scopes, .. } if !cargo => scopes.enclosing_script(pid),
             _ => None,
@@ -3382,6 +3390,15 @@ fn lock_target(
     name: &str,
     begun: Instant,
 ) -> Result<Option<LockedTarget>> {
+    lock_target_as(prepared, name, begun, None)
+}
+
+fn lock_target_as(
+    prepared: &mut Prepared,
+    name: &str,
+    begun: Instant,
+    physical: Option<&Path>,
+) -> Result<Option<LockedTarget>> {
     if std::env::var_os("JATO_SESSION").is_some() {
         return Ok(None);
     }
@@ -3393,8 +3410,11 @@ fn lock_target(
     let canonical = canonical_target(target);
     let store = &mut prepared.store;
     let job = &prepared.job;
+    // Two private namespaces can have the same spelling of a target.
+    // They must not wait for each other, nor share a writer lease.
+    let identity = physical.unwrap_or(&canonical);
     let offset =
-        crate::ofd_lock::key_offset("jato target lock v1", canonical.as_os_str().as_bytes());
+        crate::ofd_lock::key_offset("jato target lock v1", identity.as_os_str().as_bytes());
     let dir = store.dir.clone();
     let before_lock = Instant::now();
     let lease = crate::ofd_lock::OfdLock::lock_with_wait_hook(&dir, "targets", offset, || {
@@ -3424,7 +3444,7 @@ fn lock_target(
     let command = crate::subcommand(&job.request.args).map_or(name, |(_, sub)| sub);
     crate::why::begin_target(
         &dir,
-        &canonical,
+        identity,
         prepared.dirs.work.as_deref().unwrap_or(&job.request.cwd),
         command,
     );
@@ -3590,37 +3610,49 @@ fn display_build(
     Ok(())
 }
 
-/// A managed execution cannot exec over its parent. The owner must wait
-/// for the result before it can commit or roll back its generation.
+/// Managed execution cannot exec over the process holding the
+/// transaction. Wait even when running without an observer.
+fn live_cargo(mut cmd: Command) -> Result<i32> {
+    let mut child = cmd.spawn().context("starting managed Cargo")?;
+    let stops = pass_stops_to(child.id());
+    Ok(command::exit_code(wait_for(&mut child, stops)?))
+}
+
 pub(crate) fn managed(
     mut cmd: Command,
     checkout: &crate::managed::Checkout,
-    exact: bool,
+    reuse: crate::managed::Reuse,
 ) -> Result<i32> {
-    let live = |mut cmd: Command| -> Result<i32> {
-        checkout.attach(&mut cmd);
-        let mut child = cmd.spawn().context("starting managed Cargo")?;
-        let stops = pass_stops_to(child.id());
-        Ok(command::exit_code(wait_for(&mut child, stops)?))
-    };
-    if !exact {
-        return live(cmd);
+    use crate::managed::Reuse;
+    checkout.attach(&mut cmd);
+    if reuse == Reuse::Live {
+        return live_cargo(cmd);
     }
     let begun = Instant::now();
-    let Some(mut prepared) = prepare(&cmd, "cargo")? else {
-        return live(cmd);
+    let Some(mut prepared) = prepare_session(&cmd, "cargo", false)? else {
+        return live_cargo(cmd);
     };
-    let lock = lock_target(&mut prepared, "cargo", begun)?;
+    let lock = lock_target_as(
+        &mut prepared,
+        "cargo",
+        begun,
+        Some(&checkout.physical_target()),
+    )?;
     let Some(target) = lock.as_ref().filter(|t| !t.unmarked) else {
-        return live(cmd);
+        return live_cargo(cmd);
     };
-    let Prepared {
-        job, store, recipe, ..
-    } = &mut prepared;
     anyhow::ensure!(
         target.canonical == checkout.target(),
         "Cargo resolved a different managed target"
     );
+    if reuse == Reuse::Compilers {
+        // Cargo owns test and program execution. Its compiler invocations
+        // can still be answered by their complete individual manifests.
+        return supervise_unwatched(cmd, prepared.job, prepared.store, Some(target), None);
+    }
+    let Prepared {
+        job, store, recipe, ..
+    } = &mut prepared;
     // A miss at any stage, including a missing CAS object, gets the same
     // empty target as the first invocation. Never borrow parts of another
     // command or ask Cargo to trust a restored timestamp on an edit.
@@ -3639,12 +3671,12 @@ pub(crate) fn managed(
     }
     checkout.reset()?;
     crate::why::build_event("managed", "Cargo is planning in an empty private target");
-    checkout.attach(&mut cmd);
     match supervise_once(cmd, prepared, "cargo", begun, true, None, Some(target))? {
         Supervised::Ran(code, _) => Ok(code),
-        Supervised::Unwatched(cmd) => {
+        Supervised::Unwatched(mut cmd) => {
             checkout.reset()?;
-            live(cmd)
+            checkout.attach(&mut cmd);
+            live_cargo(cmd)
         }
         Supervised::Doubted(_) => bail!("could not verify a build from an empty target"),
     }
@@ -3684,7 +3716,12 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     });
     if units_only
         && !first_external
-        && !prepared.job.verify_target_units()
+        // A first build has no freshness markers to verify, even with
+        // a custom compiler. Check this under the target lock.
+        && (!prepared.job.verify_target_units()
+            || target_lock.as_ref().is_some_and(|lock| {
+                command::target_dir_is_empty(&lock.canonical)
+            }))
         && !target_lock.as_ref().is_some_and(|t| t.unmarked)
         && !learn_plans(target_lock.as_ref())
     {
@@ -3961,7 +3998,11 @@ fn supervise_unwatched(
             Ok(listener) => listener,
             Err(_) => {
                 drop(store);
-                return command::passthrough(cmd);
+                return if crate::managed::active() {
+                    live_cargo(cmd)
+                } else {
+                    command::passthrough(cmd)
+                };
             }
         };
     cmd.env("JATO_SESSION", &socket);
@@ -3987,7 +4028,11 @@ fn supervise_unwatched(
             crate::scripts_cache::withdraw(&mut cmd);
             cmd.env_remove("JATO_SESSION");
             drop(store);
-            return command::passthrough(cmd);
+            return if crate::managed::active() {
+                live_cargo(cmd)
+            } else {
+                command::passthrough(cmd)
+            };
         }
     };
     let pid = child.id();
@@ -4619,7 +4664,11 @@ fn supervise_once(
     let spool = || tempfile::spooled_tempfile_in(MEMORY as usize, &store.dir);
     let mut pending = (!whole || verify_units).then(spool);
     let mut diagnostics = spool();
-    let new_target = cargo_target.and_then(NewTarget::make);
+    // The managed generation already isolates this build. Pre-creating
+    // the tag here would make a later read of it a pre-build input.
+    let new_target = cargo_target
+        .filter(|_| !crate::managed::active())
+        .and_then(NewTarget::make);
     let cargo_started = Instant::now();
     let (mut child, session) = match observe::spawn_supervised(&mut cmd, config, Some(&socket)) {
         Ok(started) => started,

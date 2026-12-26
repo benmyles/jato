@@ -15,6 +15,15 @@ history (seed 211) agreed with fresh Cargo. In a separate 15-command trial
 the six repeats and undos hit whole builds. Two backdated edits reused the
 procedural macro and recompiled the program.
 
+All 117 commands in the three optimized histories agreed with fresh Cargo
+on stable, 1.89 and nightly (seeds 21861, 43819, 61829). A shared check of
+Olo's `olo-color` and `olo-agent-context` at 82e0b4009 restored 123 files
+after checking 10,534 inputs in another checkout. Changing the latter
+crate to 0d8c30ab5 with the old date kept 15 compiler hits including
+`olo_color`. The repeat and undo each hit the whole build. Cargo's own
+compilers are the only units here. A probe that a build script compiles
+and removes belongs to the observation of that script.
+
 ## 2026-12-26 · Jato 0.22.341
 
 A direct test or a quick check could go by a build script that was no longer the one in the sources. That fault is why this version comes the same day as the last. The entries below say what else is in it.

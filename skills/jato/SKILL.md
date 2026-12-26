@@ -7,6 +7,16 @@ description: Use Jato to build, check, test, lint and run Cargo projects, check 
 
 Start where the project runs Cargo. Check `jato --version` on first use. Preserve the project's pinned toolchain, working directory, package selection, feature and profile flags, lockfile policy, environment and test arguments. If Jato is unavailable, run the project's original Cargo command.
 
+## Managed workspaces
+
+On a Jato with `managed` in its help, preserve a project’s managed policy.
+`jato managed build` and `JATO_MANAGED=1 jato build` use a private target.
+`jato managed path` prints its location. The next successful command replaces
+its contents. `jato managed diag` uses Cargo. Tests and programs always run.
+Omit explicit output directory overrides. Use `--shared` after `managed`
+only when the project expects the fixed paths inside its own Linux mount
+namespace, including when running or testing the program.
+
 ## Choose the next check
 
 | Need | Command |
@@ -111,7 +121,7 @@ A program that embeds a real checkout or target path may require rebuilding in a
 
 | One-command setting | Effect |
 | --- | --- |
-| `JATO_CACHE_TESTS=0` | Run test binaries live. The build and executable can still be reused. |
+| `JATO_CACHE_TESTS=0` | Require live test execution. This is the default with managed-capable versions. Use `1` only for explicitly deterministic ordinary tests. |
 | `JATO_DIRECT_TEST=0 JATO_DIRECT_EXEC=0` | Disable direct test compilation and direct executable launches. Whole-build and compiler reuse remain available. |
 | `JATO_WHOLE_BUILDS=0` | Disable whole-build reuse for a compiler-level comparison. |
 | `JATO_SAME_SELECTION=0` | Have every compiler that saw the package selection told again after another command, and start from the newest build after an edit, as before 0.22.293. |

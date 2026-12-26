@@ -10297,6 +10297,11 @@ fn try_direct_diag(
     editor_buffers: &BTreeMap<PathBuf, String>,
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<DirectOutcome> {
+    // A direct plan from an ordinary target cannot establish which
+    // commands Cargo would choose in a clean generation.
+    if crate::managed::active() {
+        return Ok(DirectOutcome::fallback("managed diagnostics require Cargo"));
+    }
     let target_files = files.present;
     let extra_args = own_lints.unwrap_or_default();
     if !extra_args.is_empty() && !extra_args_are_lint_only(extra_args) {
@@ -14356,7 +14361,7 @@ fn run_cargo_once(
     let cargo = if want_clippy { "clippy" } else { "check" };
     crate::why::event("diag", &format!("Cargo {cargo} all_targets={all_targets}"));
     let mut captured = run(None)?;
-    if !captured.0.success() && incremental_ice(&captured.1, true) {
+    if !crate::managed::active() && !captured.0.success() && incremental_ice(&captured.1, true) {
         crate::command::log(
             "diag",
             "Cargo reported an incremental compiler error, retrying with fresh state",

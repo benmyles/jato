@@ -377,3 +377,234 @@ fn damage_to_a_restored_program_does_not_reach_the_record() {
     assert_eq!(digest(), original);
     assert_eq!(success(&mut Command::new(program)).stdout, b"intact");
 }
+
+#[test]
+fn a_changed_dependency_rebuilds_its_reader_and_reuses_its_sibling() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    let manifest = root.join("Cargo.toml");
+    let mut contents = fs::read_to_string(&manifest).unwrap();
+    contents.push_str("[dependencies]\n");
+    for name in ["left", "right"] {
+        let path = root.join(name);
+        fs::create_dir_all(path.join("src")).unwrap();
+        fs::write(
+            path.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        )
+        .unwrap();
+        fs::write(path.join("src/lib.rs"), "pub const VALUE: u32 = 1;").unwrap();
+        contents.push_str(&format!("{name} = {{ path = '{name}' }}\n"));
+    }
+    fs::write(manifest, contents).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() {print!("{}", left::VALUE + right::VALUE);}"#,
+    )
+    .unwrap();
+    success(command(&root, env!("CARGO")).arg("generate-lockfile"));
+    let compile = || {
+        let out = success(
+            jato(&root)
+                .env("JATO_LOG", "debug")
+                .args(["managed", "build", "--locked", "-q"]),
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let value = || success(&mut Command::new(target(&root).join("debug/app"))).stdout;
+    compile();
+    assert_eq!(value(), b"2");
+    let repeat = compile();
+    assert!(repeat.contains("[cargo] hit"), "{repeat}");
+    let source = root.join("left/src/lib.rs");
+    let date = fs::metadata(&source).unwrap().modified().unwrap();
+    fs::write(&source, "pub const VALUE: u32 = 2;").unwrap();
+    File::open(source).unwrap().set_modified(date).unwrap();
+    let edit = compile();
+    assert!(edit.contains("[right] hit"), "{edit}");
+    for name in ["cargo", "app", "left"] {
+        assert!(!edit.contains(&format!("[{name}] hit")), "{edit}");
+    }
+    assert_eq!(value(), b"3");
+    let repeat = compile();
+    assert!(repeat.contains("[cargo] hit"), "{repeat}");
+}
+
+#[test]
+fn shared_view_restores_another_checkout_and_replans_a_backdated_edit() {
+    use std::io::Write;
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() {print!("one {}", env!("CARGO_MANIFEST_DIR"));}"#,
+    )
+    .unwrap();
+    success(command(&root, env!("CARGO")).arg("generate-lockfile"));
+    let other = temp.path().join("other workspace");
+    fs::create_dir_all(other.join("src")).unwrap();
+    for name in ["Cargo.toml", "Cargo.lock", "src/main.rs"] {
+        fs::copy(root.join(name), other.join(name)).unwrap();
+    }
+    let compile = |wd: &Path| {
+        let out = jato(wd)
+            .env("JATO_LOG", "debug")
+            .env("PWD", wd)
+            .args(["managed", "--shared", "build", "--locked", "-q"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() && log.contains("needs Linux user and mount namespaces") {
+            assert!(
+                log.contains("Operation not permitted")
+                    || log.contains("Permission denied")
+                    || log.contains("Function not implemented"),
+                "{log}"
+            );
+            return None;
+        }
+        assert!(out.status.success(), "{log}");
+        Some(log.into_owned())
+    };
+    let Some(first) = compile(&root) else { return };
+    assert!(!first.contains("[cargo] hit"), "{first}");
+    let program = |wd: &Path| target(wd).join("debug/app");
+    let said =
+        |wd: &Path| String::from_utf8(success(&mut Command::new(program(wd))).stdout).unwrap();
+    let original = said(&root);
+    assert!(
+        original.starts_with("one ") && original.ends_with("/work"),
+        "{original}"
+    );
+    let log = compile(&other).unwrap();
+    assert!(log.contains("[cargo] hit"), "{log}");
+    assert_ne!(target(&root), target(&other));
+    assert_eq!(said(&other), original);
+    let source = other.join("src/main.rs");
+    let mut file = File::options().write(true).open(source).unwrap();
+    let date = file.metadata().unwrap().modified().unwrap();
+    file.write_all(br#"fn main() {print!("two {}", env!("CARGO_MANIFEST_DIR"));}"#)
+        .unwrap();
+    file.set_modified(date).unwrap();
+    drop(file);
+    let log = compile(&other).unwrap();
+    assert!(!log.contains("[cargo] hit"), "{log}");
+    assert_eq!(said(&other), original.replacen("one ", "two ", 1));
+    assert_eq!(said(&root), original);
+    let ordinary = success(jato(&root).args(["managed", "run", "-q"]));
+    assert_eq!(
+        ordinary.stdout,
+        format!("one {}", root.display()).as_bytes()
+    );
+    let shared = success(jato(&root).args(["managed", "--shared", "run", "-q"]));
+    assert_eq!(shared.stdout, original.as_bytes());
+}
+
+#[test]
+fn managed_diagnostics_require_cargo_even_with_an_ordinary_plan() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    success(jato(&root).arg("check"));
+    let incomplete = jato(&root)
+        .args(["managed", "diag", "--no-fallback", "--json", "src/main.rs"])
+        .output()
+        .unwrap();
+    assert_eq!(incomplete.status.code(), Some(2), "{incomplete:?}");
+    assert!(
+        String::from_utf8_lossy(&incomplete.stdout).contains("managed diagnostics require Cargo")
+    );
+    let ok = success(
+        jato(&root)
+            .env("JATO_MANAGED", "1")
+            .args(["diag", "--json", "src/main.rs"]),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(report["compiler_check"], "passed", "{report}");
+    assert!(target(&root).join("debug").is_dir());
+    fs::write(root.join("src/main.rs"), "fn main(){ missing(); }").unwrap();
+    let err = jato(&root)
+        .args(["managed", "diag", "--json", "src/main.rs"])
+        .output()
+        .unwrap();
+    assert!(!err.status.success());
+    assert!(
+        String::from_utf8_lossy(&err.stdout).contains("missing"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn managed_commands_keep_caller_targets_and_configured_build_dirs_untouched() {
+    let temp = project();
+    let root = temp.path().join("project");
+    let other = temp.path().join("outside");
+    fs::create_dir(&other).unwrap();
+    let compile = || {
+        let mut cmd = build(&root, "managed");
+        cmd.env("CARGO_TARGET_DIR", &other)
+            .env("CARGO_BUILD_TARGET_DIR", &other)
+            .env("CARGO_BUILD_BUILD_DIR", &other);
+        cmd
+    };
+    success(&mut compile());
+    let published = target(&root);
+    check(&published, "managed");
+    success(compile().arg("--help"));
+    for args in [
+        vec!["--target-dir", "../outside"],
+        vec!["--config", "build.build-dir='../outside'"],
+        vec!["--config=build.target-dir='../outside'"],
+    ] {
+        let refused = compile().args(&args).output().unwrap();
+        assert!(!refused.status.success(), "{args:?}");
+        check(&published, "managed");
+    }
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+}
+
+#[test]
+fn a_temporary_compiler_probe_is_internal_to_the_managed_build() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::write(root.join("probe.rs"), "pub fn value(){}").unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("try");
+    fs::create_dir(&dir).unwrap();
+    let result = Command::new(env::var_os("RUSTC_WRAPPER").unwrap())
+        .arg(env::var_os("RUSTC").unwrap())
+        .args(["--crate-type=lib", "--emit=dep-info,metadata", "--out-dir"])
+        .arg(&dir).arg("probe.rs").output().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    println!("cargo:rerun-if-changed=probe.rs");
+}"#,
+    )
+    .unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    success(command(&root, env!("CARGO")).arg("generate-lockfile"));
+    let run = || {
+        jato(&root)
+            .env("JATO_LOG", "debug")
+            .args(["managed", "build", "-q"])
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert!(first.status.success(), "{first:?}");
+    let second = run();
+    assert!(
+        second.status.success() && String::from_utf8_lossy(&second.stderr).contains("[cargo] hit"),
+        "first {}\nsecond {}",
+        String::from_utf8_lossy(&first.stderr),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    fs::write(root.join("probe.rs"), "invalid syntax").unwrap();
+    assert!(!run().status.success());
+}

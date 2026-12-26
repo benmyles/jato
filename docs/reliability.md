@@ -28,9 +28,8 @@ chance or external services need live execution without caching.
 - [x] Restore from an immutable record into independent writable files.
 - [x] Prevent an existing target, earlier failure or different selection from lending unverified freshness.
 - [x] Exercise empty, edited, failed, interrupted and concurrent builds on real projects.
-
-- [ ] Give self-contained worktrees a common view while keeping their output directories physically separate.
-- [ ] Prove sharing with a second checkout and a divergent backdated edit.
+- [x] Give self-contained worktrees a common view while keeping their output directories physically separate.
+- [x] Prove sharing with a second checkout and a divergent backdated edit.
 
 ## 3. Decide what can be reused
 
@@ -44,8 +43,9 @@ chance or external services need live execution without caching.
 
 ## 4. Test sequences and failure recovery
 
-- [ ] Compare multiple command histories to Cargo in independent targets.
-- [ ] Include upgrades, backdated edits, script inputs, test environments and tool changes.
+- [x] Compare multiple command histories to Cargo in independent targets.
+- [x] Include upgrades, backdated edits, script inputs, test environments and tool changes.
+- [x] Require an unchanged sibling crate to hit when a backdated change rebuilds its dependent.
 - [ ] Verify isolation, race handling, bounded storage and cleanup.
 - [ ] Test on both sides of a cache hit, with a missing prerequisite and a damaged one.
 - [ ] Measure the cost of conservative decisions on representative edit loops.

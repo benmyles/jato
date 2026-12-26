@@ -3201,18 +3201,13 @@ fn compilers_share_results_across_process_umasks() {
     // Plain Cargo that only starts Jato's wrapper also shares across umasks.
     let misses_before = p4.count("miss");
     let hits_before = p4.count("hit");
-    let mut plain = Command::new(env!("CARGO"));
+    // Give both compilers the same environment, including the absence
+    // of the test runner's RUST_TEST_THREADS.
+    let mut plain = p4.command_with(env!("CARGO").as_ref(), &root4);
     plain
-        .current_dir(&root4)
-        .env("CARGO_HOME", p4.temp.path().join("cargo"))
         .env("CARGO_TARGET_DIR", p4.temp.path().join("dir4/t-wrapper"))
-        .env("CARGO_NET_OFFLINE", "true")
         .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"))
-        .env("JATO_CACHE_DIR", p4.temp.path().join("cache"))
-        .env("JATO_BUSY", "0")
-        .env("JATO_EDIT_WINDOW", "0")
-        .env("JATO_LOAD_AWARE", "0")
-        .env("JATO_STATE_MIN_MS", "0")
+        .env("JATO_SEED", "0")
         .env("JATO_LOG", "debug")
         .args(["check", "-q"]);
     unsafe {
@@ -58691,6 +58686,21 @@ fn a_large_program_is_compressed_in_its_place_while_a_later_build_runs() {
     };
     let now = [("JATO_PACK_PROGRAMS", "1"), ("JATO_PACK_PROGRAMS_AGE", "0")];
     build("0", &now);
+    let btrfs = filesystem(&program) == "btrfs";
+    if btrfs {
+        // The system linker may leave a program Btrfs has already
+        // compressed, especially when less than a fifth of the disk is
+        // free. Give this program the reserved space mold writes into,
+        // keeping both names Cargo gave it and its modification time.
+        use rustix::fs::{FallocateFlags, fallocate};
+        use std::io::Write;
+        let modified = fs::metadata(&program).unwrap().modified().unwrap();
+        let bytes = fs::read(&program).unwrap();
+        let mut file = fs::File::create(&program).unwrap();
+        fallocate(&file, FallocateFlags::empty(), 0, bytes.len() as u64).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.set_modified(modified).unwrap();
+    }
     let made = fs::metadata(&program).unwrap();
     assert!(made.len() >= 64 << 20);
     // What Btrfs has not written yet it writes as it was going to.
@@ -58702,7 +58712,7 @@ fn a_large_program_is_compressed_in_its_place_while_a_later_build_runs() {
     assert_eq!(p.count("programs_packed"), 0, "{events}");
     for turn in 1.. {
         let events = build(&format!("3 {turn}"), &now);
-        if filesystem(&p.root) != "btrfs" {
+        if !btrfs {
             assert_eq!(p.count("programs_packed"), 0, "{events}");
             return;
         }
@@ -58714,9 +58724,11 @@ fn a_large_program_is_compressed_in_its_place_while_a_later_build_runs() {
     assert_eq!(p.count("programs_packed"), 1, "{}", p.stats());
     assert_eq!(p.count("programs_packed_bytes"), made.len());
     let packed = fs::metadata(&program).unwrap();
+    assert_eq!(packed.ino(), made.ino());
+    assert_eq!(packed.modified().unwrap(), made.modified().unwrap());
     assert_eq!(
-        (packed.ino(), packed.mtime_nsec(), packed.ctime_nsec()),
-        (made.ino(), made.mtime_nsec(), made.ctime_nsec())
+        (packed.ctime(), packed.ctime_nsec()),
+        (made.ctime(), made.ctime_nsec())
     );
     // It is what it was to whoever goes by it, and once is enough.
     let events = build("3 last", &now);
@@ -72477,16 +72489,8 @@ pub fn target_len(_: TokenStream) -> TokenStream {
     let c5 = p.temp.path().join("c5-wrapper-only-dir");
     make_app(&c5, false);
     let misses_wrap = p.count("miss");
-    let mut wrap = Command::new(env!("CARGO"));
-    wrap.current_dir(&c5)
-        .env("CARGO_HOME", p.temp.path().join("cargo"))
-        .env("CARGO_TARGET_DIR", c5.join("target"))
-        .env("JATO_CACHE_DIR", p.temp.path().join("cache"))
-        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"))
-        .env("CARGO_NET_OFFLINE", "true")
-        .env("JATO_WHOLE_BUILDS", "0")
-        .env("JATO_EDIT_WINDOW", "0")
-        .env("JATO_BUSY", "0");
+    let mut wrap = p.command_with(env!("CARGO").as_ref(), &c5);
+    wrap.env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato"));
     let out5 = success(wrap.args(["run", "-q"]));
     assert_eq!(String::from_utf8_lossy(&out5.stdout).trim(), "42:99");
     assert_eq!(

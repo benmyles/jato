@@ -3913,6 +3913,25 @@ mod imp {
                 name.strip_prefix(b"/proc/self/fd/")
                     .and_then(|s| std::str::from_utf8(s).ok()?.parse::<i32>().ok())
             };
+            let same_file = |fd: i32, meta: &fs::Metadata| {
+                fs::metadata(format!("/proc/{tid}/fd/{fd}"))
+                    .is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+            };
+            // Where a hard link would cross a mount, rustc copies an
+            // object into its private state, including the permissions.
+            // Writes there are deliberately ignored. The mode is private
+            // too only where no link leads outside or gives it another name.
+            if let Some(dir) = &self.config.state
+                && path != *dir
+                && path.starts_with(dir)
+                && self.ignored(&path)
+                && let Some(meta) = crate::target_cleanup::link_free_metadata(&path)
+                && meta.is_file()
+                && meta.nlink() == 1
+                && descriptor.is_none_or(|fd| same_file(fd, &meta))
+            {
+                return;
+            }
             if flags & !(AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW as u32) == 0
                 && mode & 0o7000 == 0
                 && let Some(a) = self.report.paths.get(&path)
@@ -3925,10 +3944,7 @@ mod imp {
                 // An unsuccessful O_TRUNC or rename may have left the
                 // original file exactly where it was.
                 && !a.stamp.is_some_and(|old| old.same_contents(&Stamp::of(&meta)))
-                && descriptor.is_none_or(|fd| {
-                    fs::metadata(format!("/proc/{tid}/fd/{fd}"))
-                        .is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
-                })
+                && descriptor.is_none_or(|fd| same_file(fd, &meta))
             {
                 return self.touch_ref(
                     &path,
@@ -5573,6 +5589,52 @@ mod imp {
         assert!(child.wait().unwrap().success());
         assert!(!zombie);
         assert!(!may_still_run(pid));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_mode_change_in_private_state_requires_a_file_confined_to_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = root.join("private");
+        let cache = root.join("other-ignored");
+        fs::create_dir(&state).unwrap();
+        fs::create_dir(&cache).unwrap();
+        let private = state.join("object");
+        let external = cache.join("object");
+        fs::write(&private, "private").unwrap();
+        fs::write(&external, "another").unwrap();
+        let accepted = |path: &Path| {
+            let config = Config {
+                state: Some(state.clone()),
+                ignore: vec![state.clone(), cache.clone()],
+                ..Default::default()
+            };
+            let mut named = State::new(config.clone(), None, None).whole;
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            named.chmod(
+                std::process::id(),
+                libc::AT_FDCWD,
+                Some(name.as_ptr() as u64),
+                0o711,
+                0,
+            );
+            let mut tracker = State::new(config, None, None).whole;
+            let file = fs::File::open(path).unwrap();
+            tracker.chmod(std::process::id(), file.as_raw_fd(), None, 0o711, 0);
+            assert_eq!(
+                named.report.incomplete.is_none(),
+                tracker.report.incomplete.is_none()
+            );
+            tracker.report.incomplete.is_none()
+        };
+        assert!(accepted(&private));
+        assert!(!accepted(&external));
+        assert!(!accepted(&state));
+        std::os::unix::fs::symlink(&cache, state.join("linked")).unwrap();
+        assert!(!accepted(&state.join("linked/object")));
+        fs::hard_link(&private, root.join("public")).unwrap();
+        assert!(!accepted(&private));
     }
 
     #[cfg(test)]

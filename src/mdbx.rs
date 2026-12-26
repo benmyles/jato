@@ -112,8 +112,8 @@ unsafe extern "C" {
     fn jato_mdbx_is_unusable_handle(rc: c_int) -> c_int;
     #[cfg(test)]
     fn jato_mdbx_test_close_as_before(on: c_int);
-    #[cfg(test)]
-    fn jato_mdbx_test_linger(ms: std::ffi::c_uint);
+    #[cfg(all(test, target_os = "linux"))]
+    fn jato_mdbx_test_linger(pause: extern "C" fn());
     fn jato_mdbx_is_readers_full(rc: c_int) -> c_int;
 }
 
@@ -300,13 +300,6 @@ fn apart(tries: u32) -> std::time::Duration {
 #[cfg(test)]
 pub(crate) fn close_as_an_earlier_jato(on: bool) {
     unsafe { jato_mdbx_test_close_as_before(i32::from(on)) }
-}
-
-/// Take that long over every close, between giving up the locks and
-/// unmapping the data file.
-#[cfg(test)]
-pub(crate) fn linger_in_closing(ms: u32) {
-    unsafe { jato_mdbx_test_linger(ms) }
 }
 
 /// Shared handle to an open `libmdbx` environment. Cloning is cheap (`Arc`).
@@ -1430,22 +1423,30 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn two_can_open_an_index_that_its_last_user_is_still_unmapping() {
-        use std::io::Write;
+        use std::io::{Read, Write};
+        use std::os::fd::{AsFd, OwnedFd};
+        use std::os::unix::net::UnixStream;
         use std::process::{Command, Stdio};
+        use std::time::Duration;
+
         const CHILD: &str = "JATO_TEST_OPENS_WHILE_UNMAPPED";
-        const LINGER: u64 = 1500;
-        let wait_for = |path: &Path| {
-            let since = std::time::Instant::now();
-            while !path.exists() {
-                assert!(since.elapsed().as_secs() < 30, "{}", path.display());
-                std::hint::spin_loop();
+
+        // Each child has one socket to the parent on stdin. No Rust
+        // panic may cross the native close that calls this function.
+        extern "C" fn pause() {
+            let exchange = || -> std::io::Result<()> {
+                let mut socket = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+                socket.write_all(b"!")?;
+                socket.read_exact(&mut [0])
+            };
+            if let Err(error) = exchange() {
+                eprintln!("waiting for the other index users: {error}");
+                std::process::exit(5);
             }
-        };
-        if let Some(spec) = std::env::var_os(CHILD) {
-            let spec = spec.into_string().unwrap();
-            let (dir, role) = spec.split_once('\n').unwrap();
-            let dir = Path::new(dir);
-            let path = dir.join("index-v3.mdbx");
+        }
+
+        if let Ok(role) = std::env::var(CHILD) {
+            let path = std::env::current_dir().unwrap().join("index-v3.mdbx");
             if let Some(how) = role.strip_prefix("closes") {
                 close_as_an_earlier_jato(how == "-as-before");
                 let env = Env::open(&path, Geometry::default()).unwrap();
@@ -1453,75 +1454,74 @@ mod tests {
                 let dbi = rw.open_or_create_db("t").unwrap();
                 rw.put(dbi, b"kept", b"yes").unwrap();
                 rw.commit().unwrap();
-                linger_in_closing(LINGER as u32);
-                fs::write(dir.join("closing"), "").unwrap();
+                unsafe { jato_mdbx_test_linger(pause) };
                 drop(env);
-                fs::write(dir.join("closed"), "").unwrap();
                 return;
             }
-            fs::write(dir.join(format!("ready-{role}")), "").unwrap();
-            wait_for(&dir.join("go"));
-            let opened = Env::open(&path, Geometry::default()).and_then(|env| {
-                let still = !dir.join("closed").exists();
-                let ro = env.begin_ro()?;
-                let dbi = ro.open_db("t")?;
-                Ok((still, ro.exists(dbi, b"kept")?, opened_again()))
-            });
-            match opened {
-                Ok((still, true, again)) => {
-                    fs::write(dir.join(format!("said-{role}")), format!("{still} {again}"))
-                        .unwrap();
-                }
-                other => {
-                    let _ = writeln!(std::io::stderr(), "opener {role}: {other:?}");
-                    std::process::exit(5);
-                }
+
+            let retry = role == "retry";
+            if retry {
+                // libmdbx closes its failed first attempt before returning
+                // EAGAIN. Wait there for the earlier user to unmap.
+                unsafe { jato_mdbx_test_linger(pause) };
+            }
+            let env = Env::open(&path, Geometry::default()).unwrap();
+            let ro = env.begin_ro().unwrap();
+            let dbi = ro.open_db("t").unwrap();
+            assert_eq!(ro.get(dbi, b"kept").unwrap(), Some(b"yes".as_slice()));
+            assert_eq!(opened_again() > 0, retry);
+            if !retry {
+                // Both readers must be in while the mapping still exists.
+                pause();
             }
             return;
         }
+
         for earlier in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path();
             let start = |role: &str| {
-                Command::new(std::env::current_exe().unwrap())
+                let (socket, peer) = UnixStream::pair().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let child = Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
                         "mdbx::tests::two_can_open_an_index_that_its_last_user_is_still_unmapping",
                     ])
-                    .env(CHILD, format!("{}\n{role}", dir.display()))
+                    .current_dir(dir)
+                    .env(CHILD, role)
+                    .stdin(Stdio::from(OwnedFd::from(peer)))
                     .stdout(Stdio::null())
                     .spawn()
-                    .unwrap()
+                    .unwrap();
+                (child, socket)
             };
-            let openers = ["1", "2"].map(&start);
-            for role in ["1", "2"] {
-                wait_for(&dir.join(format!("ready-{role}")));
-            }
-            let mut last = start(if earlier {
+            let (mut last, mut closing) = start(if earlier {
                 "closes-as-before"
             } else {
                 "closes"
             });
-            wait_for(&dir.join("closing"));
-            // The locks go in a moment. The mapping stays for a while.
-            std::thread::sleep(std::time::Duration::from_millis(LINGER / 5));
-            fs::write(dir.join("go"), "").unwrap();
-            for mut opener in openers {
+            closing.read_exact(&mut [0]).unwrap();
+            // Keep the first lock byte shared as it is when two openers
+            // meet, even when the scheduler runs them one at a time.
+            let lock = fs::File::open(dir.join("index-v3.mdbx-lck")).unwrap();
+            crate::ofd_lock::fcntl_ofd_type(&lock, libc::F_OFD_SETLK, libc::F_RDLCK as _, 0)
+                .unwrap();
+            let mut readers = [(); 2].map(|()| start(if earlier { "retry" } else { "read" }));
+            for (_, socket) in &mut readers {
+                socket.read_exact(&mut [0]).unwrap();
+            }
+            drop(lock);
+            closing.write_all(b"!").unwrap();
+            assert!(last.wait().unwrap().success());
+            for (mut reader, mut socket) in readers {
+                socket.write_all(b"!").unwrap();
                 assert!(
-                    opener.wait().unwrap().success(),
+                    reader.wait().unwrap().success(),
                     "closed as before: {earlier}"
                 );
-            }
-            assert!(last.wait().unwrap().success());
-            let said = ["1", "2"].map(|role| {
-                let said = fs::read_to_string(dir.join(format!("said-{role}"))).unwrap();
-                let (still, again) = said.split_once(' ').unwrap();
-                (still == "true", again.parse::<u32>().unwrap())
-            });
-            if earlier {
-                assert!(said.iter().any(|(_, again)| *again > 0), "{said:?}");
-            } else {
-                assert_eq!(said, [(true, 0); 2]);
             }
         }
     }

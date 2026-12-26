@@ -263,6 +263,15 @@ def selected(command):
     return BELOW[match.group(1)] if match else CRATES
 
 
+def actual_command(step):
+    # Plain Cargo (with or without a compiler wrapper) has no diag
+    # command. Judge its warning policy and output as the check it ran.
+    command = step["command"]
+    if step["how"] != "jato" and command.split()[0] == "diag":
+        return "check" + command[4:]
+    return command
+
+
 class Bench:
     def __init__(self, where, jato, env, places, locks=True):
         self.where, self.jato, self.extra = where, jato, env
@@ -380,10 +389,8 @@ class Bench:
             self.doubt[at] |= what != "info"
 
     def run(self, at, step):
-        words = step["command"].split()
+        words = actual_command(step).split()
         program = self.jato if step["how"] == "jato" else "cargo"
-        if words[0] == "diag" and step["how"] != "jato":
-            words[0] = "check"
         log = os.path.join(self.where, "log")
         if os.path.exists(log):
             os.remove(log)
@@ -420,7 +427,7 @@ class Bench:
         return self.judge(at, step, child.returncode, out, err)
 
     def judge(self, at, step, code, out, err):
-        state, command = self.states[at], step["command"]
+        state, command = self.states[at], actual_command(step)
         # Cargo goes by the times of files. A text that came back with its
         # old time can be taken for the one compiled last by Cargo alone.
         if self.doubt[at] and step["how"] != "jato":

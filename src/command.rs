@@ -27213,6 +27213,15 @@ pub fn waited(job: &Job, store: &mut Store, time: std::time::Duration) {
     }
 }
 
+/// Do not discover a workspace or read target markers for a declined
+/// command. It belongs to the script that invoked the wrapper, and all
+/// observations made here would be attributed to that script.
+fn managed_fallback(program: &OsStr, args: &[OsString]) -> Result<i32> {
+    let mut cmd = original(program, args);
+    cmd.env_remove("JATO_SESSION");
+    passthrough(cmd)
+}
+
 /// A compiler command that only this process is watching.
 fn wrap_alone(program: &OsStr, args: &[OsString]) -> Result<i32> {
     let job = Job::unit(Request::current(program, args)?, None);
@@ -27226,13 +27235,6 @@ fn wrap_alone(program: &OsStr, args: &[OsString]) -> Result<i32> {
 
 /// Look up, run and record a command that nothing else is watching.
 fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
-    // If the supervisor declined or went away, a separate cache hit
-    // could hide every input of this command from the enclosing build.
-    if admission::exact_only() {
-        let mut cmd = original(program, args);
-        cmd.env_remove("JATO_SESSION");
-        return passthrough(cmd);
-    }
     let mut store = match Store::open() {
         Ok(store) => store,
         Err(e) => {
@@ -27441,6 +27443,9 @@ pub fn wrap(program: &OsStr, args: &[OsString]) -> Result<i32> {
     {
         return Ok(code);
     }
+    if admission::exact_only() {
+        return managed_fallback(program, args);
+    }
     wrap_alone(program, args)
 }
 
@@ -27529,6 +27534,9 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
         && let Some(code) = crate::session::ask(&session, program, args, true)?
     {
         return Ok(code);
+    }
+    if admission::exact_only() {
+        return managed_fallback(program, args);
     }
     // Nothing supervises this build: Cargo is carrying out a few steps in
     // a target that is already built, or the build as a whole is not

@@ -21550,7 +21550,7 @@ __cold int env_open(MDBX_env *env, mdbx_mode_t mode) {
 }
 
 #if !defined(_WIN32) && !defined(_WIN64)
-extern unsigned jato_mdbx_lingers;
+extern void (*jato_mdbx_lingers)(void);
 #endif
 
 __cold int env_close(MDBX_env *env, bool resurrect_after_fork) {
@@ -21568,8 +21568,11 @@ __cold int env_close(MDBX_env *env, bool resurrect_after_fork) {
   int rc = rthc_remove(env);
   rthc_unlock();
 #if !defined(_WIN32) && !defined(_WIN64)
-  if (unlikely(jato_mdbx_lingers))
-    usleep(1000 * jato_mdbx_lingers);
+  if (unlikely(jato_mdbx_lingers)) {
+    void (*const linger)(void) = jato_mdbx_lingers;
+    jato_mdbx_lingers = nullptr;
+    linger();
+  }
 #endif
 
 #if MDBX_ENABLE_DBI_LOCKFREE
@@ -24947,9 +24950,9 @@ int lck_upgrade(MDBX_env *env, bool dont_wait) {
 
 /* Jato: for tests of what an earlier Jato leaves behind as it closes, and
  * of what others find while a process is between giving the locks up and
- * unmapping the data file: how long it stays there, in milliseconds. */
+ * unmapping the data file. */
 int jato_mdbx_closes_as_before;
-unsigned jato_mdbx_lingers;
+void (*jato_mdbx_lingers)(void);
 
 #if defined(JATO_MDBX_TRANSIENT_LCK) && defined(__linux__) && !MDBX_MMAP_NEEDS_JOLT
 /* Only used while holding both exclusive locks. The padding following

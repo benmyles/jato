@@ -337,14 +337,15 @@ pub(crate) fn compilers_go_by_the_selection(
     })
 }
 
-/// A compiler or workspace wrapper supplied in the environment or in
-/// Cargo's settings. The flags Clippy passes do not select a program.
-pub(crate) fn configured_compiler(
+/// A custom compiler or workspace wrapper in the environment or Cargo's
+/// settings. Clippy's flags alone do not select a different program.
+pub(crate) fn custom_compiler(
     env: &BTreeMap<OsString, OsString>,
     args: &[OsString],
     cwd: &Path,
+    own: impl Fn(&OsStr, &Path) -> bool,
 ) -> bool {
-    check_compilers(env, args, cwd, false, |_, _| false, |_| false)
+    check_compilers(env, args, cwd, false, own, |_| false)
 }
 
 fn check_compilers(
@@ -479,9 +480,15 @@ mod tests {
         let configured = |args: &[&str]| {
             let env = BTreeMap::from([("CLIPPY_ARGS".into(), "--no-deps".into())]);
             let args: Vec<_> = args.iter().map(OsString::from).collect();
-            configured_compiler(&env, &args, home.path())
+            custom_compiler(&env, &args, home.path(), |name, _| {
+                name == "/toolchain/bin/rustc"
+            })
         };
         assert!(!configured(&["check", "--config", "build.jobs=1"]));
+        assert!(!configured(&[
+            "check",
+            "--config=build.rustc='/toolchain/bin/rustc'"
+        ]));
         assert!(!configured(&[
             "check",
             "--config=build.rustflags=['--cfg=rustc']"
