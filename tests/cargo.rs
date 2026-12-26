@@ -1577,6 +1577,57 @@ fn why_reads_build_history_without_waiting_for_a_place() {
 }
 
 #[test]
+fn a_whole_build_counts_its_parallel_input_reads() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            for i in 0..640 {
+                assert_eq!(std::fs::read(format!("items/{i}")).unwrap(), b"checked");
+            }
+        }"#,
+    );
+    for i in 0..640 {
+        write(p.root.join(format!("items/{i}")), "checked");
+    }
+    let (_, log) = run_as_asked(
+        &p,
+        &p.root,
+        &["build", "-q"],
+        &[("JATO_CACHE_SCRIPTS", "0")],
+    );
+    let line = log
+        .lines()
+        .find(|line| line.contains("whole-build recording "))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        (1..=16).contains(&recording_field(line, "in_workers=")),
+        "{line}"
+    );
+    assert!(recording_field(line, "in_files=") >= 640, "{line}");
+    assert!(recording_field(line, "in_bytes=") >= 640 * 7, "{line}");
+    for field in [
+        "in_readers_ms=",
+        "in_mean_ms=",
+        "in_max_ms=",
+        "in_max_file_ms=",
+        "in_max_stamps_ms=",
+        "in_max_put_ms=",
+        "in_classify_ms=",
+    ] {
+        recording_field(line, field);
+    }
+    assert!(
+        !log.lines()
+            .any(|line| line.contains("unit recording ") && line.contains("in_paths_ms="))
+    );
+}
+
+#[test]
 fn a_whole_build_discards_its_private_names_in_one_batch() {
     if !observes() {
         return;

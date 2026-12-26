@@ -5157,8 +5157,14 @@ impl Store {
             }
         }
         if stamp.size <= TEXT_LIMIT {
-            let (digest, _, hashed) =
-                digest_small_placed(path, stamp, roots, &self.stamps, self.shared.as_deref())?;
+            let (digest, _, hashed) = digest_small_placed(
+                path,
+                stamp,
+                roots,
+                &self.stamps,
+                self.shared.as_deref(),
+                None,
+            )?;
             if hashed > 0 {
                 self.count("hashed_bytes", hashed);
             }
@@ -5797,6 +5803,7 @@ fn digest_small_placed(
     roots: &Roots,
     stamps: &StampCache,
     shared: Option<&SharedStamps>,
+    timing: Option<&CheckTimes>,
 ) -> io::Result<CheckDigest> {
     let dep = path
         .file_name()
@@ -5810,6 +5817,7 @@ fn digest_small_placed(
         return Ok((placed, None, 0));
     }
 
+    let read = timing.map(CheckTimes::reading);
     let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -5832,8 +5840,11 @@ fn digest_small_placed(
     } else {
         raw
     };
+    drop(read);
+    let writing = timing.map(CheckTimes::writing);
     stamps.put(&key(&raw), placed);
     stamps.put(&stamp, raw);
+    drop(writing);
     if let Some(sh) = shared {
         sh.put(stamp, raw);
     }
@@ -5909,12 +5920,51 @@ pub fn digest_for_check(
     stamps: &StampCache,
     shared: Option<&SharedStamps>,
 ) -> io::Result<CheckDigest> {
+    timed_digest_for_check(path, stamp, in_target, roots, stamps, shared, None)
+}
+
+// Time opening, reading and hashing separately from consulting and
+// updating the stamp caches. A write to the mapped file can block.
+#[derive(Default)]
+pub struct CheckTimes {
+    pub file: std::cell::Cell<Duration>,
+    pub put: std::cell::Cell<Duration>,
+}
+
+impl CheckTimes {
+    fn reading(&self) -> Elapsed<'_> {
+        Elapsed(&self.file, std::time::Instant::now())
+    }
+
+    fn writing(&self) -> Elapsed<'_> {
+        Elapsed(&self.put, std::time::Instant::now())
+    }
+}
+
+struct Elapsed<'a>(&'a std::cell::Cell<Duration>, std::time::Instant);
+
+impl Drop for Elapsed<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + self.1.elapsed());
+    }
+}
+
+pub fn timed_digest_for_check(
+    path: &Path,
+    stamp: Stamp,
+    in_target: bool,
+    roots: &Roots,
+    stamps: &StampCache,
+    shared: Option<&SharedStamps>,
+    timing: Option<&CheckTimes>,
+) -> io::Result<CheckDigest> {
     let recall =
         |s: &Stamp| -> Option<Digest> { shared.and_then(|sh| sh.get(s)).or_else(|| stamps.get(s)) };
     let save = |s: Stamp, d: Digest| {
         if let Some(sh) = shared {
             sh.put(s, d);
         }
+        let _writing = timing.map(CheckTimes::writing);
         stamps.put(&s, d);
     };
     if in_target {
@@ -5933,7 +5983,11 @@ pub fn digest_for_check(
                 save(tagged, rlib_digest);
                 return Ok((rlib_digest, Some((tagged, rlib_digest)), 0));
             }
-            if let Some((digest, read)) = scan::digest_rlib(path)? {
+            let rlib = {
+                let _read = timing.map(CheckTimes::reading);
+                scan::digest_rlib(path)?
+            };
+            if let Some((digest, read)) = rlib {
                 if !stamp.same_contents(&read) {
                     return Err(io::Error::other("file changed while it was read"));
                 }
@@ -5943,19 +5997,24 @@ pub fn digest_for_check(
                 };
                 save(learned, digest);
                 if let Some(raw_digest) = recall(&read).or_else(|| recall(&stamp)) {
+                    let _writing = timing.map(CheckTimes::writing);
                     stamps.put(&crate::stamps::rlib_by_raw_key(&raw_digest), digest);
                 }
                 return Ok((digest, Some((learned, digest)), stamp.size));
             }
         }
         if stamp.size <= TEXT_LIMIT {
-            return digest_small_placed(path, stamp, roots, stamps, shared);
+            return digest_small_placed(path, stamp, roots, stamps, shared, timing);
         }
     }
     if let Some(digest) = recall(&stamp) {
         return Ok((digest, None, 0));
     }
-    match scan::digest_file(path, &[]) {
+    let result = {
+        let _read = timing.map(CheckTimes::reading);
+        scan::digest_file(path, &[])
+    };
+    match result {
         Ok((digest, read, _)) => {
             if !stamp.same_contents(&read) {
                 return Err(io::Error::other("file changed while it was read"));

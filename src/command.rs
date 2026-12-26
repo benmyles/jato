@@ -19127,6 +19127,8 @@ fn scratch_tmpdir(
     had_ephemeral.then_some(tmp)
 }
 
+mod input_time;
+
 /// Consecutive wall times within a recording, including a final phase
 /// when verification or staging declined to publish. Normally only whole
 /// builds need the breakdown. A private trace includes individual units.
@@ -19134,6 +19136,7 @@ pub(crate) struct RecordMetrics {
     /// For successful native commands that could not be cached. Record
     /// the cause where it was observed, without inspecting diagnostic text.
     tool_decline: crate::stamps::Counter,
+    inputs: Option<Box<input_time::Inputs>>,
     phase: &'static str,
     since: Instant,
     fields: String,
@@ -19144,10 +19147,17 @@ impl RecordMetrics {
     pub(crate) fn new(phase: &'static str, since: Instant, enabled: bool) -> Self {
         Self {
             tool_decline: crate::stamps::Counter::tool_declined_other,
+            inputs: None,
             phase,
             since,
             fields: String::new(),
             enabled,
+        }
+    }
+
+    fn input_phase(&mut self, phase: &'static str) {
+        if let Some(inputs) = &mut self.inputs {
+            inputs.next(phase, Instant::now());
         }
     }
 
@@ -19166,12 +19176,13 @@ impl RecordMetrics {
         }
         use std::fmt::Write;
         let now = Instant::now();
-        let _ = write!(
-            self.fields,
-            " {}_ms={}",
-            self.phase,
-            now.duration_since(self.since).as_millis()
-        );
+        let elapsed = now.duration_since(self.since);
+        let _ = write!(self.fields, " {}_ms={}", self.phase, elapsed.as_millis());
+        if let Some(inputs) = self.inputs.take()
+            && (elapsed >= Duration::from_millis(500) || env::var_os("JATO_LOG").is_some())
+        {
+            inputs.report(now, &mut self.fields);
+        }
         self.since = now;
         self.phase = phase;
     }
@@ -19587,6 +19598,9 @@ fn record(
     if let Some(why) = &report.incomplete {
         timing.tool_decline = crate::stamps::Counter::tool_declined_incomplete;
         return Err(why.clone());
+    }
+    if parts.is_some() && timing.enabled {
+        timing.inputs = Some(Box::new(input_time::Inputs::new(timing.since)));
     }
     if let Some(why) = parts.and_then(|p| p.unusable.as_ref()) {
         return Err(why.clone());
@@ -20025,6 +20039,7 @@ fn record(
             );
         }
         start.keep_companions(&mut unused, &ran);
+        timing.input_phase("prune");
         // The directories that leaves empty go with it, the deepest
         // first.
         let cleanup = roots
@@ -20053,6 +20068,7 @@ fn record(
             }
         }
     }
+    timing.input_phase("paths");
     if let Some(start) = start {
         for (output, placed) in start.manifest.outputs.iter().zip(&start.placed) {
             if *placed && !gone.contains(&(output.root, output.path.clone())) {
@@ -20213,6 +20229,7 @@ fn record(
         })
         .collect();
     sort_observations(&mut paths);
+    timing.input_phase("readers");
     // For whole builds with tens of thousands of observed paths, parallelize
     // symlink_metadata / metadata / lock-free stamp lookup / digest / Cargo
     // dep-info reads across worker threads before the exact deterministic
@@ -20236,7 +20253,7 @@ fn record(
         let most = std::thread::available_parallelism().map_or(8, |n| n.get());
         let threads = most.clamp(2, 16);
         let each = paths.len().div_ceil(threads);
-        type PrepLane = (Vec<Option<PathPrep>>, u64);
+        type PrepLane = (Vec<Option<PathPrep>>, u64, input_time::Reader);
         let lanes: Vec<PrepLane> = std::thread::scope(|scope| {
             let handles: Vec<_> = paths
                 .chunks(each)
@@ -20246,6 +20263,8 @@ fn record(
                     let homes = &homes;
                     scope.spawn(move || {
                         let mut out = Vec::with_capacity(chunk.len());
+                        let start = Instant::now();
+                        let mut reader = input_time::Reader::start();
                         let mut hashed = 0u64;
                         for &(path, (access, root, rel)) in chunk {
                             let examined = !(access.written || access.removed || access.executed);
@@ -20263,7 +20282,7 @@ fn record(
                                 out.push(None);
                                 continue;
                             }
-                            let now = fs::symlink_metadata(path);
+                            let now = reader.metadata(|| fs::symlink_metadata(path));
                             let mut file_digest = None;
                             let mut watched_local = Vec::new();
                             let mut dep_error = None;
@@ -20279,7 +20298,11 @@ fn record(
                                         .and_then(OsStr::to_str)
                                         .unwrap_or_default();
                                     if name.starts_with("dep-") {
-                                        match fs::read(path).ok().and_then(|b| cargo_env_deps(&b)) {
+                                        match reader
+                                            .read(path)
+                                            .ok()
+                                            .and_then(|b| cargo_env_deps(&b))
+                                        {
                                             Some(names) => watched_local.extend(names),
                                             None => {
                                                 dep_error = Some(format!(
@@ -20289,7 +20312,7 @@ fn record(
                                             }
                                         }
                                     } else if matches!(name, "stdout" | "output")
-                                        && let Ok(printed) = fs::read(path)
+                                        && let Ok(printed) = reader.read(path)
                                     {
                                         watched_local.extend(script_env_deps(&printed));
                                     }
@@ -20301,7 +20324,8 @@ fn record(
                                     && !(root == roots::TARGET
                                         && rel == Path::new(".rustc_info.json"))
                                 {
-                                    file_digest = Some(match fs::metadata(path) {
+                                    let meta = reader.metadata(|| fs::metadata(path));
+                                    file_digest = Some(match meta {
                                         Err(_) => Err(format!(
                                             "{} went away while it ran",
                                             path.display()
@@ -20318,16 +20342,21 @@ fn record(
                                                     path.display()
                                                 ))
                                             } else {
-                                                match crate::cas::digest_for_check(
+                                                let checking = Instant::now();
+                                                let result = crate::cas::timed_digest_for_check(
                                                     path,
                                                     stamp,
                                                     root == roots::TARGET,
                                                     roots,
                                                     stamps,
                                                     shared_stamps,
-                                                ) {
-                                                    Ok((d, _learned, h)) => {
+                                                    Some(&reader.times),
+                                                );
+                                                reader.check_time += checking.elapsed();
+                                                match result {
+                                                    Ok((d, _, h)) => {
                                                         hashed += h;
+                                                        reader.hashed(h);
                                                         Ok(d)
                                                     }
                                                     Err(e) => {
@@ -20346,7 +20375,7 @@ fn record(
                                 dep_error,
                             }));
                         }
-                        (out, hashed)
+                        (out, hashed, reader.finish(start))
                     })
                 })
                 .collect();
@@ -20355,9 +20384,12 @@ fn record(
         .ok_or("an input recording worker failed")?;
         let mut all = Vec::with_capacity(paths.len());
         let mut hashed_bytes = 0u64;
-        for (p, h) in lanes {
+        for (p, h, reader) in lanes {
             all.extend(p);
             hashed_bytes += h;
+            if let Some(inputs) = &mut timing.inputs {
+                inputs.readers.push(reader);
+            }
         }
         if hashed_bytes > 0 {
             store.count("hashed_bytes", hashed_bytes);
@@ -20366,6 +20398,7 @@ fn record(
     } else {
         Vec::new()
     };
+    timing.input_phase("classify");
     for (idx, (path, (access, root, rel))) in paths.into_iter().enumerate() {
         // Cargo asks git which files a package has, in order to compare
         // their times with what it built. That is all it takes from a
@@ -21958,6 +21991,7 @@ fn record(
             }
         }
     }
+    timing.input_phase("merge");
     // Everything the parts wrote is this command's output too, and what
     // they depended on from outside is its input.
     let mut known: HashMap<Digest, &Output> = HashMap::new();
@@ -22672,6 +22706,7 @@ fn record(
                     carried_check.push((place.0, place.1.clone(), path));
                 }
             }
+            timing.input_phase("carried");
             let checked: Vec<Option<fs::Metadata>> = if carried_check.len() >= 256 {
                 let most = std::thread::available_parallelism().map_or(8, |n| n.get());
                 let threads = most.clamp(2, 16);
@@ -22697,6 +22732,7 @@ fn record(
                     .map(|(_, _, p)| fs::metadata(p).ok().filter(|m| m.is_file()))
                     .collect()
             };
+            timing.input_phase("finalize");
             carried_meta.reserve(carried_check.len());
             for ((root, rel, path), meta) in carried_check.into_iter().zip(checked) {
                 if let Some(meta) = meta {
@@ -23204,6 +23240,7 @@ fn record(
             target.join(rel).display()
         ));
     }
+    timing.input_phase("dirs");
     // Pre-index output directories once so listing filtering and checking are
     // O(1) instead of scanning all 14k outputs per listed directory.
     let mut dir_own: HashMap<(u8, &Path), HashSet<&OsStr>> = HashMap::new();

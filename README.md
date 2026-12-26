@@ -473,6 +473,10 @@ If a build takes a long time to return after Cargo finishes, find `post_cargo_ms
 
 Check `publish_build_ms` for the time to record the whole build. For concurrent builds, compare these phases with the index wait times and the time spent removing files after releasing the lock. The waits of different processes can overlap.
 
+When `inputs_ms` on the `whole-build recording` line reaches 500 ms, or whenever `JATO_LOG` is set, the same line breaks down that time. Compare `in_readers_ms` with `in_classify_ms` and `in_merge_ms` to see whether the build waited for parallel file checks, the ordered pass over observations or the merge with earlier results.
+
+For parallel checks, `in_files` and `in_bytes` count nonempty files hashed and dependency files read across the workers. Compare `in_mean_ms` and `in_max_ms` for uneven work. The slowest worker reports metadata calls, opening and hashing files, stamp checks and updates, and reads of dependency information. `in_max_put_ms` is the part of `in_max_stamps_ms` spent writing the mapped stamp cache. Where Linux supplies the figures, `in_main` and `in_max` also show CPU time, time ready to run, input blocks and major page faults for the caller and the slowest worker. These times overlap the work above.
+
 Once the cache is within its size limit, Jato can spare results smaller than 64 KiB while it searches for larger entries to free extra space. If the oldest entries are all small, Jato remembers where that run ends and rechecks the first 4,096 before seeking ahead.
 
 ### What a full cache gives up
