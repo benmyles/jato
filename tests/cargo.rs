@@ -12472,6 +12472,66 @@ fn main() {
 }
 
 #[test]
+fn a_script_finds_the_saved_compiler_answers_beside_its_own_files() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=flag");
+            let old = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("old");
+            println!("cargo:rustc-env=SEEN={}", old.is_file());
+            std::fs::write(old, "there").unwrap();
+            let other = std::fs::read_to_string("flag").unwrap() == "on"
+                && std::fs::read_to_string("target/.rustc_info.json")
+                    .unwrap_or_default().contains("another_answer");
+            println!("cargo:rustc-env=OTHER={other}");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("{} {}", env!("SEEN"), env!("OTHER")); }"#,
+    );
+    let flag = p.root.join("flag");
+    write(&flag, "off");
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env("CARGO_CACHE_RUSTC_INFO", "1")
+            .env("JATO_CACHE_SCRIPTS", "1");
+        cmd
+    };
+    let build = || {
+        success(command().args(["build", "--offline"]));
+        app_says(&p.root)
+    };
+    assert_eq!(build(), b"false false\n");
+    assert_eq!(build(), b"false false\n");
+    // The check adds answers without changing the compiler.
+    success(command().env("RUSTFLAGS", "--cfg=another_answer").args([
+        "check",
+        "--release",
+        "--offline",
+    ]));
+    assert!(
+        fs::read_to_string(p.root.join("target/.rustc_info.json"))
+            .unwrap()
+            .contains("another_answer")
+    );
+    write(&flag, "on");
+    // Cargo in place finds both. In an empty target it finds neither.
+    assert_eq!(build(), b"true true\n");
+    assert_eq!(build(), b"true true\n");
+    p.clean();
+    assert_eq!(build(), b"false false\n");
+}
+
+#[test]
 fn a_script_can_observe_the_top_level_compiler_cache() {
     if !observes() {
         return;
