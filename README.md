@@ -197,7 +197,7 @@ Each `cargo build`, `check` and `test` then says what Clippy says, and nothing i
 
 - `jato diag` checks by Clippy there, with or without `--clippy`, and goes on from what the last build left.
 - `jato run` starts a program that is up to date without asking Cargo.
-- With `CARGO_BUILD_WARNINGS=deny`, which Cargo 1.100 takes, a build fails on any warning, also on one of a crate that was up to date. Nothing is compiled again for it: repeat your last build that way to know whether its crates are free of lints.
+- With `CARGO_BUILD_WARNINGS=deny`, which Cargo 1.100 takes, a build fails on any warning, also on one of a crate that was up to date. Nothing is compiled again for it: repeat your last build that way to know whether its crates are free of lints. `jato diag` shows warnings and goes by no such setting: it fails on errors alone, unless you have the lints made errors (`jato diag --clippy -- -D warnings`).
 
 Clippy’s authors advise against its driver as a general replacement for rustc, because what it makes may not be optimized as expected. It is rustc with three settings changed: rustc’s own optimizations (MIR) are off, `format!` strings aren’t folded together, and debug builds don’t check raw pointers for null and alignment. That is fine for the builds of a development loop. Build what you ship, and the tests that decide whether you ship it, without the driver: `RUSTC_WORKSPACE_WRAPPER= cargo build --release`.
 

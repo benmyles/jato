@@ -1,12 +1,12 @@
 # Work journal
 
-## 2026-12-26 · Jato 0.22.341 · One copy of a compiler session
+## 2026-12-26 · Jato 0.22.340 · One copy of a compiler session
 
 In 24 hours the shared cache saved 8,350 compiler sessions and handed 102 to a compiler. Another target directory supplied a session 9,870 times. Once a target directory says which command saved a session, the recorder now leaves it there. Removing that directory can cost the next edit its head start.
 
 On Olo, after an edit to one assertion and a link of the 1.01 GB test program, packing 2.72 GB of state took 2.58 and 3.05 seconds. In two alternating pairs the mean wait for the last recorders fell from 4.59 to 2.20 seconds, the wait from Cargo’s exit to the reply from 6.43 to 5.34. On a generated library with a 603 MB test program the medians over four pairs fell from 3.09 to 0.28 and from 3.14 to 1.04 seconds. One stripped binary per project switched on the successful note, with `JATO_KEEP_FOR=0` and `JATO_RETAIN=0`. Each measured build compiled one crate in place and was recorded.
 
-## 2026-12-26 · Jato 0.22.341 · Counting incremental files while Cargo runs
+## 2026-12-26 · Jato 0.22.340 · Counting incremental files while Cargo runs
 
 In seven hours on 0.22.338, Olo’s commands spent 681 seconds scanning incremental state and 162 seconds removing it. ShiftUp’s spent 435 and 148 seconds. In 577 of 582 scans after Cargo, Cargo itself had run longer than the scan took.
 
@@ -16,7 +16,7 @@ Four alternating pairs of edits to a Cargo library, with 144 existing sessions o
 
 Whole hits spent 31 seconds sweeping Olo’s targets and 102 seconds on ShiftUp’s. With disk space to spare a hit leaves sweeping for the next build, up to a grace period or an hour since the last sweep, whichever comes first. A hit that skips the sweep leaves that time alone. An explicit interval still applies to every command.
 
-## 2026-12-26 · Jato 0.22.341 · Carrying an earlier build’s inputs in order
+## 2026-12-26 · Jato 0.22.340 · Carrying an earlier build’s inputs in order
 
 Mark the inputs of retained compilers and the probes Cargo still needs, then merge them in the earlier record’s path order. Those paths form a sorted run when the new record orders all its inputs. Each name still takes its compiler observations first, then Cargo’s probe, then its other readers.
 
@@ -38,6 +38,10 @@ Findings (the shared host of the entries below, a workspace of 157 packages with
 - 31 of 517 builds within 48 hours failed. The build after a failed one started over, with all scripts: 155 s.
 - On this toolchain Cargo hands a compiler two files for each library, the archive and its description. An edited run and a single test of a patched dependency went to Cargo for that each time. The whole suite ran on this toolchain for the first time: 850 of 864 tests passed. Most of the others showed faults of this version or expected what an older Cargo does.
 - In a sequence of checks, Clippy, test builds and builds on nightly, the nineteenth command, Clippy after a check and a second edit, asked Cargo to compile three crates. Cargo alone asked for two. The check had changed Cargo’s saved compiler answers and ten files of the two units the edit invalidated were gone. Checking both together kept the macro and the build script. Clippy asked for the same two crates and left the same file names as Cargo alone. On Rust 1.89 the check opened both its own and Clippy’s macro library in `deps`. With both in its record it could be put back in an empty target.
+
+- A rule new in this version left every build of that workspace unrecorded, and no test showed it: a script there gives the programs it writes the time of `invoked.timestamp`, the note Cargo puts beside each script and each compilation. The rule keeps a file that both Cargo and another program examined as an input. This note holds the same 48 bytes each time and only its date moves, so it is left out of the rule now.
+- The cache’s own directories were told apart by device and inode. Btrfs hands the device number of a removed subvolume to the next one, also while files of the first are open, and the top of every subvolume has inode 256. One test took a new cache for the one before it and failed in one run of many. The time a directory was made is part of what it is known by (`directory_id`).
+- Two rules that were each right alone left builds unrecorded together. One asks whether every reader of a file was a Cargo, for its locks. The other asks whether each such Cargo was building, for what it reads of Git. An access says both now (`cargo_only`, `build_only`).
 
 Changes: the rules in AGENTS.md say what each is. In short, the launch record of a build says what its scripts left of the files they replaced (`LeftFile`), a build that failed leaves the last record to go on from (`leave_incomplete`), another command goes on from a build whose scripts made directories of their own (`stands_on_all`), the allowance for files opened for update is 256 MiB, and a directory in a listed directory is known by its maker (`supplied_listing`). An edited run and a direct test take both files of a library. A nested Cargo that takes a description away before its compiler writes it again is recorded.
 
