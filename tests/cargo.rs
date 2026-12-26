@@ -17751,6 +17751,93 @@ fn a_fingerprint_a_compiler_read_is_not_cargos_alone_to_replace() {
     assert_eq!(run(true), plain);
 }
 
+/// Building app does not ask for warm. The file its compiler reads is
+/// still an input when the earlier build of warm is on record.
+#[test]
+fn another_bins_fingerprint_can_be_a_compiler_input() {
+    another_bins_fingerprint(false);
+}
+
+#[test]
+fn another_bins_fingerprint_can_be_a_script_input() {
+    another_bins_fingerprint(true);
+}
+
+fn another_bins_fingerprint(script: bool) {
+    if !observes() {
+        return;
+    }
+    let run = |jato: bool| {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['warm']\n",
+        );
+        write(
+            p.root.join("warm/Cargo.toml"),
+            "[package]\nname='warm'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(p.root.join("warm/src/main.rs"), "fn main() {}");
+        if script {
+            write(
+                p.root.join("build.rs"),
+                r#"fn main() {
+    let path = std::fs::read_to_string("marker").unwrap();
+    let value = std::fs::read_to_string(&path).unwrap();
+    println!("cargo:rerun-if-changed={path}");
+    println!("cargo:rustc-env=MARKER={value}");
+}"#,
+            );
+        }
+        let build = |bin: &str| {
+            let mut cmd = if jato {
+                p.command()
+            } else {
+                p.command_with(env!("CARGO").as_ref(), &p.root)
+            };
+            success(cmd.env("CARGO_INCREMENTAL", "0").args(["build", "-p", bin]));
+        };
+        build("warm");
+        let target = p.root.join("target");
+        let marker = files_of(&target)
+            .into_iter()
+            .find(|path| path.ends_with("bin-warm"))
+            .unwrap();
+        let marker = target.join(marker);
+        let value = if script {
+            write(p.root.join("marker"), marker.to_str().unwrap());
+            r#"env!("MARKER")"#.to_owned()
+        } else {
+            let relative = Path::new("..").join(marker.strip_prefix(&p.root).unwrap());
+            format!("include_str!({relative:?})")
+        };
+        let main = p.root.join("src/main.rs");
+        write(
+            &main,
+            &format!(r#"fn main() {{ print!("{{}}", {value}); }}"#),
+        );
+        build("app");
+        write(&marker, "1122334455667788");
+        if !script {
+            // A partial restore after an edit, and for the script a
+            // whole build with no source change.
+            write(
+                &main,
+                &format!(r#"fn main() {{ print!("edit {{}}", {value}); }}"#),
+            );
+        }
+        build("app");
+        let out = success(&mut Command::new(target.join("debug/app"))).stdout;
+        (
+            String::from_utf8(out).unwrap(),
+            fs::read_to_string(marker).unwrap(),
+        )
+    };
+    let plain = run(false);
+    assert!(plain.0.ends_with("1122334455667788"));
+    assert_eq!(run(true), plain);
+}
+
 /// A build script has a Cargo of its own in a target nobody knew of, so
 /// what it left there holds in this target alone. A build that fails takes
 /// the files of the unit it compiles with it and leaves Cargo's own of the

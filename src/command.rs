@@ -11443,6 +11443,53 @@ pub(crate) fn cargo_unit(path: &Path) -> Option<(&Path, &[u8])> {
         .then_some((profile, hash))
 }
 
+/// What a program besides Cargo examined of Cargo's own unit files.
+/// A link can change the name of the file. A link on the way or `..`
+/// can change its directory. Resolve only links and matching names.
+fn shared_cargo_files(roots: &Roots, report: &Report, parts: &Parts) -> HashSet<PathBuf> {
+    let earlier = parts.start.iter().flat_map(|start| {
+        let base = &start.manifest;
+        base.ours
+            .iter()
+            .map(|&at| base.outputs[at as usize].path.as_path())
+    });
+    let written = report.paths.iter().filter(|(_, a)| a.own_wrote);
+    let names: HashSet<_> = earlier
+        .chain(written.map(|(path, _)| path.as_path()))
+        .filter(|path| in_fingerprint_dir(path) || script_transcript(path).is_some())
+        .filter_map(Path::file_name)
+        .collect();
+    if names.is_empty() {
+        return HashSet::new();
+    }
+    let mut shared = HashSet::new();
+    let mut note = |root, rel: &Path, link: bool| {
+        if !link && !rel.file_name().is_some_and(|name| names.contains(name)) {
+            return;
+        }
+        let Some(path) = roots.join(root, rel) else {
+            return;
+        };
+        let real = path.canonicalize().unwrap_or(path);
+        let (root, rel) = roots.split(&real);
+        if root == roots::TARGET && cargo_unit(rel).is_some() {
+            shared.insert(rel.to_owned());
+        }
+    };
+    // A compiler or script answered from its record opened nothing.
+    for ((root, rel), (link, state)) in &parts.inputs {
+        if !matches!(state, State::Dir(..)) {
+            note(*root, rel, link.is_some());
+        }
+    }
+    for (path, access) in &report.paths {
+        if access.others && access.kind != Kind::Dir {
+            note(roots::ABSOLUTE, path, access.link.is_some());
+        }
+    }
+    shared
+}
+
 /// The units a file names that a compiler or a build script wrote: by a
 /// directory of the unit, or by the hash a compiler puts at the end of a
 /// name before what kind of file it is.
@@ -19194,6 +19241,9 @@ fn record(
         }
     }
     let mut gone: HashSet<Place> = HashSet::new();
+    let shared = parts
+        .map(|p| shared_cargo_files(roots, report, p))
+        .unwrap_or_default();
     let replaced = parts.map(Parts::replaced_companions).unwrap_or_default();
     if let (Some(start), Some(parts)) = (start, parts) {
         gone.extend(
@@ -19482,6 +19532,12 @@ fn record(
             let mut nobodys = Vec::new();
             for &at in &base.ours {
                 let file = &base.outputs[at as usize];
+                if file.root == roots::TARGET && shared.contains(&file.path) {
+                    // Leave the file in place and record its reader's input.
+                    unused.insert(at);
+                    nobodys.push(start.place(at));
+                    continue;
+                }
                 if file.root == roots::TARGET
                     && start.placed[at as usize]
                     && let Some(unit) = cargo_unit(&file.path)
@@ -19947,6 +20003,13 @@ fn record(
         }
         if access.executed && root == roots::TARGET && !access.by.is_empty() {
             ran_by.push(((root, rel.to_owned()), access.by.clone()));
+        }
+        if access.own_wrote && root == roots::TARGET && shared.contains(rel) {
+            // Nothing says which version the reader saw.
+            return Err(format!(
+                "Cargo wrote {} that another program examined",
+                path.display()
+            ));
         }
         let own_metadata = job.scope == Scope::Build
             && root == roots::TARGET
@@ -27690,6 +27753,44 @@ mod tests {
                 other.strip_prefix(&target).unwrap().to_owned(),
             ));
             assert!(!build.removals_hold_beside(&roots, &diagnostics));
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_read_through_either_kind_of_link_is_shared() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().canonicalize().unwrap();
+        let target = work.join("target");
+        let roots = Roots {
+            work: Some(roots::Root::at(work.clone())),
+            target: Some(roots::Root::at(target.clone())),
+        };
+        let rel = PathBuf::from("debug/.fingerprint/app-0123456789abcdef/bin-app");
+        let file = target.join(&rel);
+        let dir = file.parent().unwrap();
+        fs::create_dir_all(dir).unwrap();
+        fs::write(&file, "1122334455667788").unwrap();
+        symlink(&file, work.join("link")).unwrap();
+        symlink(dir, work.join("dir")).unwrap();
+
+        let mut report = Report::default();
+        let mut cargo = observe::test_access(1, true);
+        cargo.own_wrote = true;
+        report.paths.insert(file.clone(), cargo);
+        let mut parts = Parts::default();
+        let shared = |parts: &Parts| shared_cargo_files(&roots, &report, parts);
+        assert!(shared(&parts).is_empty());
+        for name in ["link", "dir/bin-app"] {
+            let link = fs::read_link(work.join(name))
+                .ok()
+                .map(|p| p.into_os_string().into_vec());
+            parts
+                .inputs
+                .insert((roots::WORK, name.into()), (link, State::Probed(None)));
+            assert_eq!(shared(&parts), HashSet::from([rel.clone()]), "{name}");
+            parts.inputs.clear();
         }
     }
 
