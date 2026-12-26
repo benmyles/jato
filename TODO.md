@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- [x] Leave a build script alone in the target directory its build was made in while the files it replaced are as it left them, for the same command and for another (0.22.340).
+- [x] Go on from the last recorded build after one that failed or was not recorded, without running every script again (0.22.340).
+- [x] Record the first build of a workspace whose script’s own Cargo has its compilers search a directory that a build script made (0.22.340).
+- [ ] A build after an edit is only one to start from where a script’s Cargo read its `.rustc_info.json` and wrote it anew. The next build confirms it once more with Cargo, 5 to 10 s in a large workspace.
+- [ ] Take a plan of a quick check that is tied to a target directory for this checkout’s own where this checkout captured it in this very directory, also when its workspace record has gone and only the repository’s copy is left (`src/diag.rs`).
+- [ ] A directory a script makes beside the checkout, reached from it and not by a full name, still keeps other commands from resting on the build.
+- [x] Run edited binaries and single tests with a separate `.rmeta` beside the `.rlib`. Check both files and give each its own place in the test unit fingerprint, including on a hit for a rebuilt library.
 - [x] Serve a workspace whose builds lint (`rustc-workspace-wrapper = "clippy-driver"`): start it in a new target directory, check its files directly, launch its programs and answer `CARGO_BUILD_WARNINGS=deny` without compiling (0.22.338).
 - [ ] Run a single test directly where Clippy’s driver compiles the workspace: it goes to Cargo today (`src/direct_test.rs`).
 - [x] Leave the code of a build’s libraries in its place when a check or Clippy goes on from that build. They were taken away, because the new command tells those packages otherwise whether they are primary, and the next build put them back: 96 files with 9 GB and 20 s in one trial, 306 commands with such removals in four days on one host (0.22.339).
@@ -334,7 +341,7 @@
 
 - [ ] Measure the edit loop of a large nested build now that the script’s earlier output is left out before it runs again: an edit inside a crate the nested Cargo builds, against the same edit left to Cargo in place.
 
-- [ ] Count the reads that objects a nested build replaces still need, and feed the stamp cache from the compilation that wrote them. Measure what a full Zig build asks of the 32 MiB allowance for files opened for update.
+- [ ] Count the reads that objects a nested build replaces still need, and feed the stamp cache from the compilation that wrote them. (What a full Zig build asks of the allowance for files opened for update: 50 MB for four programs in one workspace, 25 MB of lists read twice. The allowance is 256 MiB since 0.22.340.)
 
 - [ ] Keep a build made in a populated target that no record vouches for when a nested Cargo replaces its old program there (`removed …/out/inner`).
 

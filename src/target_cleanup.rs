@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 const DIRECTORY: i32 = libc::O_DIRECTORY | libc::O_PATH;
@@ -83,6 +84,100 @@ pub(crate) fn check_parents<'p>(
 pub(crate) struct Target<'a> {
     root: &'a Path,
     fd: File,
+}
+
+/// Measure removals of stale products, including old files unlinked
+/// before rename. A replacement may have a different size from the
+/// record. Inspect the name without following it, outside the timer.
+#[derive(Default)]
+pub(crate) struct Unlinks {
+    files: usize,
+    bytes: u64,
+    elapsed: Duration,
+    longest: Duration,
+}
+
+impl Unlinks {
+    pub(crate) const SLOW: Duration = Duration::from_millis(500);
+
+    fn measure(&mut self, path: &Path, remove: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let bytes = path.symlink_metadata().map_or(0, |m| m.len());
+        let start = Instant::now();
+        let result = remove();
+        let elapsed = start.elapsed();
+        self.elapsed += elapsed;
+        self.longest = self.longest.max(elapsed);
+        if result.is_ok() {
+            self.files += 1;
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+        result
+    }
+
+    pub(crate) fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+        self.measure(path, || std::fs::remove_file(path))
+    }
+
+    pub(crate) fn remove_from(&mut self, target: &Target<'_>, path: &Path) -> io::Result<()> {
+        let dir = target.directory(path.parent().ok_or_else(invalid)?)?;
+        let name = dir.anchored().join(path.file_name().ok_or_else(invalid)?);
+        self.measure(&name, || dir.remove_file(path))
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.files += other.files;
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.elapsed += other.elapsed;
+        self.longest = self.longest.max(other.longest);
+    }
+
+    pub(crate) fn report(&self, phase: Duration, line: &mut String) {
+        use std::fmt::Write;
+        if phase >= Self::SLOW {
+            let _ = write!(
+                line,
+                " unlink_files={} unlink_bytes={} unlink_ms={} max_unlink_ms={}",
+                self.files,
+                self.bytes,
+                self.elapsed.as_millis(),
+                self.longest.as_millis()
+            );
+        }
+    }
+}
+
+#[test]
+fn slow_removals_count_only_files_taken_away_and_sum_the_workers() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let target = Target::open(&root)?;
+    let mut removed = Unlinks::default();
+    let path = root.join("old");
+    std::fs::write(&path, b"first")?;
+    removed.remove_from(&target, &path)?;
+    assert_eq!(
+        removed.remove_from(&target, &path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    let mut worker = Unlinks::default();
+    std::fs::write(&path, b"second")?;
+    worker.remove_file(&path)?;
+    // Synthetic durations exercise the threshold and the maximum
+    // independently of how long any actual operation took.
+    removed.elapsed = Duration::from_millis(9);
+    removed.longest = Duration::from_millis(7);
+    worker.elapsed = Duration::from_millis(8);
+    worker.longest = worker.elapsed;
+    removed.merge(worker);
+    let mut line = String::new();
+    removed.report(Duration::from_millis(499), &mut line);
+    assert!(line.is_empty());
+    removed.report(Duration::from_millis(500), &mut line);
+    assert_eq!(
+        line,
+        " unlink_files=2 unlink_bytes=11 unlink_ms=17 max_unlink_ms=8"
+    );
+    Ok(())
 }
 
 /// A target or cache directory held open for one scan or batch of removals.

@@ -379,6 +379,9 @@ pub struct Access {
     /// file it never made.
     pub first: u64,
     pub made: u64,
+    /// Last use so far, while observing a script and its tools together.
+    /// Reports sent over the wire have no separate tool windows.
+    last: u64,
 }
 
 /// The observer's event counter on either side of a nested compiler,
@@ -630,9 +633,9 @@ impl Access {
 
     /// A file that the Cargo of one build script asked about and removed,
     /// which nobody read, ran, wrote or changed under that name before it
-    /// went, and where a file is now: with one name, or with the second
-    /// that Cargo gives a program, as the old one may have had.
-    pub(crate) fn taken_away_unread(&self, now: &fs::Metadata, linked_by_cargo: bool) -> bool {
+    /// went, and where a file is now. Only Cargo's link to a program or
+    /// rustc's link to its own metadata can account for a second name.
+    pub(crate) fn taken_away_unread(&self, now: &fs::Metadata, second_name: bool) -> bool {
         use std::os::unix::fs::MetadataExt;
         self.nested_cargo
             && self.kind == Kind::File
@@ -651,7 +654,7 @@ impl Access {
             && !self.own_wrote
             && self.by.len() == 1
             && now.is_file()
-            && (now.nlink() == 1 || (now.nlink() == 2 && linked_by_cargo))
+            && (now.nlink() == 1 || (now.nlink() == 2 && second_name))
     }
 
     /// A Cargo that one build script started wrote this file anew, whole
@@ -967,6 +970,7 @@ impl Access {
         whole.stray |= later.stray;
         whole.own_read |= later.own_read;
         whole.own_wrote |= later.own_wrote;
+        whole.last = whole.last.max(later.last);
         if later.wrote != 0 {
             whole.wrote = later.wrote;
         }
@@ -1050,6 +1054,9 @@ impl DirectoryAttempt {
 
 #[derive(Default, Debug)]
 pub struct Report {
+    /// A live script examined a tool's output while that tool was
+    /// running. Only the script recorder needs this name.
+    pub(crate) during_tool: Option<PathBuf>,
     pub(crate) directories: HashMap<PathBuf, DirectoryAttempt>,
     /// Directories a program could not make because each was there, where
     /// nothing had looked before. Like `directories` never sent across the
@@ -1462,6 +1469,7 @@ impl Report {
                     linked_to_state: flags & (1 << 18) != 0,
                     first,
                     made,
+                    last: first,
                 },
             );
         }
@@ -3170,6 +3178,7 @@ mod imp {
                 linked_to_state: false,
                 first: self.now,
                 made: 0,
+                last: self.now,
             };
             Self::remember_predecessor(
                 &self.config,
@@ -3203,6 +3212,7 @@ mod imp {
             others: bool,
             under: u16,
         ) {
+            access.last = now;
             access.link_only &= matches!(how, Use::ReadLink);
             access.others |= others;
             access.listed_by_others |= others && matches!(how, Use::List);
@@ -4912,6 +4922,26 @@ mod imp {
             self.0.lock().unwrap_or_else(|e| e.into_inner()).events
         }
 
+        /// Close a tool's window and check the script's last look at
+        /// each output under the same lock. A later look, after the tool
+        /// replied, would hide one during the write.
+        pub fn end_tool(
+            &self,
+            script: u32,
+            before: u64,
+            mut outputs: impl Iterator<Item = PathBuf>,
+        ) -> u64 {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ScopeKind::Script(_), tracker)) = state.scopes.get_mut(&script) {
+                let report = &mut tracker.report;
+                if report.during_tool.is_none() {
+                    report.during_tool = outputs
+                        .find(|path| report.paths.get(path).is_some_and(|a| a.last >= before));
+                }
+            }
+            state.events
+        }
+
         /// From now on, record what the descendants of `root` do apart
         /// from the rest of the command.
         pub fn begin(&self, root: u32, mut config: Config, scope: crate::cas::OutputScope) {
@@ -5496,6 +5526,9 @@ mod imp {
         pub fn events(&self) -> u64 {
             0
         }
+        pub fn end_tool(&self, _: u32, _: u64, _: impl Iterator<Item = PathBuf>) -> u64 {
+            0
+        }
         pub fn begin(&self, _: u32, _: Config, _: crate::cas::OutputScope) {}
         pub fn begin_script(&self, _: u32, _: Config, _: u16) {}
         pub fn own_program(&self, _: u32) -> bool {
@@ -5650,6 +5683,7 @@ mod tests {
             absolute_child: false,
             first,
             made: 0,
+            last: first,
         }
     }
 
@@ -6426,6 +6460,7 @@ mod tests {
                 absolute_child: true,
                 first: 10,
                 made: 20,
+                last: 20,
             },
         );
         let mut w = crate::wire::Writer(Vec::new());

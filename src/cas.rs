@@ -17,7 +17,7 @@ use crate::roots::Roots;
 use crate::scan::{self, Digest};
 use crate::stamps::{StampCache, stamp_at_rest};
 use crate::storage;
-use crate::target_cleanup::Directory;
+use crate::target_cleanup::{Directory, Unlinks};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1412,6 +1412,7 @@ pub struct Restored {
     /// recording fresh stamps for files that already had the right bytes.
     retouch: Duration,
     retouch_files: usize,
+    unlinks: Option<Box<Unlinks>>,
 }
 
 impl Restored {
@@ -1434,18 +1435,24 @@ impl Restored {
             took: [elapsed.saturating_sub(write), write, Duration::ZERO],
             retouch: Duration::ZERO,
             retouch_files: 0,
+            unlinks: None,
         }
     }
     pub fn phases(&self, outputs: usize) -> String {
         let [prepare, write, publish] = self.took.map(|phase| phase.as_millis());
-        format!(
+        let mut line = format!(
             "files={}/{} logical_bytes={} prepare_ms={prepare} write_ms={write} publish_ms={publish} retouch_files={} retouch_ms={}",
             self.files,
             outputs,
             self.bytes,
             self.retouch_files,
             self.retouch.as_millis()
-        )
+        );
+        self.unlinks
+            .as_deref()
+            .unwrap_or(&Unlinks::default())
+            .report(self.took[2], &mut line);
+        line
     }
 }
 
@@ -5255,14 +5262,29 @@ pub(crate) struct UpdateBudget {
     #[cfg(target_os = "linux")]
     first: Mutex<HashMap<Stamp, Digest>>,
     shared: std::sync::atomic::AtomicUsize,
+    // Of the shared allowance and the reserve.
+    limits: (usize, usize),
     remaining: std::sync::atomic::AtomicUsize,
     overflow: std::sync::atomic::AtomicUsize,
     declined: std::sync::atomic::AtomicUsize,
 }
 
 impl UpdateBudget {
-    const LIMIT: usize = 32 << 20;
-    const OVERFLOW: usize = 16 << 20;
+    // `zig cc` opens a list of the headers of each file it compiles for
+    // update, 2 to 67 KB, whether or not it has anything to compile. One
+    // workspace builds four programs for other hosts that way: 48 MiB
+    // left 300 to 1,300 of its lists unlooked at, and with nothing to say
+    // that they had stayed as they were all four build scripts ran again
+    // in every command, for two to four minutes.
+    const LIMIT: usize = 256 << 20;
+    const OVERFLOW: usize = 64 << 20;
+
+    fn limits() -> (usize, usize) {
+        (std::env::var("JATO_TEST_UPDATE_LIMIT").ok())
+            .and_then(|v| v.parse().ok())
+            .map_or((Self::LIMIT, Self::OVERFLOW), |limit| (limit, limit / 2))
+    }
+
     // Prepay both comparisons for small files, preserving the one-page
     // minimum per stopped open. For larger files charge each read just
     // before it starts, including attempts that fail.
@@ -5313,14 +5335,14 @@ impl UpdateBudget {
 
     pub(crate) fn metrics(&self) -> Option<String> {
         use std::sync::atomic::Ordering::Relaxed;
-        let reserved = Self::LIMIT - self.remaining.load(Relaxed);
-        let overflow = Self::OVERFLOW - self.overflow.load(Relaxed);
+        let (limit, reserve) = self.limits;
+        let reserved = limit - self.remaining.load(Relaxed);
+        let overflow = reserve - self.overflow.load(Relaxed);
         let declined = self.declined.load(Relaxed);
         let shared = self.shared.load(Relaxed);
         (reserved != 0 || overflow != 0 || declined != 0).then(|| {
             format!(
-                "update checks reserved_bytes={reserved} limit_bytes={} declined_for_budget={declined} shared_initial={shared} overflow_bytes={overflow} overflow_limit_bytes={}",
-                Self::LIMIT, Self::OVERFLOW
+                "update checks reserved_bytes={reserved} limit_bytes={limit} declined_for_budget={declined} shared_initial={shared} overflow_bytes={overflow} overflow_limit_bytes={reserve}"
             )
         })
     }
@@ -5388,6 +5410,7 @@ impl Predecessors {
     }
 
     pub(crate) fn new(stamps: &StampCache) -> Self {
+        let (limit, reserve) = UpdateBudget::limits();
         Self {
             stamps: stamps.clone(),
             #[cfg(target_os = "linux")]
@@ -5396,8 +5419,9 @@ impl Predecessors {
                 #[cfg(target_os = "linux")]
                 first: Mutex::default(),
                 shared: std::sync::atomic::AtomicUsize::new(0),
-                remaining: std::sync::atomic::AtomicUsize::new(UpdateBudget::LIMIT),
-                overflow: std::sync::atomic::AtomicUsize::new(UpdateBudget::OVERFLOW),
+                limits: (limit, reserve),
+                remaining: std::sync::atomic::AtomicUsize::new(limit),
+                overflow: std::sync::atomic::AtomicUsize::new(reserve),
                 declined: std::sync::atomic::AtomicUsize::new(0),
             }),
             // A native library can have hundreds of object files.
@@ -6352,16 +6376,25 @@ impl Store {
         } = how;
         let begun = std::time::Instant::now();
         // Report the first failed placement check even when no file
-        // was written. Only use fixed labels, never the path or value.
+        // was written. The decision log only gets fixed labels, never the
+        // path or value. The full log names the file.
         let partial = tree && leave.is_some();
-        let decline = |reason: &'static str, mismatch: Option<crate::manifest::InputMismatch>| {
+        let decline = |reason: &'static str, mismatch: Option<(String, PathBuf)>| {
             if partial {
                 let mut line = format!("partial restore skipped reason={reason}");
-                if let Some(input) = mismatch {
+                let mut at = None;
+                if let Some((input, path)) = mismatch {
                     line.push(' ');
-                    line.push_str(&input.to_string());
+                    line.push_str(&input);
+                    at = Some(path);
                 }
-                crate::command::log("cargo", &line);
+                crate::command::log(
+                    "cargo",
+                    match &at {
+                        Some(path) => format!("{line} path={}", path.display()),
+                        None => line.clone(),
+                    },
+                );
                 crate::why::build_event("cargo", &line);
             }
             Ok(None)
@@ -6409,7 +6442,7 @@ impl Store {
         if !target_missing && let (Some(profiles), Some(target)) = (&profiles, target_root) {
             cargo_locks = profiles.lock(target)?;
             if let Err(mismatch) = manifest.check_target(roots, self, leave.as_deref(), false) {
-                return decline("target_input", Some(mismatch));
+                return decline("target_input", Some(manifest.names_mismatch(&mismatch)));
             }
         }
         if !manifest.removals_hold(roots) {
@@ -6518,7 +6551,7 @@ impl Store {
             && omit.apply(manifest, self, roots, &todo, skip)
         {
             if let Err(mismatch) = manifest.check_target(roots, self, Some(skip), false) {
-                return decline("target_input", Some(mismatch));
+                return decline("target_input", Some(manifest.names_mismatch(&mismatch)));
             }
             debug_assert!(todo.iter().all(|&i| skip[i]));
             let line = format!("unused files already missing count={}", todo.len());
@@ -6970,6 +7003,7 @@ impl Store {
             }
             return verdict.map(|_| None);
         }
+        let mut unlinks = Unlinks::default();
         if !target_missing {
             // The mark of a directory that stays is not taken out of it.
             let marks: HashSet<usize> = if leave.is_some() {
@@ -6986,11 +7020,30 @@ impl Store {
                     && manifest.outputs[i].root == crate::roots::TARGET
                     && crate::split_debug::unit_name(&manifest.outputs[i].path).is_none()
                     && !marks.contains(&i)
-                    && let Err(e) = fs::remove_file(dest)
+                    && let Err(e) = unlinks.remove_file(dest)
                     && e.kind() != io::ErrorKind::NotFound
                 {
                     give_up(&staged, &staging_target);
                     return Err(e.into());
+                }
+            }
+            if let (Some(left), Some(target)) = (leave.as_deref(), target_root) {
+                let runs = |script: &crate::manifest::Script| left[script.program as usize];
+                let there = crate::command::still_left(self, roots, manifest);
+                let gone = manifest.replaced_and_gone(runs, &there, &[], &[]);
+                if !gone.is_empty() {
+                    // These are inputs. Their parents weren't checked
+                    // with the destinations of the outputs.
+                    let cleanup = crate::target_cleanup::Target::open(target)
+                        .inspect_err(|_| give_up(&staged, &staging_target))?;
+                    for replaced in gone {
+                        if let Err(e) = unlinks.remove_from(&cleanup, &target.join(replaced))
+                            && e.kind() != io::ErrorKind::NotFound
+                        {
+                            give_up(&staged, &staging_target);
+                            return Err(e.into());
+                        }
+                    }
                 }
             }
         }
@@ -7094,8 +7147,9 @@ impl Store {
             type Known = Vec<(usize, Option<Stamp>)>;
             let dests_ref = &dests;
             let unlink_large = tree && !target_missing;
-            let moved = |part: &[(PathBuf, usize)]| -> io::Result<Known> {
+            let moved = |part: &[(PathBuf, usize)]| -> io::Result<(Known, Unlinks)> {
                 let mut known = Vec::with_capacity(part.len());
+                let mut removed = Unlinks::default();
                 for (staging, at) in part {
                     // On ext4, renaming a newly-written large file over an
                     // existing non-empty file triggers `auto_da_alloc`
@@ -7107,7 +7161,7 @@ impl Store {
                         && manifest.outputs[*at].mode & 0o111 == 0
                         && manifest.outputs[*at].size >= 1 << 20
                     {
-                        let _ = fs::remove_file(&dests_ref[*at]);
+                        let _ = removed.remove_file(&dests_ref[*at]);
                     }
                     fs::rename(staging, &dests_ref[*at])?;
                     let stamp = fs::metadata(&dests_ref[*at])
@@ -7115,7 +7169,7 @@ impl Store {
                         .map(|meta| Stamp::of(&meta));
                     known.push((*at, stamp));
                 }
-                Ok(known)
+                Ok((known, removed))
             };
             let move_threads = if staged.len() <= 1 {
                 1
@@ -7124,7 +7178,7 @@ impl Store {
             } else {
                 most.clamp(1, 16).min(staged.len() / 256 + 1)
             };
-            let moves: Vec<io::Result<Known>> = if move_threads == 1 {
+            let moves: Vec<_> = if move_threads == 1 {
                 vec![moved(&staged)]
             } else {
                 let each = staged.len().div_ceil(move_threads);
@@ -7145,7 +7199,10 @@ impl Store {
             let mut failure = None;
             for part in moves {
                 match part {
-                    Ok(part) => known.extend(part),
+                    Ok((part, removed)) => {
+                        known.extend(part);
+                        unlinks.merge(removed);
+                    }
                     Err(e) => failure = Some(e),
                 }
             }
@@ -7339,6 +7396,7 @@ impl Store {
         {
             self.used.push(candidate.key);
         }
+        let publish = begun.elapsed() - written;
         Ok(Some(Restored {
             preserved_programs,
             _cargo_locks: cargo_locks,
@@ -7346,9 +7404,10 @@ impl Store {
             cost_ms,
             bytes,
             files: todo.len(),
-            took: [looked, written - looked, begun.elapsed() - written],
+            took: [looked, written - looked, publish],
             retouch,
             retouch_files,
+            unlinks: (publish >= Unlinks::SLOW).then(|| Box::new(unlinks)),
         }))
     }
 
@@ -10877,7 +10936,7 @@ mod tests {
         assert_eq!(probes.outputs.usage(), (1, 2 << 20, 0));
         assert_eq!(probes.capture(&roots, &object, stable), digest);
         assert_eq!(probes.outputs.usage(), (1, 2 << 20, 0));
-        assert_eq!(probes.updates.remaining.load(Relaxed), 32 << 20);
+        assert_eq!(probes.updates.remaining.load(Relaxed), UpdateBudget::LIMIT);
 
         // Each failed open spends its share too. A stale or missing
         // file cannot let many scripts exceed the shared read budget.
@@ -11105,7 +11164,12 @@ mod tests {
         assert_eq!(budget.claim(index, whole), Some(()));
         assert_eq!(
             budget.metrics().unwrap(),
-            "update checks reserved_bytes=33537794 limit_bytes=33554432 declined_for_budget=0 shared_initial=0 overflow_bytes=19105 overflow_limit_bytes=16777216"
+            format!(
+                "update checks reserved_bytes={} limit_bytes={} declined_for_budget=0 shared_initial=0 overflow_bytes=19105 overflow_limit_bytes={}",
+                UpdateBudget::LIMIT - 16_638,
+                UpdateBudget::LIMIT,
+                UpdateBudget::OVERFLOW
+            )
         );
         assert_eq!(budget.claim(index, None), None);
         assert_eq!(budget.claim(index, Some(UpdateScope::Script)), None);
@@ -13069,6 +13133,25 @@ mod tests {
         fs::remove_file(target.join("obsolete")).unwrap();
         assert!(valid());
         assert_eq!(fs::read(work.join("result")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn only_slow_publication_reports_unlinks() {
+        let mut restored = Restored::in_place(
+            crate::target_lock::CargoLocks::default(),
+            Vec::new(),
+            0,
+            Duration::from_secs(3),
+            (0, Duration::ZERO),
+        );
+        restored.took[2] = Duration::from_millis(499);
+        assert!(!restored.phases(12).contains("unlink"));
+        restored.took[2] = Duration::from_millis(500);
+        let line = restored.phases(12);
+        assert!(
+            line.ends_with(" unlink_files=0 unlink_bytes=0 unlink_ms=0 max_unlink_ms=0"),
+            "{line}"
+        );
     }
 
     #[test]

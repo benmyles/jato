@@ -981,6 +981,10 @@ impl InputMismatch {
     }
 
     pub(crate) fn script_probe(self, manifest: &Manifest) -> bool {
+        // What a script looked at and replaced can be as its run left it.
+        if (manifest.inputs.get(self.position)).is_some_and(|i| i.state == State::Replaced) {
+            return true;
+        }
         if self.root == crate::roots::ABSOLUTE {
             return manifest
                 .inputs
@@ -2788,7 +2792,22 @@ impl Manifest {
     /// A previous deletion never authorizes removing a new file. Only
     /// replay it when the name is still absent, including dangling links.
     pub fn removals_hold(&self, roots: &Roots) -> bool {
+        self.removals_hold_beside(roots, &HashMap::new())
+    }
+
+    /// The last successful compilation may also have removed the
+    /// diagnostics that a failed compilation since then wrote again.
+    pub(crate) fn removals_hold_beside(
+        &self,
+        roots: &Roots,
+        diagnostics: &HashMap<u32, usize>,
+    ) -> bool {
         self.removed.iter().all(|(root, rel)| {
+            if *root == crate::roots::TARGET
+                && diagnostics.keys().any(|&at| self.inputs[at as usize].path == *rel)
+            {
+                return true;
+            }
             roots.join(*root, rel).is_some_and(|path| {
                 matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
             })
@@ -2920,6 +2939,19 @@ impl Manifest {
         leave: Option<&[bool]>,
         in_place: bool,
     ) -> Result<(), InputMismatch> {
+        self.check_target_beside(roots, store, leave, in_place, &HashMap::new())
+    }
+
+    /// The caller checks that each unit with new diagnostics is made
+    /// again. Check the new file itself here under the profile locks.
+    pub(crate) fn check_target_beside(
+        &self,
+        roots: &Roots,
+        store: &mut Store,
+        leave: Option<&[bool]>,
+        in_place: bool,
+        diagnostics: &HashMap<u32, usize>,
+    ) -> Result<(), InputMismatch> {
         let env = Env::new();
         let mut here = Here::new(roots, &env, &[], None, false);
         let mut replaced = None;
@@ -2933,6 +2965,16 @@ impl Manifest {
                 };
                 let index = position as u32;
                 let mismatch = || InputMismatch::new(input, change, position);
+                if in_place
+                    && change == Changed::Added
+                    && diagnostics.contains_key(&index)
+                    && roots.join(input.root, &input.path).is_some_and(|path| {
+                        crate::target_cleanup::link_free_metadata(&path)
+                            .is_some_and(|m| m.is_file() && m.nlink() == 1)
+                    })
+                {
+                    return Ok(());
+                }
                 let Some(leave) = leave else {
                     return Err(mismatch());
                 };
@@ -2986,6 +3028,12 @@ impl Manifest {
                 }
                 Err(mismatch())
             })
+    }
+
+    /// What an input was found to be, in words, and which it is.
+    pub(crate) fn names_mismatch(&self, mismatch: &InputMismatch) -> (String, PathBuf) {
+        let input = &self.inputs[mismatch.position];
+        (mismatch.to_string(), input.path.clone())
     }
 
     /// Only directories the command listed need exclusions. A large build
@@ -3427,6 +3475,96 @@ impl Manifest {
             .filter_map(|(at, output)| Some((at, output.path.parent()?)))
             .filter(|(_, dir)| !dir.as_os_str().is_empty())
             .collect()
+    }
+
+    /// What goes before a build script runs again of the files its last
+    /// run had looked at and then replaced.
+    ///
+    /// Such a file is no output of the record: nothing says what the bytes
+    /// were read for that were there first, and it stayed where it was.
+    /// What a Cargo of the script's keeps for itself is what that run left
+    /// all the same, and goes with everything else the run wrote. Found
+    /// there once more it would be read and written anew, and the next
+    /// record would say the same of it, for as long as what that Cargo
+    /// writes there is another thing each time: what a build script of its
+    /// own printed names what its compilers said in the order they
+    /// finished. That holds for every such file the run is known to
+    /// have left. Without that evidence, keep everything in OUT_DIR:
+    /// even a path shaped like a transcript can be the script's own.
+    /// Outside OUT_DIR only a nested Cargo can have a replaced input
+    /// in the target. Its transcripts go with their units as before.
+    ///
+    /// The Cargo of a script in `light` finds what it holds in its place,
+    /// these files too where they are known. What it keeps of a unit that
+    /// is among the parts made `again` goes. A file of the script's own,
+    /// an archive it reads before it writes it anew, stays in its output
+    /// directory, as it does where the record says what was there first.
+    pub(crate) fn replaced_and_gone(
+        &self,
+        runs: impl Fn(&Script) -> bool,
+        left: &[crate::command::LeftFile],
+        light: &[u32],
+        again: &[bool],
+    ) -> Vec<&Path> {
+        let mut units: Option<HashSet<(&Path, &[u8])>> = None;
+        let mut gone = Vec::new();
+        for (at, script) in self.scripts.iter().enumerate() {
+            if !runs(script) {
+                continue;
+            }
+            let light = light.binary_search(&(at as u32)).is_ok();
+            for &index in &script.inputs {
+                let input = &self.inputs[index as usize];
+                if input.root != crate::roots::TARGET
+                    || input.state != State::Replaced
+                    || input.link.is_some()
+                {
+                    continue;
+                }
+                let printed = crate::command::script_transcript(&input.path).is_some();
+                // The sealed files are in input order. Only their
+                // observed writer distinguishes a nested Cargo's files
+                // from a script's own under the same names.
+                let cargo = match left.binary_search_by_key(&index, |file| file.at) {
+                    Ok(i) => left[i].nested_cargo,
+                    Err(_) => printed && !Self::is_build_script_out_path(&input.path),
+                };
+                if !cargo || (!printed && !crate::command::is_nested_cargo_metadata(&input.path)) {
+                    continue;
+                }
+                let goes = if light {
+                    let units = units.get_or_insert_with(|| self.units_of(again));
+                    let mut made_again = false;
+                    crate::command::units_at_any_depth(&input.path, |profile, hash| {
+                        made_again |= units.contains(&(profile, hash));
+                    });
+                    made_again
+                } else {
+                    true
+                };
+                if goes {
+                    gone.push(input.path.as_path());
+                }
+            }
+        }
+        gone
+    }
+
+    /// The units these parts wrote for, by the profile directory and the
+    /// unit's hash, at whatever depth below the target.
+    fn units_of(&self, parts: &[bool]) -> HashSet<(&Path, &[u8])> {
+        let mut units = HashSet::new();
+        for (part, _) in self.parts.iter().zip(parts).filter(|(_, wanted)| **wanted) {
+            for &at in &part.outputs {
+                let out = &self.outputs[at as usize];
+                if out.root == crate::roots::TARGET {
+                    crate::command::units_at_any_depth(&out.path, |profile, hash| {
+                        units.insert((profile, hash));
+                    });
+                }
+            }
+        }
+        units
     }
 
     /// A build script may inspect a file it then replaces. If the
@@ -4187,18 +4325,11 @@ impl Manifest {
     /// of a unit none of them wrote for, other than copies of what one of
     /// them wrote.
     fn unchanged_with_cargo(&self, script: usize, again: &[bool]) -> HashSet<u32> {
-        let mut units: HashSet<(&Path, &[u8])> = HashSet::new();
+        let units = self.units_of(again);
         let mut bytes: HashSet<Digest> = HashSet::new();
         for (part, _) in self.parts.iter().zip(again).filter(|(_, again)| **again) {
-            for &at in &part.outputs {
-                let out = &self.outputs[at as usize];
-                bytes.insert(out.digest);
-                if out.root == crate::roots::TARGET {
-                    crate::command::units_at_any_depth(&out.path, |profile, hash| {
-                        units.insert((profile, hash));
-                    });
-                }
-            }
+            let written = part.outputs.iter().map(|&at| &self.outputs[at as usize]);
+            bytes.extend(written.map(|out| out.digest));
         }
         let mut kept = self.kept_with_cargo(script);
         kept.retain(|&at| {

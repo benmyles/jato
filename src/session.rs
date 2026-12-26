@@ -1040,8 +1040,16 @@ impl Server {
                 // The next compiler can list these outputs as soon as
                 // Cargo gets its reply, while recording is still underway.
                 // For a hit, the reply has yet to be sent.
-                after: match observed {
-                    Some(report) if cargo => report.events,
+                after: match (observed, script) {
+                    (Some(report), _) if cargo => report.events,
+                    (_, Some((pid, _))) => scopes.end_tool(
+                        pid,
+                        before,
+                        manifest
+                            .outputs
+                            .iter()
+                            .filter_map(|o| job.roots.join(o.root, &o.path)),
+                    ),
                     _ => scopes.events(),
                 },
             },
@@ -4176,7 +4184,14 @@ pub fn ready(
                 unreachable!("exec either replaces this process or fails")
             }
             Ok(None) => return Ok(ReadyOutcome::Exit(101)),
-            Err(reason) => log("direct-run", format_args!("deferring to Cargo: {reason:#}")),
+            Err(reason) => {
+                let detail = format!("deferring to Cargo: {reason:#}");
+                log("direct-run", &detail);
+                // A parse error may include lines from the person's settings.
+                if let Some(line) = detail.lines().next() {
+                    crate::why::build_event("direct-run", line);
+                }
+            }
         }
     }
     let start = if !job.verify_target_units()

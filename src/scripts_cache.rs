@@ -555,6 +555,13 @@ pub fn record(
     if let Some(why) = &report.incomplete {
         return Err(why.clone());
     }
+    if let Some(path) = &report.during_tool {
+        return Err(format!(
+            "`{}` examined {} while a nested compiler was writing it",
+            req.binary.display(),
+            path.display()
+        ));
+    }
     if report.network {
         return Err("it used the network".into());
     }
@@ -630,15 +637,18 @@ pub fn record(
             let place = (r, rel.to_owned());
             // Keep the first tool's input. A later tool can only
             // use the output of a writer we know has already returned.
-            let mut supplied_link = false;
+            let mut supplied = false;
             if let Some(seen) = writers.get_mut(&place) {
                 if !window.after_tool(seen.last) {
                     return Err(format!("overlapping compiler writes to {}", abs.display()));
                 }
                 previous.insert((index, out.root, out.path.as_path()), seen.output);
-                // Looking for a link after the previous compiler finished
-                // found its ordinary file, not a prerequisite of the script.
-                supplied_link = seen.output.root == roots::TARGET
+                // Each look after the first writer's reply saw a finished
+                // file. Scopes::end_tool ruled out a look during any of
+                // the writes, including one between two other looks.
+                // A script can archive each object before the next compiler
+                // writes the same name again.
+                supplied = seen.output.root == roots::TARGET
                     && r == roots::TARGET
                     && Manifest::is_build_script_out_path(rel)
                     && in_out_dir(&abs)
@@ -650,11 +660,9 @@ pub fn record(
                             && !a.tried_removal
                             && !a.exclusive_create
                             && !a.updated
-                            && a.link_only
                             && a.link.is_none()
                             && !a.written
                             && !a.removed
-                            && !a.read
                             && !a.executed
                             && !a.appeared
                     });
@@ -687,7 +695,7 @@ pub fn record(
                     && writers[&place].first.earlier_link_probe(access)
                 {
                     link_probes.insert(place.clone(), access.mode);
-                } else if !supplied_link && window.prior_absence(access, &abs, &req.binary)? {
+                } else if !supplied && window.prior_absence(access, &abs, &req.binary)? {
                     prior_absence.insert(place.clone());
                 } else if access.removed
                     && window.after != 0

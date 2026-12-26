@@ -147,7 +147,8 @@ pub(crate) const DIAG_FINDS_EPOCH: &str = "jato diagnostic Cargo environment v5"
 pub(crate) const DIAG_RESULT_EPOCH: u32 = 19;
 /// Substitute only upstream crate artifacts in a direct test fingerprint.
 /// Store rendered warnings with ANSI styling, without rustc’s trailing count.
-pub(crate) const DIRECT_UNIT_EPOCH: u32 = 20;
+/// A rebuilt dependency's separate metadata has its own digest.
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 21;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v9";
 /// A plan can only answer diagnostics in the same Cargo feature context.
@@ -167,6 +168,8 @@ pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 9;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
 /// A build and optional launch after Cargo accepted generated paths in place.
 pub(crate) const EXEC_APPLIED_EPOCH: &[u8; 4] = b"JEX5";
+/// The same, with what scripts left of files they had looked at and replaced.
+pub(crate) const EXEC_LEFT_EPOCH: &[u8; 4] = b"JEX6";
 // Test results include conditional writes, temporary path probes and
 // the names of abstract sockets that must still be available.
 pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
@@ -531,7 +534,9 @@ fn hash_cargo_settings(h: &mut blake3::Hasher) {
 
 pub(crate) fn crate_id_collision(text: &str) -> bool {
     text.lines().any(|line| {
-        line.contains("found crates (") && line.contains(") with colliding StableCrateId values")
+        (line.contains("found crates (") && line.contains(") with colliding StableCrateId values"))
+            || (line.contains("found crates `")
+                && line.contains("` with colliding `StableCrateId` values"))
     })
 }
 
@@ -4935,7 +4940,7 @@ fn applied_build(
     if (nested.is_some() || job.mixed_target.is_some()) && inherited_fingerprints(manifest) {
         return None;
     }
-    let existing = live_script_paths(
+    let LiveScriptPaths { existing, .. } = live_script_paths(
         job,
         store,
         manifest,
@@ -5276,12 +5281,13 @@ fn search(
             && manifest.inputs.len() >= 512
             && job.mixed_target.is_none()
             && manifest.inputs.iter().any(|i| {
-                i.root == roots::TARGET
-                    && matches!(
-                        i.state,
-                        State::RequiresAbsence | State::SuppliedDirectory(_)
-                    )
-                    && Manifest::is_build_script_out_path(&i.path)
+                i.state == State::Replaced
+                    || (i.root == roots::TARGET
+                        && matches!(
+                            i.state,
+                            State::RequiresAbsence | State::SuppliedDirectory(_)
+                        )
+                        && Manifest::is_build_script_out_path(&i.path))
             })
             && current_script_candidate(job, recipe, &candidate.key)
         {
@@ -9345,6 +9351,24 @@ impl Parts {
         self.unstored_objects.extend(digests);
     }
 
+    /// The compiler that replaced an unread file linked its new metadata
+    /// into its own state. A link observed by the script is no such proof.
+    fn compiler_linked_metadata(&self, place: &Place, first: u64) -> bool {
+        if !self.outputs.get(place).is_some_and(|out| {
+            out.has_state_link()
+                && out.metadata_profile().is_some()
+                && out.encoding == Encoding::Raw
+        }) || self.differing.contains_key(place)
+            || self.removed.contains(place)
+            || self.script_reads.contains_key(place)
+            || self.scripted.iter().any(|s| s.wrote.contains(place))
+        {
+            return false;
+        }
+        let mut writers = self.units.iter().filter(|u| u.wrote.contains(place));
+        writers.next().is_some_and(|u| first < u.window.before) && writers.next().is_none()
+    }
+
     /// Whether every part that examined `place` started strictly after `made`
     /// (when `script` recreated this `OUT_DIR` subdirectory under another mode)
     /// and no stray, loose, other-script, or differing observation saw it.
@@ -10187,9 +10211,21 @@ impl Parts {
             if !direct && !by_tool {
                 return None;
             }
+            // The names are those of the build's files or of what they lie
+            // in, so a directory here holds one of them. libz-sys makes one
+            // beside its library.
+            let directory = direct
+                && initial == Kind::Absent
+                && (report.paths.get(&child))
+                    .is_some_and(|made| made.exclusive_create && !made.tried_removal)
+                && crate::target_cleanup::link_free_metadata(&child).is_some_and(|m| m.is_dir());
             entries.push(observe::ListedEntry {
                 name: name.to_owned(),
-                kind: libc::DT_REG,
+                kind: if directory {
+                    libc::DT_DIR
+                } else {
+                    libc::DT_REG
+                },
             });
         }
         let first = names.iter().min()?;
@@ -10340,11 +10376,13 @@ impl Parts {
                 continue;
             };
             let nothing_found = observe::listing_digest(Vec::new());
+            // A compiler of a script's own Cargo may have that Cargo's
+            // directory for its target directory, somewhere below this
+            // one. The place in this build is what counts.
             let compiler_dir_listing = apart
                 && under == 0
                 && at.0 == roots::TARGET
                 && input.root == at.0
-                && input.path == at.1
                 && input.link.is_none()
                 && Manifest::is_build_script_out_path(&at.1)
                 && matches!(input.state, State::Dir(Some(_), _));
@@ -11716,7 +11754,7 @@ pub(crate) fn verified_script_markers(
     {
         return None;
     }
-    let existing = live_script_paths(
+    let LiveScriptPaths { existing, .. } = live_script_paths(
         job,
         store,
         &mut manifest,
@@ -12109,11 +12147,32 @@ fn inherited_fingerprints(manifest: &Manifest) -> bool {
     inherited_marker(manifest, false).is_some()
 }
 
+/// Whether the command's own Cargo keeps units in this profile, or has
+/// looked there for any. A directory just below the target directory that
+/// a script gives its own Cargo holds a profile where the outer Cargo would
+/// have the one for a machine of that name. Only who used it tells them
+/// apart.
+fn cargo_used(manifest: &Manifest, profile: &Path) -> bool {
+    let input = |at: &u32| {
+        let input = &manifest.inputs[*at as usize];
+        input.root == roots::TARGET && input.path.starts_with(profile)
+    };
+    let output = |at: &u32| {
+        let output = &manifest.outputs[*at as usize];
+        output.root == roots::TARGET && output.path.starts_with(profile)
+    };
+    [&manifest.read, &manifest.cargos, &manifest.asked]
+        .into_iter()
+        .any(|looked| looked.iter().any(input))
+        || manifest.ours.iter().any(output)
+}
+
 /// A verified test can read another unit's dep-info as script data.
 /// A nested Cargo can also replace its own dep-info unchanged below
 /// a separate target. Preserve those inputs, without treating them as
 /// an unobserved compiler decision by the outer Cargo.
 fn inherited_marker(manifest: &Manifest, same_test: bool) -> Option<&Path> {
+    let mut used: HashMap<&Path, bool> = HashMap::new();
     manifest.inputs.iter().enumerate().find_map(|(at, i)| {
         if i.root != roots::TARGET
             || (i.state.absent() && i.link.is_none())
@@ -12122,26 +12181,33 @@ fn inherited_marker(manifest: &Manifest, same_test: bool) -> Option<&Path> {
             return None;
         }
         let at = at as u32;
-        if manifest.theirs.is_empty()
-            && i.link.is_none()
+        if i.link.is_none()
             && i.state.is_file()
             && manifest.own.binary_search(&at).is_ok()
             && manifest.cargos.binary_search(&at).is_err()
             && manifest.read.binary_search(&at).is_err()
             && manifest.strays.binary_search(&at).is_err()
         {
-            let rewritten =
-                if !same_test && matches!(i.state, State::Update(..)) && !in_profile(&i.path) {
-                    manifest
-                        .outputs
-                        .binary_search_by(|o| (o.root, &o.path).cmp(&(i.root, &i.path)))
-                        .ok()
-                } else {
-                    None
-                };
+            // The Cargo of a script had its compilers asked again and wrote
+            // the file as it had been, whoever made the rest of the build.
+            let own_profile = in_profile(&i.path)
+                .then(|| crate::target_lock::profile(&i.path))
+                .flatten();
+            let rewritten = if matches!(i.state, State::Update(..))
+                && own_profile.is_none_or(|profile| {
+                    !*(used.entry(profile)).or_insert_with(|| cargo_used(manifest, profile))
+                }) {
+                manifest
+                    .outputs
+                    .binary_search_by(|o| (o.root, &o.path).cmp(&(i.root, &i.path)))
+                    .ok()
+            } else {
+                None
+            };
+            let data = same_test && manifest.theirs.is_empty();
             if manifest.scripts.iter().any(|s| {
                 s.inputs.binary_search(&at).is_ok()
-                    && (same_test
+                    && (data
                         || rewritten
                             .is_some_and(|out| s.outputs.binary_search(&(out as u32)).is_ok()))
             }) {
@@ -12534,6 +12600,47 @@ impl Start {
                 *candidate = false;
             }
         }
+        // Nobody but the script's own Cargo asks about what the compilers
+        // wrote that it started. Where Cargo asked about the script and
+        // did not run it, or nothing takes the script away, those
+        // compilations stay with everything else the script did.
+        if candidates.contains(&true) && !self.manifest.scripts.is_empty() {
+            let units = self.manifest.script_units();
+            if !units.is_empty() {
+                let mut going: HashSet<Digest> = HashSet::new();
+                for (part, _) in (self.manifest.parts.iter().zip(&candidates)).filter(|(_, c)| **c)
+                {
+                    let written = part.outputs.iter();
+                    going.extend(written.map(|&at| self.manifest.outputs[at as usize].digest));
+                }
+                let ran: HashSet<_> = report.programs.iter().map(|p| roots.split(p)).collect();
+                let stays: Vec<bool> = (self.manifest.scripts.iter())
+                    .map(|script| {
+                        let program = &self.manifest.outputs[script.program as usize];
+                        !ran.contains(&(program.root, program.path.as_path()))
+                            && (keep_outputs.contains(&script.program)
+                                || !going.contains(&program.digest))
+                    })
+                    .collect();
+                for (part, candidate) in self.manifest.parts.iter().zip(&mut candidates) {
+                    if !*candidate {
+                        continue;
+                    }
+                    for &at in &part.outputs {
+                        let out = &self.manifest.outputs[at as usize];
+                        if out.root == roots::TARGET {
+                            units_at_any_depth(&out.path, |profile, hash| {
+                                if let Some(scripts) = units.get(&(profile, hash))
+                                    && scripts.iter().any(|&script| stays[script])
+                                {
+                                    *candidate = false;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
         if fresh_selection
             && !roots
                 .path(roots::TARGET)
@@ -12817,7 +12924,7 @@ fn try_near(
                     // run, and nothing it examines here may be taken away:
                     // go on from the build where it stands, as a build
                     // that is not checked unit by unit does.
-                    if miss.stage == "script"
+                    if matches!(miss.stage, "script" | "script_probe")
                         && job.mixed_target.is_none()
                         && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0")
                     {
@@ -13170,6 +13277,104 @@ fn compiler_files(manifest: &Manifest) -> Vec<bool> {
     files
 }
 
+/// Cargo 1.89 looks for output-bin-app even when a successful compilation
+/// wrote no diagnostics. Match the name to the fingerprint Cargo wrote
+/// beside it. Only Cargo can have looked, and only for a missing file.
+fn diagnostic_marker(manifest: &Manifest, at: u32) -> Option<usize> {
+    let input = manifest.inputs.get(at as usize)?;
+    if input.root != roots::TARGET
+        || input.state != State::Absent
+        || input.link.is_some()
+        || manifest.cargos.binary_search(&at).is_err()
+        || manifest.read.binary_search(&at).is_ok()
+        || manifest.strays.binary_search(&at).is_ok()
+    {
+        return None;
+    }
+    let name = input
+        .path
+        .file_name()?
+        .as_bytes()
+        .strip_prefix(b"output-")?;
+    if name.is_empty()
+        || !in_fingerprint_dir(&input.path)
+        || cargo_unit(&input.path).is_none()
+        || manifest
+            .parts
+            .iter()
+            .any(|part| part.inputs.binary_search(&at).is_ok())
+        || manifest
+            .scripts
+            .iter()
+            .any(|script| script.inputs.binary_search(&at).is_ok())
+    {
+        return None;
+    }
+    let marker = input.path.with_file_name(OsStr::from_bytes(name));
+    let i = manifest
+        .outputs
+        .binary_search_by(|o| (o.root, &o.path).cmp(&(roots::TARGET, &marker)))
+        .ok()?;
+    manifest.ours.binary_search(&(i as u32)).ok()?;
+    let fingerprint = &manifest.outputs[i];
+    (fingerprint.size == 16 && fingerprint.encoding == Encoding::Raw).then_some(i)
+}
+
+/// What Cargo keeps of the units that one compiler of the build wrote for
+/// and nobody else: each such file with one of that compiler's.
+fn kept_of_units(manifest: &Manifest) -> HashMap<usize, usize> {
+    // By unit: the part that wrote for it and a file, or nothing where a
+    // second part or a script did.
+    type Writer = Option<(usize, u32)>;
+    let mut units: HashMap<(&Path, &[u8]), Writer> = HashMap::new();
+    let mut wrote = |file: u32, part: Option<usize>| {
+        let output = &manifest.outputs[file as usize];
+        if output.root == roots::TARGET {
+            units_named(&output.path, |unit| {
+                let new = part.map(|part| (part, file));
+                units
+                    .entry(unit)
+                    .and_modify(|known| {
+                        if known.map(|(part, _)| part) != part {
+                            *known = None;
+                        }
+                    })
+                    .or_insert(new);
+            });
+        }
+    };
+    for (at, part) in manifest.parts.iter().enumerate() {
+        for &file in &part.outputs {
+            wrote(file, Some(at));
+        }
+    }
+    for script in &manifest.scripts {
+        for &file in &script.outputs {
+            wrote(file, None);
+        }
+    }
+    (manifest.ours.iter())
+        .filter_map(|&at| {
+            let output = &manifest.outputs[at as usize];
+            let unit = cargo_unit(&output.path).filter(|_| output.root == roots::TARGET)?;
+            let (_, file) = (*units.get(&unit)?)?;
+            Some((at as usize, file as usize))
+        })
+        .collect()
+}
+
+/// A changed file of Cargo's can follow a compiler already left out.
+/// Only where the build holds here alone may it select another compiler.
+fn compiler_for_cargo_file(
+    kept: &HashMap<usize, usize>,
+    index: usize,
+    selected: &[bool],
+    here_only: bool,
+) -> Option<usize> {
+    let &compiled = kept.get(&index)?;
+    (here_only || selected[compiled]).then_some(compiled)
+}
+
 /// Match one of Cargo's published copies with a compiler product from
 /// the same profile, in either the deps or per-unit output layout.
 #[derive(PartialEq, Eq, Hash)]
@@ -13314,37 +13519,59 @@ fn borrowed_publication(base: &Manifest, at: usize, store: &Store, roots: &Roots
     if !cargo_output_alone(base, at as u32, output) {
         return false;
     }
-    let library = |file: &Output| {
+    let library = |id: usize| {
+        let file = &base.outputs[id];
         let Some(copy) = ProfileProduct::published(file) else {
             return false;
         };
-        if file.path.extension() != Some(OsStr::new("rlib")) {
+        let ext = file.path.extension();
+        if !matches!(ext.and_then(OsStr::to_str), Some("rlib" | "a"))
+            || file.mode & 0o111 != 0
+            || file.has_state_link()
+        {
             return false;
         }
-        let mut found = false;
-        for (i, part) in base.parts.iter().enumerate() {
-            if part.outputs.iter().any(|&id| {
-                let source = &base.outputs[id as usize];
-                source.digest == file.digest
-                    && ProfileProduct::source(source).as_ref() == Some(&copy)
-            }) {
-                if base.theirs.binary_search(&(i as u32)).is_err() {
-                    return false;
-                }
-                found = true;
-            }
+        // A third name or a second writer leaves the ownership of the
+        // missing copy in doubt, even if both writers were borrowed.
+        let mut others = base
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(i, other)| *i != id && other.digest == file.digest);
+        let Some((index, source)) = others.next() else {
+            return false;
+        };
+        let index = index as u32;
+        if others.next().is_some()
+            || source.path.extension() != ext
+            || ProfileProduct::source(source).as_ref() != Some(&copy)
+            || base.ours.contains(&index)
+            || base.scripts.iter().any(|s| {
+                s.program == index || s.outputs.contains(&index) || s.started.contains(&index)
+            })
+        {
+            return false;
         }
-        found
+        let mut writers = base
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.outputs.contains(&index));
+        writers
+            .next()
+            .is_some_and(|(i, _)| base.theirs.binary_search(&(i as u32)).is_ok())
+            && writers.next().is_none()
     };
     if output.path.extension() != Some(OsStr::new("d")) {
-        return library(output);
+        return library(at);
     }
-    let target = output.path.with_extension("rlib");
+    let rlib = output.path.with_extension("rlib");
+    let archive = output.path.with_extension("a");
     base.ours.iter().any(|&id| {
         let file = &base.outputs[id as usize];
-        file.path == target
+        (file.path == rlib || file.path == archive)
             && cargo_output_alone(base, id, file)
-            && library(file)
+            && library(id as usize)
             && roots.join(file.root, &file.path).is_some_and(|path| {
                 let mut prefix = path.into_os_string().into_vec();
                 prefix.extend_from_slice(b": ");
@@ -13359,13 +13586,40 @@ fn borrowed_publication(base: &Manifest, at: usize, store: &Store, roots: &Roots
 /// directly. A missing or changed compiler file needs its producer and
 /// all observed consumers. Make both decisions together so that missing
 /// markers remain owed when a library also needs to be made again.
+/// What Cargo keeps of a unit is another build's where a compiler of the
+/// unit was started since and failed, or its build was not recorded: that
+/// unit is made again. `cargos` holds these files, each with one of its
+/// unit's compiler. Cargo writes them as it finds the unit, and owes none.
+///
+/// Another command's units that nothing here needs are left out of this
+/// build, and what that command last made of them stays where it is. The
+/// outputs of such units are the third value. That is only for a build
+/// that can be gone on from `here_only`.
 fn leave_incomplete(
     manifest: &Manifest,
     stale: &Stale,
     missing: &[usize],
     replaced: &[(usize, &'static str)],
-) -> Option<(Stale, Omissions)> {
+    cargos: &[(usize, usize, &'static str)],
+    here_only: bool,
+) -> Option<(Stale, Omissions, HashSet<usize>)> {
     let mut next = stale.clone();
+    let mut theirs = vec![false; manifest.parts.len()];
+    let mut without = |next: &Stale, index, change| {
+        if let Some(needed) = manifest.without_compiler_file(next, index, change) {
+            return Some(needed);
+        }
+        let forgotten =
+            (manifest.without_compiler_file(next, index, CompilerChange::MissingBorrowed))
+                .filter(|_| here_only)?;
+        for (at, (now, before)) in forgotten.again.iter().zip(&next.again).enumerate() {
+            theirs[at] |= *now && !*before;
+        }
+        Some(forgotten)
+    };
+    for &(_, compiled, _) in cargos {
+        next = without(&next, compiled, CompilerChange::Replaced)?;
+    }
     for &index in missing {
         let out = manifest.outputs.get(index)?;
         let id = u32::try_from(index).ok()?;
@@ -13374,10 +13628,16 @@ fn leave_incomplete(
         {
             continue;
         }
-        next = manifest.without_compiler_file(&next, index, CompilerChange::Missing)?;
+        next = without(&next, index, CompilerChange::Missing)?;
     }
     for &(index, _) in replaced {
-        next = manifest.without_compiler_file(&next, index, CompilerChange::Replaced)?;
+        next = without(&next, index, CompilerChange::Replaced)?;
+    }
+    // Count only the compilations this repair adds to the selection.
+    const MAX_UNITS: usize = 64;
+    let count = |s: &Stale| s.again.iter().filter(|again| **again).count();
+    if count(&next) > count(stale) + MAX_UNITS {
+        return None;
     }
     let mut retry = omissions(manifest, &next.again, &next.scripts, false, &next.light);
     if !retry.compilers_only(manifest) || replaced.iter().any(|&(i, _)| !retry.leave[i]) {
@@ -13393,7 +13653,29 @@ fn leave_incomplete(
         retry.leave[index] = true;
         retry.owed[index] = true;
     }
-    Some((next, retry))
+    for &(index, ..) in cargos {
+        retry.leave[index] = true;
+    }
+    // Of a unit that was forgotten nothing is owed. Its files are all in
+    // the parts forgotten, or Cargo's own of the same unit.
+    let mut stays = HashSet::new();
+    if theirs.contains(&true) {
+        let parts = manifest
+            .parts
+            .iter()
+            .zip(&theirs)
+            .filter(|(_, gone)| **gone);
+        stays.extend(parts.flat_map(|(part, _)| part.outputs.iter().map(|&at| at as usize)));
+        let kept = kept_of_units(manifest);
+        let of_cargo = kept.iter().filter(|(_, compiled)| stays.contains(compiled));
+        let of_cargo: Vec<usize> = of_cargo.map(|(&at, _)| at).collect();
+        stays.extend(of_cargo);
+        for &at in &stays {
+            retry.leave[at] = true;
+            retry.owed[at] = false;
+        }
+    }
+    Some((next, retry, stays))
 }
 
 fn omissions(
@@ -13549,6 +13831,9 @@ pub(crate) struct ContinuationMiss {
     pub reason: &'static str,
     pub stage: &'static str,
     pub fields: String,
+    /// The file it was about, for the log of this command. The fields go
+    /// into traces that hold no names.
+    about: Option<PathBuf>,
 }
 
 impl ContinuationMiss {
@@ -13557,12 +13842,26 @@ impl ContinuationMiss {
             reason,
             stage,
             fields: String::new(),
+            about: None,
         }
     }
 
     fn with_fields(mut self, fields: String) -> Self {
         self.fields = fields;
         self
+    }
+
+    /// Say which file of the target or the workspace stood in the way.
+    fn about(mut self, roots: &Roots, root: u8, path: &Path) -> Self {
+        self.about = Some(roots.join(root, path).unwrap_or_else(|| path.to_owned()));
+        self
+    }
+
+    fn about_input(self, manifest: &Manifest, roots: &Roots, at: u32) -> Self {
+        match manifest.inputs.get(at as usize) {
+            Some(input) => self.about(roots, input.root, &input.path),
+            None => self,
+        }
     }
 }
 
@@ -13852,6 +14151,15 @@ fn script_paths_stamp(
     if let Some(identity) = roots.link_identity() {
         h.update(&identity);
     }
+    for (i, original) in existing {
+        if *original == State::Replaced
+            && let State::File(digest, mode, _) = &manifest.inputs[*i].state
+        {
+            h.update(b"left");
+            h.update(digest);
+            h.update(&mode.to_le_bytes());
+        }
+    }
     Some(*h.finalize().as_bytes())
 }
 
@@ -13868,10 +14176,15 @@ fn nested_script_locks(
     if reuse == Reuse::Other
         || !manifest.inputs.iter().any(|i| {
             i.root == roots::TARGET
-                && i.state == State::RequiresAbsence
                 && profile(&i.path).is_none()
-                && (reuse == Reuse::LiveScript
-                    || i.path.components().any(|c| c.as_os_str() == "build"))
+                && match i.state {
+                    State::RequiresAbsence => {
+                        reuse == Reuse::LiveScript
+                            || i.path.components().any(|c| c.as_os_str() == "build")
+                    }
+                    State::Replaced => reuse == Reuse::LiveScript,
+                    _ => false,
+                }
         })
     {
         return Ok(None);
@@ -14181,7 +14494,7 @@ fn existing_created_directories(manifest: &mut Manifest, existing: &mut Vec<(usi
 
 fn has_live_script_inputs(manifest: &Manifest) -> bool {
     manifest.inputs.iter().any(|i| {
-        matches!(i.state, State::CreatedDirectory(_))
+        matches!(i.state, State::CreatedDirectory(_) | State::Replaced)
             || i.root == roots::TARGET
                 && (matches!(
                     i.state,
@@ -14400,6 +14713,165 @@ enum Reuse {
     LiveScript,
 }
 
+/// A file as a build script's run left it, by its position among the
+/// inputs of the build. A name like `fingerprint` in OUT_DIR doesn't
+/// tell whether the script wrote it or a Cargo the script started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LeftFile {
+    pub at: u32,
+    pub digest: Digest,
+    pub size: u64,
+    pub mode: u16,
+    pub nested_cargo: bool,
+}
+
+/// A build script looked at a file and then replaced it, and nothing says
+/// what it made of what it had found. So the record of the build has that
+/// script run again wherever a build starts from it. Where the build was
+/// made Cargo doesn't run it, and there the script's run is what everything
+/// else in the target directory goes with. That holds as long as each such
+/// file is what the run left. This says what that is, for the few and small
+/// files it is about: what a Cargo of the script's keeps for itself. A file
+/// outside the target directory is anybody's to change while the rest of
+/// the build is made, and has that script run again here as well.
+fn left_by_scripts(
+    job: &Job,
+    store: &mut Store,
+    manifest: &Manifest,
+    writers: &HashMap<&Path, bool>,
+    start: Option<&Start>,
+) -> Vec<LeftFile> {
+    use std::os::unix::fs::MetadataExt;
+    const FILES: usize = 1024;
+    const BYTES: u64 = 256 << 20;
+    if !(manifest.inputs.iter()).any(|input| input.state == State::Replaced) {
+        return Vec::new();
+    }
+    let readers = script_readers(manifest);
+    let mut left = Vec::new();
+    let mut room = BYTES;
+    let mut earlier = None;
+    for (i, input) in manifest.inputs.iter().enumerate() {
+        if input.state != State::Replaced
+            || input.root != roots::TARGET
+            || input.link.is_some()
+            || readers[i] != 1
+            || left.len() == FILES
+        {
+            continue;
+        }
+        let at = i as u32;
+        let Some(&nested_cargo) = writers.get(input.path.as_path()) else {
+            // A script that didn't run, or whose Cargo only read the
+            // file this time. Carry the old writer and bytes together,
+            // and only if the file is still the one that run left.
+            let Some(base) = start.map(|s| &s.manifest) else {
+                continue;
+            };
+            let files = earlier.get_or_insert_with(|| {
+                still_left(store, &job.roots, base)
+                    .into_iter()
+                    .map(|f| (base.inputs[f.at as usize].path.as_path(), f))
+                    .collect::<HashMap<_, _>>()
+            });
+            if let Some(&file) = files.get(input.path.as_path())
+                && file.size <= room
+            {
+                room -= file.size;
+                left.push(LeftFile { at, ..file });
+            }
+            continue;
+        };
+        let Some(path) = job.roots.join(input.root, &input.path) else {
+            continue;
+        };
+        let Some(meta) = crate::target_cleanup::link_free_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > room {
+            continue;
+        }
+        room -= meta.len();
+        if let Ok(digest) = store.digest_placed(&path, Stamp::of(&meta), &job.roots) {
+            left.push(LeftFile {
+                at,
+                digest,
+                size: meta.len(),
+                mode: observe::file_mode(&meta),
+                nested_cargo,
+            });
+        }
+    }
+    left
+}
+
+/// Whether this build is the last of its command that was made or put
+/// back in this target directory, which one checkout alone uses.
+fn last_of_its_command(job: &Job, key: &Digest) -> bool {
+    let builds = builds_here(&job.roots);
+    job.mixed_target.is_none()
+        && builds
+            .iter()
+            .rposition(|(_, local)| local == key)
+            .is_some_and(|at| builds[at + 1..].iter().all(|(r, _)| *r != builds[at].0))
+}
+
+/// Those of the files its scripts left (`left_by_scripts`) that are still
+/// here as they left them.
+pub(crate) fn still_left(store: &mut Store, roots: &Roots, manifest: &Manifest) -> Vec<LeftFile> {
+    use std::os::unix::fs::MetadataExt;
+    if !(manifest.inputs.iter()).any(|input| input.state == State::Replaced) {
+        return Vec::new();
+    }
+    let readers = script_readers(manifest);
+    let mut left = crate::direct_exec::left(store, manifest);
+    left.retain(|file| {
+        let i = file.at as usize;
+        (manifest.inputs.get(i)).is_some_and(|input| {
+            input.root == roots::TARGET
+                && input.state == State::Replaced
+                && input.link.is_none()
+                && readers[i] == 1
+                && roots.join(input.root, &input.path).is_some_and(|path| {
+                    crate::target_cleanup::link_free_metadata(&path).is_some_and(|meta| {
+                        meta.is_file()
+                            && meta.nlink() == 1
+                            && meta.len() == file.size
+                            && observe::file_mode(&meta) == file.mode
+                            && store
+                                .digest_placed(&path, Stamp::of(&meta), roots)
+                                .is_ok_and(|now| now == file.digest)
+                    })
+                })
+        })
+    });
+    left
+}
+
+/// In the target directory a build was made in, take a file that one of
+/// its scripts had looked at and replaced for unchanged where it is what
+/// that script's run left (`left_by_scripts`). A script with any other
+/// file of that kind runs again. Whoever goes on from the build, or rests
+/// another command on it, has every file of the script's in its place.
+fn existing_left_files(
+    job: &Job,
+    store: &mut Store,
+    manifest: &mut Manifest,
+    existing: &mut Vec<(usize, State)>,
+) -> Vec<LeftFile> {
+    if !(manifest.verified_key).is_some_and(|key| last_of_its_command(job, &key)) {
+        return Vec::new();
+    }
+    let left = still_left(store, &job.roots, manifest);
+    for file in &left {
+        let i = file.at as usize;
+        let state = &mut manifest.inputs[i].state;
+        let live = State::File(file.digest, file.mode, 1);
+        existing.push((i, std::mem::replace(state, live)));
+    }
+    left
+}
+
 /// For a different Cargo selection, borrow a recorded build only when every
 /// retained output verifies and the differences belong solely to compilers.
 /// An unselected stale compilation owes the new selection no outputs.
@@ -14427,6 +14899,16 @@ fn continue_in_target(
     continue_live_edit(job, store, &mut manifest, &mut here, reuse, time)
 }
 
+struct LiveScriptPaths {
+    existing: Vec<(usize, State)>,
+    left: Vec<LeftFile>,
+}
+
+/// What the scripts of a build left where it was made, each thing in the
+/// place of what the record says its script had found there: files and
+/// directories in the target, what a Cargo of theirs keeps, directories
+/// they made elsewhere. Every file the build wrote has to be looked at
+/// before any of it counts, and what the record says is put back into it.
 fn live_script_paths(
     job: &Job,
     store: &mut Store,
@@ -14434,27 +14916,24 @@ fn live_script_paths(
     nested: Option<&crate::target_lock::NestedProfiles>,
     reuse: Reuse,
     verify_all: Option<&crate::target_lock::CargoLocks>,
-) -> Vec<(usize, State)> {
+) -> LiveScriptPaths {
     let mut existing = existing_script_paths(job, store, manifest, nested, verify_all);
-    if reuse != Reuse::Other
-        && manifest
-            .inputs
-            .iter()
-            .any(|i| matches!(i.state, State::CreatedDirectory(_)))
+    if (manifest.inputs.iter()).any(|i| matches!(i.state, State::CreatedDirectory(_)))
         && (reuse == Reuse::LiveScript
             || (!inherited_fingerprints(manifest)
-                && manifest
-                    .verified_key
-                    .is_some_and(|key| current_script_candidate(job, &job.recipe(), &key))))
+                && (manifest.verified_key).is_some_and(|key| last_of_its_command(job, &key))))
     {
         existing_created_directories(manifest, &mut existing);
     }
-    if reuse == Reuse::LiveScript
+    // A build whose script runs again finds these another way: see
+    // `continue_live_edit`.
+    if reuse != Reuse::Same
         && let Some(profiles) = nested
     {
         existing_nested_roots(job, store, manifest, profiles, &mut existing);
     }
-    existing
+    let left = existing_left_files(job, store, manifest, &mut existing);
+    LiveScriptPaths { existing, left }
 }
 
 /// A failed attempt to keep a script's outputs must leave its original
@@ -14467,9 +14946,15 @@ fn continue_live_edit(
     reuse: Reuse,
     time: Option<libc::timespec>,
 ) -> std::result::Result<Start, ContinuationMiss> {
-    let nested = nested_script_locks(job, manifest, reuse)?;
-    let mut existing = live_script_paths(job, store, manifest, nested.as_ref(), reuse, None);
-    if reuse == Reuse::LiveScript && existing.is_empty() {
+    let nested = match reuse {
+        // No script of another command's build may have to run again, so
+        // what a Cargo of theirs holds here is as it was or the build is
+        // not gone on from.
+        Reuse::Other => nested_locks_of_another(job, manifest),
+        _ => nested_script_locks(job, manifest, reuse)?,
+    };
+    let mut paths = live_script_paths(job, store, manifest, nested.as_ref(), reuse, None);
+    if reuse == Reuse::LiveScript && paths.existing.is_empty() {
         return Err(ContinuationMiss::new(
             "left_to_cargo_no_script_probe",
             "script_probe",
@@ -14479,7 +14964,7 @@ fn continue_live_edit(
     // of its own. They are known to be its doing as in the live check, by
     // what that Cargo compiled below them under its locks, and they count
     // only where a script does run again: see `continue_checked`.
-    let proven = existing.len();
+    let proven = paths.existing.len();
     let inner = if reuse == Reuse::Same && nested.is_none() {
         nested_script_locks(job, manifest, Reuse::LiveScript)
             .ok()
@@ -14490,7 +14975,7 @@ fn continue_live_edit(
     if reuse == Reuse::Same
         && let Some(profiles) = nested.as_ref().or(inner.as_ref())
     {
-        existing_nested_roots(job, store, manifest, profiles, &mut existing);
+        existing_nested_roots(job, store, manifest, profiles, &mut paths.existing);
     }
     let result = continue_checked(
         job,
@@ -14498,11 +14983,11 @@ fn continue_live_edit(
         manifest,
         here,
         reuse,
-        (&mut existing, proven),
+        (&mut paths, proven),
         time,
     );
     if result.is_err() {
-        for (i, original) in existing {
+        for (i, original) in paths.existing {
             manifest.inputs[i].state = original;
         }
     }
@@ -14511,7 +14996,7 @@ fn continue_live_edit(
 
 /// Cargo keeps a build script's transcript beside OUT_DIR. These
 /// names are diagnostic labels only, never evidence of ownership.
-fn script_transcript(path: &Path) -> Option<&'static str> {
+pub(crate) fn script_transcript(path: &Path) -> Option<&'static str> {
     let dir = path.parent()?;
     let modern = dir.ends_with("run");
     if modern {
@@ -14810,9 +15295,10 @@ fn continue_checked(
     manifest: &mut Manifest,
     here: &mut Here<'_>,
     reuse: Reuse,
-    (existing, proven): (&mut Vec<(usize, State)>, usize),
+    (paths, proven): (&mut LiveScriptPaths, usize),
     _time: Option<libc::timespec>,
 ) -> std::result::Result<Start, ContinuationMiss> {
+    let existing = &mut paths.existing;
     let other = reuse == Reuse::Other;
     let Some(target) = job.roots.path(roots::TARGET) else {
         return Err(ContinuationMiss::new("left_to_cargo_other", "no_target"));
@@ -14828,7 +15314,7 @@ fn continue_checked(
         store.end_read();
         return Err(ContinuationMiss::new("left_to_cargo_pinned", "placement"));
     }
-    let differences = match manifest.differences_with_seen(here, store, MOST, false) {
+    let mut differences = match manifest.differences_with_seen(here, store, MOST, false) {
         Ok(d) => d,
         Err(why) => {
             if reuse == Reuse::LiveScript {
@@ -14843,6 +15329,19 @@ fn continue_checked(
     };
     timing.next("selection");
     let live = reuse == Reuse::Same && !inherited_fingerprints(manifest);
+    // A failed compilation can leave diagnostics where the earlier
+    // build had none. Defer those checks until we know exactly which
+    // compilers Cargo will have to run, including for other damage.
+    let same_target = !other && job.mixed_target.is_none() && elsewhere.is_none();
+    let mut diagnostics = HashMap::new();
+    differences.retain(|d| {
+        if same_target && let Some(marker) = diagnostic_marker(manifest, d.input) {
+            diagnostics.insert(d.input, marker);
+            false
+        } else {
+            true
+        }
+    });
     let told = if other {
         told_alike(job, manifest)
     } else {
@@ -14864,21 +15363,21 @@ fn continue_checked(
             }
             store.end_read();
             return Err(
-                ContinuationMiss::new("left_to_cargo_non_compiler", "selection").with_fields(
-                    format!(
+                ContinuationMiss::new("left_to_cargo_non_compiler", "selection")
+                    .with_fields(format!(
                         " check={} differences={}{}",
                         why.check,
                         differences.len(),
                         continuation_input(input)
-                    ),
-                ),
+                    ))
+                    .about_input(manifest, &job.roots, at),
             );
         }
     };
     let Stale {
         scripts, replanned, ..
     } = &stale;
-    if !manifest.removals_hold(&job.roots) {
+    if !manifest.removals_hold_beside(&job.roots, &diagnostics) {
         if reuse == Reuse::LiveScript {
             live_script_mismatch(
                 job,
@@ -14911,7 +15410,11 @@ fn continue_checked(
             live_script_mismatch(job, stage, existing.len(), Some(differences.len()), input);
         }
         store.end_read();
-        return Err(ContinuationMiss::new("left_to_cargo_non_compiler", stage));
+        let miss = ContinuationMiss::new("left_to_cargo_non_compiler", stage);
+        return Err(match at {
+            Some(at) => miss.about_input(manifest, &job.roots, at),
+            None => miss,
+        });
     }
     // Another command may have made since the edit what this record
     // holds stale: a test the library that a build is about to ask for.
@@ -15049,7 +15552,10 @@ fn continue_checked(
         return Err(ContinuationMiss::new("left_to_cargo_diverged", "paths"));
     }
     let mut live_tests = keep_live_tests(manifest, target, &mut outputs.leave);
-    let target_check = manifest.check_target(&job.roots, store, Some(&outputs.leave), true);
+    // What another command last made of units that this build forgets.
+    let mut left_by_another = HashSet::new();
+    let target_check =
+        manifest.check_target_beside(&job.roots, store, Some(&outputs.leave), true, &diagnostics);
     let inputs_hold = target_check.is_ok();
     timing.next("check_outputs");
     // Do not restore over a generated file the script originally saw
@@ -15057,36 +15563,54 @@ fn continue_checked(
     // few missing compiler files or dep markers. Bound the graph walks
     // when the target is empty or has been substantially pruned.
     const MAX_GAPS: usize = 16;
+    // The same after a build that failed, or that was not recorded: what
+    // is gone or different belongs to the units it compiled.
+    const MAX_FILES: usize = 1024;
     let mut missing = Vec::new();
     let mut replaced = Vec::new();
+    let mut cargos = Vec::new();
     // Another command can have compiled a shared library differently.
     // Only try to remake it for this same command, with no replanning
     // and no script to run. A different mode, type or link still fails.
-    let repair = !other
-        && job.mixed_target.is_none()
-        && elsewhere.is_none()
-        && replanned.is_empty()
-        && outputs.compilers_only(manifest);
+    let repair = same_target && replanned.is_empty() && outputs.compilers_only(manifest);
     let live_script = reuse == Reuse::LiveScript && !shared_run;
+    // What a script left here holds nowhere else. Putting files back from
+    // the cache would have it run again, so units are made again instead,
+    // most of them answered from the cache.
+    let here_only = repair && !existing.is_empty();
+    let kept = std::sync::LazyLock::new(|| kept_of_units(manifest));
     let (mut mismatch, hashed) = if !inputs_hold {
         (None, 0)
     } else if live_script || repair {
         let compilers = repair.then(|| compiler_files(manifest));
-        let pending = std::sync::Mutex::new((&mut missing, &mut replaced));
+        let most = if here_only { MAX_FILES } else { MAX_GAPS };
+        let pending = std::sync::Mutex::new((&mut missing, &mut replaced, &mut cargos));
         store.check_outputs(
             &manifest.outputs,
             &outputs.leave,
             &job.roots,
             |index, change| {
                 let mut lists = pending.lock().unwrap();
-                if lists.0.len() + lists.1.len() >= MAX_GAPS {
+                if lists.0.len() + lists.1.len() + lists.2.len() >= most {
                     return false;
                 }
-                match change {
-                    "missing" if live_script => lists.0.push(index),
-                    "contents" | "size" if compilers.as_ref().is_some_and(|files| files[index]) => {
-                        lists.1.push((index, change))
+                let of_compiler = compilers.as_ref().is_some_and(|files| files[index]);
+                let compiled = if repair && !of_compiler {
+                    compiler_for_cargo_file(&kept, index, &outputs.leave, here_only)
+                } else {
+                    None
+                };
+                match (change, compiled) {
+                    ("contents" | "size", _) if of_compiler => lists.1.push((index, change)),
+                    // Cargo must make a missing dep marker again. On its
+                    // own that gap says nothing replaced the compiler file.
+                    ("missing", Some(_)) if in_profile(&manifest.outputs[index].path) => {
+                        lists.0.push(index);
                     }
+                    ("missing" | "contents" | "size", Some(compiled)) => {
+                        lists.2.push((index, compiled, change));
+                    }
+                    ("missing", None) if live_script || here_only => lists.0.push(index),
                     _ => return false,
                 }
                 true
@@ -15111,6 +15635,7 @@ fn continue_checked(
         && replanned.is_empty()
         && missing.is_empty()
         && replaced.is_empty()
+        && cargos.is_empty()
         && outputs.compilers_only(manifest)
         && let Some(verified) =
             active_compiler_cache(job, store, manifest, failure, &outputs.leave, &cargo_locks)
@@ -15123,17 +15648,20 @@ fn continue_checked(
         && !other
         && elsewhere.is_none()
         && differences.is_empty()
+        && diagnostics.is_empty()
         && missing.is_empty()
         && replaced.is_empty()
+        && cargos.is_empty()
         && !outputs.leave.iter().any(|&skip| skip)
         && let Some((bytes, _)) = switch_compiler_cache(job, store, manifest, failure, &cargo_locks)
     {
         store.count("restored_bytes", bytes);
         mismatch = None;
     }
-    if mismatch.is_none() && (!missing.is_empty() || !replaced.is_empty()) {
+    if mismatch.is_none() && !(missing.is_empty() && replaced.is_empty() && cargos.is_empty()) {
         missing.sort_unstable();
         replaced.sort_unstable();
+        cargos.sort_unstable();
         let first = |index, change| crate::cas::OutputMismatch {
             index: Some(index),
             change,
@@ -15144,8 +15672,11 @@ fn continue_checked(
         let different = replaced
             .first()
             .map(|&(i, change)| ("replaced", replaced.len(), first(i, change)));
-        let retry = leave_incomplete(manifest, &stale, &missing, &replaced).and_then(
-            |(next, mut retry)| {
+        let of_cargo = cargos
+            .first()
+            .map(|&(i, _, change)| ("cargo", cargos.len(), first(i, change)));
+        let retry = leave_incomplete(manifest, &stale, &missing, &replaced, &cargos, here_only)
+            .and_then(|(next, mut retry, stays)| {
                 let tests = keep_live_tests(manifest, target, &mut retry.leave);
                 // These locks cover the files already checked. The new
                 // plan may only remove files from that verified set.
@@ -15154,11 +15685,10 @@ fn continue_checked(
                     .iter()
                     .zip(&retry.leave)
                     .all(|(old, new)| !*old || *new)
-                    .then_some((next, retry, tests))
-            },
-        );
-        if let Some((next, retry, tests)) = retry {
-            for (kind, count, failure) in gap.into_iter().chain(different) {
+                    .then_some((next, retry, tests, stays))
+            });
+        if let Some((next, retry, tests, stays)) = retry {
+            for (kind, count, failure) in gap.into_iter().chain(different).chain(of_cargo) {
                 let line = format!(
                     "rechecking in-place with {kind} outputs {kind}_outputs={count}{}",
                     output_mismatch_fields(manifest, failure)
@@ -15167,12 +15697,25 @@ fn continue_checked(
                 log(job.name(), line);
             }
             live_tests = tests;
+            left_by_another = stays;
             outputs = retry;
             stale = next;
         } else {
-            mismatch = gap.or(different).map(|(_, _, failure)| failure);
+            mismatch = (gap.or(different).or(of_cargo)).map(|(_, _, failure)| failure);
         }
     }
+    // Leave the diagnostics for Cargo itself to replace or remove.
+    // A unit we keep or forget cannot discharge the earlier absence.
+    for (&at, marker) in &diagnostics {
+        if !repair || compiler_for_cargo_file(&kept, *marker, &outputs.owed, false).is_none() {
+            store.end_read();
+            return Err(
+                ContinuationMiss::new("left_to_cargo_diverged", "target_inputs")
+                    .about_input(manifest, &job.roots, at),
+            );
+        }
+    }
+    drop(kept);
     let Stale {
         again,
         replanned,
@@ -15222,7 +15765,7 @@ fn continue_checked(
     for (i, original) in existing {
         let input = &mut manifest.inputs[*i];
         input.state = original.clone();
-        if !rerun.is_empty() && input.root == roots::TARGET {
+        if *original != State::Replaced && !rerun.is_empty() && input.root == roots::TARGET {
             probed.insert(target.join(&input.path));
         }
     }
@@ -15238,6 +15781,10 @@ fn continue_checked(
     }
     timing.next("cleanup");
     if !inputs_hold || mismatch.is_some() {
+        let output = mismatch
+            .and_then(|failure| failure.index)
+            .and_then(|index| manifest.outputs.get(index))
+            .map(|output| (output.root, output.path.clone()));
         let (stage, fields) = match target_check {
             Err(input) => ("target_inputs", format!(" {input}")),
             Ok(()) => (
@@ -15280,7 +15827,13 @@ fn continue_checked(
             job.explain(&named);
             log(job.name(), named);
         }
-        let decline = |reason| ContinuationMiss::new(reason, stage).with_fields(format!(" {line}"));
+        let decline = |reason| {
+            let miss = ContinuationMiss::new(reason, stage).with_fields(format!(" {line}"));
+            match &output {
+                Some((root, path)) => miss.about(&job.roots, *root, path),
+                None => miss,
+            }
+        };
         if reuse == Reuse::LiveScript {
             job.explain(&line);
             log(job.name(), &line);
@@ -15309,11 +15862,13 @@ fn continue_checked(
     preserved_programs.extend(live_tests);
     let script_inputs = manifest.script_rerun_inputs(&leave);
     let marks: HashSet<usize> = manifest.inner_marks().iter().map(|(at, _)| *at).collect();
+    let mut unlinks = crate::target_cleanup::Unlinks::default();
     let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
     for (at, (output, left)) in manifest.outputs.iter().zip(&leave).enumerate() {
         if *left
             && !script_inputs.contains(&at)
             && !preserved_programs.contains(&at)
+            && !left_by_another.contains(&at)
             && output.root == roots::TARGET
             && let Some(path) = job.roots.join(output.root, &output.path)
         {
@@ -15323,7 +15878,7 @@ fn continue_checked(
             {
                 continue;
             }
-            match cleanup.remove_file(&path) {
+            match unlinks.remove_from(&cleanup, &path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => {
@@ -15336,38 +15891,24 @@ fn continue_checked(
             cleanup.note_parents(&path, &mut emptied);
         }
     }
-    // What a Cargo of a script's own keeps of a build script it ran, the
-    // lines that script printed, it reads before it runs the script again
-    // and then writes anew. Where the lines differ the file is no output
-    // of the record: nothing says what the old ones were read for, and
-    // it stayed where it was. It is what that script's run left all the
-    // same, and the unit it is about goes with everything else the run
-    // wrote. Found there once more it would be read and written anew,
-    // and the next record would say the same of it, for as long as a
-    // script prints what its compilers said in the order they finished.
-    for script in &manifest.scripts {
-        if !rerun.contains(&script.program) {
+    for replaced in manifest.replaced_and_gone(
+        |script| rerun.contains(&script.program),
+        &paths.left,
+        &light,
+        &again,
+    ) {
+        let path = target.join(replaced);
+        if probed.contains(&path) {
             continue;
         }
-        for &index in &script.inputs {
-            let input = &manifest.inputs[index as usize];
-            if input.root == roots::TARGET
-                && input.state == State::Replaced
-                && input.link.is_none()
-                && script_transcript(&input.path).is_some()
-                && let Some(path) = job.roots.join(input.root, &input.path)
-                && !probed.contains(&path)
-            {
-                match cleanup.remove_file(&path) {
-                    Ok(()) => cleanup.note_parents(&path, &mut emptied),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                    Err(_) => {
-                        return Err(ContinuationMiss::new(
-                            "left_to_cargo_other",
-                            "cleanup_remove",
-                        ));
-                    }
-                }
+        match unlinks.remove_from(&cleanup, &path) {
+            Ok(()) => cleanup.note_parents(&path, &mut emptied),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => {
+                return Err(ContinuationMiss::new(
+                    "left_to_cargo_other",
+                    "cleanup_remove",
+                ));
             }
         }
     }
@@ -15388,6 +15929,15 @@ fn continue_checked(
             let _ = cleanup.remove_dir(directory);
         }
     }
+    // Cleanup ends with either alignment or plan adoption.
+    let mut next = |phase| {
+        let cleanup = timing.phase == "cleanup";
+        let since = timing.since;
+        timing.next(phase);
+        if cleanup {
+            unlinks.report(timing.since - since, &mut timing.fields);
+        }
+    };
     #[cfg(target_os = "linux")]
     if !replaced.is_empty()
         && !differences.is_empty()
@@ -15396,7 +15946,7 @@ fn continue_checked(
         && let Some(key) = manifest.verified_key
         && current_script_candidate(job, &job.recipe(), &key)
     {
-        timing.next("alignment");
+        next("alignment");
         let aligned = advance_products(job, store, manifest, &cleanup, &leave, &differences, time);
         if aligned > 0 {
             let line = format!("aligned verified dependency times outputs={aligned}");
@@ -15405,7 +15955,7 @@ fn continue_checked(
         }
     }
     let now = manifest.current_probes(&differences);
-    timing.next("plans");
+    next("plans");
     store.count("build_continued", 1);
     #[cfg(target_os = "linux")]
     crate::diag::adopt_plans_after_whole_build_restore(job, store, manifest, Some(&leave));
@@ -15422,8 +15972,12 @@ fn continue_checked(
             begun.elapsed().as_millis()
         )
     } else {
+        let planned = match replanned.is_empty() {
+            true => "",
+            false => ", and Cargo plans the build again",
+        };
         format!(
-            "continuing in-place from recorded build in {} ms: {count} of its {} compilations to make again, outputs={} output_hashed_bytes={hashed}{}",
+            "continuing in-place from recorded build in {} ms: {count} of its {} compilations to make again{planned}, outputs={} output_hashed_bytes={hashed}{}",
             begun.elapsed().as_millis(),
             manifest.parts.len(),
             manifest.outputs.len(),
@@ -15830,15 +16384,22 @@ fn matching_local_inputs(
     here: &mut Here<'_>,
     nested: Option<&crate::target_lock::NestedProfiles>,
 ) -> std::result::Result<Vec<(usize, State)>, String> {
-    let mut existing = existing_script_paths(job, store, manifest, nested, None);
-    if let Some(profiles) = nested {
-        existing_nested_roots(job, store, manifest, profiles, &mut existing);
-    }
+    let LiveScriptPaths { existing, .. } =
+        live_script_paths(job, store, manifest, nested, Reuse::Other, None);
     let holds = manifest.holds(here, store);
     for (i, original) in &existing {
         manifest.inputs[*i].state = original.clone();
     }
     holds.map(|()| existing)
+}
+
+/// Whether what scripts left was taken for unchanged on the strength of
+/// everything else the build wrote being in its place: a directory they
+/// made outside the target directory, a file they replaced.
+fn stands_on_all(existing: &[(usize, State)]) -> bool {
+    existing
+        .iter()
+        .any(|(_, state)| matches!(state, State::Replaced | State::CreatedDirectory(_)))
 }
 
 /// Say why a command does not go on from what another command built in
@@ -15861,6 +16422,24 @@ impl NotRested {
     fn replaced(&mut self, job: &Job, path: &Path) {
         let path = path.display();
         self.say(job, format_args!("{path} is another file now"));
+    }
+
+    /// The same for a build some of whose inputs differ, which this
+    /// command could have gone on from.
+    fn refused(&mut self, job: &Job, miss: &ContinuationMiss) {
+        const MOST: usize = 6;
+        self.0 += 1;
+        if self.0 <= MOST {
+            let about = (miss.about.as_ref())
+                .map(|path| format!(", {}", path.display()))
+                .unwrap_or_default();
+            let line = format!(
+                "not going on from another command's edited build here: reason={} stage={}{}{about}",
+                miss.reason, miss.stage, miss.fields
+            );
+            job.explain(&line);
+            log(job.name(), line);
+        }
     }
 
     fn missing(&mut self, job: &Job, manifest: &Manifest, placed: &[bool]) {
@@ -15925,6 +16504,20 @@ fn said_by_a_compiler(path: &Path) -> Option<&OsStr> {
     in_fingerprint_dir(path).then(|| OsStr::from_bytes(unit))
 }
 
+/// The locks of what a Cargo of a script's own holds below directories of
+/// its own, in a build of another command that this one could go on from.
+fn nested_locks_of_another(
+    job: &Job,
+    manifest: &Manifest,
+) -> Option<crate::target_lock::NestedProfiles> {
+    if inherited_fingerprints(manifest) {
+        return None;
+    }
+    nested_script_locks(job, manifest, Reuse::LiveScript)
+        .ok()
+        .flatten()
+}
+
 /// The locks of the Cargo a script of this build started in a directory
 /// the script made in the target. Another command may rest on the build
 /// where the directory is that script's doing: known as in the live
@@ -15932,12 +16525,7 @@ fn said_by_a_compiler(path: &Path) -> Option<&OsStr> {
 /// the caller holds until it has seen every file of the build in place.
 /// A record that took a fingerprint from the target is never one.
 fn script_made_locks(job: &Job, manifest: &Manifest) -> Option<crate::target_lock::NestedProfiles> {
-    if inherited_fingerprints(manifest) {
-        return None;
-    }
-    let nested = nested_script_locks(job, manifest, Reuse::LiveScript)
-        .ok()
-        .flatten()?;
+    let nested = nested_locks_of_another(job, manifest)?;
     // Where the directory is itself that Cargo's target directory and the
     // Cargo builds for a machine it was told, what it builds for this one
     // is in a profile directly below the directory. Nobody else holds
@@ -16148,10 +16736,14 @@ fn rest_on_over_stale(
         {
             continue;
         }
-        if let Err(why) = matching_local_inputs(job, store, &mut manifest, here, None) {
-            turned_down.say(job, format_args!("{why}"));
-            continue;
-        }
+        let made = script_made_locks(job, &manifest);
+        let existing = match matching_local_inputs(job, store, &mut manifest, here, made.as_ref()) {
+            Ok(existing) => existing,
+            Err(why) => {
+                turned_down.say(job, format_args!("{why}"));
+                continue;
+            }
+        };
         let placed: Vec<bool> = manifest
             .outputs
             .iter()
@@ -16161,12 +16753,13 @@ fn rest_on_over_stale(
                     .is_some_and(|path| store.holds(output, &path, &job.roots))
             })
             .collect();
-        let there = placed.iter().filter(|p| **p).count();
         // Going on from it asks for all of its files. Where nobody has to
         // be told anew, Cargo makes the few that are missing.
-        if there * 2 < placed.len()
-            || ((untold || job.verify_target_units()) && there != placed.len())
-        {
+        let whole =
+            untold || job.verify_target_units() || made.is_some() || stands_on_all(&existing);
+        drop(made);
+        let there = placed.iter().filter(|p| **p).count();
+        if there * 2 < placed.len() || (whole && there != placed.len()) {
             turned_down.missing(job, &manifest, &placed);
             continue;
         }
@@ -16615,7 +17208,9 @@ fn asked_and_kept_after(
     let told = told_alike(job, manifest);
     // What a build script left here stands for its own probe, as where
     // the build goes on. The record is not carried anywhere from here.
-    existing_script_paths(job, store, manifest, None, None);
+    let nested = nested_locks_of_another(job, manifest);
+    live_script_paths(job, store, manifest, nested.as_ref(), Reuse::Other, None);
+    drop(nested);
     store.begin_read();
     let differences = manifest.differences_with_seen(here, store, MOST, false);
     store.end_read();
@@ -16747,7 +17342,7 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
                     .is_some_and(|path| store.holds(output, &path, &job.roots))
             })
             .collect();
-        let whole = require_complete || made.is_some();
+        let whole = require_complete || made.is_some() || stands_on_all(&existing);
         drop(made);
         let there = placed.iter().filter(|placed| **placed).count();
         if there * 2 < placed.len() || (whole && there != placed.len()) {
@@ -16803,10 +17398,11 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
             && best.as_ref().is_none_or(|best| kept > best.asked)
         {
             let (theirs, entry) = edited.remove(at);
-            if let Some(manifest) = build_manifest(store, &theirs, &entry, None)
-                && let Ok(start) = continue_in_target(job, store, manifest, None, Reuse::Other)
-            {
-                return Some(start);
+            if let Some(manifest) = build_manifest(store, &theirs, &entry, None) {
+                match continue_in_target(job, store, manifest, None, Reuse::Other) {
+                    Ok(start) => return Some(start),
+                    Err(miss) => turned_down.refused(job, &miss),
+                }
             }
         }
         partly = None;
@@ -16818,10 +17414,11 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         && best.as_ref().is_none_or(|best| kept > best.there)
     {
         let (theirs, entry) = edited.remove(at);
-        if let Some(manifest) = build_manifest(store, &theirs, &entry, None)
-            && let Ok(start) = continue_in_target(job, store, manifest, None, Reuse::Other)
-        {
-            return Some(start);
+        if let Some(manifest) = build_manifest(store, &theirs, &entry, None) {
+            match continue_in_target(job, store, manifest, None, Reuse::Other) {
+                Ok(start) => return Some(start),
+                Err(miss) => turned_down.refused(job, &miss),
+            }
         }
     }
     if let Some(Local {
@@ -16873,10 +17470,11 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
     }
     if record_edits {
         for (theirs, entry) in edited {
-            if let Some(manifest) = build_manifest(store, &theirs, &entry, None)
-                && let Ok(start) = continue_in_target(job, store, manifest, None, Reuse::Other)
-            {
-                return Some(start);
+            if let Some(manifest) = build_manifest(store, &theirs, &entry, None) {
+                match continue_in_target(job, store, manifest, None, Reuse::Other) {
+                    Ok(start) => return Some(start),
+                    Err(miss) => turned_down.refused(job, &miss),
+                }
             }
         }
     }
@@ -18888,8 +19486,9 @@ fn record(
         .unwrap_or_default();
     // Files that a script's own Cargo removed unread before an observed
     // compiler wrote a fresh output at the same path, with the observer
-    // event when Cargo first touched the file.
-    let mut taken_away: HashMap<Place, u64> = HashMap::new();
+    // event when Cargo first touched the file and whether the build
+    // accounts for a second name of the replacement.
+    let mut taken_away: HashMap<Place, (u64, bool)> = HashMap::new();
     let mut rewritten = HashSet::new();
     let mut own: HashSet<Place> = HashSet::new();
     let mut asked: HashSet<Place> = HashSet::new();
@@ -18901,6 +19500,9 @@ fn record(
     // have it run again wherever a build starts from this record: how
     // many, and what there is to say about the first.
     let mut rerun_note: (usize, Option<String>) = (0, None);
+    // For each replacement in the target, whether a Cargo of the script's
+    // made it. Input positions aren't final until the record is complete.
+    let mut replaced_by_cargo = HashMap::new();
     // Those its own program read or listed, those a program examined
     // that nobody can have run again, and for each build script, by its
     // number less one, the places it examined and wrote to.
@@ -19329,6 +19931,7 @@ fn record(
                 repopulated.insert(place.clone(), out);
                 replaced_repopulated.insert(place.clone(), child.under);
                 own.insert(place);
+                replaced_by_cargo.insert(rel, false);
                 manifest.inputs.push(Input {
                     root,
                     path: rel.to_owned(),
@@ -19677,6 +20280,7 @@ fn record(
                             if script_out_dir {
                                 replaced_dirs.insert(rel.to_owned(), access.wrote);
                             }
+                            replaced_by_cargo.insert(rel, nested);
                             own.insert(place.clone());
                             did.0.push(place);
                             manifest.inputs.push(Input {
@@ -19816,6 +20420,9 @@ fn record(
                     && let Some(did) =
                         scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1))
                 {
+                    if root == roots::TARGET {
+                        replaced_by_cargo.insert(rel, nested);
+                    }
                     own.insert(place.clone());
                     did.0.push(place);
                     manifest.inputs.push(Input {
@@ -19886,9 +20493,12 @@ fn record(
                 && let [script] = access.by.as_slice()
                 && let Some(did) = scripts_did.get_mut(usize::from(*script).wrapping_sub(1))
                 && let place = (root, rel.to_owned())
-                && parts.is_some_and(|p| p.outputs.contains_key(&place))
+                && let Some(parts) = parts
+                && parts.outputs.contains_key(&place)
                 && let Ok(meta) = &now
             {
+                let second_name = report.cargo_links.contains(path)
+                    || parts.compiler_linked_metadata(&place, access.first);
                 match rewrites.condition(store, path, rel, access, meta) {
                     Ok(state) => {
                         did.0.push(place.clone());
@@ -19921,11 +20531,11 @@ fn record(
                     ) if (matches!(why, "changed_bytes" | "size_or_mode" | "links")
                         || (why == "no_predecessor" && access.capture_outcome() == "budget")
                         || (why == "verify_failed_or_budgeted" && rewrites.last_budgeted))
-                        && access.taken_away_unread(meta, report.cargo_links.contains(path)) =>
+                        && access.taken_away_unread(meta, second_name) =>
                     {
                         did.0.push(place.clone());
                         conditional_outputs.insert(place.clone());
-                        taken_away.insert(place.clone(), access.first);
+                        taken_away.insert(place.clone(), (access.first, second_name));
                         own.insert(place);
                         manifest.inputs.push(Input {
                             root,
@@ -20631,6 +21241,30 @@ fn record(
         });
         outputs.extend(companions);
     }
+    // What a light script's Cargo had replaced once and only read this
+    // time is no better explained for that. The run that wrote it had gone
+    // by something nobody knows, and it is still what that run left.
+    if let Some(start) = start {
+        let base = &start.manifest;
+        let mut replaced: HashSet<Place> = HashSet::new();
+        for &script in &start.light {
+            let found = base.scripts[script as usize].inputs.iter();
+            let found = found.map(|&at| &base.inputs[at as usize]);
+            let found = found.filter(|i| i.root == roots::TARGET && i.state == State::Replaced);
+            replaced.extend(found.map(|input| (input.root, input.path.clone())));
+        }
+        if !replaced.is_empty() {
+            for input in &mut manifest.inputs {
+                if input.root == roots::TARGET
+                    && input.link.is_none()
+                    && matches!(input.state, State::File(_, _, 1))
+                    && replaced.contains(&(input.root, input.path.clone()))
+                {
+                    input.state = State::Replaced;
+                }
+            }
+        }
+    }
     // Everything the parts wrote is this command's output too, and what
     // they depended on from outside is its input.
     let mut known: HashMap<Digest, &Output> = HashMap::new();
@@ -20945,7 +21579,7 @@ fn record(
             // probed the fresh output afterwards must not collide with that
             // pre-build absence condition.
             if !prior_absence
-                && let Some(&first_event) = taken_away.get(place)
+                && let Some(&(first_event, second_name)) = taken_away.get(place)
                 && link.is_none()
                 && !parts.differing.contains_key(place)
                 && !parts.removed.contains(place)
@@ -20971,20 +21605,12 @@ fn record(
                     State::File(digest, mode, links) => {
                         out.digest == *digest
                             && out.mode & 0o7777 == u32::from(*mode)
-                            && (*links == 1
-                                || (*links == 2
-                                    && roots
-                                        .join(place.0, &place.1)
-                                        .is_some_and(|p| report.cargo_links.contains(&p))))
+                            && (*links == 1 || (*links == 2 && second_name))
                     }
                     State::Probed(Some(file)) => {
                         out.size == file.size
                             && out.mode & 0o7777 == u32::from(file.mode)
-                            && (file.links == 1
-                                || (file.links == 2
-                                    && roots
-                                        .join(place.0, &place.1)
-                                        .is_some_and(|p| report.cargo_links.contains(&p))))
+                            && (file.links == 1 || (file.links == 2 && second_name))
                     }
                     State::Probed(None) => out.needs_single_link(),
                     _ => false,
@@ -21192,7 +21818,8 @@ fn record(
             // A script that ran again for its own Cargo's compilations
             // alone found what it had made where there was nothing: that
             // is its own to make still, as its earlier run says, unless
-            // this run says something of the place itself.
+            // this run says something of the place itself. What it had
+            // looked at and replaced is no more explained than it was.
             let mut superseded_inputs = HashSet::<u32>::new();
             for (index, (script, &superseded)) in
                 base.scripts.iter().zip(&superseded_scripts).enumerate()
@@ -21203,7 +21830,7 @@ fn record(
                         let input = &base.inputs[at as usize];
                         !(light
                             && input.root == roots::TARGET
-                            && input.state == State::RequiresAbsence
+                            && matches!(input.state, State::RequiresAbsence | State::Replaced)
                             && !examined_now.contains(&(input.root, input.path.clone())))
                     }));
                 }
@@ -22607,6 +23234,12 @@ fn record(
                 }
             }
         };
+        // Files that a script of the build this one started from had read
+        // and then replaced, and that a compiler of this build read as that
+        // script left them. What the script had found is no condition of
+        // the compiler's: with two to go by it, the script's own file would
+        // be taken for one somebody had changed.
+        let mut found_replaced: HashSet<u32> = HashSet::new();
         for (place, number) in &parts.numbers {
             // For a live replacement the script already has its own
             // input. A script hit still needs its original input slot.
@@ -22615,6 +23248,29 @@ fn record(
             }
             let slot = &mut position[*number as usize];
             add_input(slot, place);
+            if let Some(output) = carried.get(place)
+                && let &[at] = slot.as_slice()
+                && let input = &manifest.inputs[at as usize]
+                && input.link.is_none()
+                && matches!(input.state, State::File(_, _, 1))
+                && !made_now.contains(place)
+                && !parts.outputs.contains_key(place)
+                && !parts.differing.contains_key(place)
+                && !parts.loose.contains(number)
+                && let Some((None, seen)) = parts.inputs.get(place)
+                && match seen {
+                    State::File(digest, mode, 1) => replacement_matches(output, digest, *mode),
+                    State::Probed(Some(file)) => {
+                        file.size == output.size
+                            && file.links == 1
+                            && u32::from(file.mode) == output.mode & 0o7777
+                    }
+                    State::Probed(None) => true,
+                    _ => false,
+                }
+            {
+                found_replaced.insert(*number);
+            }
         }
         // Keep the predecessor for the script. Check the file across
         // staging and verify the staged bytes against the compiler's
@@ -22739,6 +23395,7 @@ fn record(
             let inputs = examined
                 .iter()
                 .filter(|n| replacements.is_empty() || !replacements.contains_key(*n))
+                .filter(|n| !found_replaced.contains(*n))
                 .flat_map(|n| position[*n as usize].iter().copied());
             let inputs = ordered(inputs.collect());
             let outputs = ordered(wrote.iter().filter_map(output_at).collect());
@@ -23122,14 +23779,27 @@ fn record(
     if !manifest.scripts.is_empty() {
         record_created_directories(&mut manifest, report);
     }
+    let left = if job.scope == Scope::Build {
+        left_by_scripts(job, store, &manifest, &replaced_by_cargo, start)
+    } else {
+        Vec::new()
+    };
     if let (count, Some(first)) = rerun_note {
         // The record is one to start from and is never put back whole.
         let more = match count - 1 {
             0 => String::new(),
             n => format!(", and {n} more"),
         };
+        // Where the build was made Cargo leaves the script alone, and so
+        // do the builds that follow, if the script's files are known.
+        let replaced = |input: &&Input| input.state == State::Replaced;
+        let here = if manifest.inputs.iter().filter(replaced).count() == left.len() {
+            ", but not in this target directory while the script's files are as it left them"
+        } else {
+            ""
+        };
         let line = format!(
-            "a build script runs again wherever a build starts from this one: {first}{more}"
+            "a build script runs again wherever a build starts from this one{here}: {first}{more}"
         );
         job.explain(&line);
         log(job.name(), line);
@@ -23198,8 +23868,11 @@ fn record(
                     _ => None,
                 }
             });
-        exec =
-            crate::direct_exec::prepare(parts.and_then(|p| p.ready_exec.as_ref()), applied_paths);
+        exec = crate::direct_exec::prepare(
+            parts.and_then(|p| p.ready_exec.as_ref()),
+            applied_paths,
+            left,
+        );
         RecordIndex::Build {
             env_tag,
             kind,
@@ -26273,6 +26946,45 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("inconsistent observations of"), "{err}");
 
+        // With separate metadata Cargo takes the .rmeta away too. Only
+        // its compiler can vouch for a second name in incremental state.
+        parts.units[1].window.before = 15;
+        let state = target.join("nested/release/incremental/dep/session/metadata.rmeta");
+        fs::create_dir_all(state.parent().unwrap()).unwrap();
+        fs::hard_link(&file, &state).unwrap();
+        let mut try_record = |parts: &Parts, report: &Report| {
+            record(
+                &job,
+                &mut store,
+                &[0; 32],
+                &ran,
+                report,
+                Recording::Build(parts),
+                &mut RecordMetrics::new("record", Instant::now(), false),
+            )
+        };
+        parts.inputs.get_mut(&place).unwrap().1 = State::File(new_digest, new_mode, 2);
+        assert!(try_record(&parts, &report).is_err());
+        // A link reported by another program of this very script is
+        // no proof from the compiler that wrote this output.
+        report.paths.get_mut(&file).unwrap().linked_to_state = true;
+        assert!(try_record(&parts, &report).is_err());
+        report.paths.get_mut(&file).unwrap().linked_to_state = false;
+        parts.outputs.get_mut(&place).unwrap().mark_state_link();
+        let kept = try_record(&parts, &report).unwrap();
+        assert!(kept.inputs.iter().any(|input| {
+            input.root == roots::TARGET && input.path == at && input.state == State::Absent
+        }));
+        parts.inputs.get_mut(&place).unwrap().1 =
+            State::Probed(Some(crate::manifest::ProbedFile {
+                size: new_bytes.len() as u64,
+                mode: new_mode,
+                links: 2,
+            }));
+        try_record(&parts, &report).unwrap();
+        fs::hard_link(&file, target.join("third")).unwrap();
+        assert!(try_record(&parts, &report).is_err());
+
         // 2. Nested-Cargo read-then-replace hitting capture=budget falls back cleanly to
         //    State::Replaced (keeping the rest of the build and forcing that script to rerun),
         //    while non-budget capture failures still refuse.
@@ -26698,6 +27410,294 @@ mod tests {
             "nested/a/triple/release/deps/inner-0123abcd4567ef89",
         ] {
             assert_eq!(named(none), [], "{none}");
+        }
+    }
+
+    /// A library and two consumers, with a fingerprint but no warnings.
+    fn build_without_diagnostics(legacy: bool) -> Manifest {
+        let (dir, out) = if legacy {
+            ("debug/.fingerprint/leaf-0123456789abcdef", "debug/deps")
+        } else {
+            (
+                "debug/build/leaf/0123456789abcdef/fingerprint",
+                "debug/build/leaf/0123456789abcdef/out",
+            )
+        };
+        let files = [
+            format!("{dir}/dep-lib-leaf"),
+            format!("{dir}/lib-leaf"),
+            format!("{out}/libleaf-0123456789abcdef.rlib"),
+            format!("{out}/libleaf-0123456789abcdef.rmeta"),
+            "debug/deps/libmid-23456789abcdef01.rmeta".into(),
+            "debug/deps/top-3456789abcdef012".into(),
+        ];
+        Manifest {
+            inputs: vec![Input {
+                root: roots::TARGET,
+                path: format!("{dir}/output-lib-leaf").into(),
+                link: None,
+                state: State::Absent,
+            }],
+            own: vec![0],
+            cargos: vec![0],
+            outputs: files
+                .into_iter()
+                .enumerate()
+                .map(|(at, path)| Output {
+                    root: roots::TARGET,
+                    path: path.into(),
+                    digest: [at as u8; 32],
+                    size: 16,
+                    mode: 0o644,
+                    encoding: Encoding::Raw,
+                })
+                .collect(),
+            ours: vec![0, 1],
+            parts: vec![
+                Part {
+                    outputs: vec![2, 3],
+                    ..Default::default()
+                },
+                Part {
+                    reads: vec![3],
+                    outputs: vec![4],
+                    ..Default::default()
+                },
+                Part {
+                    reads: vec![4],
+                    outputs: vec![5],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn new_diagnostics_need_cargos_own_probe_and_the_matching_fingerprint() {
+        for legacy in [true, false] {
+            let mut build = build_without_diagnostics(legacy);
+            assert_eq!(diagnostic_marker(&build, 0), Some(1));
+            let path = build.inputs[0].path.clone();
+            for name in ["lib-leaf", "output-bin-app", "output-"] {
+                build.inputs[0].path = path.with_file_name(name);
+                assert_eq!(diagnostic_marker(&build, 0), None, "{name}");
+            }
+            build.inputs[0].path = path;
+            build.inputs[0].root = roots::WORK;
+            assert_eq!(diagnostic_marker(&build, 0), None);
+            build.inputs[0].root = roots::TARGET;
+            build.inputs[0].link = Some(b"link".to_vec());
+            assert_eq!(diagnostic_marker(&build, 0), None);
+            build.inputs[0].link = None;
+            build.inputs[0].state = State::File([7; 32], 0o644, 1);
+            assert_eq!(diagnostic_marker(&build, 0), None);
+            build.inputs[0].state = State::Absent;
+            build.parts[0].inputs.push(0);
+            assert_eq!(diagnostic_marker(&build, 0), None);
+            build.parts[0].inputs.clear();
+            build.scripts.push(Script {
+                program: 5,
+                inputs: vec![0],
+                ..Default::default()
+            });
+            assert_eq!(diagnostic_marker(&build, 0), None);
+            build.scripts.clear();
+            build.read.push(0);
+            assert_eq!(diagnostic_marker(&build, 0), None);
+            build.read.clear();
+            build.strays.push(0);
+            assert_eq!(diagnostic_marker(&build, 0), None);
+            build.strays.clear();
+            build.cargos.clear();
+            assert_eq!(diagnostic_marker(&build, 0), None);
+            build.cargos.push(0);
+            build.outputs[1].size = 0;
+            assert_eq!(diagnostic_marker(&build, 0), None);
+            build.outputs[1].size = 16;
+            build.outputs[1].encoding = Encoding::Text;
+            assert_eq!(diagnostic_marker(&build, 0), None);
+            build.outputs[1].encoding = Encoding::Raw;
+            build.ours.pop();
+            assert_eq!(diagnostic_marker(&build, 0), None);
+        }
+    }
+
+    #[test]
+    fn a_failed_units_diagnostics_must_be_a_plain_file_in_place() {
+        for legacy in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let work = tmp.path().join("work");
+            let target = work.join("target");
+            let mut build = build_without_diagnostics(legacy);
+            let rel = build.inputs[0].path.clone();
+            let file = target.join(&rel);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let roots = Roots::detect(&work, Some(&target), Some(&target));
+            let mut store = Store::at(tmp.path().join("cache")).unwrap();
+            let diagnostics = HashMap::from([(0, diagnostic_marker(&build, 0).unwrap())]);
+            // A successful retry took the previous diagnostics away.
+            build.removed.push((roots::TARGET, rel));
+            assert!(build.removals_hold(&roots));
+            fs::write(&file, b"failed again").unwrap();
+            assert!(!build.removals_hold(&roots));
+            assert!(build.removals_hold_beside(&roots, &diagnostics));
+            assert!(build.check_target(&roots, &mut store, None, true).is_err());
+            let mut holds = |in_place| {
+                build
+                    .check_target_beside(&roots, &mut store, None, in_place, &diagnostics)
+                    .is_ok()
+            };
+            assert!(!holds(false));
+            assert!(holds(true));
+            let dir = file.parent().unwrap();
+            let moved = dir.with_file_name("moved");
+            fs::rename(dir, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, dir).unwrap();
+            assert!(!holds(true));
+            fs::remove_file(dir).unwrap();
+            fs::rename(&moved, dir).unwrap();
+            let other = file.with_file_name("other");
+            fs::hard_link(&file, &other).unwrap();
+            assert!(!holds(true));
+            fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&other, &file).unwrap();
+            assert!(!holds(true));
+            fs::remove_file(&file).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                use rustix::fs::{CWD, Mode, mkfifoat};
+                mkfifoat(CWD, &file, Mode::RUSR).unwrap();
+                assert!(!holds(true));
+                fs::remove_file(&file).unwrap();
+            }
+            fs::create_dir(&file).unwrap();
+            assert!(!holds(true));
+            build.removed.push((
+                roots::TARGET,
+                other.strip_prefix(&target).unwrap().to_owned(),
+            ));
+            assert!(!build.removals_hold_beside(&roots, &diagnostics));
+        }
+    }
+
+    #[test]
+    fn a_units_cargo_files_need_one_compiler_and_no_script_writer() {
+        for legacy in [true, false] {
+            let mut build = build_without_diagnostics(legacy);
+            // Two files of the same compiler still give one answer.
+            let kept = kept_of_units(&build);
+            assert_eq!(kept, HashMap::from([(0, 2), (1, 2)]));
+            let mut leave = vec![false; build.outputs.len()];
+            assert_eq!(compiler_for_cargo_file(&kept, 1, &leave, false), None);
+            assert_eq!(compiler_for_cargo_file(&kept, 1, &leave, true), Some(2));
+            leave[2] = true;
+            assert_eq!(compiler_for_cargo_file(&kept, 1, &leave, false), Some(2));
+            assert_eq!(compiler_for_cargo_file(&kept, 4, &leave, true), None);
+
+            build.outputs[0].root = roots::WORK;
+            assert_eq!(kept_of_units(&build), HashMap::from([(1, 2)]));
+            build.outputs[0].root = roots::TARGET;
+            build.parts[0].outputs.pop();
+            build.outputs[2].root = roots::WORK;
+            assert!(kept_of_units(&build).is_empty());
+            build.outputs[2].root = roots::TARGET;
+            // A second compiler wrote the same file, or another of this unit.
+            for file in [2, 3] {
+                build.parts[1].outputs.insert(0, file);
+                assert!(kept_of_units(&build).is_empty());
+                build.parts[1].outputs.remove(0);
+            }
+            build.scripts.push(Script {
+                program: 5,
+                outputs: vec![3],
+                ..Default::default()
+            });
+            assert!(kept_of_units(&build).is_empty());
+        }
+    }
+
+    #[test]
+    fn an_incomplete_unit_owes_its_compiler_files_and_its_readers() {
+        for legacy in [true, false] {
+            let mut build = build_without_diagnostics(legacy);
+            let changed = [(1, kept_of_units(&build)[&1], "size")];
+            let repair = |m: &Manifest| {
+                let stale = m.stale_parts(&[], false).unwrap();
+                leave_incomplete(m, &stale, &[], &[], &changed, true)
+            };
+            let (next, retry, stays) = repair(&build).unwrap();
+            assert_eq!(next.again, [true, true, true]);
+            assert_eq!(retry.leave, [false, true, true, true, true, true]);
+            // Cargo need not write a fingerprint file again.
+            assert_eq!(retry.owed, [false, false, true, true, true, true]);
+            assert!(stays.is_empty());
+
+            build.outputs[3].root = roots::WORK;
+            assert!(repair(&build).is_none());
+            build.outputs[3].root = roots::TARGET;
+            // Nor can we make a script's program again without the script,
+            // even when the unit was identified by a different file.
+            build.scripts.push(Script {
+                program: 3,
+                ..Default::default()
+            });
+            assert!(repair(&build).is_none());
+        }
+    }
+
+    #[test]
+    fn an_incomplete_borrowed_unit_stays_only_where_nothing_needs_it() {
+        for legacy in [true, false] {
+            let mut build = build_without_diagnostics(legacy);
+            build.theirs = vec![0, 1];
+            let changed = [(1, kept_of_units(&build)[&1], "missing")];
+            let repair = |m: &Manifest, here_only| {
+                let stale = m.stale_parts(&[], false).unwrap();
+                leave_incomplete(m, &stale, &[3], &[], &changed, here_only)
+            };
+            let (next, retry, stays) = repair(&build, true).unwrap();
+            assert_eq!(next.again, [true, true, true]);
+            assert!(stays.is_empty());
+            assert_eq!(retry.owed, [false, false, false, true, false, true]);
+
+            // Only another command needed the two libraries. Leave even
+            // the unchanged file Cargo kept for the first one in place.
+            build.parts[2].reads.clear();
+            assert!(repair(&build, false).is_none());
+            let (next, retry, stays) = repair(&build, true).unwrap();
+            assert_eq!(next.again, [true, true, false]);
+            assert_eq!(stays, HashSet::from([0, 1, 2, 3, 4]));
+            assert_eq!(retry.leave, [true, true, true, true, true, false]);
+            assert_eq!(retry.owed, [false; 6]);
+        }
+    }
+
+    #[test]
+    fn an_incomplete_unit_can_add_at_most_64_compilations() {
+        for legacy in [true, false] {
+            let mut build = build_without_diagnostics(legacy);
+            while build.parts.len() < 65 {
+                let file = build.outputs.len() as u32;
+                build.outputs.push(Output {
+                    path: format!("debug/deps/top-{file:016x}").into(),
+                    digest: [file as u8; 32],
+                    ..build.outputs[5].clone()
+                });
+                build.parts.push(Part {
+                    reads: vec![3],
+                    outputs: vec![file],
+                    ..Default::default()
+                });
+            }
+            let changed = [(0, kept_of_units(&build)[&0], "contents")];
+            let mut stale = build.stale_parts(&[], false).unwrap();
+            let repair = |s: &Stale| leave_incomplete(&build, s, &[], &[], &changed, true);
+            assert!(repair(&stale).is_none());
+            // The compiler already selected for an edit does not count.
+            stale.again[64] = true;
+            let (next, ..) = repair(&stale).unwrap();
+            assert_eq!(next.again, [true; 65]);
         }
     }
 
@@ -28672,6 +29672,71 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_public_archive_needs_one_borrowed_writer_and_no_other_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("cache")).unwrap();
+        let source = Output {
+            root: roots::TARGET,
+            path: "debug/build/lost/0123456789abcdef/out/liblost-0123456789abcdef.a".into(),
+            digest: [3; 32],
+            size: 16,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        let base = Manifest {
+            outputs: vec![
+                source.clone(),
+                Output {
+                    path: "debug/liblost.a".into(),
+                    ..source.clone()
+                },
+            ],
+            ours: vec![1],
+            theirs: vec![0],
+            parts: vec![Part {
+                outputs: vec![0],
+                ..Part::default()
+            }],
+            ..Manifest::default()
+        };
+        let accepts = |m: &Manifest| borrowed_publication(m, 1, &store, &Roots::default());
+        assert!(accepts(&base));
+        let mut changed = base.clone();
+        changed.theirs.clear();
+        assert!(!accepts(&changed));
+        let mut changed = base.clone();
+        changed.parts.push(changed.parts[0].clone());
+        changed.theirs.push(1);
+        assert!(!accepts(&changed));
+        for id in [0, 1] {
+            let mut changed = base.clone();
+            changed.outputs.push(Output {
+                path: "debug/script".into(),
+                digest: [4; 32],
+                mode: 0o755,
+                ..source.clone()
+            });
+            changed.scripts.push(Script {
+                program: 2,
+                outputs: vec![id],
+                ..Script::default()
+            });
+            assert!(!accepts(&changed));
+        }
+        let mut changed = base.clone();
+        changed.outputs.push(Output {
+            path: "debug/also.a".into(),
+            ..source
+        });
+        assert!(!accepts(&changed));
+        let mut changed = base;
+        for output in &mut changed.outputs {
+            output.mode = 0o755;
+        }
+        assert!(!accepts(&changed));
+    }
+
+    #[test]
     fn a_fresh_selection_needs_one_observed_run_per_script() {
         let root = tempfile::tempdir().unwrap();
         let target = root.path();
@@ -29433,7 +30498,44 @@ mod tests {
                 encoding: Encoding::Raw,
             });
             manifest.scripts[0].outputs.push(0);
+            // What reads like a profile of this Cargo's is a script's where
+            // this Cargo neither looked at anything there nor wrote any.
+            assert!(!inherited_fingerprints(&manifest));
+            let beside = |name: &str| Path::new("debug").join(name);
+            manifest.outputs.insert(
+                0,
+                Output {
+                    path: beside(".cargo-lock"),
+                    ..manifest.outputs[0].clone()
+                },
+            );
+            manifest.scripts[0].outputs[0] = 1;
+            assert!(!inherited_fingerprints(&manifest));
+            manifest.ours.push(0);
             assert!(inherited_fingerprints(&manifest));
+            manifest.ours.clear();
+            manifest.inputs.push(Input {
+                path: beside("incremental"),
+                state: State::Absent,
+                ..manifest.inputs[0].clone()
+            });
+            let askers: [fn(&mut Manifest) -> &mut Vec<u32>; 3] =
+                [|m| &mut m.cargos, |m| &mut m.asked, |m| &mut m.read];
+            for asker in askers {
+                asker(&mut manifest).push(1);
+                assert!(inherited_fingerprints(&manifest));
+                asker(&mut manifest).clear();
+                assert!(!inherited_fingerprints(&manifest));
+            }
+            // A build of another command's is part of it.
+            manifest.theirs.push(0);
+            assert!(!inherited_fingerprints(&manifest));
+            assert!(inherited_marker(&manifest, true).is_none());
+            manifest.theirs.clear();
+            manifest.inputs.pop();
+            manifest.outputs.remove(0);
+            manifest.scripts[0].outputs[0] = 0;
+
             let nested = Path::new("nested/child").join(path);
             manifest.inputs[0].path = nested.clone();
             assert!(inherited_fingerprints(&manifest));

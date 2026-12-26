@@ -79,6 +79,10 @@ pub struct ExecTarget {
 struct StoredExec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied_paths: Option<Digest>,
+    /// What the build's scripts left of files they had looked at and
+    /// replaced, by the positions among the inputs of its record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left: Vec<crate::command::LeftFile>,
     settings: Option<Digest>,
     targets: Vec<ExecTarget>,
     stderr_executables: Vec<(String, PathBuf)>,
@@ -140,7 +144,7 @@ fn exec_stamp(build: &Digest, manifest: &Manifest, encoded: &[u8]) -> Digest {
     h.update(&manifest.detail);
     h.update(&(encoded.len() as u64).to_le_bytes());
     h.update(encoded);
-    let applied = encoded.starts_with(crate::command::EXEC_APPLIED_EPOCH);
+    let applied = says_what_is_there(encoded);
     if applied {
         h.update(&(manifest.removed.len() as u64).to_le_bytes());
         for (root, rel) in &manifest.removed {
@@ -171,6 +175,13 @@ pub(crate) fn seal(build: &Digest, manifest: &Manifest, encoded: &[u8]) -> Vec<u
     [encoded, stamp.as_slice()].concat()
 }
 
+/// Whether the record speaks of files in the target directory, and so is
+/// good for exactly the outputs and removals of its build.
+fn says_what_is_there(encoded: &[u8]) -> bool {
+    encoded.starts_with(crate::command::EXEC_APPLIED_EPOCH)
+        || encoded.starts_with(crate::command::EXEC_LEFT_EPOCH)
+}
+
 fn open(manifest: &Manifest, data: &[u8]) -> Option<StoredExec> {
     let (encoded, stamp) = data.split_at(data.len().checked_sub(32)?);
     if exec_stamp(&manifest.verified_key?, manifest, encoded) != stamp {
@@ -181,7 +192,9 @@ fn open(manifest: &Manifest, data: &[u8]) -> Option<StoredExec> {
 
 impl StoredExec {
     fn magic(&self) -> &'static [u8; 4] {
-        if self.applied_paths.is_some() {
+        if !self.left.is_empty() {
+            crate::command::EXEC_LEFT_EPOCH
+        } else if self.applied_paths.is_some() {
             crate::command::EXEC_APPLIED_EPOCH
         } else if self
             .targets
@@ -208,7 +221,8 @@ fn decode_stored(bytes: &[u8]) -> Option<StoredExec> {
     let rest = bytes
         .strip_prefix(EXEC_MAGIC)
         .or_else(|| bytes.strip_prefix(crate::command::EXEC_OVERRIDE_EPOCH))
-        .or_else(|| bytes.strip_prefix(crate::command::EXEC_APPLIED_EPOCH))?;
+        .or_else(|| bytes.strip_prefix(crate::command::EXEC_APPLIED_EPOCH))
+        .or_else(|| bytes.strip_prefix(crate::command::EXEC_LEFT_EPOCH))?;
     let raw = crate::wire::decompress_record(rest, 16 << 20).ok()?;
     let stored: StoredExec = serde_json::from_slice(&raw).ok()?;
     bytes.starts_with(stored.magic()).then_some(stored)
@@ -217,9 +231,14 @@ fn decode_stored(bytes: &[u8]) -> Option<StoredExec> {
 /// Cargo can accept previously generated files even for a check with
 /// nothing to launch. Publish that evidence under the same transaction
 /// and output stamp as the optional launch.
-pub fn prepare(ready: Option<&ReadyExec>, applied_paths: Option<Digest>) -> Option<Vec<u8>> {
+pub fn prepare(
+    ready: Option<&ReadyExec>,
+    applied_paths: Option<Digest>,
+    left: Vec<crate::command::LeftFile>,
+) -> Option<Vec<u8>> {
     let mut stored = StoredExec {
         applied_paths,
+        left,
         ..Default::default()
     };
     if let Some(ready) = ready
@@ -230,8 +249,8 @@ pub fn prepare(ready: Option<&ReadyExec>, applied_paths: Option<Digest>) -> Opti
         stored
             .stderr_executables
             .clone_from(&ready.stderr_executables);
-    } else {
-        applied_paths?;
+    } else if applied_paths.is_none() && stored.left.is_empty() {
+        return None;
     }
     encode_stored(&stored)
 }
@@ -239,10 +258,21 @@ pub fn prepare(ready: Option<&ReadyExec>, applied_paths: Option<Digest>) -> Opti
 /// An applied run covers every output, removal and byte of diagnostics.
 pub(crate) fn applied_paths(store: &Store, manifest: &Manifest) -> Option<Digest> {
     let raw = store.get_check_plan(&exec_key(&manifest.verified_key?))?;
-    if !raw.starts_with(crate::command::EXEC_APPLIED_EPOCH) {
+    if !says_what_is_there(&raw) {
         return None;
     }
     open(manifest, &raw)?.applied_paths
+}
+
+/// What the scripts of this build left where it was made: see
+/// `command::left_by_scripts`.
+pub(crate) fn left(store: &Store, manifest: &Manifest) -> Vec<crate::command::LeftFile> {
+    (manifest.verified_key)
+        .and_then(|key| store.get_check_plan(&exec_key(&key)))
+        .filter(|raw| raw.starts_with(crate::command::EXEC_LEFT_EPOCH))
+        .and_then(|raw| open(manifest, &raw))
+        .map(|stored| stored.left)
+        .unwrap_or_default()
 }
 
 pub fn load(store: &Store, manifest: &Manifest, roots: &Roots, stderr: &[u8]) -> Option<ReadyExec> {
@@ -1812,9 +1842,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(prepare(None, None).is_none());
+        assert!(prepare(None, None, Vec::new()).is_none());
         let paths = Some([5; 32]);
-        let encoded = prepare(None, paths).unwrap();
+        let encoded = prepare(None, paths, Vec::new()).unwrap();
         assert!(encoded.starts_with(crate::command::EXEC_APPLIED_EPOCH));
         let sealed = seal(&key, &manifest, &encoded);
         let record = open(&manifest, &sealed).unwrap();
@@ -1829,6 +1859,53 @@ mod tests {
         manifest
             .removed
             .push((roots::TARGET, "generated/old".into()));
+        assert!(open(&manifest, &sealed).is_none());
+    }
+
+    #[test]
+    fn a_launch_record_says_what_scripts_left_of_files_they_had_replaced() {
+        let key = [1; 32];
+        let replaced = |name: &str, state| crate::manifest::Input {
+            root: roots::TARGET,
+            path: format!("carried/{name}").into(),
+            link: None,
+            state,
+        };
+        let mut manifest = Manifest {
+            verified_key: Some(key),
+            inputs: vec![
+                replaced(".rustc_info.json", crate::manifest::State::Replaced),
+                replaced("stamp", crate::manifest::State::Absent),
+            ],
+            ..Default::default()
+        };
+        let left = vec![crate::command::LeftFile {
+            at: 0,
+            digest: [6; 32],
+            size: 42,
+            mode: 0o644,
+            nested_cargo: true,
+        }];
+        // It is a form of its own only where there is something to say.
+        let plain = prepare(None, Some([5; 32]), Vec::new()).unwrap();
+        assert!(plain.starts_with(crate::command::EXEC_APPLIED_EPOCH));
+        let encoded = prepare(None, Some([5; 32]), left.clone()).unwrap();
+        assert!(encoded.starts_with(crate::command::EXEC_LEFT_EPOCH));
+        let sealed = seal(&key, &manifest, &encoded);
+        let record = open(&manifest, &sealed).unwrap();
+        assert_eq!(record.left, left);
+        assert_eq!(record.applied_paths, Some([5; 32]));
+        // Without another reason for a launch record it is one by itself.
+        let alone = prepare(None, None, left.clone()).unwrap();
+        let record = open(&manifest, &seal(&key, &manifest, &alone)).unwrap();
+        assert_eq!((record.left, record.applied_paths), (left, None));
+        // It belongs to this build and to no other.
+        let other = Manifest {
+            verified_key: Some([2; 32]),
+            ..manifest.clone()
+        };
+        assert!(open(&other, &sealed).is_none());
+        manifest.detail[0] ^= 1;
         assert!(open(&manifest, &sealed).is_none());
     }
 

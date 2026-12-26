@@ -3353,6 +3353,39 @@ fn seed_inc_for_crate(
 
 // ---- content-addressed unit fingerprint & shared cache ---------------------
 
+// A linked library can supply two --extern files under one stem.
+// The consumer must get the same key for them whether they were in
+// the target already, compiled here or taken from the unit cache.
+#[derive(Clone, Copy)]
+struct UnitDigests {
+    primary: Digest,
+    metadata: Option<Digest>,
+}
+
+impl UnitDigests {
+    fn read(
+        primary: &Path,
+        metadata: Option<&Path>,
+        stamps: &crate::stamps::StampCache,
+    ) -> Option<Self> {
+        Some(Self {
+            primary: rlib_digest_fast(primary, stamps)
+                .or_else(|| digest_file_fast(primary, stamps))?,
+            metadata: match metadata {
+                Some(path) => Some(digest_file_fast(path, stamps)?),
+                None => None,
+            },
+        })
+    }
+
+    fn record<'a>(self, plan: &'a BuildPlan, files: &mut HashMap<&'a Path, Digest>) {
+        files.insert(&plan.primary_artifact_rel, self.primary);
+        if let (Some(path), Some(digest)) = (&plan.produced_rmeta_rel, self.metadata) {
+            files.insert(path, digest);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_unit_fingerprint<'a>(
     plan: &'a BuildPlan,
@@ -3360,7 +3393,7 @@ fn build_unit_fingerprint<'a>(
     workspace_root: &Path,
     effective_target: &Path,
     stamps: &crate::stamps::StampCache,
-    produced_digests: &HashMap<String, Digest>,
+    produced_digests: &HashMap<&Path, Digest>,
     verified_live_ws_deps: &HashMap<PathBuf, Digest>,
     materialized_digests: &HashMap<PathBuf, Digest>,
     rebuilt_stems: &HashSet<&str>,
@@ -3462,7 +3495,7 @@ fn build_unit_fingerprint<'a>(
         feed(&mut h, ext.name.as_bytes());
         feed(&mut h, ext.stem.as_bytes());
         let d = if rebuilt_stems.contains(ext.stem.as_str()) {
-            *produced_digests.get(&ext.stem)?
+            *produced_digests.get(ext.target_rel.as_path())?
         } else if let Some(&d) = verified_live_ws_deps.get(&ext.target_rel) {
             d
         } else if let Some(&d) = materialized_digests.get(&ext.target_rel) {
@@ -3484,7 +3517,7 @@ fn build_unit_fingerprint<'a>(
         let d = if let Some((st, _)) = artifact_crate_name(&dep.rel_path)
             && rebuilt_stems.contains(st)
         {
-            *produced_digests.get(st)?
+            *produced_digests.get(dep.rel_path.as_path())?
         } else if let Some(&d) = verified_live_ws_deps.get(&dep.rel_path) {
             d
         } else if let Some(&d) = materialized_digests.get(&dep.rel_path) {
@@ -3538,7 +3571,7 @@ fn build_unit_fingerprint<'a>(
 struct ReusedUnit {
     primary_path: PathBuf,
     rmeta_path: Option<PathBuf>,
-    content_digest: Digest,
+    digests: UnitDigests,
     stderr: Vec<u8>,
 }
 
@@ -3681,7 +3714,10 @@ fn try_reuse_cached_unit(
     Some(ReusedUnit {
         primary_path: dst_primary,
         rmeta_path: dst_rmeta,
-        content_digest: meta.primary_rlib_digest.unwrap_or(meta.primary.digest),
+        digests: UnitDigests {
+            primary: meta.primary_rlib_digest.unwrap_or(meta.primary.digest),
+            metadata: rmeta.map(|part| part.digest),
+        },
         stderr,
     })
 }
@@ -3898,9 +3934,18 @@ fn verified_external_library(
         return None;
     }
     let primary = plan.primary_artifact_digest?;
-    if dep.rel_path != plan.primary_artifact_rel
-        || dep.digest != primary
-        || digest_file_fast(&target.join(&dep.rel_path), stamps)? != primary
+    // With -Zembed-metadata=no the consumer opens the description and
+    // the archive separately. Require both live files from this producer
+    // even when checking just one of the consumer's reads.
+    let expected = if dep.rel_path == plan.primary_artifact_rel {
+        primary
+    } else if plan.produced_rmeta_rel.as_ref() == Some(&dep.rel_path) {
+        plan.produced_rmeta_digest?
+    } else {
+        return None;
+    };
+    if dep.digest != expected
+        || digest_file_fast(&target.join(&plan.primary_artifact_rel), stamps)? != primary
     {
         return None;
     }
@@ -5668,11 +5713,11 @@ pub fn try_run_direct_test(
         primary_path: PathBuf,
         rmeta_path: Option<PathBuf>,
         depfile: PathBuf,
-        content_digest: Option<Digest>,
+        digests: Option<UnitDigests>,
         pre_fp: Option<Digest>,
     }
 
-    struct SchedState {
+    struct SchedState<'a> {
         unmet_deps: HashMap<usize, usize>,
         ready_queue: VecDeque<usize>,
         in_flight: usize,
@@ -5680,7 +5725,7 @@ pub fn try_run_direct_test(
         rmeta_signaled: HashSet<usize>,
         produced_artifacts: HashMap<String, (PathBuf, Option<PathBuf>)>,
         produced_rmeta: HashMap<String, PathBuf>,
-        produced_digests: HashMap<String, Digest>,
+        produced_digests: HashMap<&'a Path, Digest>,
         compile_results: HashMap<usize, CompileResult>,
         reused_warnings: HashMap<usize, Vec<u8>>,
         unit_hits: u64,
@@ -5721,14 +5766,14 @@ pub fn try_run_direct_test(
 
     let bin_overrides_for = |idx: usize,
                              produced_artifacts: &HashMap<String, (PathBuf, Option<PathBuf>)>,
-                             produced_digests: &HashMap<String, Digest>|
+                             produced_digests: &HashMap<&Path, Digest>|
      -> Vec<(Vec<u8>, PathBuf, Digest)> {
         let mut bin_ov = Vec::new();
         if idx == target_idx {
             for (env_key, _, bidx) in &bin_exe_deps {
                 let bplan = &plans[*bidx];
                 if let Some((p, _)) = produced_artifacts.get(&bplan.produced_stem)
-                    && let Some(&d) = produced_digests.get(&bplan.produced_stem)
+                    && let Some(&d) = produced_digests.get(bplan.primary_artifact_rel.as_path())
                 {
                     bin_ov.push((env_key.clone(), p.clone(), d));
                 } else if materialized_rel.contains(&bplan.primary_artifact_rel)
@@ -5842,8 +5887,7 @@ pub fn try_run_direct_test(
                         plan.produced_stem.clone(),
                         (hit.primary_path, hit.rmeta_path),
                     );
-                    st.produced_digests
-                        .insert(plan.produced_stem.clone(), hit.content_digest);
+                    hit.digests.record(plan, &mut st.produced_digests);
                     st.completed_idx.insert(idx);
                     st.rmeta_signaled.insert(idx);
                     // Wait until we know Cargo is not going to replay these.
@@ -6148,13 +6192,15 @@ pub fn try_run_direct_test(
                     .and_then(|r| r.file_name())
                     .map(|n| stem_out.join(n))
                     .filter(|p| p.is_file());
-                let content_digest =
-                    if success && fb == BuildRustcFallback::None && primary_path.is_file() {
-                        rlib_digest_fast(&primary_path, &stamps)
-                            .or_else(|| digest_file_fast(&primary_path, &stamps))
-                    } else {
-                        None
-                    };
+                let digests = if success
+                    && fb == BuildRustcFallback::None
+                    && primary_path.is_file()
+                    && plan.produced_rmeta_rel.is_some() == rmeta_path.is_some()
+                {
+                    UnitDigests::read(&primary_path, rmeta_path.as_deref(), &stamps)
+                } else {
+                    None
+                };
                 let depfile =
                     stem_out.join(format!("{}{}.d", plan.crate_name, plan.extra_filename));
                 let unverified = crate::diag::unverified_local_read(
@@ -6189,7 +6235,7 @@ pub fn try_run_direct_test(
                     primary_path,
                     rmeta_path,
                     depfile,
-                    content_digest,
+                    digests,
                     pre_fp,
                 })
             };
@@ -6199,16 +6245,16 @@ pub fn try_run_direct_test(
                     let ok_with_digest = item.success
                         && item.fallback == BuildRustcFallback::None
                         && item.primary_path.is_file()
-                        && item.content_digest.is_some();
+                        && item.digests.is_some();
                     let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
                     st.in_flight -= 1;
                     if ok_with_digest {
-                        let cd = item.content_digest.unwrap();
+                        let cd = item.digests.unwrap();
                         st.produced_artifacts.insert(
                             plan.produced_stem.clone(),
                             (item.primary_path.clone(), item.rmeta_path.clone()),
                         );
-                        st.produced_digests.insert(plan.produced_stem.clone(), cd);
+                        cd.record(plan, &mut st.produced_digests);
                         st.completed_idx.insert(idx);
                         // Release full-completion dependents, plus any pipelined
                         // dependents whose metadata notification never fired.
@@ -6329,7 +6375,7 @@ pub fn try_run_direct_test(
             );
             return Ok(None);
         }
-        if item.content_digest.is_none() {
+        if item.digests.is_none() {
             fallback_log(
                 &mut store,
                 "dt_fb_rustc_failed",
@@ -7035,12 +7081,16 @@ mod tests {
             ),
             BuildRustcFallback::ExternOrLinker
         );
-        assert_eq!(
-            classify_rustc_failure(
-                b"error: found crates (`x` and `x`) with colliding StableCrateId values"
-            ),
-            BuildRustcFallback::ExternOrLinker
-        );
+        for message in [
+            "error: found crates (`x` and `x`) with colliding StableCrateId values",
+            "error: found crates `x` and `x` with colliding `StableCrateId` values",
+        ] {
+            assert_eq!(
+                classify_rustc_failure(message.as_bytes()),
+                BuildRustcFallback::ExternOrLinker,
+                "{message}"
+            );
+        }
         assert_eq!(
             classify_rustc_failure(b"error: current compile error\n --> tests/verdict.rs:1:1"),
             BuildRustcFallback::None
@@ -7094,6 +7144,64 @@ mod tests {
             captured_inc_mark: None,
             exec_target: None,
         }
+    }
+
+    #[test]
+    fn a_rebuilt_library_has_the_same_fingerprint_as_its_two_verified_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamps = crate::stamps::StampCache::open(dir.path()).unwrap();
+        let upstream = sample_build_plan();
+        let stem = &upstream.produced_stem;
+        let archive = upstream.primary_artifact_rel.clone();
+        let metadata = upstream.produced_rmeta_rel.clone().unwrap();
+        let mut plan = sample_build_plan();
+        let fingerprint = |plan: &BuildPlan, rebuilt: bool| {
+            let mut produced = HashMap::new();
+            let mut verified = HashMap::new();
+            let mut changed = HashSet::new();
+            if rebuilt {
+                changed.insert(stem.as_str());
+                UnitDigests {
+                    primary: [1; 32],
+                    metadata: Some([2; 32]),
+                }
+                .record(&upstream, &mut produced);
+            } else {
+                verified.insert(archive.clone(), [1; 32]);
+                verified.insert(metadata.clone(), [2; 32]);
+            }
+            build_unit_fingerprint(
+                plan,
+                &mut Default::default(),
+                dir.path(),
+                dir.path(),
+                &stamps,
+                &produced,
+                &verified,
+                &HashMap::new(),
+                &changed,
+                false,
+                &[],
+            )
+            .unwrap()
+        };
+        for path in [&archive, &metadata] {
+            plan.externs.push(PlanExtern {
+                name: "up".into(),
+                stem: stem.clone(),
+                target_rel: path.clone(),
+            });
+        }
+        assert_eq!(fingerprint(&plan, true), fingerprint(&plan, false));
+        plan.externs.clear();
+        plan.target_deps.push(TargetDep {
+            rel_path: metadata.clone(),
+            digest: [0; 32],
+            rlib_digest: None,
+            size: 1,
+            mode: 0o644,
+        });
+        assert_eq!(fingerprint(&plan, true), fingerprint(&plan, false));
     }
 
     #[test]

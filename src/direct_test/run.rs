@@ -284,6 +284,23 @@ fn local_root(t: &ExecTarget, plan: &BuildPlan, roots: &Roots) -> bool {
             .is_ok_and(|m| m.is_file() && m.nlink() == 1)
 }
 
+// With separate metadata Cargo passes two --externs for the same name.
+// Keep both arguments. A metadata file alone cannot supply the code.
+fn linked_externs(externs: &[PlanExtern]) -> bool {
+    externs.iter().all(
+        |ext| match ext.target_rel.extension().and_then(OsStr::to_str) {
+            Some("rlib") => true,
+            Some("rmeta") => {
+                let archive = ext.target_rel.with_extension("rlib");
+                externs
+                    .iter()
+                    .any(|e| e.name == ext.name && e.target_rel == archive)
+            }
+            _ => false,
+        },
+    )
+}
+
 fn load_plan(store: &Store, roots: &Roots, t: &ExecTarget, quiet: bool) -> Result<BuildPlan> {
     let work = roots.path(roots::WORK).context("no workspace")?;
     let target = roots.path(roots::TARGET).context("no target")?;
@@ -312,10 +329,7 @@ fn load_plan(store: &Store, roots: &Roots, t: &ExecTarget, quiet: bool) -> Resul
             && local_root(t, &plan, roots)
             && plan.cwd.as_os_str().is_empty()
             && plan.captured_target_dir == target
-            && plan
-                .externs
-                .iter()
-                .all(|ext| ext.target_rel.extension() == Some(OsStr::new("rlib")))
+            && linked_externs(&plan.externs)
             && !plan.compiler_messages
             && !plan.script_warnings
             && now_secs().saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS,
@@ -471,21 +485,27 @@ fn files(
             match o.path.extension().and_then(OsStr::to_str) {
                 Some("d") => continue,
                 Some("rlib") => rlibs += 1,
-                Some("rmeta") => (),
+                Some("rmeta") => {
+                    let archive = output(m, &o.path.with_extension("rlib"))?;
+                    ensure!(
+                        lib.outputs.contains(&(archive as u32)),
+                        "unpaired library metadata"
+                    );
+                }
                 _ => bail!("non-library dependency"),
             }
             libs.push(index as usize);
         }
         ensure!(rlibs == 1, "ambiguous library producer");
     }
-    for path in plan
-        .externs
-        .iter()
-        .map(|e| &e.target_rel)
-        .chain(plan.target_deps.iter().map(|d| &d.rel_path))
-    {
+    for (path, digest) in plan.externs.iter().map(|e| (&e.target_rel, None)).chain(
+        plan.target_deps
+            .iter()
+            .map(|d| (&d.rel_path, Some(d.digest))),
+    ) {
+        let index = output(m, path)?;
         ensure!(
-            libs.contains(&output(m, path)?),
+            libs.contains(&index) && digest.is_none_or(|d| m.outputs[index].digest == d),
             "unproved dependency {}",
             path.display()
         );
@@ -1057,6 +1077,23 @@ pub(crate) fn edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_metadata_needs_its_own_archive() {
+        let ext = |name: &str, path: &str| PlanExtern {
+            name: name.into(),
+            target_rel: path.into(),
+            stem: "libleaf".into(),
+        };
+        let archive = ext("leaf", "a/libleaf.rlib");
+        let meta = || ext("leaf", "a/libleaf.rmeta");
+        assert!(linked_externs(std::slice::from_ref(&archive)));
+        assert!(linked_externs(&[archive, meta()]));
+        assert!(!linked_externs(&[meta()]));
+        assert!(!linked_externs(&[meta(), ext("other", "a/libleaf.rlib")]));
+        assert!(!linked_externs(&[meta(), ext("leaf", "b/libleaf.rlib")]));
+        assert!(!linked_externs(&[ext("leaf", "a/libleaf.so")]));
+    }
 
     #[test]
     fn only_the_two_staged_artifact_messages_are_silent() -> io::Result<()> {

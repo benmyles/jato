@@ -1,5 +1,45 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.340
+
+A workspace whose build scripts ran in every command, and the nightly toolchain it uses.
+
+Findings (the shared host of the entries below, a workspace of 157 packages with two programs, some 2,700 compilations to its test program, nightly-2026-11-14 with Cargo 1.102, agents in 13 worktrees):
+
+- Its agents waited 49,950 s for 678 commands. For 9,654 s of that nothing ran but Jato and Cargo, and for 4,442 s nothing but build scripts. Four of its build scripts each start a Cargo of their own that builds a program for other hosts with `zig cc`. Nothing they go by had changed, and Cargo alone doesn’t run them again. Under Jato they ran in every command: an unchanged `test --no-run` took 114 to 228 s.
+- `zig cc` opens its list of headers for update for each C file, compiled or not. Some 21,760 such lists hold 25 MB. The allowance for looking whether they had stayed as they were was 32 MiB and 16 MiB more, and it ran out in every one of these builds, with 286 to 1,307 lists not looked at. For each of them the record had the script run again.
+- The first build in a new worktree, 24 minutes with 16 compilers at once and 42 with eight, was not recorded: a script’s own Cargo had its compilers search a directory in which one of its scripts had made another directory. The record of the next build then found a target directory that no record had made. It could be started from and never put back whole.
+- A build whose script replaced a file it had read said that the script runs again wherever a build starts from it. In the very directory where the file lies as the script left it, it need not.
+- Two commands by turns spoiled each other’s records: each took the other’s compilations for its own and gave them conditions the other one broke.
+- 31 of 517 builds within 48 hours failed. The build after a failed one started over, with all scripts: 155 s.
+- On this toolchain Cargo hands a compiler two files for each library, the archive and its description. An edited run and a single test of a patched dependency went to Cargo for that each time. The whole suite ran on this toolchain for the first time: 850 of 864 tests passed. Most of the others showed faults of this version or expected what an older Cargo does.
+
+Changes: the rules in AGENTS.md say what each is. In short, the launch record of a build says what its scripts left of the files they replaced (`LeftFile`), a build that failed leaves the last record to go on from (`leave_incomplete`), another command goes on from a build whose scripts made directories of their own (`stands_on_all`), the allowance for files opened for update is 256 MiB, and a directory in a listed directory is known by its maker (`supplied_listing`). An edited run and a direct test take both files of a library. A nested Cargo that takes a description away before its compiler writes it again is recorded.
+
+That workspace on a copy of its sources, with a cache of its own, 16 compilers at once, load 100 to 250:
+
+| step | 0.22.338 | 0.22.340 |
+|---|---|---|
+| the test program, nothing changed | 114 to 228 s | 0.3 to 0.9 s, and once 5 to 10 s while Cargo confirms the build |
+| the test program after an edit in the program (256 units, one crate) | 140 to 266 s | 40 to 45 s |
+| the program after the same edit | 186 to 253 s | 22 to 28 s |
+| the test program after an edit in the library below it (13 compilations) | not measured | 177 s |
+| the test program after a mistake was taken back | 155 s | 7 s |
+
+## 2026-12-26 · Separate metadata on Cargo 1.102 nightly
+
+Cargo on Rust 1.100.1 gave the compiler one `--extern` for a linked library. On `nightly-2026-11-14` it gave the compiler two under the same name, an archive and a metadata file. In a small project on Jato 0.22.338 both edits to a binary went back to Cargo on nightly and neither did on stable. Both counted four launches in `direct_exec`, including the first build and a repeat.
+
+An edited run now checks both files from the same compiler, passes both on and gives its reason in `jato why` when it defers. A direct test verifies either file read from a configured patch against that producer and checks both files in place. Each file of a rebuilt library has its own digest in a consumer’s fingerprint (`DIRECT_UNIT_EPOCH` 21).
+
+On nightly both edits now ran directly. A client with a patch in inherited Cargo settings went from three calls to Cargo for three tests to one for the first test. The repeat and the edited test ran directly, as on stable. A test with an ordinary path dependency went to Cargo once in five calls on each toolchain, before and after the change. All eight diagnostic queries in the two projects ran directly, including Clippy after a build that used Clippy’s driver.
+
+This nightly no longer publishes the `.rlib` and its Make rule in the profile directory. The tests of a smaller selection ask for a static library too, and check the published `.a` and `.d`. A missing archive can be left out only with a single compiler copy that belongs to the other command. An executable still rules this out.
+
+## 2026-12-26 · Measuring slow file removals
+
+A test build with 15 of 17 units to remake put back a single four-byte file. In two runs publication took 74 and 93 ms, of which 16 and 19 ms went on removals and 58 and 74 ms resetting 6,096 file times. The seconds seen in use did not recur. Where cleanup in place or publication takes at least half a second, its line now gives the number of files unlinked, their bytes, the sum of the unlink times across workers and the longest one.
+
 ## 2026-12-26 · Jato 0.22.339
 
 Three ways in which one command cost the next one compilations or the cache, and settings that only one checkout has.
