@@ -7613,6 +7613,53 @@ const _:()=assert!(!changed(),"changed list");
     }
 }
 
+/// A fetched crate can see the caller's checkout in a target variable
+/// even when the compiler does not know where Cargo puts its output.
+/// Rebuilding just the program in the next checkout keeps the old length.
+#[test]
+fn a_target_variable_can_name_the_checkout_to_a_fetched_crate() {
+    if !observes() {
+        return;
+    }
+    for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
+        let p = Project::whole();
+        let fetched = p.temp.path().join("cargo/registry/src/index/fetched-0.1.0");
+        write(
+            fetched.join("Cargo.toml"),
+            "[package]\nname='fetched'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            fetched.join("src/lib.rs"),
+            &format!(r#"pub const VALUE: usize = env!("{name}").len();"#),
+        );
+        let copy = p.temp.path().join("deeper/checkout");
+        for root in [&p.root, &copy] {
+            write(
+                root.join("Cargo.toml"),
+                &format!(
+                    "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nfetched={{path={fetched:?}}}\n"
+                ),
+            );
+            write(
+                root.join("src/main.rs"),
+                r#"fn main() { print!("{} {}", fetched::VALUE, env!("CARGO_MANIFEST_DIR").len()); }"#,
+            );
+            if root == &copy {
+                fs::copy(p.root.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
+            }
+            let unused = root.join("unused");
+            let mut cmd = p.command_in(root);
+            cmd.arg("build").env(name, &unused);
+            if name == "CARGO_TARGET_DIR" {
+                cmd.args(["--target-dir", "target"]);
+            }
+            success(&mut cmd);
+            let expected = format!("{} {}", unused.as_os_str().len(), root.as_os_str().len());
+            assert_eq!(app_says(root), expected.as_bytes(), "{name} {root:?}");
+        }
+    }
+}
+
 #[test]
 fn folded_compiler_environment_paths_follow_both_roots() {
     if !observes() {
