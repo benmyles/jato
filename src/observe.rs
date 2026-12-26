@@ -345,9 +345,12 @@ pub struct Access {
     /// Only Cargo running below a script saw this name before replacing
     /// it. A script can read the result after its child has finished.
     pub nested_cargo: bool,
-    /// Every reader was the building Cargo or another Cargo seen to be
-    /// building under a script. Only a live observer can vouch for that.
+    /// Every reader was the building Cargo or another Cargo that ran
+    /// under a script. Only a live observer can vouch for that.
     pub(crate) cargo_only: bool,
+    /// Each of those Cargos was seen to be building. What one that lists
+    /// a package or makes an archive reads of Git can be in its answer.
+    pub(crate) build_only: bool,
     /// This output was linked into the compiler's private state.
     pub linked_to_state: bool,
     /// Nothing was there at first, and later something was that the
@@ -988,6 +991,7 @@ impl Access {
             whole.writer = later.writer;
         }
         whole.cargo_only &= later.cargo_only;
+        whole.build_only &= later.build_only;
         whole.others |= later.others;
         whole.listed_by_others |= later.listed_by_others;
         for program in later.by {
@@ -1495,6 +1499,7 @@ impl Report {
                     replaced_alone: flags & (1 << 16) != 0,
                     nested_cargo: flags & (1 << 24) != 0,
                     cargo_only: false,
+                    build_only: false,
                     linked_to_state: flags & (1 << 18) != 0,
                     first,
                     made,
@@ -3086,7 +3091,9 @@ mod imp {
                 && !(self.script_cargo
                     && matches!(how, Use::Probe | Use::ReadLink)
                     && self.config.roots.split(path).0 == crate::roots::WORK);
-            let cargo_only = self.git_search || (!self.others && self.config.programs_in.is_some());
+            let building = !self.others && self.config.programs_in.is_some();
+            let cargo_only = self.script_cargo || building;
+            let build_only = self.git_search || building;
             // Look at the name only after mapping the target and skipping
             // ignored paths. A failed conditional write is a probe. Reuse
             // this lstat for the first observation instead of looking twice.
@@ -3127,6 +3134,7 @@ mod imp {
             if let Some(access) = self.report.paths.get_mut(path) {
                 access.repeated = true;
                 access.cargo_only &= cargo_only;
+                access.build_only &= build_only;
                 if !self.report.directories.is_empty()
                     && (access.removed || matches!(how, Use::Write { .. }))
                 {
@@ -3276,6 +3284,7 @@ mod imp {
                 replaced_alone: false,
                 nested_cargo: self.script_cargo,
                 cargo_only,
+                build_only,
                 linked_to_state: false,
                 first: self.now,
                 made: 0,
@@ -5818,6 +5827,7 @@ mod tests {
             replaced_alone: false,
             nested_cargo: false,
             cargo_only: false,
+            build_only: false,
             linked_to_state: false,
             absolute_lookup: false,
             absolute_link: false,
@@ -6638,6 +6648,7 @@ mod tests {
                 replaced_alone: true,
                 nested_cargo: true,
                 cargo_only: false,
+                build_only: false,
                 linked_to_state: true,
                 absolute_lookup: true,
                 absolute_link: true,

@@ -18727,7 +18727,7 @@ fn git_discovery<'a>(
         if a.written && path.extension() == Some(OsStr::new("crate")) {
             return HashSet::new();
         }
-        if !a.others || !a.cargo_only || a.kind != Kind::File || !a.read {
+        if !a.others || !a.build_only || a.kind != Kind::File || !a.read {
             continue;
         }
         // Look under the closest directory. In particular a worktree's
