@@ -6,6 +6,8 @@ Mark the inputs of retained compilers and the probes Cargo still needs, then mer
 
 On six fresh Olo builds we ran each version of the recorder on the same observations in turn, rotating the order. All gave the same inputs and readers for 129,070 inputs, 2,682 compilers and 155 scripts. Carrying in order alone saved a median 78 ms of processor time across the six pairs.
 
+A table now translates old input positions for all retained compilers and scripts. If an edit shifts the list, the next name found in the index tells us where to resume. Compilers keep any extra workspace names, scripts the original name. In the same six comparisons this saved 151 ms alone. With the ordered merge the median saving was 272 ms. The affected sections took a median 472 ms, down from 744 ms.
+
 ## 2026-12-26 · Jato 0.22.340
 
 A workspace whose build scripts ran in every command, and the nightly toolchain it uses.

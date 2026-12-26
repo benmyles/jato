@@ -19230,6 +19230,64 @@ impl<'a> TargetRewrites<'a> {
     }
 }
 
+/// Positions in a new manifest for each input of the build it started
+/// from. A script keeps just the name it used. A retained compiler also
+/// needs any new names for that input relative to this workspace.
+#[derive(Default)]
+struct InputPositions {
+    original: Vec<Option<u32>>,
+    offsets: Vec<usize>,
+    all: Vec<u32>,
+}
+
+impl InputPositions {
+    fn new(
+        old: &[Input],
+        current: &[Input],
+        mut find: impl FnMut(u8, &Path) -> Option<u32>,
+        twins: &HashMap<(u8, &Path), Vec<&Place>>,
+    ) -> Self {
+        let mut original = Vec::with_capacity(old.len());
+        let mut offsets = Vec::with_capacity(old.len() + 1);
+        let mut all = Vec::with_capacity(old.len() + twins.len());
+        offsets.push(0);
+        let mut next = 0;
+        for input in old {
+            // Both lists are sorted. A changed selection or a new
+            // spelling can move the rest of a run. Find its next name
+            // in the index and resume comparing at the new position.
+            let at = if current.get(next).is_some_and(|now| {
+                now.root == input.root && now.path.as_os_str() == input.path.as_os_str()
+            }) {
+                Some(next as u32)
+            } else {
+                find(input.root, &input.path)
+            };
+            original.push(at);
+            if let Some(at) = at {
+                all.push(at);
+                next = at as usize + 1;
+            }
+            if input.root == roots::ABSOLUTE
+                && let Some(names) = twins.get(&(input.root, input.path.as_path()))
+            {
+                all.extend(names.iter().filter_map(|(root, path)| find(*root, path)));
+            }
+            offsets.push(all.len());
+        }
+        Self {
+            original,
+            offsets,
+            all,
+        }
+    }
+
+    fn compiler(&self, at: u32) -> &[u32] {
+        let at = at as usize;
+        &self.all[self.offsets[at]..self.offsets[at + 1]]
+    }
+}
+
 /// Turn what was observed into a cache entry. An error says why this run
 /// cannot be reused.
 fn record(
@@ -23594,15 +23652,18 @@ fn record(
             list
         };
         let mut position: Vec<Vec<u32>> = vec![Vec::new(); parts.numbers.len()];
-        let mut twins_by_orig: HashMap<&Place, Vec<&Place>> = HashMap::new();
+        let mut twins_by_orig: HashMap<(u8, &Path), Vec<&Place>> = HashMap::new();
         for (orig, twin) in &input_twins {
-            twins_by_orig.entry(orig).or_default().push(twin);
+            twins_by_orig
+                .entry((orig.0, orig.1.as_path()))
+                .or_default()
+                .push(twin);
         }
         let add_input = |slot: &mut Vec<u32>, place: &Place| {
             if let Some(at) = input_at(place) {
                 slot.push(at);
             }
-            if let Some(twins) = twins_by_orig.get(place) {
+            if let Some(twins) = twins_by_orig.get(&(place.0, place.1.as_path())) {
                 for twin in twins {
                     if let Some(at) = input_at(twin) {
                         slot.push(at);
@@ -23824,21 +23885,19 @@ fn record(
             }
         }
         let mut borrowed = Vec::new();
+        let mut remapped = InputPositions::default();
         if let Some(start) = start {
             let base = &start.manifest;
-            // Resolve each old input position and any additional names
-            // for it once. Each reader still gets every new position.
-            let mut remapped = HashMap::<u32, Vec<u32>>::new();
+            remapped = InputPositions::new(
+                &base.inputs,
+                &manifest.inputs,
+                |root, name| input_index.get(&(root, name)).copied(),
+                &twins_by_orig,
+            );
             for (part, another, names, was_told) in &kept {
                 let mut inputs = Vec::with_capacity(part.inputs.len());
                 for &at in &part.inputs {
-                    let mapped = remapped.entry(at).or_insert_with(|| {
-                        let input = &base.inputs[at as usize];
-                        let mut slot = Vec::new();
-                        add_input(&mut slot, &(input.root, input.path.clone()));
-                        slot
-                    });
-                    inputs.extend_from_slice(mapped);
+                    inputs.extend_from_slice(remapped.compiler(at));
                 }
                 let outputs = part.outputs.iter().map(|at| start.place(*at));
                 let outputs = ordered(outputs.filter_map(|place| output_at(&place)).collect());
@@ -23997,16 +24056,14 @@ fn record(
                 else {
                     continue;
                 };
-                let inputs = script.inputs.iter().map(|at| {
-                    let input = &base.inputs[*at as usize];
-                    (input.root, input.path.clone())
-                });
+                let inputs = script
+                    .inputs
+                    .iter()
+                    .filter_map(|&at| remapped.original[at as usize]);
                 let outputs = script.outputs.iter().map(|at| start.place(*at));
                 let ran = script.started.iter().map(|at| start.place(*at));
                 let script = scripts.entry(program).or_default();
-                script
-                    .inputs
-                    .extend(inputs.filter_map(|place| own_at(&place)));
+                script.inputs.extend(inputs.filter(of_own));
                 script
                     .outputs
                     .extend(outputs.filter_map(|place| output_at(&place)));
@@ -29934,6 +29991,63 @@ mod tests {
             write_options_mark_cache(&store, "broken", &broken, &mark);
             assert!(read_options_mark_cache(&store, "broken").is_none());
         }
+    }
+
+    #[test]
+    fn retained_input_positions_follow_edits_and_keep_all_the_compilers_names() {
+        let input = |root, path: &str| Input {
+            root,
+            path: path.into(),
+            link: None,
+            state: State::RequiresAbsence,
+        };
+        use roots::{ABSOLUTE, TARGET, WORK};
+        let old = [
+            input(ABSOLUTE, "/both"),
+            input(ABSOLUTE, "/gone"),
+            input(WORK, "a"),
+            input(WORK, "d"),
+            input(WORK, "e"),
+            input(WORK, "f"),
+        ];
+        let now = [
+            input(ABSOLUTE, "/both"),
+            input(WORK, "a"),
+            input(WORK, "b"),
+            input(WORK, "c"),
+            input(WORK, "d"),
+            input(WORK, "e"),
+            input(TARGET, "f"),
+        ];
+        let b: Place = (WORK, "b".into());
+        let c: Place = (WORK, "c".into());
+        let twins = HashMap::from([
+            ((ABSOLUTE, Path::new("/both")), vec![&b]),
+            ((ABSOLUTE, Path::new("/gone")), vec![&c]),
+        ]);
+        let mut sought = Vec::new();
+        let translated = InputPositions::new(
+            &old,
+            &now,
+            |root, name| {
+                sought.push(name.to_owned());
+                now.iter()
+                    .position(|i| i.root == root && i.path == name)
+                    .map(|at| at as u32)
+            },
+            &twins,
+        );
+        assert_eq!(
+            translated.original,
+            [Some(0), None, Some(1), Some(4), Some(5), None]
+        );
+        assert_eq!(translated.compiler(0), [0, 2]);
+        assert_eq!(translated.compiler(1), [3]);
+        assert_eq!(translated.compiler(2), [1]);
+        assert!(translated.compiler(5).is_empty());
+        // After a deletion a still matches. After an insertion only d
+        // needs looking up. A different root cannot supply f.
+        assert_eq!(sought, ["b", "/gone", "c", "d", "f"].map(PathBuf::from));
     }
 
     #[test]
