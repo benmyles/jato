@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-26 · Jato 0.22.341 · Test builds where Cargo plans again
+
+A test build asks about each build script it goes by before it starts from the record in its target directory. It stopped there when Cargo had to plan the build again, for a changed manifest, a new example or another test program. The build then had nothing to start from, and every compilation was asked for one at a time. The scripts’ files are still in place at that point, so it now goes on from the record as any other build does.
+
+In a copy of ShiftUp’s workspace I added the first file in a crate’s `examples` folder and ran `test --no-run`. On 0.22.340 that took 61.7 s and 154 billion instructions, with this change 1.8 s and 6 billion. The host was at load 160 to 250, so the instructions are the better measure.
+
 ## 2026-12-26 · Jato 0.22.341 · What made a build script
 
 After an edit to a module of `build.rs`, a direct test still printed the old value. A build or check could run the script again without changing the plan of that test. After an edit to a build dependency, `jato diag` reported no errors in a crate that no longer compiled.
