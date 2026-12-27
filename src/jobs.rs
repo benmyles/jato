@@ -2084,9 +2084,12 @@ mod tests {
             tx.send((p3.load_throttled, p3.waited)).unwrap();
             p3
         });
+        // Measure the blocked interval only once the third group is
+        // waiting. A busy host may also take time to schedule it again.
+        until_looking(cache, 1);
         assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
         drop(p1);
-        let (throttled, waited) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (throttled, waited) = rx.recv_timeout(PATIENCE).unwrap();
         assert!(throttled, "3rd normal job should record load throttling");
         assert!(waited >= Duration::from_millis(80), "{waited:?}");
         let p3 = waiter.join().unwrap();
