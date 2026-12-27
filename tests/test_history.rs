@@ -239,6 +239,36 @@ fn dev_remembers_each_crate_separately_and_cargo_always_runs_both() {
 }
 
 #[test]
+fn either_the_caller_or_cargo_can_require_live_dev_tests() {
+    let temp = workspace();
+    let base = temp.path();
+    let live = || {
+        check(test(base, "dev").env("JATO_CACHE_TESTS", "0"), ALL, &[]);
+    };
+    live();
+    live();
+
+    let config = base.join("work/.cargo");
+    fs::create_dir(&config).unwrap();
+    let settings = config.join("config.toml");
+    // Cargo gives the tests the same environment for all four calls.
+    // A forced run must neither supply nor consume a previous pass.
+    fs::write(
+        &settings,
+        "[env]\nJATO_CACHE_TESTS = { value = '1', force = true }\n",
+    )
+    .unwrap();
+    live();
+    repeat(base);
+    live();
+
+    fs::write(&settings, "[env]\nJATO_CACHE_TESTS = '0'\n").unwrap();
+    for _ in 0..2 {
+        check(&mut test(base, "dev"), ALL, &[]);
+    }
+}
+
+#[test]
 fn neither_no_run_nor_a_filtered_pass_counts_as_a_full_pass() {
     let temp = workspace();
     let base = temp.path();
@@ -260,14 +290,18 @@ fn neither_no_run_nor_a_filtered_pass_counts_as_a_full_pass() {
 }
 
 #[test]
-fn either_runtime_input_can_change_without_rebuilding_the_test_binary() {
+fn a_changed_assertion_or_runtime_input_can_fail_a_previous_pass() {
     let temp = workspace();
     let base = temp.path();
     repeat(base);
-    for (file, changed) in [("color", "pink"), ("tree", "willow")] {
+    for (file, before, changed) in [
+        ("color", "blue", "pink"),
+        ("tree", "spruce", "willow"),
+        ("src/lib.rs", "blue", "pink"),
+    ] {
         let path = base.join("work/north").join(file);
         let original = fs::read_to_string(&path).unwrap();
-        edit(&path, changed);
+        edit(&path, &original.replace(before, changed));
         let out = test(base, "dev").output().unwrap();
         assert_eq!(out.status.code(), Some(101), "{out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);

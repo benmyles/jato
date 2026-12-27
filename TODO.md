@@ -13,6 +13,7 @@ records measurements and reproducible seeds.
   - [ ] Measure missed compiler hits caused by checkout paths, locale and toolchain changes.
 - [ ] Compare the tests skipped in development with periodic live runs of the same selection.
   - [ ] Track differences caused by clocks, randomness, races and external state.
+  - [ ] Repeat the selection with `JATO_CACHE_TESTS=0` under the same profile before comparing with the project's test profile.
   - [ ] Include runtime fixtures, custom runners and generated source files.
 
 ## Space and contention

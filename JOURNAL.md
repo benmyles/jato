@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-27 · Live tests under the dev profile
+
+The 0.23.3 runner skipped a repeated pass with `JATO_CACHE_TESTS=0`.
+The switch had lost its effect when dev took over test selection. Jato
+now checks it before offering a runner and again after Cargo sets the
+test environment. Either opt-out prevents both lookup and recording.
+
+In a filtered library test the original binary and the fix both caught
+a changed assertion and a changed runtime fixture. Each failure agreed
+with `jato cargo test`. With the fix, two forced runs executed even with
+the old passes in the cache. The reported gallery abort happened during
+a live run. The window thread exhausted its stack rendering nested
+controls in the unoptimized build.
+
 ## 2026-12-27 · Nested Cargo builds
 
 Two builds from the same build script used different `--target-dir`

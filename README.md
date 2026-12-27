@@ -45,8 +45,10 @@ the same account.
 The `jato-dev` profile inherits `dev`, requests optimization level zero
 for workspace code, dependencies and build tools, and disables link-time
 optimization. It uses 16 codegen units, keeps workspace line tables in
-separate files and omits dependency debug info. The program may run more
-slowly. Use `jato dev build --profile NAME` to select a named profile, or
+separate files and omits dependency debug info. Unoptimized code can run
+more slowly and use more stack per call. If a thread overflows its stack,
+compare the same test with the project's profile. Use
+`jato dev build --profile NAME` to select a named profile, or
 `jato dev test --cargo-profile` to use Cargo's usual test profile.
 Use `jato cargo` for the project's usual output paths and test behavior.
 
@@ -93,9 +95,16 @@ Failed runs, incomplete observations, persistent writes, network activity
 and advisory locks prevent recording. A temporary directory created by a
 test and removed before exit can be internal to the run. Jato checks that
 the original name is still absent. Jato leaves custom runners to Cargo.
-Use `jato dev test -- --nocapture` when you need fresh output. A previous
-pass is historical evidence. Tests can depend on time, randomness, races
-and resources Jato cannot see. Use the live command for a fresh verdict.
+
+To run every selected test with the dev profile and normal output capture,
+use `JATO_CACHE_TESTS=0 jato dev test`. Jato neither looks up nor records
+passes when the caller or Cargo's `[env]` sets this variable to `0`.
+The 0.23.0 through 0.23.3 releases ignored this setting. On those releases
+use `jato dev test -- --nocapture` for live output or `jato cargo test`
+for a live run with the project's profile.
+
+A previous pass is historical evidence. Tests can depend on time,
+randomness, races and resources Jato cannot see.
 
 ## Validation and release
 

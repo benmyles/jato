@@ -21,6 +21,12 @@ use std::time::Instant;
 pub(crate) const PRODUCER: &str = "test run";
 const PASS: &[u8] = b"jato successful development test v1";
 
+// Check the caller before Cargo applies [env], and the runner afterwards.
+// Either can require a live run, even if the other sets a different value.
+fn disabled() -> bool {
+    env::var_os("JATO_CACHE_TESTS").is_some_and(|v| v == "0")
+}
+
 fn runner_name() -> String {
     let target = env!("JATO_BUILD_TARGET")
         .replace(['-', '.'], "_")
@@ -33,6 +39,7 @@ fn runner_name() -> String {
 /// Cargo would have executed, including filters after the separator.
 pub(crate) fn offer(cmd: &mut Command, args: &[OsString], program: &Path) {
     if !cfg!(target_os = "linux")
+        || disabled()
         || !observe::available()
         || args.iter().any(|arg| {
             matches!(
@@ -277,6 +284,9 @@ pub(crate) fn run(words: &[OsString]) -> Result<i32> {
         } else {
             crate::invalid(words)
         };
+    }
+    if disabled() {
+        return command::passthrough(fresh());
     }
     let Ok(mut store) = Store::open() else {
         return command::passthrough(fresh());
