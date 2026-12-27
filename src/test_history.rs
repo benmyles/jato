@@ -52,8 +52,10 @@ pub(crate) fn offer(cmd: &mut Command, args: &[OsString], program: &Path) {
         })
         || env::vars_os().any(|(k, _)| {
             let name = k.as_bytes();
-            name == b"CARGO_BUILD_TARGET"
-                || (name.starts_with(b"CARGO_TARGET_") && name.ends_with(b"_RUNNER"))
+            matches!(
+                name,
+                b"CARGO_BUILD_TARGET" | b"RUSTDOC" | b"CARGO_BUILD_RUSTDOC"
+            ) || (name.starts_with(b"CARGO_TARGET_") && name.ends_with(b"_RUNNER"))
         })
     {
         return;
@@ -69,7 +71,7 @@ pub(crate) fn offer(cmd: &mut Command, args: &[OsString], program: &Path) {
                 if table.contains_key("include")
                     || table
                         .get("build")
-                        .is_some_and(|t| t.get("target").is_some())
+                        .is_some_and(|t| t.get("target").is_some() || t.get("rustdoc").is_some())
                     || table
                         .get("target")
                         .and_then(|v| v.as_table())
@@ -89,10 +91,6 @@ pub(crate) fn offer(cmd: &mut Command, args: &[OsString], program: &Path) {
         return;
     };
     cmd.env(runner_name(), format!("{program} __dev_test"));
-}
-
-pub(crate) fn from_cargo() -> bool {
-    crate::managed::active() && env::var_os(runner_name()).is_some() && crate::cargo_is_parent()
 }
 
 struct Invocation {
@@ -256,8 +254,14 @@ impl Invocation {
     }
 }
 
-pub(crate) fn run(program: &OsStr, args: &[OsString]) -> Result<i32> {
+pub(crate) fn run(words: &[OsString]) -> Result<i32> {
+    let [_, program, args @ ..] = words else {
+        return crate::invalid(words);
+    };
     let runner = runner_name();
+    if !crate::managed::active() || env::var_os(&runner).is_none() {
+        return crate::invalid(words);
+    }
     let fresh = || {
         let mut cmd = Command::new(program);
         cmd.args(args)
@@ -265,6 +269,15 @@ pub(crate) fn run(program: &OsStr, args: &[OsString]) -> Result<i32> {
             .env_remove("JATO_SESSION");
         cmd
     };
+    // Cargo passes the target runner to rustdoc too. Its temporary test
+    // programs run live, just as they do with an explicit --doc.
+    if !crate::tool_is_parent("cargo") {
+        return if crate::tool_is_parent("rustdoc") {
+            command::passthrough(fresh())
+        } else {
+            crate::invalid(words)
+        };
+    }
     let Ok(mut store) = Store::open() else {
         return command::passthrough(fresh());
     };

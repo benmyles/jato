@@ -1,5 +1,14 @@
 # Work journal
 
+## 2026-12-27 · Doctests in a dev test run
+
+Cargo handed its test runner to rustdoc. Jato rejected the call because
+it expected Cargo to be the parent. This failed with individual examples
+and the 2024 edition's merged harness. Jato now checks the selected
+toolchain's rustdoc by file identity and runs those programs live.
+Changing a file read only by a doctest failed the second run while Jato
+skipped the unchanged unit test. Direct runner calls still fail.
+
 ## 2026-12-27 · A test relinked by mold
 
 Two packages had a test named `evals`. After a change to JSON embedded

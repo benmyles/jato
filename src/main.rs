@@ -772,9 +772,9 @@ fn say(text: &str) -> Result<i32> {
 }
 
 /// Cargo can ask about the compiler before it exports CARGO, including
-/// through a workspace driver. Check the parent executable against the
-/// selected Cargo in both cases.
-fn cargo_is_parent() -> bool {
+/// through a workspace driver. Later, the selected Cargo and its sibling
+/// rustdoc can each start a target runner. Check the actual executable.
+fn tool_is_parent(tool: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     let parent = format!("/proc/{}/exe", std::os::unix::process::parent_id());
     let Ok(parent) = std::fs::metadata(parent) else {
@@ -787,7 +787,13 @@ fn cargo_is_parent() -> bool {
     let cargo = env::var_os("CARGO")
         .map(std::path::PathBuf::from)
         .or_else(|| tools::find("cargo", &env::var_os("PATH")?));
-    if cargo.as_deref().is_some_and(is_parent) {
+    if cargo.as_deref().is_some_and(|path| {
+        if tool == "cargo" {
+            is_parent(path)
+        } else {
+            is_parent(&path.with_file_name(tool))
+        }
+    }) {
         return true;
     }
     // With rustup, PATH can still name the proxy during Cargo's target
@@ -801,14 +807,15 @@ fn cargo_is_parent() -> bool {
         &Path::new(&home)
             .join("toolchains")
             .join(toolchain)
-            .join("bin/cargo"),
+            .join("bin")
+            .join(tool),
     )
 }
 
 /// A path or a rustc flag alone must never turn an invalid command into a
 /// request to launch a program.
 fn compiler_invocation(driver: &OsStr) -> bool {
-    if cargo_is_parent() {
+    if tool_is_parent("cargo") {
         return true;
     }
     // Build scripts may invoke the wrapper themselves. An exported
@@ -919,9 +926,7 @@ fn run() -> Result<i32> {
         }
         Some("dev") => true,
         Some("cargo") => false,
-        Some("__dev_test") if args.len() >= 2 && test_history::from_cargo() => {
-            return test_history::run(&args[1], &args[2..]);
-        }
+        Some("__dev_test") => return test_history::run(&args),
         Some("__answer") if args.len() == 2 => {
             let fd = args[1].to_str().and_then(|s| s.parse().ok());
             return Ok(observe::answer(fd.context("bad descriptor")?));

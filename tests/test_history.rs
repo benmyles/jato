@@ -170,6 +170,50 @@ fn edit(path: &Path, text: &str) {
 }
 
 #[test]
+fn rustdoc_runs_both_individual_and_merged_doctests_even_after_a_unit_pass() {
+    let temp = workspace();
+    let base = temp.path();
+    let package = base.join("work/north");
+    for edition in ["2021", "2024"] {
+        fs::write(
+            package.join("Cargo.toml"),
+            format!("[package]\nname='north'\nversion='1.0.0'\nedition='{edition}'\n"),
+        )
+        .unwrap();
+        fs::write(
+            package.join("src/lib.rs"),
+            r#"/// ```
+/// assert_eq!(north::value(), 3);
+/// ```
+/// ```
+/// assert_eq!(std::fs::read_to_string("color").unwrap(), "blue");
+/// ```
+pub fn value() -> i32 { 3 }
+#[test] fn unit() { assert_eq!(value(), 3); }"#,
+        )
+        .unwrap();
+        let run = || test(base, "dev").args(["-p", "north"]).output().unwrap();
+        fs::write(package.join("color"), "blue").unwrap();
+        let first = run();
+        assert!(first.status.success(), "{first:?}");
+        assert!(
+            String::from_utf8_lossy(&first.stdout).contains("2 passed"),
+            "{first:?}"
+        );
+        fs::write(package.join("color"), "red").unwrap();
+        let next = run();
+        let err = String::from_utf8_lossy(&next.stderr);
+        assert_eq!(next.status.code(), Some(101), "{next:?}");
+        assert!(err.contains("jato: skipped north-"), "{next:?}");
+        assert!(err.contains("doctest failed"), "{next:?}");
+        assert!(
+            String::from_utf8_lossy(&next.stdout).contains("1 failed"),
+            "{next:?}"
+        );
+    }
+}
+
+#[test]
 fn dev_remembers_each_crate_separately_and_cargo_always_runs_both() {
     let temp = workspace();
     let base = temp.path();

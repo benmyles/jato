@@ -87,6 +87,7 @@ The unit is one invocation of a test executable. Changing a unit test
 can rerun every test in that library's harness. A filtered pass covers
 only that filter. A compile-only run with `--no-run` records no passes.
 A changed runtime fixture can force a rerun even if the binary was reused.
+Rustdoc runs doctests live, including merged examples in the 2024 edition.
 
 Failed runs, incomplete observations, persistent writes, network activity
 and advisory locks prevent recording. A temporary directory created by a

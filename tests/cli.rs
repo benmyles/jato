@@ -60,6 +60,7 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         "diag --json",
         "diag --crate-name example",
         "clippy-driver rustc -vV",
+        "__dev_test /usr/bin/true",
         "/usr/bin/true",
         "./program",
         "hover foo",
@@ -101,6 +102,17 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(2), "{bad:?}");
     assert!(String::from_utf8_lossy(&bad.stderr).contains("API has changed"));
+    let target = env!("JATO_BUILD_TARGET")
+        .replace(['-', '.'], "_")
+        .to_ascii_uppercase();
+    let bad = jato(base)
+        .env("JATO_MANAGED", "1")
+        .env(format!("CARGO_TARGET_{target}_RUNNER"), "jato __dev_test")
+        .args(["__dev_test", "/usr/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    assert!(!base.join("cache").exists());
     for args in ["", "--help", "dev --help", "cargo -h"] {
         let output = jato(base).args(args.split_whitespace()).output().unwrap();
         assert!(output.status.success());
