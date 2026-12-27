@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-27 · A test relinked by mold
+
+Two packages had a test named `evals`. After a change to JSON embedded
+in one of them, Cargo recompiled the right test. Jato then discarded
+the starting build and asked Cargo to compile everything again. The host's
+mold 2.40.4 had moved the old executable aside, called `fchmod` on it,
+rewritten it and moved it back. Jato could not account for the mode change.
+
+The compiler observer now follows the same single-link file back to
+its original name and checks the rewrite and final permissions. In the
+two-package reproduction only the changed test recompiled after each
+edit. The next build reused the result. No cache format or lookup
+condition changed.
+
 ## 2026-12-27 · Verifying a test executable after linking
 
 When a procedural macro changed a file it read, Jato correctly declined

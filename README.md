@@ -109,6 +109,12 @@ jato cargo bench -p parser
 Supply `--workspace` for all members. Cargo still honors filters,
 `--no-run`, ignored tests and the project's runner settings.
 
+If Cargo finishes a build and Jato reports that Cargo did not remake
+a file, Jato could not verify a required replacement. It retries the
+build automatically. For a recurring retry, capture `JATO_LOG=debug`
+on the build before the edit and on the next build. Include the Cargo
+and linker versions when reporting the issue.
+
 ### Timing and process-sensitive checks
 
 Jato can observe Cargo and its children to check a warm target before

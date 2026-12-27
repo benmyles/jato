@@ -2375,9 +2375,18 @@ mod imp {
         Remove { by_cargo: bool },
     }
 
+    /// A linker changed the permissions of its previous output under a
+    /// temporary name. It must return that file to its original name.
+    struct LinkMode {
+        output: PathBuf,
+        previous: Stamp,
+        mode: u16,
+    }
+
     struct Tracker {
         report: Report,
         config: Config,
+        link_modes: Option<HashMap<PathBuf, LinkMode>>,
         buffer: Vec<u8>,
         /// The thread whose system call is being looked at, and how many
         /// calls the whole command has reported so far.
@@ -3920,11 +3929,78 @@ mod imp {
                     },
                 );
             }
+            // Some linkers move the old program aside, set its permissions
+            // through a descriptor and rewrite it before moving it back.
+            // Keep both names marked as updates. The recorder still needs
+            // to verify that the compiler wrote this output.
+            if let Some(modes) = &mut self.link_modes
+                && flags == 0
+                && mode <= 0o777
+                && let Some(fd) = descriptor
+                && let Some(temp) = self.report.paths.get(&path)
+                && temp.kind == Kind::Absent
+                && temp.link.is_none()
+                && temp.written
+                && temp.updated
+                && !temp.removed
+                && let Some(output) = &temp.origin
+                && output.parent() == path.parent()
+                && self.config.roots.split(output).0 == crate::roots::TARGET
+                && let Some(old) = self.report.paths.get(output)
+                && old.kind == Kind::File
+                && old.removed
+                && !old.written
+                && old.link.is_none()
+                && old.links == 1
+                && old.mode & 0o111 != 0
+                && let Some(previous) = old.stamp
+                && let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.is_file()
+                && meta.nlink() == 1
+                && (meta.dev(), meta.ino()) == (previous.dev, previous.ino)
+                && same_file(fd, &meta)
+            {
+                modes.insert(
+                    path,
+                    LinkMode {
+                        output: output.clone(),
+                        previous,
+                        mode: mode as u16,
+                    },
+                );
+                return;
+            }
             self.incomplete(&format!(
                 "`{}` tried to change the mode of {}, which cannot be reproduced",
                 command_line(tid),
                 path.display(),
             ));
+        }
+
+        fn check_link_modes(&mut self) {
+            for (temporary, change) in self.link_modes.take().into_iter().flatten() {
+                let output = &change.output;
+                if self.report.paths.get(&temporary).is_some_and(|a| a.removed)
+                    && fs::symlink_metadata(&temporary)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    && self.report.paths.get(output).is_some_and(|a| {
+                        a.written && a.updated && !a.removed && a.origin.as_ref() == Some(output)
+                    })
+                    && let Ok(meta) = fs::symlink_metadata(output)
+                    && meta.is_file()
+                    && meta.nlink() == 1
+                    && (meta.dev(), meta.ino()) == (change.previous.dev, change.previous.ino)
+                    && !change.previous.same_contents(&Stamp::of(&meta))
+                    && file_mode(&meta) == change.mode
+                {
+                    continue;
+                }
+                self.incomplete(&format!(
+                    "could not verify the mode change on {} after moving {}",
+                    temporary.display(),
+                    output.display()
+                ));
+            }
         }
 
         fn handle(&mut self, data: &Data, tid: u32, cargo: bool, supervisor: Option<&[u8]>) {
@@ -4615,6 +4691,7 @@ mod imp {
                 supervisor: supervisor.map(|s| s.as_bytes().to_vec()),
                 whole: Tracker {
                     report: Report::for_config(&config),
+                    link_modes: None,
                     config,
                     buffer: Vec::new(),
                     caller: 0,
@@ -5337,6 +5414,7 @@ mod imp {
                     ScopeKind::Compiler,
                     Tracker {
                         report: Report::for_config(&config),
+                        link_modes: (scope == crate::cas::OutputScope::Compiler).then(HashMap::new),
                         config,
                         buffer: Vec::new(),
                         caller: 0,
@@ -5372,6 +5450,7 @@ mod imp {
                     ScopeKind::Script(under),
                     Tracker {
                         report: Report::for_config(&config),
+                        link_modes: None,
                         config,
                         buffer: Vec::new(),
                         caller: 0,
@@ -5472,7 +5551,8 @@ mod imp {
         pub fn end(&self, root: u32) -> Option<Report> {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
             state.take_notes();
-            let (kind, tracker) = state.scopes.remove(&root)?;
+            let (kind, mut tracker) = state.scopes.remove(&root)?;
+            tracker.check_link_modes();
             if matches!(kind, ScopeKind::Script(_)) {
                 state.started.remove(&root);
                 state.under.remove(&root);
@@ -5607,6 +5687,59 @@ fcntl.fcntl(fd, fcntl.F_GETFD)
         declined("os.read(0, 1)", "standard input");
         declined("os.readv(0, [bytearray(1)])", "standard input");
         declined("import socket; socket.socketpair()", "socket");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn an_executable_moved_aside_must_return_rewritten_with_the_requested_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = |rewrite: bool, put_back: bool, mode: u32, extra_link: bool| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let out = root.join("test");
+            let aside = root.join(".test");
+            fs::write(&out, "old").unwrap();
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
+            if extra_link {
+                fs::hard_link(&out, root.join("also")).unwrap();
+            }
+            let mut config = Config::default();
+            config.roots.target = crate::roots::Root::new(&root);
+            let mut tracker = State::new(config, None, None).whole;
+            tracker.link_modes = Some(HashMap::new());
+            let pid = std::process::id();
+            let rename = |tracker: &mut Tracker, from: &Path, to: &Path| {
+                let a = std::ffi::CString::new(from.as_os_str().as_bytes()).unwrap();
+                let b = std::ffi::CString::new(to.as_os_str().as_bytes()).unwrap();
+                tracker.moved(
+                    pid,
+                    libc::AT_FDCWD,
+                    a.as_ptr() as u64,
+                    libc::AT_FDCWD,
+                    b.as_ptr() as u64,
+                    false,
+                );
+                fs::rename(from, to).unwrap();
+            };
+            rename(&mut tracker, &out, &aside);
+            let file = fs::File::open(&aside).unwrap();
+            tracker.chmod(pid, file.as_raw_fd(), None, 0o711, 0);
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .unwrap();
+            if rewrite {
+                fs::write(&aside, "new bytes").unwrap();
+            }
+            if put_back {
+                rename(&mut tracker, &aside, &out);
+            }
+            tracker.check_link_modes();
+            tracker.report.incomplete.is_none()
+        };
+        assert!(run(true, true, 0o711, false));
+        assert!(!run(false, true, 0o711, false));
+        assert!(!run(true, false, 0o711, false));
+        assert!(!run(true, true, 0o755, false));
+        assert!(!run(true, true, 0o711, true));
     }
 
     #[cfg(test)]

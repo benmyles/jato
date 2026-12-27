@@ -31176,6 +31176,80 @@ fn mold_links_are_restored_and_relinked_over_earlier_output() {
     assert_eq!((hits, misses), (3, 0), "{}", p.stats());
 }
 
+#[test]
+fn mold_relinks_a_test_after_an_embedded_fixture_changes() {
+    let Some(mold) = std::env::var_os("JATO_TEST_MOLD").filter(|_| observes()) else {
+        return;
+    };
+    let p = Project::whole();
+    let bin = p.temp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(mold, bin.join("ld.mold")).unwrap();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(p.root.join("leaf/tests/evals.rs"), "#[test] fn other() {}");
+    let source = p.root.join("tests/evals.rs");
+    let fixture = p.root.join("tests/evals/cases.json");
+    write(
+        &source,
+        r#"#[test] fn current() { assert_eq!(include_str!("evals/cases.json"), "[1]"); }"#,
+    );
+    let build = || {
+        let out = success(
+            p.command()
+                .env(
+                    "RUSTFLAGS",
+                    format!(
+                        "-Clinker=cc {} -Clink-arg=-B{} -Clink-arg=-fuse-ld=mold",
+                        system_linker(),
+                        bin.display()
+                    ),
+                )
+                .args([
+                    "test",
+                    "-p",
+                    "leaf",
+                    "-p",
+                    "app",
+                    "--test",
+                    "evals",
+                    "--no-run",
+                    "--message-format=json",
+                ]),
+        );
+        let mut programs = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|m| m["target"]["src_path"].as_str() == source.to_str())
+            .filter_map(|m| m["executable"].as_str().map(PathBuf::from))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            programs.len(),
+            1,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        programs.pop().unwrap()
+    };
+    write(&fixture, "[0]");
+    let exe = build();
+    assert!(!Command::new(&exe).output().unwrap().status.success());
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    write(&fixture, "[1]");
+    make_old(&fixture);
+    assert_eq!(build(), exe);
+    success(&mut Command::new(&exe));
+    assert_eq!(p.count("build_doubted"), 0, "{}", p.stats());
+    assert_eq!(p.count("build_stored"), 2, "{}", p.stats());
+    let hits = p.count("build_hit");
+    assert_eq!(build(), exe);
+    success(&mut Command::new(&exe));
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+}
+
 /// Nightly Cargo keeps a library's metadata beside it and passes unstable
 /// options. None of that needs special treatment.
 #[test]
