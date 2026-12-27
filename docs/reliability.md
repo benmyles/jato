@@ -49,7 +49,7 @@ the release verdict. Account setup has its own command,
 ## 5. Qualify and deliver
 
 - [x] Remove stale configuration, reporting, benchmarks and instructions.
-- [x] Verify the installer and benchmark helpers on the build server.
+- [x] Verify the installer and benchmark helpers locally.
 - [x] Check formatting, Clippy and the locked suite with the pinned nightly and mold.
 - [x] Repeat with kernel observation, packed storage and Rust 1.89.
 - [x] Run new random histories with stops, mixed Cargo commands and lockfile changes.
