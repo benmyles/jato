@@ -562,6 +562,13 @@ fn plugin_in(
         .split(|b| *b == b'\n')
         .filter_map(|line| {
             let at = memchr::memchr(b'/', line)?;
+            // glibc can keep its library index mapped. Its name contains
+            // ".so.", so exclude just the loader's read-only mapping.
+            if &line[at..] == b"/etc/ld.so.cache"
+                && memchr::memmem::find(&line[..at], b" r--p ").is_some()
+            {
+                return None;
+            }
             Some(Path::new(OsStr::from_bytes(&line[at..])))
         })
         .collect();
@@ -1417,6 +1424,24 @@ mod tests {
         assert_eq!(waited, 0);
         assert_eq!(loaded_plugin(ended.id(), |_| false), Err(Untold::Gone));
         assert!(ended.wait().unwrap().success());
+    }
+
+    #[test]
+    fn the_loaders_read_only_index_is_not_a_compiler_plugin() {
+        let loaded = |rest: &str| {
+            let maps = format!(
+                "7f01 r-xp 0 00:1 7 /rust/lib/librustc_driver-1.so\n\
+                 7f02 r--p 0 00:1 8 /etc/ld.so.cache\n{rest}"
+            );
+            plugin_in(|| maps.as_bytes().to_vec(), |_| false)
+        };
+        assert_eq!(loaded(""), Ok(None));
+        for path in ["/work/ld.so.cache", "/etc/ld.so.cache", "/work/libmacro.so"] {
+            assert_eq!(
+                loaded(&format!("7f03 r-xp 0 00:1 9 {path}\n")),
+                Ok(Some(path.into()))
+            );
+        }
     }
 
     #[test]

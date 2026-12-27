@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-27 · The dynamic loader's index
+
+On Fedora, a repeat build in a different target recompiled a program
+that included a header from a build script. glibc had kept
+`/etc/ld.so.cache` mapped. The `.so.` in the name made Jato count it
+as a compiler plugin that might have read the target path. Jato now
+excludes only the loader’s read-only private mapping of that index.
+The repeat build reused every compilation. An executable mapping of
+the same name and a library elsewhere still count as possible plugins.
+
 ## 2026-12-27 · Live tests under the dev profile
 
 The 0.23.3 runner skipped a repeated pass with `JATO_CACHE_TESTS=0`.
