@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-27 · Verifying a test executable after linking
+
+When a procedural macro changed a file it read, Jato correctly declined
+to save its compilation. That also discarded the evidence that rustc
+had replaced a test executable. Cargo ran again and the macro wrote
+twice. A live build now checks the observed creation against the
+previous file and rechecks the replacement under Cargo's profile locks.
+The macro ran once on stable, nightly and Rust 1.89. The compilation and
+the whole build remain uncacheable.
+
 ## 2026-12-26 · Workspace tests after an edit
 
 With 0.23.1, a two-library workspace recompiled both libraries for each

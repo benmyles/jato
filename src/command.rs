@@ -9231,6 +9231,9 @@ pub struct Parts {
     /// Only for checking split debug replacements on a successful build
     /// which cannot be cached. Never used for freshness or publication.
     declined_units: Vec<Vec<Place>>,
+    /// A compiler we could not record replaced a program left in place
+    /// for the linker. Check the same file under Cargo's locks at exit.
+    declined_programs: HashMap<PathBuf, Stamp>,
     /// Something else wrote output that names where the build is: a
     /// command that Cargo cannot be had to run again by itself.
     unplaced: bool,
@@ -9291,19 +9294,59 @@ impl Parts {
                 .all(|u| u.window.before > made)
     }
 
+    fn linked_program(target: &Path, rel: &Path) -> Option<Stamp> {
+        use std::os::unix::fs::MetadataExt;
+        crate::target_cleanup::check_parents(Some(target), std::iter::once(rel)).ok()?;
+        let meta = target.join(rel).symlink_metadata().ok()?;
+        (meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o111 != 0 && meta.len() > 0)
+            .then(|| Stamp::of(&meta))
+    }
+
+    /// Cargo can leave a test program at its published name until rustc
+    /// links its successor. A reported create or rename can fail, so
+    /// require a newly occupied name or a different file.
+    fn new_program(target: &Path, rel: &Path, access: &observe::Access) -> Option<Stamp> {
+        if !access.written || !access.created || access.removed || access.link.is_some() {
+            return None;
+        }
+        let new = Self::linked_program(target, rel)?;
+        match access.kind {
+            Kind::Absent => Some(new),
+            Kind::File => {
+                let old = access.stamp?;
+                ((old.dev, old.ino) != (new.dev, new.ino)).then_some(new)
+            }
+            _ => None,
+        }
+    }
+
     /// If a successful compilation changed an input, its dependency record
     /// is unusable. We can still verify which outputs that single compiler
-    /// made. Otherwise a split debug session rename runs Cargo a second
-    /// time, repeating the very side effects that prevented recording.
+    /// made. Otherwise a new test program or split debug session can run
+    /// Cargo twice, repeating the side effects that prevented recording.
     pub fn declined_unit(&mut self, roots: &Roots, report: &Report) {
-        if self.start.is_none()
-            || self.unusable.is_none()
+        let Some(start) = &self.start else {
+            return;
+        };
+        if self.unusable.is_none()
             || report.incomplete.is_some()
             || report.network
             || report.survivors
             || !report.sockets.is_empty()
         {
             return;
+        }
+        if let Some(target) = roots.path(roots::TARGET) {
+            for &i in &start.preserved_programs {
+                let out = &start.manifest.outputs[i];
+                if start.owed[i]
+                    && out.root == roots::TARGET
+                    && let Some(access) = report.paths.get(&target.join(&out.path))
+                    && let Some(new) = Self::new_program(target, &out.path, access)
+                {
+                    self.declined_programs.insert(out.path.clone(), new);
+                }
+            }
         }
         let mut wrote = Vec::new();
         let mut companion = false;
@@ -9325,13 +9368,16 @@ impl Parts {
     /// A reported create or rename is an attempt. Verify the surviving
     /// regular files after Cargo exits, under its profile locks.
     pub fn verify_declined_outputs(&mut self, roots: &Roots, overlapped: bool) {
-        if self.declined_units.is_empty() {
+        if self.declined_units.is_empty() && self.declined_programs.is_empty() {
             return;
         }
         let Some(target) = roots.path(roots::TARGET).filter(|_| !overlapped) else {
             self.declined_units.clear();
+            self.declined_programs.clear();
             return;
         };
+        self.declined_programs
+            .retain(|rel, stamp| Self::linked_program(target, rel) == Some(*stamp));
         self.declined_units.retain_mut(|unit| {
             if crate::target_cleanup::check_parents(
                 Some(target),
@@ -12636,6 +12682,8 @@ impl Start {
                 }
                 let rebuilt = !self.preserved_programs.contains(&i)
                     || access.is_some_and(|a| a.written)
+                    || (output.root == roots::TARGET
+                        && parts.declined_programs.contains_key(&output.path))
                     || parts
                         .outputs
                         .contains_key(&(output.root, output.path.clone()));
@@ -30080,6 +30128,48 @@ mod tests {
         ] {
             assert_eq!(script_run_dir(Path::new(rel)), None, "{rel}");
         }
+    }
+
+    #[test]
+    fn a_declined_compiler_must_leave_the_new_program_in_place() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let scratch = tempfile::tempdir().unwrap();
+        let target = scratch.path();
+        let roots = Roots {
+            target: crate::roots::Root::new(target),
+            work: None,
+        };
+        let rel = Path::new("evals");
+        let path = target.join(rel);
+        let put = |name: &Path| {
+            fs::write(name, "test").unwrap();
+            fs::set_permissions(name, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        put(&path);
+        let mut access = observe::test_access(1, true);
+        access.stamp = Some(Stamp::of(&path.metadata().unwrap()));
+        access.written = true;
+        access.created = true;
+        // A failed rename can leave an executable of the right name.
+        assert_eq!(Parts::new_program(target, rel, &access), None);
+        let next = target.join("next");
+        put(&next);
+        fs::rename(&next, &path).unwrap();
+        let new = Parts::new_program(target, rel, &access).unwrap();
+        let confirmed = |overlapped| {
+            let mut parts = Parts::default();
+            parts.declined_programs.insert(rel.to_owned(), new);
+            parts.verify_declined_outputs(&roots, overlapped);
+            parts.declined_programs.contains_key(rel)
+        };
+        assert!(confirmed(false));
+        assert!(!confirmed(true));
+        fs::write(&path, "changed after linking").unwrap();
+        assert!(!confirmed(false));
+        fs::rename(&path, &next).unwrap();
+        assert!(!confirmed(false));
+        symlink(&next, &path).unwrap();
+        assert_eq!(Parts::new_program(target, rel, &access), None);
     }
 
     #[test]

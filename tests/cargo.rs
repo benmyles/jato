@@ -37057,6 +37057,80 @@ fn debug_files_nothing_names_go_while_a_later_build_runs() {
 }
 
 #[cfg(target_os = "linux")]
+fn counting_macro(p: &Project) -> PathBuf {
+    write(
+        p.root.join("macros/Cargo.toml"),
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        p.root.join("macros/src/lib.rs"),
+        r#"
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn count(_: TokenStream) -> TokenStream {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/count");
+    let mut seen = std::fs::read_to_string(path).unwrap();
+    seen.push('x');
+    std::fs::write(path, seen).unwrap();
+    TokenStream::new()
+}
+"#,
+    );
+    let count = p.root.join("macros/count");
+    write(&count, "");
+    count
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_uncacheable_compiler_replacing_a_test_program_runs_only_once() {
+    if !observes() {
+        return;
+    }
+    for recording in ["0", "1"] {
+        let p = Project::whole();
+        let count = counting_macro(&p);
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dev-dependencies]\nmacros={path='macros'}\n",
+        );
+        fs::remove_file(p.root.join("src/main.rs")).unwrap();
+        let source = p.root.join("tests/evals.rs");
+        let build = || {
+            let out = success(p.command().env("JATO_ASYNC_RECORD", recording).args([
+                "test",
+                "--test",
+                "evals",
+                "--no-run",
+                "--message-format=json",
+            ]));
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+                .unwrap()
+        };
+        write(&source, "#[test] fn red() { panic!(); }");
+        let exe = build();
+        assert!(!Command::new(&exe).output().unwrap().status.success());
+        assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+
+        // The macro changes a file it read. Its successful compilation
+        // cannot be cached, but repeating it would run the macro twice.
+        write(&source, "macros::count!(); #[test] fn green() {}");
+        make_old(&source);
+        assert_eq!(build(), exe);
+        let ran = success(&mut Command::new(&exe));
+        assert!(String::from_utf8_lossy(&ran.stdout).contains("green ... ok"));
+        assert_eq!(fs::read_to_string(&count).unwrap(), "x", "{}", p.stats());
+        assert_eq!(p.count("build_continued"), 1, "{}", p.stats());
+        assert_eq!(p.count("build_doubted"), 0, "{}", p.stats());
+        assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn an_uncacheable_compiler_replacing_split_debug_files_runs_only_once() {
     if !observes() {
@@ -37072,26 +37146,7 @@ fn an_uncacheable_compiler_replacing_split_debug_files_runs_only_once() {
             p.root.join("leaf/Cargo.toml"),
             "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
         );
-        write(
-            p.root.join("macros/Cargo.toml"),
-            "[package]\nname='macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
-        );
-        write(
-            p.root.join("macros/src/lib.rs"),
-            r#"
-use proc_macro::TokenStream;
-#[proc_macro]
-pub fn count(_: TokenStream) -> TokenStream {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/count");
-    let mut seen = std::fs::read_to_string(path).unwrap();
-    seen.push('x');
-    std::fs::write(path, seen).unwrap();
-    TokenStream::new()
-}
-"#,
-        );
-        let count = p.root.join("macros/count");
-        write(&count, "");
+        let count = counting_macro(&p);
         write(
             p.root.join("leaf/src/lib.rs"),
             "pub fn value() -> u32 { 1 }",
