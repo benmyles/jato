@@ -23,6 +23,8 @@ records measurements and reproducible seeds.
 - [ ] Measure index writer waits, sync time and cache churn during simultaneous builds.
   - [ ] Compare the cost of packing large archives with cloning them.
   - [ ] Check the ratio of reused bytes to evicted bytes across repeated builds.
+  - [ ] Time each of the five possible restaging rounds after concurrent eviction. Measure how much work a short-lived hold on those objects would save.
+  - [ ] Compare shared and private Btrfs subvolumes for target setup and cache publication under the same load.
   - [ ] Measure verification cost under memory pressure and slow storage.
 
 ## Cargo targets

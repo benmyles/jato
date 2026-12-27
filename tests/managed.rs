@@ -695,6 +695,12 @@ fn managed_commands_keep_caller_targets_and_configured_build_dirs_untouched() {
     let root = temp.path().join("project");
     let other = temp.path().join("outside");
     fs::create_dir(&other).unwrap();
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\ntarget-dir='../outside'\nbuild-dir='../outside'\n",
+    )
+    .unwrap();
     let compile = || {
         let mut cmd = build(&root, "managed");
         cmd.env("CARGO_TARGET_DIR", &other)
@@ -716,6 +722,44 @@ fn managed_commands_keep_caller_targets_and_configured_build_dirs_untouched() {
         check(&published, "managed");
     }
     assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+}
+
+#[test]
+fn nested_cargos_with_separate_targets_keep_separate_build_directories() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::create_dir_all(root.join("child/src")).unwrap();
+    fs::write(
+        root.join("child/Cargo.toml"),
+        "[package]\nname='child'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(root.join("child/src/main.rs"), "fn main() {}").unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"use std::{env, process::Command};
+fn main() {
+    for dir in ["one", "two"] {
+        let status = Command::new(env::var_os("CARGO").unwrap())
+            .current_dir("child")
+            .args(["build", "--release", "--target-dir", dir])
+            .status().unwrap();
+        assert!(status.success());
+    }
+}"#,
+    )
+    .unwrap();
+    success(&mut build(&root, "nested"));
+    for dir in ["one", "two"] {
+        let release = root.join("child").join(dir).join("release");
+        assert!(release.join("child").is_file());
+        assert!(release.join("build").is_dir(), "{}", release.display());
+        if dev(&root).join(".cargo-build-lock").exists() {
+            assert!(release.join(".cargo-build-lock").is_file());
+        }
+    }
+    assert!(!target(&root).join("release").exists());
 }
 
 #[test]

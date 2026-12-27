@@ -413,7 +413,23 @@ pub(crate) fn development(args: &[OsString], options: CargoOptions, share: bool)
         if share && let Some(root) = shared_checkout(&work, args) {
             checkout.share(&root)?;
         }
-        let mut cmd = crate::native_cargo(args, options)?;
+        // Pin the outer Cargo's intermediate files even when a settings
+        // file redirects build.build-dir. Exporting it would also force
+        // nested Cargos with their own --target-dir to share one build lock.
+        let target = checkout.target();
+        let mut outer = args.to_vec();
+        if let Some(path) = target.to_str() {
+            let value = toml::Value::String(path.to_owned());
+            outer.insert(1, format!("--config=build.build-dir={value}").into());
+        }
+        let mut cmd = crate::native_cargo(&outer, options)?;
+        cmd.env("CARGO_TARGET_DIR", &target)
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR");
+        if target.to_str().is_none() {
+            // TOML cannot represent this path. Keep the private directory.
+            cmd.env("CARGO_BUILD_BUILD_DIR", &target);
+        }
         if checkout.view.is_some() {
             cmd.env("PWD", env::current_dir()?);
             cmd.env_remove("OLDPWD");
@@ -426,10 +442,6 @@ pub(crate) fn development(args: &[OsString], options: CargoOptions, share: bool)
                 crate::test_history::offer(&mut cmd, args, &executable);
             }
         }
-        let target = checkout.target();
-        cmd.env("CARGO_TARGET_DIR", &target)
-            .env("CARGO_BUILD_TARGET_DIR", &target)
-            .env("CARGO_BUILD_BUILD_DIR", &target);
         crate::session::managed(cmd, &checkout, reuse)
     })();
     if matches!(result, Ok(0)) {

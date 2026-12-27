@@ -2379,7 +2379,13 @@ fn locate(request: &Request) -> Result<(CargoDirs, Vec<usize>)> {
     let short_env = request.env.get(OsStr::new("CARGO_TARGET_DIR"));
     let changes_cwd = args[..end].iter().any(|a| a.as_bytes().starts_with(b"-C"));
     let target_known = target.is_some() || short_env.is_some();
-    let build_env = request.env.get(OsStr::new("CARGO_BUILD_BUILD_DIR"));
+    // A managed command pins both directories to the same known path.
+    // Its command-line build.build-dir needs no metadata subprocess.
+    let build_env = if crate::managed::active() {
+        short_env
+    } else {
+        request.env.get(OsStr::new("CARGO_BUILD_BUILD_DIR"))
+    };
     let (work, target, build) = if changes_cwd
         || ((!target_known || build_env.is_none()) && may_configure_output(request, target_known)?)
     {

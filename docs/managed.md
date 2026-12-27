@@ -21,6 +21,35 @@ empty one and runs Cargo or restores a complete matching build. Success
 commits the new generation. Failure rolls back. After an interruption,
 the next command takes the lock and recovers before doing any work.
 
+Artifact paths in Cargo's JSON output refer to that generation. The next
+dev command can replace it as soon as the lock is released, even if it
+only checks a different package. Use `jato dev run` to execute a binary
+while the lock is held.
+
+If overlapping builds need separate copies of a standalone program, let
+Cargo invoke a target runner to copy it before the command returns. For
+example, make this script executable on an x86_64 GNU/Linux host.
+
+```sh
+#!/bin/sh
+set -eu
+cp --reflink=auto -- "$1" "${OUT:?choose a unique output file}"
+```
+
+```sh
+OUT="$PWD/saved-cli" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/copy" \
+  jato dev run --bin cli
+```
+
+Use an absolute runner path without spaces and a different destination
+outside the private target for each invocation. The runner replaces the
+normal launch. The copy excludes shared libraries and runtime resources.
+
+Dev keeps the outer Cargo's build directory in the private target. A
+build script can give each nested Cargo a separate `--target-dir` for
+its own artifacts, intermediate files and locks. Cargo settings that
+explicitly redirect those nested builds still apply.
+
 An earlier writable target supplies no evidence for a cache hit. A whole
 build and a compilation each have their own record. On a whole miss,
 Cargo plans from scratch and Jato can answer the individual compiler

@@ -1,5 +1,14 @@
 # Work journal
 
+## 2026-12-27 · Nested Cargo builds
+
+Two builds from the same build script used different `--target-dir`
+arguments. Their artifacts went to the requested directories, but both
+took the outer target's `release/.cargo-build-lock`. Dev now gives only
+the outer command a `build.build-dir` override. The two nested builds
+kept separate intermediate directories and locks. A configured build
+directory outside the private target stayed untouched.
+
 ## 2026-12-27 · Doctests in a dev test run
 
 Cargo handed its test runner to rustdoc. Jato rejected the call because
