@@ -120,6 +120,7 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         for mode in ["jato dev", "jato cargo"] {
             assert!(help.contains(mode));
         }
+        assert!(help.contains("JATO_CACHE_TESTS=0"));
         for old in [
             "jato managed",
             "jato diag",

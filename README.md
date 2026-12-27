@@ -99,9 +99,10 @@ the original name is still absent. Jato leaves custom runners to Cargo.
 To run every selected test with the dev profile and normal output capture,
 use `JATO_CACHE_TESTS=0 jato dev test`. Jato neither looks up nor records
 passes when the caller or Cargo's `[env]` sets this variable to `0`.
-The 0.23.0 through 0.23.3 releases ignored this setting. On those releases
-use `jato dev test -- --nocapture` for live output or `jato cargo test`
-for a live run with the project's profile.
+Check for `JATO_CACHE_TESTS=0` in `jato --help`. Older 0.23 builds,
+including the 0.23.3 release, ignored this setting. On those builds use
+`jato dev test -- --nocapture` for live output or `jato cargo test` for
+a live run with the project's profile.
 
 A previous pass is historical evidence. Tests can depend on time,
 randomness, races and resources Jato cannot see.

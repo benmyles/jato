@@ -68,10 +68,14 @@ For a fresh verdict, release checks, CI or suspected flaky tests, use
 `jato cargo test` with the required selection. Report skipped executables
 as skipped. Keep test-harness and program arguments after `--`.
 
-To repeat a test live under the dev profile, use
-`JATO_CACHE_TESTS=0 jato dev test`. On releases 0.23.0 through 0.23.3
-use `jato dev test -- --nocapture` instead. If an unoptimized build
-overflows a thread's stack, compare with `jato dev test --cargo-profile`.
+To repeat a dev test live with normal output capture, use
+`JATO_CACHE_TESTS=0 jato dev test` when `jato --help` lists the setting.
+This bypasses both lookup and recording of test passes. Older 0.23
+builds ignore the setting. Use `jato dev test -- --nocapture` there.
+
+Unoptimized code can use more stack per call. For a stack overflow,
+repeat the same selection live with and without `--cargo-profile`.
+Keep the source, toolchain and thread count fixed for the comparison.
 
 For an unexpected build, rerun with `JATO_LOG=debug` to see cache decisions.
 Use a separate `JATO_CACHE_DIR` and an isolated target for clean comparisons.

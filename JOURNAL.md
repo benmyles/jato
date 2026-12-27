@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-27 · Local checks
+
+The standalone umask test put Jato ahead of Fedora's ccache links.
+ccache wrote its statistics, so Jato correctly declined to save that
+run. The test now puts the system compiler directly after Jato, as
+the build setup does. The three tests that locate the compiler this
+way passed with the original PATH.
+
+Two local 0.23.3 executables differed on `JATO_CACHE_TESTS=0`. The
+command help now advertises the setting and the bundled skill tells
+agents how to recognize support for it.
+
 ## 2026-12-27 · The dynamic loader's index
 
 On Fedora, a repeat build in a different target recompiled a program

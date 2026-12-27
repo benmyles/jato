@@ -108,7 +108,8 @@ each checkout and shares verified results. Bare jato dev means dev build.
 On a dev action, --cargo-profile keeps Cargo's usual profile.
 Use cargo for the project's own profiles, target and Cargo settings.
 Dev test skips previous passes with matching code, arguments and observed
-inputs. Cargo test runs every selected test. Programs and benchmarks run live.
+inputs. Set JATO_CACHE_TESTS=0 to run dev tests without using or saving passes.
+Cargo test runs every selected test. Programs and benchmarks run live.
 Without filesystem support for file cloning, both modes warn and run plain Cargo.
 Use install-agent-kit to install or refresh the bundled agent skill.
 
