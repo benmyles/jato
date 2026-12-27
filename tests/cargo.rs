@@ -423,6 +423,19 @@ fn success(cmd: &mut Command) -> Output {
     out
 }
 
+/// Find the compiler behind any ccache or sccache links on PATH.
+fn system_cc(path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join("cc"))
+        .find(|cc| {
+            cc.is_file()
+                && !cc.canonicalize().is_ok_and(|real| {
+                    real.file_name()
+                        .is_some_and(|n| n == "ccache" || n == "sccache")
+                })
+        })
+}
+
 /// The option that makes rustc leave linking to the C compiler's own
 /// linker, on compilers that would otherwise bring theirs.
 fn system_linker() -> &'static str {
@@ -2214,18 +2227,23 @@ fn compilers_share_results_across_process_umasks() {
     write(&c_src, "int direct_val(void) { return 3; }\n");
     let out_dir = root_owner.join("target");
     fs::create_dir_all(&out_dir).unwrap();
+    // Calling the stand-in directly bypasses the PATH setup that normally
+    // keeps another cache's writes out of a compiler run.
+    let path = std::env::var_os("PATH").unwrap();
+    let cc = system_cc(&path).expect("system cc");
+    let search = std::env::join_paths(
+        [stand_ins.clone(), cc.parent().unwrap().to_owned()]
+            .into_iter()
+            .chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
     let run_cc = |mask: libc::mode_t| {
         let obj = out_dir.join("native.o");
         let _ = fs::remove_file(&obj);
         let mut cmd = Command::new(&cc_link);
-        let path_env = format!(
-            "{}:{}",
-            stand_ins.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
         cmd.current_dir(&root_owner)
             .stdin(std::process::Stdio::null())
-            .env("PATH", path_env)
+            .env("PATH", &search)
             .env("JATO_STAND_INS", &stand_ins)
             .env("CARGO_TARGET_DIR", &out_dir)
             .env("OUT_DIR", &out_dir)
@@ -31004,16 +31022,7 @@ fn a_program_found_earlier_on_path_is_noticed() {
         let kept = std::env::split_paths(&search).filter(|dir| dir.as_os_str() != stand_ins);
         search = std::env::join_paths(kept).unwrap();
     }
-    let Some(system_cc) = std::env::split_paths(&search)
-        .map(|dir| dir.join("cc"))
-        .find(|cc| {
-            cc.is_file()
-                && !cc.canonicalize().is_ok_and(|real| {
-                    real.file_name()
-                        .is_some_and(|n| n == "ccache" || n == "sccache")
-                })
-        })
-    else {
+    let Some(system_cc) = system_cc(&search) else {
         return;
     };
     let build = |extra: Option<&Path>| {
@@ -39784,16 +39793,7 @@ fn a_versioned_native_compiler_selected_by_the_build_script_is_cached() {
     let tools = p.temp.path().join("native-tools");
     fs::create_dir(&tools).unwrap();
     let path = std::env::var_os("PATH").unwrap();
-    let cc = std::env::split_paths(&path)
-        .map(|dir| dir.join("cc"))
-        .find(|p| {
-            p.is_file()
-                && !p.canonicalize().is_ok_and(|real| {
-                    real.file_name()
-                        .is_some_and(|n| n == "ccache" || n == "sccache")
-                })
-        })
-        .unwrap();
+    let cc = system_cc(&path).unwrap();
     let name = "fixture-linux-gnu-gcc-14";
     std::os::unix::fs::symlink(cc, tools.join(name)).unwrap();
     let path =
