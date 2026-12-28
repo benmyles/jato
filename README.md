@@ -97,7 +97,10 @@ match. A project that watches `RUSTC_WRAPPER` can require a fresh build.
 The default dev profile enables incremental compilation for workspace
 crates. Each checkout keeps finished rustc sessions across edits and
 package changes. Cargo starts with an empty target. On a compiler miss,
-Jato can give rustc compatible state from a previous successful build.
+Jato can give rustc compatible state from a previous compilation.
+When a test fails, Jato restores the last successful build. If its test
+harness had no previous session, Jato can keep the finished compiler
+state for the next edit within the same disk limit.
 Rustc checks what it can reuse. Set `CARGO_INCREMENTAL=0` to turn it off.
 
 Cargo may print `Compiling` even on a compiler hit. Dev writes one line
@@ -155,8 +158,10 @@ dependency. A build script can read that distinction at compile time.
 
 Every dev run cleans up replaced private builds and sessions. By default
 Jato retains up to 2 GiB of incremental state per checkout for up to
-12 hours. [Checkout isolation and cleanup](docs/managed.md) explains how
-to tune the limits and how rollback works.
+12 hours. Changing `JATO_TARGET_INCREMENTAL_MAX_BYTES` preserves cache
+hits unless the project declares the setting as an input. See
+[incremental compilation and cleanup](docs/managed.md#incremental-compilation-and-cleanup)
+for tuning and rollback.
 
 ## What a skipped test means
 

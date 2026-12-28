@@ -14,7 +14,9 @@ fn toolchain(name: &[u8]) -> bool {
         name,
         // Storage, test history and reporting controls do not change
         // which compilers and build scripts Cargo invokes.
-        b"JATO_SUBVOLUME"
+        b"JATO_TARGET_INCREMENTAL_MAX_BYTES"
+            | b"JATO_INCREMENTAL_MAX_AGE"
+            | b"JATO_SUBVOLUME"
             | b"JATO_CACHE_TESTS"
             | b"JATO_LOG"
             | b"JATO_RECIPES"
@@ -178,6 +180,8 @@ mod tests {
             "JATO_RECIPES",
             "JATO_CACHE_TESTS",
             "JATO_SUBVOLUME",
+            "JATO_TARGET_INCREMENTAL_MAX_BYTES",
+            "JATO_INCREMENTAL_MAX_AGE",
             "DYNAMIC_LABEL",
             "TERM",
         ] {

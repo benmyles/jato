@@ -3900,8 +3900,24 @@ pub(crate) fn managed(
         let _reports = reports(&prepared.job);
         // Cargo owns test and program execution. Its compiler invocations
         // can still be answered by their complete individual manifests.
-        return supervise_unwatched(cmd, prepared.job, prepared.store, Some(target), None)
-            .map(|status| launch.finish(status));
+        let live_test =
+            crate::subcommand(&prepared.job.request.args).is_some_and(|(at, action)| {
+                action == "test"
+                    && !crate::builds_only(action, &prepared.job.request.args[at + 1..])
+            });
+        let status = supervise_unwatched(cmd, prepared.job, prepared.store, Some(target), None)?;
+        if live_test
+            && status == 101
+            && STOPPED.load(Ordering::Acquire) == 0
+            && let Some(sessions) = &target.sessions
+            && let Err(error) = sessions.save_test_compilers()
+        {
+            log(
+                "dev",
+                format_args!("could not retain test compiler state: {error:#}"),
+            );
+        }
+        return Ok(launch.finish(status));
     }
     let Prepared {
         job, store, recipe, ..

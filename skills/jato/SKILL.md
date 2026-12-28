@@ -65,6 +65,14 @@ and package switches in one checkout. Use `CARGO_INCREMENTAL=0` to
 disable it. Jato cleans up superseded builds and state on each run.
 Leave the private target and cache in place between edits.
 
+After a failed test, Jato restores the last successful build. A harness
+with no previous session can keep its finished compiler state in the
+remaining space. Look for `discarded test compiler session` with
+`JATO_LOG=debug`. If the checkout needs more than the default 2 GiB,
+set `JATO_TARGET_INCREMENTAL_MAX_BYTES` consistently for its dev
+commands. Changing this limit preserves ordinary cache hits. Lowering
+it can remove sessions immediately.
+
 For a launcher that needs persistent programs, check that `jato --help`
 lists `--export-executables`. Use that option without `--message-format`.
 After success read the single JSON object on stdout. Each entry in

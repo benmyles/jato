@@ -1,5 +1,29 @@
 # Work journal
 
+## 2026-12-28 · Incremental compilation after a failed test
+
+On bee2157 a library build followed by two failing edits and a fix
+gave the test compiler no previous session on any edit. The successful
+compiler had staged a session each time, then Cargo's failure rolled
+it back. The library still had its earlier committed session.
+
+Jato now keeps finished harness state separately when no committed
+session matches and there is room. Both failures still returned 101.
+On the second edit and the fix, nightly rustc accepted the session
+with incremental verification enabled. Pausing rustc after restoration
+showed both reused and newly written objects. With only enough space
+for the committed library, the harness state was discarded.
+
+Reducing the limit during a failure also exposed an old index entry
+for a deleted session. Jato now records the trim before cleanup. After
+raising the limit, the next two failing edits saved and reused state.
+
+A private upgrade from bee2157 with the limit raised to 8 GiB reused
+the whole build, compiler and build script. Replacing the executable
+changed the test's `RUSTC_WRAPPER` and ran the test once. Changing
+the limit alone reused its pass. A fixture that explicitly read the
+limit with `option_env!` recompiled when it changed.
+
 ## 2026-12-28 · Generated tools in a temporary target
 
 A private two-target musl build with Zig reproduced the refusal on

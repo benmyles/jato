@@ -429,9 +429,18 @@ to the compiler, flags or keyed environment require a new session.
 
 The checkout lock covers a small index of private sessions. A successful
 generation publishes its index with the target. The index carries forward
-sessions for packages Cargo skipped or the command left out. A failed
-test or build rolls back both. After an interruption the next command
-recovers the last successful generation and removes abandoned work.
+sessions for packages Cargo skipped or the command left out. On failure,
+Jato restores the previous target and its committed sessions. After an
+interruption the next command recovers the last successful generation
+and removes abandoned work.
+
+A test can fail after rustc successfully built its harness. When that
+harness has no committed session, Jato can keep the completed compiler
+state separately for the next edit. It uses only the space left after
+retaining committed sessions. The test still failed and must run again.
+A failed compilation or interrupted command supplies no new state.
+With `JATO_LOG=debug`, look for `retained completed test compiler session`
+or `discarded test compiler session` and the limit that prevented reuse.
 
 Every dev run removes superseded sessions and the retired target, even
 on a whole-build hit. The default checkout limits are 2 GiB
@@ -444,6 +453,14 @@ updates the session's use without invoking rustc. If a single new
 selection exceeds the entire budget, the previous working set gets
 priority for one such pass. A subsequent oversized selection can
 replace sessions that have stayed idle. No limit is raised.
+
+If the working set is larger, set a limit such as
+`JATO_TARGET_INCREMENTAL_MAX_BYTES=8GiB` consistently for dev commands
+in that checkout. This reserves no space. A single command with a lower
+limit can trim the sessions again. Raising it cannot recover deleted
+state. Changing the inherited byte and age limits preserves ordinary
+dev build, compiler, script and test keys. Explicit project inputs such
+as `JATO_KEY_ENV` still apply.
 
 The object cache has its own budget. A new dev snapshot supersedes the
 previous one for the same checkout and Cargo arguments. A compiler keeps

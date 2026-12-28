@@ -497,24 +497,29 @@ fn dev_compilers_reuse_work_across_agent_calls_but_live_tests_see_the_caller() {
 #[test] fn first() { report() }
 #[test] fn second() { report() }
 fn report() {
-    println!("compiled {} {} {} {} {}",
+    println!("compiled {} {} {} {} {} {}",
         env!("REVISION"), option_env!("CODEX_TOOL_CALL_ID").unwrap_or("-"),
         option_env!("SHLVL").unwrap_or("-"), option_env!("JATO_LOG").unwrap_or("-"),
-        option_env!("JATO_RECIPES").unwrap_or("-"));
+        option_env!("JATO_RECIPES").unwrap_or("-"),
+        option_env!("JATO_TARGET_INCREMENTAL_MAX_BYTES").unwrap_or("-"));
     println!("live {} {}", std::env::var("CODEX_TOOL_CALL_ID").unwrap(),
         std::env::var("SHLVL").unwrap());
 }"#,
     )
     .unwrap();
     commit_project(&root);
-    let run = |id: &str, level: &str, revision: &str, declared: bool| {
+    let run = |id: &str, level: &str, revision: &str, declared: bool, limit: &str| {
         let mut cmd = jato(&root);
         cmd.env("REVISION", revision)
             .env("CODEX_TOOL_CALL_ID", id)
             .env("SHLVL", level)
+            .env("JATO_TARGET_INCREMENTAL_MAX_BYTES", limit)
             .args(["dev", "test", "--locked", "--", "--nocapture"]);
         if declared {
-            cmd.env("JATO_KEY_ENV", "OTHER,CODEX_TOOL_CALL_ID");
+            cmd.env(
+                "JATO_KEY_ENV",
+                "OTHER,CODEX_TOOL_CALL_ID,JATO_TARGET_INCREMENTAL_MAX_BYTES",
+            );
         }
         if id == "one" {
             cmd.arg("first");
@@ -528,18 +533,20 @@ fn report() {
         assert!(stdout.contains(&format!("live {id} {level}")), "{stdout}");
         let call = if declared { id } else { "-" };
         assert!(
-            stdout.contains(&format!("compiled {revision} {call} - - -")),
+            stdout.contains(&format!("compiled {revision} {call} - - - {limit}")),
             "{stdout}"
         );
         String::from_utf8(out.stderr).unwrap()
     };
-    run("one", "1", "old", false);
-    let repeat = run("two", "3", "old", false);
+    run("one", "1", "old", false, "1GiB");
+    let repeat = run("two", "3", "old", false, "1GiB");
     assert!(repeat.contains("[app] hit"), "{repeat}");
     for log in [
-        run("three", "3", "new", false),
-        run("four", "3", "new", true),
-        run("five", "3", "new", true),
+        // option_env! makes an otherwise ignored storage setting a real input.
+        run("two", "3", "old", false, "2GiB"),
+        run("three", "3", "new", false, "2GiB"),
+        run("four", "3", "new", true, "2GiB"),
+        run("five", "3", "new", true, "2GiB"),
     ] {
         assert!(!log.contains("[app] hit"), "{log}");
     }
@@ -1654,10 +1661,186 @@ fn dev_session_cleanup_runs_on_hits_and_rejects_damaged_state() {
     fs::write(root.join("src/main.rs"), "fn main() {print!(\"last\")}").unwrap();
     run("1GiB");
     assert_eq!(slots(&root).len(), 1);
-    run("1");
+    let trimmed = run("1");
+    assert!(trimmed.contains("[cargo] hit"), "{trimmed}");
+    assert!(slots(&root).is_empty());
+    let raised = run("8589934592");
+    assert!(raised.contains("[cargo] hit"), "{raised}");
     assert!(slots(&root).is_empty());
     assert!(!private_root(&root).join("retired").exists());
     assert!(!private_root(&root).join("previous").exists());
+}
+
+#[test]
+fn test_compiler_state_survives_red_edits_without_replacing_a_good_generation() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("src/main.rs")).unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"fn main() { println!("cargo:rerun-if-changed=build.rs"); }"#,
+    )
+    .unwrap();
+    let src = root.join("src/lib.rs");
+    let write = |n: i32| {
+        fs::write(
+            &src,
+            format!("pub fn n() -> i32 {{ {n} }}\n#[test] fn check() {{ assert!(n() > 0); }}"),
+        )
+        .unwrap();
+    };
+    write(0);
+    commit_project(&root);
+    let current = private_root(&root).join("current");
+    let committed = || fs::read(current.join("sessions.json")).unwrap();
+    let extra = current.join("test-compilers.json");
+    let run = |limit: &str, code: i32| {
+        let out = jato(&root)
+            .env("JATO_LOG", "debug")
+            .env("JATO_TARGET_INCREMENTAL_MAX_BYTES", limit)
+            .env("JATO_INCREMENTAL_MAX_AGE", "3600")
+            .args(["dev", "test", "--locked", "--lib"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    success(jato(&root).args(["dev", "build", "--locked", "--lib"]));
+    let lib = slots(&root);
+    let index = committed();
+    let entries: serde_json::Value = serde_json::from_slice(&index).unwrap();
+    let bytes: u64 = entries
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|s| s["bytes"].as_u64().unwrap())
+        .sum();
+    assert!(bytes > 0);
+    let tight = run(&bytes.to_string(), 101);
+    assert!(
+        tight.contains("[app] discarded test compiler session")
+            && tight.contains("checkout byte limit"),
+        "{tight}"
+    );
+    assert!(tight.contains("[script:app] hit"), "{tight}");
+    assert_eq!(slots(&root), lib);
+    assert_eq!(committed(), index);
+    assert!(!extra.exists());
+
+    // An exact compiler hit still runs the failing test and cannot create state.
+    let repeat = run("8GiB", 101);
+    assert!(repeat.contains("[app] hit"), "{repeat}");
+    assert_eq!(slots(&root), lib);
+    write(-1);
+    let first = run("8GiB", 101);
+    assert!(
+        first.contains("[app] retained completed test compiler session"),
+        "{first}"
+    );
+    let red = slots(&root);
+    assert!(red.is_superset(&lib));
+    assert_eq!(red.len(), lib.len() + 1);
+    assert!(extra.is_file());
+    assert_eq!(committed(), index);
+
+    // Publishing an unrelated generation carries the fallback forward.
+    success(jato(&root).args(["dev", "build", "--locked", "--lib"]));
+    assert!(extra.is_file());
+    let index = committed();
+    let previous = slots(&root);
+    assert_eq!(previous.len(), red.len());
+    write(-2);
+    let second = run("8589934592", 101);
+    assert!(
+        second.contains(
+            "[app] gave rustc the previous dev session (test compiler from a failed command)"
+        ),
+        "{second}"
+    );
+    assert_eq!(committed(), index);
+    assert_eq!(slots(&root).intersection(&previous).count(), lib.len());
+    assert_eq!(slots(&root).len(), red.len());
+    write(1);
+    let fixed = run("8GiB", 0);
+    assert!(
+        fixed.contains("[app] gave rustc the previous dev session"),
+        "{fixed}"
+    );
+    assert!(!extra.exists());
+    let good = slots(&root);
+    let index = committed();
+    assert_eq!(good.len(), red.len());
+    write(-3);
+    let failed = run("8GiB", 101);
+    assert!(
+        failed.contains("keeping the last committed test session"),
+        "{failed}"
+    );
+    assert_eq!(committed(), index);
+    assert_eq!(slots(&root), good);
+    assert!(!extra.exists());
+
+    // A smaller limit during rollback still retires the old sessions.
+    // Raising it cannot revive their index entries and block new work.
+    let trimmed = run("1", 101);
+    assert!(trimmed.contains("[app] hit"), "{trimmed}");
+    assert!(slots(&root).is_empty());
+    write(-4);
+    let fresh = run("8GiB", 101);
+    assert!(
+        fresh.contains("[app] retained completed test compiler session"),
+        "{fresh}"
+    );
+    assert!(!fresh.contains("starting without dev state"), "{fresh}");
+    assert_eq!(slots(&root).len(), 1);
+}
+
+#[test]
+fn test_compiler_state_is_not_published_on_interruption_or_a_rustc_failure() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    let src = root.join("src/main.rs");
+    fs::write(
+        &src,
+        r#"#[test] fn pause() {
+    std::fs::write("ready", "").unwrap();
+    loop { std::thread::park(); }
+}"#,
+    )
+    .unwrap();
+    commit_project(&root);
+    let run = || {
+        let mut cmd = jato(&root);
+        cmd.args(["dev", "test", "--locked", "--", "--nocapture"]);
+        cmd
+    };
+    let mut child = run()
+        .process_group(0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&mut child, "the test harness", |_| {
+        root.join("ready").exists()
+    });
+    let staged = slots(&root);
+    kill_group(&mut child);
+    assert_eq!(staged.len(), 1);
+    fs::write(src, "compile_error!(\"bad edit\");").unwrap();
+    let failed = run().env("JATO_LOG", "debug").output().unwrap();
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+    let log = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        log.contains("bad edit") && !log.contains("gave rustc the previous dev session"),
+        "{log}"
+    );
+    assert!(slots(&root).is_empty());
+    assert!(
+        !private_root(&root)
+            .join("current/test-compilers.json")
+            .exists()
+    );
 }
 
 #[test]

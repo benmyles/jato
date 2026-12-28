@@ -1,6 +1,7 @@
-//! Only the index in the committed generation owns sessions. A new compiler
-//! can add a private slot without changing that index or its predecessors.
-//! After rollback or a crash any unreferenced slots can simply be dropped.
+//! A new compiler adds a private slot without changing the committed
+//! session index. A completed test compiler can also supply state
+//! after a live test failure. A fallback never replaces a committed slot and
+//! can never supply a test pass. Recovery removes unreferenced slots.
 use crate::command::{self, Job, log};
 use crate::{elsewhere, roots, scan::Digest, sweep};
 use anyhow::{Context, Result, ensure};
@@ -16,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const INDEX: &str = "sessions.json";
+const TEST_COMPILERS: &str = "test-compilers.json";
 const MAX_SLOTS: usize = 4096;
 const MAX_FILES: usize = 20_000;
 
@@ -29,6 +31,12 @@ struct Slot {
     used: u64,
     #[serde(default)]
     spared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness: Option<String>,
+    // Membership in the separate fallback index is the only source of
+    // this flag. Never accept it from another supervisor or a slot.
+    #[serde(skip)]
+    fallback: bool,
     #[serde(skip)]
     new: bool,
     #[serde(skip)]
@@ -71,19 +79,20 @@ fn retain(index: &mut Index, mut bytes: u64) {
     let size = |new_only: bool| {
         index
             .values()
-            .filter(|s| !new_only || s.new)
+            .filter(|s| !new_only || s.new && !s.fallback)
             .map(|s| u128::from(s.bytes))
             .sum::<u128>()
     };
     if index.len() <= MAX_SLOTS && size(false) <= u128::from(bytes) {
         return;
     }
-    let scan =
-        size(true) > u128::from(bytes) || index.values().filter(|s| s.new).count() > MAX_SLOTS;
+    let scan = size(true) > u128::from(bytes)
+        || index.values().filter(|s| s.new && !s.fallback).count() > MAX_SLOTS;
     let mut entries = std::mem::take(index).into_iter().collect::<Vec<_>>();
     let before = entries.len();
     entries.sort_unstable_by_key(|(_, s)| {
         std::cmp::Reverse((
+            !s.fallback,
             s.reused,
             scan && !s.new && !s.spared,
             s.used.max(s.saved),
@@ -97,6 +106,19 @@ fn retain(index: &mut Index, mut bytes: u64) {
             }
             bytes -= slot.bytes;
             index.insert(key, slot);
+        } else if let Some(name) = &slot.harness {
+            let reason = if index.len() >= MAX_SLOTS {
+                "session count limit"
+            } else {
+                "checkout byte limit"
+            };
+            log(
+                name,
+                format_args!(
+                    "discarded test compiler session ({} bytes) for {reason}",
+                    slot.bytes
+                ),
+            );
         }
     }
     log(
@@ -108,11 +130,11 @@ fn retain(index: &mut Index, mut bytes: u64) {
     );
 }
 
-fn load(current: &Path) -> Index {
+fn read_index(path: &Path) -> Index {
     let Ok(file) = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(current.join(INDEX))
+        .open(path)
     else {
         return Index::new();
     };
@@ -122,7 +144,51 @@ fn load(current: &Path) -> Index {
     {
         return Index::new();
     }
-    serde_json::from_reader(file.take(2 << 20)).unwrap_or_default()
+    let mut index: Index = serde_json::from_reader(file.take(2 << 20)).unwrap_or_default();
+    for slot in index.values_mut() {
+        if slot
+            .harness
+            .as_deref()
+            .is_some_and(|s| s.len() > 192 || s.contains(char::is_control))
+        {
+            slot.harness = None;
+        }
+    }
+    index
+}
+
+fn load(generation: &Path) -> Index {
+    let mut index = read_index(&generation.join(INDEX));
+    for (key, mut slot) in read_index(&generation.join(TEST_COMPILERS)) {
+        if slot.harness.is_some() {
+            slot.fallback = true;
+            index.entry(key).or_insert(slot);
+        }
+    }
+    index
+}
+
+fn write_index(index: &Index, fallback: bool, staging: &Path, into: &Path) -> Result<()> {
+    if !index.values().any(|s| s.fallback == fallback) && !into.try_exists()? {
+        return Ok(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(staging)?;
+    if !fallback && !index.values().any(|s| s.fallback) {
+        serde_json::to_writer(file.as_file_mut(), index)?;
+    } else {
+        let entries = index
+            .iter()
+            .filter(|(_, s)| s.fallback == fallback)
+            .collect::<BTreeMap<_, _>>();
+        serde_json::to_writer(file.as_file_mut(), &entries)?;
+    }
+    file.persist(into)?;
+    Ok(())
+}
+
+fn publish_indexes(index: &Index, current: &Path) -> Result<()> {
+    write_index(index, false, current, &current.join(INDEX))?;
+    write_index(index, true, current, &current.join(TEST_COMPILERS))
 }
 
 fn real_dir(path: &Path) -> bool {
@@ -273,6 +339,8 @@ impl Sessions {
                 continue;
             }
             if new {
+                // Only test compilers from the outer Cargo are eligible.
+                slot.harness = None;
                 slot.new = true;
                 slot.reused = reused || index.contains_key(&key);
                 index.insert(key, slot);
@@ -292,6 +360,7 @@ impl Sessions {
             if let Some(slot) = index.get_mut(blake3::Hash::from(key).to_hex().as_str()) {
                 if hit {
                     slot.used = now();
+                    slot.fallback = false;
                     slot.spared = false;
                     slot.reused = true;
                     return None;
@@ -307,8 +376,19 @@ impl Sessions {
     }
 
     pub(super) fn open(root: &Path) -> Self {
-        let mut index = load(&root.join("current"));
+        let current = root.join("current");
+        let mut index = load(&current);
+        let before = index.len();
         bounded(&mut index);
+        // Rollback and direct exports keep this generation. Persist any
+        // trim before sweeping its files, or a later increase in the limit
+        // would make deleted slots look like committed sessions again.
+        if before != index.len()
+            && real_dir(&current)
+            && let Err(e) = publish_indexes(&index, &current)
+        {
+            log("dev", format_args!("could not update session limits: {e}"));
+        }
         Self {
             directory: root.join("incremental"),
             index: OnceLock::from(Mutex::new(index)),
@@ -318,10 +398,65 @@ impl Sessions {
     pub(super) fn publish(&self, current: &Path) -> Result<()> {
         let mut index = self.index().lock().unwrap();
         bounded(&mut index);
-        if !index.is_empty() {
-            let mut file = tempfile::NamedTempFile::new_in(current)?;
-            serde_json::to_writer(file.as_file_mut(), &*index)?;
-            file.persist(current.join(INDEX))?;
+        publish_indexes(&index, current)
+    }
+
+    // Cargo can report a failing test after rustc finished successfully.
+    // Preserve only verified test compiler work with no last-good match.
+    // Write the separate index atomically before rollback, from a temporary
+    // file in the generation that is about to be discarded.
+    pub(crate) fn save_test_compilers(&self) -> Result<()> {
+        let staged = self.index().lock().unwrap();
+        let mut tests = staged
+            .iter()
+            .filter(|(_, s)| s.new)
+            .filter_map(|(k, s)| Some((k, s, s.harness.as_deref()?)))
+            .peekable();
+        if tests.peek().is_none() {
+            return Ok(());
+        }
+        let previous = self.directory.with_file_name("previous");
+        let current = self.directory.with_file_name("current");
+        ensure!(
+            real_dir(&previous) && real_dir(&current),
+            "invalid checkout generation"
+        );
+        let mut committed = load(&previous);
+        bounded(&mut committed);
+        let mut changed = false;
+        for (key, slot, name) in tests {
+            if committed.get(key).is_some_and(|s| !s.fallback) {
+                log(
+                    name,
+                    "test command failed, keeping the last committed test session",
+                );
+                continue;
+            }
+            let mut fallback = slot.clone();
+            fallback.fallback = true;
+            committed.insert(key.clone(), fallback);
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        bounded(&mut committed);
+        // A larger edit may no longer fit. Keep the prior fallback if
+        // there is no new state to publish.
+        if !committed.values().any(|s| s.new && s.fallback) {
+            return Ok(());
+        }
+        write_index(&committed, true, &current, &previous.join(TEST_COMPILERS))?;
+        for s in committed.values().filter(|s| s.new && s.fallback) {
+            if let Some(name) = &s.harness {
+                log(
+                    name,
+                    format_args!(
+                        "retained completed test compiler session after failed command ({} bytes)",
+                        s.bytes
+                    ),
+                );
+            }
         }
         Ok(())
     }
@@ -365,6 +500,10 @@ impl Sessions {
             elsewhere::place_session(job, dir, &source, None, None)
         };
         match restore() {
+            Ok(()) if slot.fallback => log(
+                job.name(),
+                "gave rustc the previous dev session (test compiler from a failed command)",
+            ),
             Ok(()) => log(job.name(), "gave rustc the previous dev session"),
             Err(e) => log(job.name(), format_args!("starting without dev state: {e}")),
         }
@@ -448,6 +587,9 @@ impl Sessions {
                 saved: now(),
                 bytes,
                 stamp,
+                harness: (job.selected_by_caller && job.facts.test_harness)
+                    .then(|| job.name().chars().take(48).collect()),
+                fallback: false,
                 used: 0,
                 spared: false,
                 new: true,
@@ -458,7 +600,10 @@ impl Sessions {
             Ok(mut slot) => {
                 log(
                     job.name(),
-                    format_args!("kept dev session ({} bytes)", slot.bytes),
+                    format_args!(
+                        "kept dev session ({} bytes) pending command result",
+                        slot.bytes
+                    ),
                 );
                 let mut index = self.index().lock().unwrap();
                 let key = blake3::Hash::from(*recipe).to_hex().to_string();
@@ -485,6 +630,8 @@ mod tests {
             bytes: 1 << 30,
             saved,
             stamp: String::new(),
+            harness: None,
+            fallback: false,
             used: 0,
             spared: false,
             new: true,
@@ -494,6 +641,19 @@ mod tests {
 
     fn next_command(index: &mut Index) {
         *index = serde_json::from_slice(&serde_json::to_vec(index).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_compiler_fallback_uses_only_room_left_by_committed_state() {
+        let mut index = Index::from([("lib".into(), slot(1))]);
+        next_command(&mut index);
+        let mut test = slot(2);
+        test.fallback = true;
+        test.reused = true;
+        index.insert("test".into(), test);
+        retain(&mut index, 1 << 30);
+        assert_eq!(index.keys().collect::<Vec<_>>(), ["lib"]);
+        assert!(!index["lib"].spared);
     }
 
     #[test]

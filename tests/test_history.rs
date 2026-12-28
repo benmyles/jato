@@ -341,7 +341,13 @@ fn a_changed_runtime_environment_can_turn_a_warm_pass_into_a_failure() {
     // Another shell can reuse both passes. APP_MODE is a declared input.
     let first = check(&mut run("first"), ALL, &[]);
     let both = [executable(&first, "north"), executable(&first, "south")];
-    check(&mut run("next"), &[], &both);
+    check(
+        run("next")
+            .env("JATO_TARGET_INCREMENTAL_MAX_BYTES", "8589934592")
+            .env("JATO_INCREMENTAL_MAX_AGE", "3600"),
+        &[],
+        &both,
+    );
     for _ in 0..2 {
         let out = run("next").env("APP_MODE", "red").output().unwrap();
         assert_eq!(out.status.code(), Some(101), "{out:?}");
