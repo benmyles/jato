@@ -109,10 +109,15 @@ time if those variables affect a build or test. Without a declaration,
 changing a shell variable can reuse a stale result. A warning lists
 changed names when Jato gets a hit. See [environment inputs](docs/managed.md#environment-inputs).
 
+Shells can repeat tool directories or express the same locale in
+different ways. Dev can give compilers and scripts a consistent
+environment across these launches. If a build needs the literal strings,
+use `JATO_KEY_ENV=PATH,LANG,LC_ALL`. See [launcher settings](docs/managed.md#launcher-settings).
+
 Dev omits inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
 `JATO_RECIPES` from compiler launches. List any of these needed at
 compile time in `JATO_KEY_ENV`, separated by commas. Cargo, build scripts
-and live tests keep their environment.
+and live tests keep those four variables.
 
 Dev also caches [build-script outputs and native compilations](docs/managed.md#build-scripts-and-native-tools).
 With `JATO_LOG=debug`, a `[script:package] hit` means Jato restored the

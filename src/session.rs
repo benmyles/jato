@@ -10,6 +10,7 @@
 //! one compiler's file accesses from another's.
 use crate::cas::{OutputScope, SharedStamps, Store};
 use crate::command::{self, Job, LookupCache, Outcome, Parts, Ran, Recorder, Request, Run, log};
+use crate::managed::launch;
 use crate::manifest::{Env, Manifest};
 use crate::observe::{self, Report, Scopes};
 use crate::own_tree::NewTarget;
@@ -1314,6 +1315,7 @@ impl Server {
             args,
             env,
         };
+        let mut build_env = launch::Changes::default();
         if crate::managed::active() {
             let Some(target) = self.roots.path(crate::roots::TARGET) else {
                 return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
@@ -1329,6 +1331,7 @@ impl Server {
                 return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
             }
             if matches!(self.mode, Mode::Unwatched { .. }) {
+                build_env = launch::for_child(&mut req.env, true);
                 let mut hash = blake3::Hasher::new_derive_key("jato private script session v1");
                 command::field(&mut hash, req.binary.as_os_str().as_bytes());
                 command::field(&mut hash, req.env[OsStr::new("OUT_DIR")].as_bytes());
@@ -1514,6 +1517,7 @@ impl Server {
                         .map(|p| p.as_os_str().as_bytes()),
                 );
                 w.bytes(req.env[OsStr::new("JATO_SESSION")].as_bytes());
+                build_env.send(&mut w);
                 w.0.extend_from_slice(&recipe);
                 crate::managed::environment::send(&mut w);
                 wire::send(&mut stream, &w.0)?;
@@ -1650,6 +1654,12 @@ impl Server {
         } else {
             0
         };
+        let selected = parent.is_some_and(|pid| self.selected_by_caller(pid));
+        let build_env = if selected {
+            launch::for_child(&mut env, false)
+        } else {
+            launch::Changes::default()
+        };
         // The build script in whose doing a compiler was started that is
         // none of Cargo's own.
         let under = match (&self.mode, enclosing_script) {
@@ -1687,7 +1697,7 @@ impl Server {
         {
             job.native_prefix = Some(Box::default());
         }
-        job.selected_by_caller = parent.is_some_and(|pid| self.selected_by_caller(pid));
+        job.selected_by_caller = selected;
         let original_args = job.request.args.len();
         if crate::managed::active() && !tool {
             crate::scripts_cache::managed_link(&mut job, &self.template.dir);
@@ -1720,7 +1730,7 @@ impl Server {
         if observe::runs_this_jato(pid) {
             job.enable_mount(&store.dir);
         }
-        let launch = identity::Launch::for_job(&mut job, &store, unset);
+        let launch = identity::Launch::for_job(&mut job, &store, unset, build_env);
         let recipe = job.recipe();
         job.settle_hidden(&store, &recipe);
         let reply = |mut stream: &UnixStream, outcome: &Outcome| {
@@ -3243,6 +3253,7 @@ fn prepare_session(
     cmd: &Command,
     name: &str,
     only_if_verification_required: bool,
+    dev_launch: Option<&mut launch::Plan>,
 ) -> Result<Option<Prepared>> {
     command::started();
     if std::env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
@@ -3258,7 +3269,7 @@ fn prepare_session(
             None => env.remove(name),
         };
     }
-    let request = Request {
+    let mut request = Request {
         program: cmd.get_program().to_owned(),
         args: cmd.get_args().map(OsStr::to_owned).collect(),
         cwd: std::env::current_dir()?,
@@ -3317,8 +3328,6 @@ fn prepare_session(
             skipped.push(i);
         }
     }
-    let mut job = Job::build(request, name, roots, salt);
-    job.facts.skipped = skipped;
     let mut store = match Store::open() {
         Ok(store) => store,
         Err(e) => {
@@ -3326,6 +3335,11 @@ fn prepare_session(
             return Ok(None);
         }
     };
+    if let Some(plan) = dev_launch {
+        plan.select(&store, &mut request.env);
+    }
+    let mut job = Job::build(request, name, roots, salt);
+    job.facts.skipped = skipped;
     crate::scratch::maintain(&mut store, false, true);
     let recipe = job.recipe();
     Ok(Some(Prepared {
@@ -3739,12 +3753,13 @@ pub(crate) fn managed(
     if reuse == Reuse::Live {
         return live_cargo(cmd);
     }
-    let shell = crate::managed::environment::start(
+    let (shell, literal) = crate::managed::environment::start(
         &std::env::current_dir()?,
         &cmd.get_args().map(OsStr::to_owned).collect::<Vec<_>>(),
     );
     let begun = Instant::now();
-    let Some(mut prepared) = prepare_session(&cmd, "cargo", false)? else {
+    let mut launch = launch::Plan::new(reuse, literal);
+    let Some(mut prepared) = prepare_session(&cmd, "cargo", false, Some(&mut launch))? else {
         return live_cargo(cmd);
     };
     let mut lock = lock_target_as(
@@ -3760,6 +3775,7 @@ pub(crate) fn managed(
         target.canonical == checkout.target(),
         "Cargo resolved a different managed target"
     );
+    launch.cargo.command(&mut cmd);
     target.sessions = Some(sessions);
     let quiet = cargo_display(&prepared.job).is_some_and(|d| d.quiet);
     let _shell = crate::misses::shell(&checkout.root, quiet, shell);
@@ -3792,7 +3808,8 @@ pub(crate) fn managed(
         let _reports = reports(&prepared.job);
         // Cargo owns test and program execution. Its compiler invocations
         // can still be answered by their complete individual manifests.
-        return supervise_unwatched(cmd, prepared.job, prepared.store, Some(target), None);
+        return supervise_unwatched(cmd, prepared.job, prepared.store, Some(target), None)
+            .map(|status| launch.finish(status));
     }
     let Prepared {
         job, store, recipe, ..
@@ -3815,7 +3832,7 @@ pub(crate) fn managed(
                 )?;
                 finish_hit(job, store, Some(target), begun, found);
                 crate::misses::reused();
-                return Ok(outcome.code);
+                return Ok(launch.finish(outcome.code));
             }
         }
         Ok(None) => (),
@@ -3826,7 +3843,7 @@ pub(crate) fn managed(
     checkout.reset()?;
     crate::why::build_event("managed", "Cargo is planning in an empty private target");
     match supervise_once(cmd, prepared, "cargo", begun, None, Some(target))? {
-        Supervised::Ran(code) => Ok(code),
+        Supervised::Ran(code) => Ok(launch.finish(code)),
         Supervised::Unwatched(mut cmd) => {
             checkout.reset()?;
             checkout.attach(&mut cmd)?;
@@ -3850,7 +3867,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     } else {
         (false, false)
     };
-    let Some(mut prepared) = prepare_session(&cmd, name, only_verify)? else {
+    let Some(mut prepared) = prepare_session(&cmd, name, only_verify, None)? else {
         return command::passthrough(cmd);
     };
     let target_lock = lock_target(&mut prepared, name, begun)?;
@@ -4080,7 +4097,7 @@ fn note_cargo_exit(
 /// Cargo owns its profile locks. Keep no Jato target lock while running
 /// user programs, which may themselves start another build.
 pub(crate) fn cargo_execution(cmd: Command) -> Result<i32> {
-    match prepare_session(&cmd, "cargo", false) {
+    match prepare_session(&cmd, "cargo", false, None) {
         Ok(Some(prepared)) => supervise_unwatched(
             cmd,
             prepared.job,
@@ -4337,7 +4354,7 @@ fn supervise(
     let Supervised::Doubted(again) = result else {
         return Ok(result);
     };
-    let mut prepared = prepare_session(&again, name, false)?
+    let mut prepared = prepare_session(&again, name, false, None)?
         .context("cannot observe Cargo to verify the build again")?;
     if let Some(held) = target_lock {
         anyhow::ensure!(

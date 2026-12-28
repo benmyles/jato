@@ -18,6 +18,10 @@ use std::sync::Arc;
 
 pub(crate) mod environment;
 mod export;
+#[cfg(target_os = "linux")]
+pub(crate) mod launch;
+#[cfg(target_os = "linux")]
+mod search_path;
 mod state;
 pub(crate) use export::Export;
 pub(crate) use state::Sessions;

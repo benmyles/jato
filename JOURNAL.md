@@ -1,5 +1,20 @@
 # Work journal
 
+## 2026-12-27 · Dev across shell launches
+
+A private test moved from a checkout with a Git file to a copy with
+a Git directory. The same command hit nine times, including all three
+probes. Changing or omitting `CARGO_TARGET_DIR` still hit. Starting a
+shell in the destination changed the order and repetition of 22 search
+directories and the way `LANG` and `LC_ALL` selected the same locale.
+Each change alone missed on 72be0c6.
+
+Dev can now supply one spelling to both the build and its lookup. The
+two launches hit all nine requests after upgrading, and a whole build
+restored 32 files. A new helper with the same name in the other directory
+changed the script's answer. A forced compile saw the same settings as
+its key. The live test kept the settings of the shell that started it.
+
 ## 2026-12-27 · Native objects after a Rust flag change
 
 Changing a Rust linker flag on 81eb4d8 missed all four native commands

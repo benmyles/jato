@@ -124,6 +124,7 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         assert!(help.contains("JATO_CACHE_TESTS=0"));
         assert!(help.contains("ignore inherited shell variables"));
         assert!(help.contains("JATO_KEY_ENV=NAME,OTHER"));
+        assert!(help.contains("JATO_KEY_ENV=PATH,LANG,LC_ALL"));
         assert!(help.contains("--test-env NAME=VALUE"));
         for old in [
             "jato managed",

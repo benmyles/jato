@@ -172,6 +172,34 @@ stores fingerprints and names only, and bounds long lists. Quiet mode
 suppresses the warning. A hit does not establish that the project is
 independent of every variable.
 
+### Launcher settings
+
+Dev remembers how a successful command expressed the inherited tool
+search path and locale. The hint is local to the cache and contains
+only positions in the caller's settings. The first successful command
+after an upgrade can keep the spelling used by earlier builds. Use
+the usual launcher for that command. An interrupted first attempt
+doesn't establish a preference.
+
+Two absolute search paths can share a spelling when they list the same
+directories with different repetition counts. If their first occurrences
+change order, Jato checks each pair that switched places. Any common
+name, including a broken symlink, keeps the caller's path. So do relative
+or empty entries, an unreadable directory and an inconclusive or oversized
+comparison. Jato checks at most eight moved directories and 2,048 entries
+once per command. An identical path needs no directory scan.
+
+For a uniform locale, `LC_ALL` may override `LANG` with the very same
+locale another shell sets through `LANG` alone. Jato can use one form
+when all categories agree and any masked language can be expressed
+using the caller's `LANGUAGE` preferences and the same encoding.
+Different effective locales and translation preferences remain distinct.
+
+The command key and the build tools receive the same settings. Live
+programs and tests retain their own Cargo environment. To depend on the
+exact spelling, set `JATO_KEY_ENV=PATH,LANG,LC_ALL`. A Cargo `[env]`
+entry also keeps the relevant setting literal. Cargo mode is unchanged.
+
 ## Test-only settings
 
 Use `jato dev test --test-env LANGUAGE_CODE=de --test-env CHECK_WORDS=1`

@@ -527,3 +527,125 @@ fn main() {
         "{changed}"
     );
 }
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn equivalent_launchers_reuse_compilers_and_scripts_but_preserve_live_settings() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = project(
+        r#"
+#[test]
+fn show() {
+    let build = env!("PATH").contains("/left:");
+    let runtime = std::env::var("PATH").unwrap();
+    let first = |s: &str| s.find("/left:").unwrap() < s.find("/right:").unwrap();
+    assert!(build);
+    println!("compiler={} {} {}",first(env!("PATH")),env!("LANG"),option_env!("LC_ALL").unwrap_or("-"));
+    println!("script={}",env!("SCRIPT_READ"));
+    println!("runtime={} {} {}",first(&runtime),std::env::var("LANG").unwrap(),std::env::var("LC_ALL").unwrap_or("-".into()));
+}"#,
+    );
+    let root = temp.path();
+    fs::write(
+        root.join("project/build.rs"),
+        r#"
+fn main() {
+    let path=std::env::var("PATH").unwrap();
+    let first=path.find("/left:").unwrap() < path.find("/right:").unwrap();
+    let tool=std::process::Command::new("fixture-choice").output().unwrap();
+    assert!(tool.status.success());
+    let text=std::fs::read_to_string("input").unwrap();
+    println!("cargo:rustc-env=SCRIPT_READ={} {} {} {} {}",first,std::env::var("LANG").unwrap(),
+        std::env::var("LC_ALL").unwrap_or("-".into()),String::from_utf8(tool.stdout).unwrap(),text);
+}"#,
+    )
+    .unwrap();
+    let input = root.join("project/input");
+    fs::write(&input, "one").unwrap();
+    let left = root.join("left");
+    let right = root.join("right");
+    fs::create_dir(&left).unwrap();
+    fs::create_dir(&right).unwrap();
+    let helper = |dir: &Path, text: &str| {
+        let file = dir.join("fixture-choice");
+        fs::write(&file, format!("#!/bin/sh\nprintf {text}\n")).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    helper(&left, "original");
+    let test = |alternate: bool, literal: bool| {
+        let mut cmd = installed(root);
+        for (name, _) in std::env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"LC_") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.env("LANGUAGE", "fr_FR:fr").env("LC_CTYPE", "C.UTF-8");
+        let mut dirs = if alternate {
+            cmd.env("LANG", "C.UTF-8");
+            vec![right.clone(), left.clone()]
+        } else {
+            cmd.env("LANG", "fr_FR.UTF-8").env("LC_ALL", "C.UTF-8");
+            vec![left.clone(), right.clone(), left.clone()]
+        };
+        dirs.extend(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap()).filter(|d| d.is_absolute()),
+        );
+        if literal {
+            cmd.env("JATO_KEY_ENV", "PATH,LANG");
+        }
+        run(cmd.env("PATH", std::env::join_paths(dirs).unwrap()).args([
+            "test",
+            "--lib",
+            "--",
+            "--nocapture",
+        ]))
+    };
+    let current = Path::new(env!("CARGO_BIN_EXE_jato"));
+    let old = std::env::var_os("JATO_TEST_PATH_EARLIER").map(PathBuf::from);
+    replace(root, old.as_deref().unwrap_or(current));
+    let (first, _) = test(false, false);
+    assert!(
+        first.contains("script=true fr_FR.UTF-8 C.UTF-8 original one"),
+        "{first}"
+    );
+    if old.is_some() {
+        replace(root, current);
+        let (_, upgrade) = test(false, false);
+        assert!(!upgrade.contains("] miss:"), "{upgrade}");
+    }
+    let (hit, log) = test(true, false);
+    assert!(
+        !log.contains("] miss:")
+            && log.contains("[script:sample] hit")
+            && log.contains("[sample] hit"),
+        "{log}"
+    );
+    assert!(hit.contains("runtime=false C.UTF-8 -"), "{hit}");
+    // Rerun the real script and rustc under the second launcher. Their
+    // observed values must be the same ones used for lookup.
+    fs::write(&input, "two").unwrap();
+    let (edited, _) = test(true, false);
+    assert!(
+        edited.contains("compiler=true fr_FR.UTF-8 C.UTF-8"),
+        "{edited}"
+    );
+    assert!(
+        edited.contains("script=true fr_FR.UTF-8 C.UTF-8 original two"),
+        "{edited}"
+    );
+    assert!(edited.contains("runtime=false C.UTF-8 -"), "{edited}");
+    let (exact, _) = test(true, true);
+    assert!(exact.contains("compiler=false C.UTF-8 -"), "{exact}");
+    assert!(
+        exact.contains("script=false C.UTF-8 - original two"),
+        "{exact}"
+    );
+    // Adding an earlier tool changes lookup under the second launcher.
+    helper(&right, "replacement");
+    let (conflict, log) = test(true, false);
+    assert!(
+        conflict.contains("script=false fr_FR.UTF-8 C.UTF-8 replacement two"),
+        "{conflict} {log}"
+    );
+    assert!(!log.contains("[script:sample] hit"), "{log}");
+}

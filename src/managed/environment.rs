@@ -52,7 +52,7 @@ fn toolchain(name: &[u8]) -> bool {
 
 /// The value of a name explicitly set in Cargo's [env] matters even if
 /// Cargo would use an equal value inherited from the shell.
-fn explicit(text: &str, shell: &mut Env) -> Option<()> {
+fn explicit(text: &str, shell: &mut Env, literal: &mut Literal) -> Option<()> {
     let table = text.parse::<toml::Table>().ok()?;
     if table.contains_key("include") {
         return None;
@@ -60,18 +60,33 @@ fn explicit(text: &str, shell: &mut Env) -> Option<()> {
     if let Some(values) = table.get("env") {
         for name in values.as_table()?.keys() {
             shell.remove(OsStr::new(name));
+            literal.add(name.as_bytes());
         }
     }
     Some(())
 }
 
-fn original(cwd: &Path, args: &[OsString]) -> Option<Env> {
+#[derive(Default)]
+pub(crate) struct Literal {
+    pub path: bool,
+    pub locale: bool,
+}
+
+impl Literal {
+    fn add(&mut self, name: &[u8]) {
+        self.path |= name == b"PATH";
+        self.locale |= matches!(name, b"LANG" | b"LANGUAGE") || name.starts_with(b"LC_");
+    }
+}
+
+fn original(cwd: &Path, args: &[OsString]) -> Option<(Env, Literal)> {
+    let mut literal = Literal::default();
     let mut shell: Env = std::env::vars_os()
         .filter(|(name, _)| !toolchain(name.as_bytes()))
         .collect();
     for dir in crate::cargo_config_dirs(cwd) {
         if let Some((_, text)) = crate::read_cargo_config(&dir).ok()? {
-            explicit(&text, &mut shell)?;
+            explicit(&text, &mut shell, &mut literal)?;
         }
     }
     let mut args = args.iter().take_while(|s| *s != "--");
@@ -79,7 +94,7 @@ fn original(cwd: &Path, args: &[OsString]) -> Option<Env> {
         let (name, value) = crate::cargo_option(arg);
         if name == b"--config" {
             let setting = value.or_else(|| args.next().map(OsString::as_os_str))?;
-            explicit(setting.to_str()?, &mut shell)?;
+            explicit(setting.to_str()?, &mut shell, &mut literal)?;
         } else if crate::takes_value(arg) {
             args.next();
         }
@@ -87,14 +102,18 @@ fn original(cwd: &Path, args: &[OsString]) -> Option<Env> {
     if let Some(names) = std::env::var_os("JATO_KEY_ENV") {
         for name in names.as_bytes().split(|b| *b == b',') {
             shell.remove(OsStr::from_bytes(name));
+            literal.add(name);
         }
     }
-    Some(shell)
+    Some((shell, literal))
 }
 
-pub(crate) fn start(cwd: &Path, args: &[OsString]) -> &'static Env {
+pub(crate) fn start(cwd: &Path, args: &[OsString]) -> (&'static Env, Option<Literal>) {
     // Unknown settings cannot prove that a variable is just ambient.
-    SHELL.get_or_init(|| original(cwd, args).unwrap_or_default())
+    let (shell, literal) = original(cwd, args)
+        .map(|(shell, literal)| (shell, Some(literal)))
+        .unwrap_or_default();
+    (SHELL.get_or_init(|| shell), literal)
 }
 
 pub(crate) fn keyed(env: &Env, name: &OsStr, value: &OsStr) -> bool {
@@ -179,7 +198,14 @@ mod tests {
             ("OTHER".into(), "unused".into()),
         ]
         .into();
-        explicit("[env]\nSETTING='same'", &mut shell).unwrap();
+        let mut literal = Literal::default();
+        explicit(
+            "[env]\nSETTING='same'\nLANG='C'\nPATH='/bin'",
+            &mut shell,
+            &mut literal,
+        )
+        .unwrap();
+        assert!(literal.path && literal.locale);
         assert_eq!(shell.len(), 1);
         assert!(shell.contains_key(OsStr::new("OTHER")));
     }

@@ -1841,6 +1841,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
             let target = PathBuf::from(os(r.bytes()?));
             let work = r.optional()?.map(|p| PathBuf::from(os(p)));
             let socket = os(r.bytes()?);
+            crate::managed::launch::Changes::read(&mut r)?.apply(&mut vars);
             let recipe = r.digest()?;
             crate::managed::environment::receive(&mut r, &vars)?;
             vars.insert("JATO_SESSION".into(), socket);

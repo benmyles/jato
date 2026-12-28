@@ -112,6 +112,8 @@ On a dev action, --cargo-profile keeps Cargo's usual profile.
 Dev cache keys ignore inherited shell variables by default, including for
 test passes. Cargo and toolchain settings and declared inputs still count.
 Use JATO_KEY_ENV=NAME,OTHER for variables your build or tests depend on.
+Dev can give build tools a stable PATH and locale across equivalent shell
+launches. Use JATO_KEY_ENV=PATH,LANG,LC_ALL to keep their literal settings.
 On dev build, --export-executables DIR saves selected programs in a fresh
 directory under DIR and prints a JSON list of their absolute paths.
 Use cargo for the project's own profiles, target and Cargo settings.

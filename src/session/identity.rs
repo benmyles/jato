@@ -1,6 +1,6 @@
 //! Cargo must keep invoking its own leased copy of Jato throughout a build.
 //! The name of that private copy need not change compiler inputs on every
-//! install. Only adjust values Jato itself gave Cargo, on both sides of exec.
+//! install. Apply all managed launch changes on both sides of exec.
 use super::{Job, Reader, Store, UNSET, Writer};
 use crate::{command, install_lock, test_history};
 use anyhow::Result;
@@ -25,10 +25,10 @@ struct Previous {
     runner: bool,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Launch {
     flags: u8,
     previous: Option<&'static Previous>,
+    changes: crate::managed::launch::Changes,
 }
 
 fn runner(path: &Path) -> OsString {
@@ -38,10 +38,16 @@ fn runner(path: &Path) -> OsString {
 }
 
 impl Launch {
-    pub(super) fn for_job(job: &mut Job, store: &Store, unset: u8) -> Self {
+    pub(super) fn for_job(
+        job: &mut Job,
+        store: &Store,
+        unset: u8,
+        changes: crate::managed::launch::Changes,
+    ) -> Self {
         let mut launch = Self {
             flags: unset,
             previous: None,
+            changes,
         };
         if !crate::managed::active() || !(job.selected_by_caller || job.tool) {
             return launch;
@@ -108,10 +114,11 @@ impl Launch {
     }
 
     pub(super) fn prefix(self, kind: u8) -> Writer {
-        if self.flags == 0 {
+        if self.flags == 0 && self.changes.empty() {
             return Writer(vec![kind]);
         }
         let mut w = Writer(vec![UNSET, self.flags, kind]);
+        self.changes.send(&mut w);
         if self.flags & WRAPPER != 0 {
             w.optional(self.previous.map(|p| p.path.as_os_str().as_bytes()));
             if self.flags & RUNNER != 0 {
@@ -214,6 +221,8 @@ fn choose(job: &mut Job, store: &Store, can_supply: bool) -> Option<Previous> {
 }
 
 pub(super) fn apply(r: &mut Reader<'_>, flags: u8) -> Result<()> {
+    // SAFETY: the managed wrapper hasn't started any threads.
+    unsafe { crate::managed::launch::Changes::read(r)?.apply_to_wrapper() };
     if flags & STAND_INS != 0 {
         // SAFETY: PATH already excludes the stand-ins and the wrapper
         // hasn't started any threads.

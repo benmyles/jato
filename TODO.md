@@ -7,6 +7,7 @@ records measurements and reproducible seeds.
 ## Development feedback
 
 - [x] Reproduce per-call compiler misses with isolated live tests. Check reuse after an edit and a change of package selection.
+- [x] Reproduce launcher changes across checkouts, check compiler and script values, and keep tool conflicts and actual locale differences distinct.
 - [x] Verify incremental object reuse, rollback, session limits and routine retirement of superseded dev builds.
 - [x] Exercise NASM includes, C headers, script replay and native hits across package selections and agent calls.
 - [x] Compare GCC and NASM objects after Cargo changes the output directory and encoded Rust flags. Keep environment-dependent NASM results exact.

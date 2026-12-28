@@ -44,6 +44,8 @@ pub const AUX_KIND_PROBE: u8 = 2;
 pub const AUX_KIND_STATE_ORIGIN: u8 = 4;
 pub const AUX_KIND_TEST_MARKERS: u8 = 5;
 pub const AUX_KIND_TEST_FILES: u8 = 6;
+#[cfg(target_os = "linux")]
+pub(crate) const AUX_KIND_DEV_LAUNCH: u8 = 7;
 // A checkout's latest managed snapshot, never a seed for ordinary Cargo.
 pub(crate) const DEV_BUILD: u8 = 4;
 

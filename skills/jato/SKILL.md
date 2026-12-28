@@ -114,6 +114,14 @@ inputs that affect builds, use `JATO_KEY_ENV=APP_MODE,REGION`
 consistently. Without a declaration a hit can reuse an old result despite
 a changed value. A warning names changed shell keys once per command.
 
+Keep using the usual launcher for the first successful dev command
+after an upgrade. Dev can reuse its build settings across shells with
+duplicate search directories, reordered directories with disjoint names,
+or the same effective locale. Use `JATO_KEY_ENV=PATH,LANG,LC_ALL` if
+the build needs those exact strings. A worktree has its own miss history
+even when it shares compiler results. A first cold report there can also
+mean the package changed between primary and dependency.
+
 Dev leaves inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
 `JATO_RECIPES` out of managed compiler launches. Cargo, build scripts
 and live tests keep them. If code needs one during compilation, include
