@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output};
 use std::time::{Duration, Instant};
 
+mod support;
+
 fn project() -> tempfile::TempDir {
     let base = std::env::var_os("JATO_TEST_DIR")
         .map(PathBuf::from)
@@ -1219,24 +1221,20 @@ fn nested_test(root: &Path, value: &str, expected: &str) -> String {
     } else {
         jato(root)
     };
-    let output = cmd
-        .env("JATO_LOG", &log)
-        .env("HELPER_INPUT", value)
-        .args([
-            "dev",
-            "test",
-            "--locked",
-            "--offline",
-            "-j",
-            "1",
-            "-p",
-            "app",
-            "--lib",
-            "--",
-            "--nocapture",
-        ])
-        .output()
-        .unwrap();
+    cmd.env("JATO_LOG", &log).env("HELPER_INPUT", value).args([
+        "dev",
+        "test",
+        "--locked",
+        "--offline",
+        "-j",
+        "1",
+        "-p",
+        "app",
+        "--lib",
+        "--",
+        "--nocapture",
+    ]);
+    let output = support::output(&mut cmd);
     let trace = fs::read_to_string(log).unwrap();
     if root.join("fail").exists() {
         assert!(

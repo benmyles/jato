@@ -8,6 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod support;
+
 fn project(source: &str) -> tempfile::TempDir {
     let base = std::env::var_os("JATO_TEST_DIR")
         .map(PathBuf::from)
@@ -259,7 +261,7 @@ fn main() {
 }
 
 fn run(cmd: &mut Command) -> (String, String) {
-    let out = cmd.output().unwrap();
+    let out = support::output(cmd);
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();

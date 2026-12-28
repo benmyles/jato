@@ -9,6 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 struct Project {
     temp: tempfile::TempDir,
     root: PathBuf,
@@ -414,16 +416,7 @@ fn output_retry_etxtbsy(cmd: &mut Command) -> Output {
             cmd.env_remove("OLDPWD");
         }
     }
-    for attempt in 0..40 {
-        match cmd.output() {
-            Ok(out) => return out,
-            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 39 => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(err) => panic!("output {cmd:?}: {err}"),
-        }
-    }
-    unreachable!()
+    support::output(cmd)
 }
 
 fn success(cmd: &mut Command) -> Output {
