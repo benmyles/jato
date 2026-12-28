@@ -226,6 +226,10 @@ class History:
             ordinary = self.base / "ordinary"
             if mode == "cargo":
                 env["CARGO_TARGET_DIR"] = str(ordinary)
+            else:
+                # The script and procedural macro read these directly.
+                # COMPILE_INPUT is covered by env! and the probe runs live.
+                env["JATO_KEY_ENV"] = "SCRIPT_INPUT,MACRO_INPUT"
             actual = [self.jato, mode, *(args if command else args[1:])]
             # Only the reference runs concurrently. Finish both commands before
             # the next edit so that the managed checkout sees one history.

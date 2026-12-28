@@ -515,6 +515,9 @@ impl Inputs {
 
 #[derive(Default, Serialize, Deserialize)]
 struct History {
+    // Earlier snapshots included every shell variable. A name omitted
+    // by the new policy is not evidence that the user's shell changed.
+    #[serde(rename = "project_environment")]
     common: Variables,
     units: BTreeMap<u64, Inputs>,
     #[serde(skip)]
@@ -626,6 +629,14 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_history_from_before_shell_filtering_cannot_explain_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        std::fs::write(&path, br#"{"common":{"BROWSER":42},"units":{}}"#).unwrap();
+        assert!(History::load(&path).is_none());
+    }
 
     #[test]
     fn only_a_hit_with_changed_ignored_variables_warns() {

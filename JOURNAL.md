@@ -1,5 +1,25 @@
 # Work journal
 
+## 2026-12-27 · Live library archives and build-script upgrades
+
+The live compiler wrapper sent metadata before Jato registered the
+unfinished library archive. In a four-crate fixture, a downstream
+compiler reported the archive missing. The live path now registers the
+writer before launch. The same fixture waited 996 ms for the delayed
+archive and hit. A changed archive made the final linker run again.
+
+The new environment comparison had reported a long list of changes
+when reading the previous format. Jato now discards that explanation
+history. A private upgrade from cbf9420 reused the build scripts for
+proc-macro2, libc, quote and a C and NASM fixture, then reused all four
+with a new call ID. A watched setting and an edited input still reran
+the affected script.
+
+Switching from a running example to a JSON test build changed the
+paths. Switching back to the shared view with `JATO_CACHE_TESTS=0`
+had also changed the compiler request. That setting controls test
+passes. All three probes now hit on return to the shared view.
+
 ## 2026-12-27 · Shell changes and test capture
 
 The same dev test asked for a new proc-macro2, quote and libc script

@@ -38,6 +38,12 @@ commands it actually requests. A compiler probe started by a build
 script stays in the observation of that script. An unrecordable command
 can still succeed.
 
+Cargo can start the next compiler before an upstream library has finished
+writing its archive. If that archive is the only missing input and its
+writer is active in this build, Jato waits and checks the result again.
+This also applies to live tests. The eventual archive must satisfy the
+original observation.
+
 Private working files are outside the object cache's budget. Allow space
 for the previous build and the one in progress. Keep personal files out
 of these directories. Build scripts, programs and tests have normal
@@ -120,6 +126,8 @@ queried at runtime by a test, procedural macro, script or helper. Set
 it consistently for the project. Otherwise, a change can reuse old
 code, generated files or a test pass. Use `JATO_CACHE_TESTS=0` to
 require live dev tests. Programs and live tests keep the caller's values.
+Changing the inherited `JATO_CACHE_TESTS` setting leaves compiler keys
+alone. A `--no-run` command never asks for a test verdict.
 
 When Jato reuses a result after ignored shell settings change, it warns
 once on stderr with the changed names and the opt-in syntax. The
@@ -132,7 +140,7 @@ independent of every variable.
 
 Dev reports each missed request on stderr after waits and retries. The
 messages identify the target, a changed input or an observed difference
-from a prior request. For example, changing `-j` can change `NUM_JOBS`
+from a prior missed request for that unit. For example, changing `-j` can change `NUM_JOBS`
 for a script and its native commands. An environment difference names
 the variable and omits its value. A cold or unknown miss means Jato
 has no more specific evidence. A Cargo miss can still lead to compiler
@@ -221,6 +229,13 @@ to compile again. Old literal keys cannot be recovered from an unknown
 random identifier. Build
 scripts compiled before the native tool observer require a new link
 input when that observer is enabled.
+
+For a script already compiled with the observer, Jato can look up records
+from an earlier installed image. It checks the image lease and the names
+and destinations of the native tool links. A matching script still has
+to pass the checks for its current inputs, environment declarations and
+outputs. A verified record can then use the current key without copying
+the underlying objects again.
 
 A test pass has a different identity. It starts with the bytes of the
 executable Cargo actually launched. A previous pass can save the work

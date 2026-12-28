@@ -1351,9 +1351,20 @@ impl Server {
             Mode::Unwatched { .. } => (0, 0),
         };
         let mut cause = None;
-        if let Ok(Some((outcome, manifest))) =
-            crate::scripts_cache::lookup(&req, &script_roots, &recipe, &mut store, &mut cause)
-        {
+        let found =
+            crate::scripts_cache::lookup(&req, &script_roots, &recipe, &mut store, &mut cause);
+        let found = match found {
+            Ok(None) if crate::managed::active() => crate::scripts_cache::upgrade(
+                &req,
+                &script_roots,
+                &binary_digest,
+                &recipe,
+                &mut store,
+                &mut cause,
+            ),
+            result => result,
+        };
+        if let Ok(Some((outcome, manifest))) = found {
             crate::misses::reused();
             if let Mode::Watched { scopes, .. } = &self.mode {
                 self.used(
@@ -2328,6 +2339,10 @@ impl Server {
                             }
                             _ => job.stay_real(),
                         }
+                        // Cargo can start a downstream library as soon as
+                        // this wrapper relays the metadata notification.
+                        // Keep the archive pending through any compiler retry.
+                        let in_flight = self.in_flight.track(job.expected_rlib());
                         let done = wire::send(&mut stream, &w.0)
                             .and_then(|()| match &proof {
                                 Some(proof) => wire::send(&mut stream, proof),
@@ -2377,6 +2392,7 @@ impl Server {
                             };
                             done = next;
                         }
+                        drop(in_flight);
                         let mut r = Reader(&done);
                         let ran = Ran::heard(&mut r)?;
                         let waited_ms = r.number()?;

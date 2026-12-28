@@ -264,6 +264,48 @@ pub fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
         })
 }
 
+fn stand_ins_dir(all: &Path, own: &Path, names: &[&str]) -> PathBuf {
+    let mut hash = blake3::Hasher::new_derive_key("jato stand-ins v1");
+    hash.update(own.as_os_str().as_bytes());
+    for name in names {
+        hash.update(&[0]);
+        hash.update(name.as_bytes());
+    }
+    all.join(&hash.finalize().to_hex().as_str()[..16])
+}
+
+/// A previous leased wrapper used a different PATH prefix. Accept it
+/// only if both private directories represent exactly the same tools.
+#[cfg(target_os = "linux")]
+pub(crate) fn earlier_directory(dir: &Path, current: &Path, previous: &Path) -> Option<PathBuf> {
+    let all = dir.parent()?;
+    let names = |path: &Path, image: &Path| {
+        if !fs::symlink_metadata(path).ok()?.is_dir() {
+            return None;
+        }
+        let mut result = Vec::new();
+        for entry in fs::read_dir(path).ok()? {
+            let entry = entry.ok()?;
+            if result.len() >= 128 || fs::read_link(entry.path()).ok()? != image {
+                return None;
+            }
+            result.push(entry.file_name().into_string().ok()?);
+        }
+        result.sort_unstable();
+        Some(result)
+    };
+    let found = names(dir, current)?;
+    let mut ordered: Vec<_> = found.iter().map(String::as_str).collect();
+    if !crate::accelerated() {
+        ordered.sort_by_key(|name| NAMES.iter().position(|n| n == name));
+    }
+    if stand_ins_dir(all, current, &ordered) != dir {
+        return None;
+    }
+    let old = stand_ins_dir(all, previous, &ordered);
+    (names(&old, previous)? == found).then_some(old)
+}
+
 /// A directory in which each of `NAMES` that `path` finds leads to this
 /// program, made inside the cache if it is not there yet. None if none of
 /// them is found or the directory cannot be made.
@@ -306,14 +348,8 @@ pub fn directory(cache: &Path, path: &OsStr) -> Option<PathBuf> {
     if found.is_empty() {
         return None;
     }
-    let mut hash = blake3::Hasher::new_derive_key("jato stand-ins v1");
-    hash.update(own.as_os_str().as_bytes());
-    for name in &found {
-        hash.update(&[0]);
-        hash.update(name.as_bytes());
-    }
     let all = cache.join("stand-ins");
-    let dir = all.join(&hash.finalize().to_hex().as_str()[..16]);
+    let dir = stand_ins_dir(&all, &own, &found);
     let complete = |dir: &Path| {
         found
             .iter()

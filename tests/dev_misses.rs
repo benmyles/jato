@@ -57,6 +57,26 @@ fn dev_with(dir: &Path, jato: &Path) -> Command {
     cmd
 }
 
+fn replace(root: &Path, source: &Path) {
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let next = home.join("next");
+    fs::copy(source, &next).unwrap();
+    fs::rename(next, home.join("jato")).unwrap();
+}
+
+fn installed(root: &Path) -> Command {
+    let home = root.join("home");
+    let mut cmd = dev_with(root, &home.join("jato"));
+    if std::env::var_os("RUSTUP_HOME").is_none()
+        && let Some(dir) = std::env::home_dir()
+    {
+        cmd.env("RUSTUP_HOME", dir.join(".rustup"));
+    }
+    cmd.env("HOME", home).env("JATO_LOG", "debug");
+    cmd
+}
+
 // A new inode at the same public name gives Cargo another leased wrapper.
 // Supply a dev binary from before the observer handoff to test the upgrade
 // as well as the normal replacement of a current binary.
@@ -72,24 +92,9 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
     };
     let temp = project(&lib(41));
     let root = temp.path();
-    let home = root.join("home");
-    fs::create_dir(&home).unwrap();
-    let jato = home.join("jato");
-    let install = |source: &Path| {
-        let next = home.join("next");
-        fs::copy(source, &next).unwrap();
-        fs::rename(next, &jato).unwrap();
-    };
     let test = |capture: bool| {
-        let mut cmd = dev_with(root, &jato);
-        if std::env::var_os("RUSTUP_HOME").is_none()
-            && let Some(dir) = std::env::home_dir()
-        {
-            cmd.env("RUSTUP_HOME", dir.join(".rustup"));
-        }
-        cmd.env("HOME", &home)
-            .env("JATO_LOG", "debug")
-            .args(["test", "--lib", "--"]);
+        let mut cmd = installed(root);
+        cmd.args(["test", "--lib", "--"]);
         if !capture {
             cmd.arg("--nocapture");
         }
@@ -107,9 +112,9 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
     };
     let current = Path::new(env!("CARGO_BIN_EXE_jato"));
     let earlier = std::env::var_os("JATO_TEST_DEV_EARLIER").map(PathBuf::from);
-    install(earlier.as_deref().unwrap_or(current));
+    replace(root, earlier.as_deref().unwrap_or(current));
     let (before, _) = test(false);
-    install(current);
+    replace(root, current);
     let (_, captured) = test(true);
     assert!(
         captured.contains("[rustc] hit")
@@ -130,6 +135,53 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
         trace.contains("[sample] gave rustc the previous dev session"),
         "{trace}"
     );
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn replacing_jato_rechecks_and_keeps_build_script_outputs() {
+    let temp = project(
+        r#"#[test] fn read() { println!("generated {}",include_str!(concat!(env!("OUT_DIR"),"/made"))); }"#,
+    );
+    let root = temp.path();
+    let input = root.join("project/input");
+    fs::write(&input, "first").unwrap();
+    fs::write(
+        root.join("project/build.rs"),
+        r#"use std::{env,fs,path::PathBuf};
+fn main() {
+    println!("cargo:rerun-if-env-changed=PROJECT_SETTING");
+    let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let text=fs::read_to_string("input").unwrap()+&env::var("PROJECT_SETTING").unwrap();
+    fs::write(out.join("made"),text).unwrap();
+}"#,
+    )
+    .unwrap();
+    let test = |id: &str, setting: &str, expected: &str| {
+        let (stdout, stderr) = run(installed(root)
+            .env("CODEX_TOOL_CALL_ID", id)
+            .env("PROJECT_SETTING", setting)
+            .args(["test", "--lib", "--", "--nocapture"]));
+        assert!(
+            stdout.contains(&format!("generated {expected}")),
+            "{stdout}"
+        );
+        stderr
+    };
+    let current = Path::new(env!("CARGO_BIN_EXE_jato"));
+    let earlier = std::env::var_os("JATO_TEST_SCRIPT_EARLIER").map(PathBuf::from);
+    replace(root, earlier.as_deref().unwrap_or(current));
+    let first = test("same", "a", "firsta");
+    assert!(first.contains("[script:sample] stored"), "{first}");
+    replace(root, current);
+    for call in ["same", "next"] {
+        let trace = test(call, "a", "firsta");
+        assert!(trace.contains("[script:sample] hit"), "{trace}");
+        assert!(!trace.contains("[script:sample] miss:"), "{trace}");
+    }
+    fs::write(&input, "other").unwrap();
+    assert!(miss(&test("same", "a", "othera"), "script:sample").contains("input changed"));
+    assert!(miss(&test("same", "b", "otherb"), "script:sample").contains("PROJECT_SETTING"));
 }
 
 fn run(cmd: &mut Command) -> (String, String) {
@@ -253,6 +305,33 @@ fn dev_reuses_compilers_across_shells_but_checks_env_macro_inputs() {
         "{changed}"
     );
     assert!(!changed.contains("[sample] hit"), "{changed}");
+}
+
+#[test]
+fn test_history_setting_keeps_the_probes_from_running_an_example() {
+    let temp = project("pub fn answer()->usize{42}");
+    let root = temp.path();
+    fs::create_dir(root.join("project/examples")).unwrap();
+    fs::write(
+        root.join("project/examples/guide.rs"),
+        r#"fn main(){print!("{}",sample::answer())}"#,
+    )
+    .unwrap();
+    let (out, _) = run(invocation(root, "guide")
+        .env("JATO_WHOLE_BUILDS", "1")
+        .args(["run", "-q", "--example", "guide"]));
+    assert_eq!(out, "42");
+    let (_, trace) = run(invocation(root, "tests")
+        .env("JATO_LOG", "debug")
+        .env("JATO_CACHE_TESTS", "0")
+        .env("JATO_WHOLE_BUILDS", "1")
+        .args(["test", "--locked", "--no-run", "--workspace", "--tests"]));
+    assert!(
+        trace.contains("[rustc] hit")
+            && !trace.contains("[rustc] miss:")
+            && !trace.contains("[___] miss:"),
+        "{trace}"
+    );
 }
 
 #[cfg(target_env = "gnu")]

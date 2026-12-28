@@ -13,6 +13,7 @@ records measurements and reproducible seeds.
 - [x] Check reuse across Jato replacements and keep the previous set of sessions through one oversized selection.
 - [x] Report dev misses with input names, quiet mode and evidence for changes to the compiler environment.
 - [x] Separate inherited shell changes from project inputs, including tests, script helpers and a change of test capture mode across an upgrade.
+- [x] Recheck earlier script results across installation and delay live compiler misses for unfinished upstream archives.
 - [ ] Measure how often a second oversized selection displaces recently edited crates under the checkout limit.
 - [ ] Measure an entire large workspace across consecutive edits and worktrees.
   - [ ] Repeat the warm edit comparison in `bench/dev_edits.py` on a real application. Separate rustc's state writes from unpacking cached programs.

@@ -193,6 +193,7 @@ pub fn withdraw(cmd: &mut Command) {
     }
 }
 
+#[derive(Clone)]
 pub struct ScriptRequest {
     pub cwd: PathBuf,
     pub binary: PathBuf,
@@ -338,30 +339,49 @@ pub fn script_roots(req: &ScriptRequest, target: Option<&Path>) -> Roots {
     )
 }
 
-pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest) -> Digest {
+fn managed_recipe(
+    req: &ScriptRequest,
+    roots: &Roots,
+    binary_digest: &Digest,
+    literal: bool,
+) -> Digest {
     let mut hash = blake3::Hasher::new_derive_key(command::SCRIPT_EPOCH);
-    if crate::managed::active() {
-        field(&mut hash, command::DEV_EPOCH);
-        hash.update(binary_digest);
-        field(&mut hash, req.cwd.as_os_str().as_bytes());
-        field(&mut hash, req.binary.as_os_str().as_bytes());
-        for root in [roots::WORK, roots::TARGET] {
-            field(
-                &mut hash,
-                roots.path(root).map_or(&[], |p| p.as_os_str().as_bytes()),
-            );
-        }
-        field(&mut hash, &(req.args.len() as u64).to_le_bytes());
-        for arg in &req.args {
-            field(&mut hash, arg.as_bytes());
-        }
-        for (name, value) in crate::managed::environment::inputs(&req.env) {
+    field(
+        &mut hash,
+        if literal {
+            b"managed script v1"
+        } else {
+            command::DEV_EPOCH
+        },
+    );
+    hash.update(binary_digest);
+    field(&mut hash, req.cwd.as_os_str().as_bytes());
+    field(&mut hash, req.binary.as_os_str().as_bytes());
+    for root in [roots::WORK, roots::TARGET] {
+        field(
+            &mut hash,
+            roots.path(root).map_or(&[], |p| p.as_os_str().as_bytes()),
+        );
+    }
+    field(&mut hash, &(req.args.len() as u64).to_le_bytes());
+    for arg in &req.args {
+        field(&mut hash, arg.as_bytes());
+    }
+    for (name, value) in &req.env {
+        if literal || crate::managed::environment::keyed(&req.env, name, value) {
             field(&mut hash, name.as_bytes());
             field(&mut hash, value.as_bytes());
         }
-        field(&mut hash, &umask().to_le_bytes());
-        return *hash.finalize().as_bytes();
     }
+    field(&mut hash, &umask().to_le_bytes());
+    *hash.finalize().as_bytes()
+}
+
+pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest) -> Digest {
+    if crate::managed::active() {
+        return managed_recipe(req, roots, binary_digest, false);
+    }
+    let mut hash = blake3::Hasher::new_derive_key(command::SCRIPT_EPOCH);
     if let Some(identity) = roots.link_identity() {
         field(&mut hash, &identity);
     }
@@ -456,6 +476,93 @@ fn managed_outputs(req: &ScriptRequest, roots: &Roots, manifest: &Manifest) -> b
                 .join(o.root, &o.path)
                 .is_some_and(|path| path.starts_with(&out))
         })
+}
+
+// An install changes two private names in a managed script's environment.
+// Only substitute the leased image of this installation and the directory
+// of identical tool names that led to it. All project overrides, arguments,
+// locations and the digest of the script itself remain part of the request.
+fn previous_request(req: &ScriptRequest, image: &Path, previous: &Path) -> Option<ScriptRequest> {
+    let protected = |name: &str| command::declares_env_name(&req.env, name.as_bytes());
+    if req.env.get(OsStr::new("RUSTC_WRAPPER"))? != image || protected("RUSTC_WRAPPER") {
+        return None;
+    }
+    let mut old = req.clone();
+    old.env
+        .insert("RUSTC_WRAPPER".into(), previous.as_os_str().to_owned());
+    if let Some(dir) = req.env.get(OsStr::new(crate::tools::DIRECTORY)) {
+        if protected(crate::tools::DIRECTORY) || protected("PATH") {
+            return None;
+        }
+        let path = req.env.get(OsStr::new("PATH"))?;
+        let rest = path.as_bytes().strip_prefix(dir.as_bytes())?;
+        if !rest.is_empty() && !rest.starts_with(b":") {
+            return None;
+        }
+        let before = crate::tools::earlier_directory(Path::new(dir), image, previous)?;
+        let mut path = before.as_os_str().to_owned();
+        path.push(OsStr::from_bytes(rest));
+        old.env.insert("PATH".into(), path);
+        old.env
+            .insert(crate::tools::DIRECTORY.into(), before.into_os_string());
+    }
+    Some(old)
+}
+
+/// Look up the older encoding only on a miss. Neither a name nor an
+/// index row can supply a result. Check the issuing key, current inputs,
+/// environment declarations, destinations and restored bytes as usual.
+/// A verified match can use the existing objects under the new key too.
+pub(crate) fn upgrade(
+    req: &ScriptRequest,
+    roots: &Roots,
+    binary: &Digest,
+    recipe: &Digest,
+    store: &mut Store,
+    cause: &mut Option<String>,
+) -> Result<Option<(Outcome, Manifest)>> {
+    let Some(image) = crate::install_lock::image() else {
+        return Ok(None);
+    };
+    static PREVIOUS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    for previous in PREVIOUS.get_or_init(crate::install_lock::previous_images) {
+        let Some(mut old) = previous_request(req, image, previous) else {
+            continue;
+        };
+        let runner = crate::test_history::runner_name();
+        for (literal, with_runner) in [(false, false), (true, false), (true, true)] {
+            if with_runner {
+                if old.env.contains_key(OsStr::new(&runner))
+                    || command::declares_env_name(&old.env, runner.as_bytes())
+                {
+                    continue;
+                }
+                let mut command = previous.as_os_str().to_owned();
+                command.push(" __dev_test");
+                old.env.insert(runner.clone().into(), command);
+            }
+            let earlier = managed_recipe(&old, roots, binary, literal);
+            let candidates = store.candidates(&earlier)?;
+            if candidates.is_empty() {
+                continue;
+            }
+            let Some(_lease) = crate::install_lock::hold_previous(previous) else {
+                continue;
+            };
+            let Some((outcome, manifest)) = lookup(req, roots, &earlier, store, cause)? else {
+                continue;
+            };
+            let key = manifest.key(&earlier);
+            if let Some(candidate) = candidates.iter().find(|c| c.key == key)
+                && let Some((detail, cost)) = store.detail(candidate)
+                && *blake3::hash(&detail).as_bytes() == manifest.detail
+            {
+                let _ = store.commit("build script", recipe, &manifest, &detail, cost, &mut []);
+            }
+            return Ok(Some((outcome, manifest)));
+        }
+    }
+    Ok(None)
 }
 
 /// Look up a cached passing build-script execution.

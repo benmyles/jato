@@ -12,7 +12,9 @@ static SHELL: OnceLock<Env> = OnceLock::new();
 fn toolchain(name: &[u8]) -> bool {
     if matches!(
         name,
-        b"JATO_LOG" | b"JATO_RECIPES" | b"JATO_WHY_RUN" | b"JATO_TEST_STATS"
+        // The test runner checks this switch before consulting its history.
+        // It never changes the compiler or the build-script invocation.
+        b"JATO_CACHE_TESTS" | b"JATO_LOG" | b"JATO_RECIPES" | b"JATO_WHY_RUN" | b"JATO_TEST_STATS"
     ) {
         return false;
     }
@@ -150,6 +152,7 @@ mod tests {
             "SHLVL",
             "JATO_LOG",
             "JATO_RECIPES",
+            "JATO_CACHE_TESTS",
             "DYNAMIC_LABEL",
             "TERM",
         ] {

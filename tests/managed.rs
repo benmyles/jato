@@ -615,6 +615,118 @@ fn a_changed_dependency_rebuilds_its_reader_and_reuses_its_sibling() {
 }
 
 #[test]
+fn live_tests_wait_for_pipelined_archives() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::remove_file(root.join("src/main.rs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['base','mid','top','app']\nresolver='2'\n",
+    )
+    .unwrap();
+    for (name, dep, source) in [
+        (
+            "base",
+            "",
+            "pub struct B(pub usize); #[inline] pub fn mk(x:usize)->B{B(x)} pub fn count(x:usize)->usize{x+2}",
+        ),
+        (
+            "mid",
+            "base",
+            "pub use base::B; #[inline] pub fn val()->B{base::mk(base::count(3))}",
+        ),
+        ("top", "mid", "pub fn val()->usize{mid::val().0+1}"),
+        ("app", "top", "#[test] fn live(){assert_eq!(top::val(),6)}"),
+    ] {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let mut manifest = format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n");
+        if !dep.is_empty() {
+            manifest.push_str(&format!("[dependencies]\n{dep}={{path='../{dep}'}}\n"));
+        }
+        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        fs::write(dir.join("src/lib.rs"), source).unwrap();
+    }
+
+    // Only base reads the phase. The first time, top sees both the metadata
+    // and archive. Then let Cargo have the metadata while the archive is away.
+    let wrapper = root.join("rustc");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" --crate-name base "*) ;;
+    *) exec "$REAL_RUSTC" "$@" ;;
+esac
+prev=
+for arg do
+    if [ "$prev" = --out-dir ]; then out=$arg; fi
+    prev=$arg
+done
+"$REAL_RUSTC" "$@" 2>"$out/messages"
+read -r phase < mode
+if [ "$phase" = ready ]; then
+    cat "$out/messages" >&2
+else
+    for lib in "$out"/libbase-*.rlib; do mv "$lib" "$out/late"; done
+    cat "$out/messages" >&2
+    if [ "$phase" = changed ]; then
+        # Change the first ar member's timestamp, leaving the metadata intact.
+        printf '1' | dd of="$out/late" bs=1 seek=24 conv=notrunc status=none
+    fi
+    sleep 1
+    mv "$out/late" "$lib"
+fi
+rm "$out/messages"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |phase| {
+        fs::write(root.join("mode"), format!("{phase}\n")).unwrap();
+        let out = success(
+            jato(&root)
+                .env("RUSTC", &wrapper)
+                .env(
+                    "REAL_RUSTC",
+                    Path::new(env!("CARGO")).with_file_name("rustc"),
+                )
+                .env("CARGO_INCREMENTAL", "0")
+                .env("JATO_LOG", "debug")
+                .args([
+                    "dev",
+                    "test",
+                    "-j",
+                    "2",
+                    "-p",
+                    "app",
+                    "--lib",
+                    "--",
+                    "--nocapture",
+                ]),
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let first = run("ready");
+    assert!(first.contains("[top] stored"), "{first}");
+    let slow = run("slow");
+    assert!(slow.contains("[top] hit after waiting "), "{slow}");
+    assert!(!slow.contains("[top] miss:"), "{slow}");
+    let changed = run("changed");
+    assert!(changed.contains("[top] waiting for "), "{changed}");
+    // For metadata-only use of base, top may just check that the
+    // archive exists. The final linker reads its bytes in all cases.
+    assert!(
+        changed.contains("[app] miss: build input libbase-"),
+        "{changed}"
+    );
+    assert!(!changed.contains("[app] hit"), "{changed}");
+}
+
+#[test]
 fn dev_shares_from_the_first_checkout_before_another_worktree_exists() {
     let temp = project();
     let root = temp.path().join("project");
