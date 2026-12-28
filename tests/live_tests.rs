@@ -163,7 +163,13 @@ fn a_runtime_variable_alone_can_turn_a_pass_into_a_failure() {
             assert_eq!(std::env::var("REX_VERDICT").as_deref(), Ok("green"));
         }"#,
         );
-        let run = |verdict, preload| p.run(&[("REX_VERDICT", verdict), ("LD_PRELOAD", preload)]);
+        let run = |verdict, preload| {
+            let mut settings = vec![("REX_VERDICT", verdict), ("LD_PRELOAD", preload)];
+            if mode == "dev" {
+                settings.push(("JATO_KEY_ENV", "REX_VERDICT"));
+            }
+            p.run(&settings)
+        };
         for _ in 0..2 {
             let out = run("green", "");
             assert!(out.status.success(), "{mode} {out:?}");

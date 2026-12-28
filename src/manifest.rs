@@ -4901,6 +4901,24 @@ impl Manifest {
         self.settled_anywhere(here).map_err(|e| e.why)
     }
 
+    /// Only disclose a checked name from the manifest, never free-form
+    /// error text or the variable's old or current value.
+    pub(crate) fn environment_change(&self, reason: &str) -> Option<String> {
+        let name = reason
+            .strip_prefix("the environment variable ")?
+            .strip_suffix(" changed")?;
+        if name.is_empty()
+            || name.len() > 128
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || !self.env.iter().any(|(key, _)| key == name.as_bytes())
+        {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        crate::misses::observed(name);
+        Some(format!("environment changed ({name})"))
+    }
+
     /// A script can turn a watched path into a number or a hash. Preserve
     /// its literal location even if no output contains the path as text.
     pub fn pin_watched_env(&mut self, roots: &Roots) -> bool {

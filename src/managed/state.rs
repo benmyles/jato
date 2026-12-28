@@ -194,8 +194,8 @@ fn inventory(session: &Path) -> Result<(u64, String)> {
 impl Sessions {
     fn find(&self, job: &Job, recipe: &Digest, hit: bool) -> Option<Slot> {
         let mut index = self.index.lock().unwrap();
-        for key in std::iter::once(recipe).chain(job.earlier_live.as_ref()) {
-            if let Some(slot) = index.get_mut(blake3::Hash::from(*key).to_hex().as_str()) {
+        for key in std::iter::once(*recipe).chain(job.earlier_recipes()) {
+            if let Some(slot) = index.get_mut(blake3::Hash::from(key).to_hex().as_str()) {
                 if hit {
                     slot.used = now();
                     slot.spared = false;
@@ -368,11 +368,12 @@ impl Sessions {
                 );
                 let mut index = self.index.lock().unwrap();
                 let key = blake3::Hash::from(*recipe).to_hex().to_string();
-                slot.reused = job.earlier_live.is_some_and(|old| {
-                    index
+                slot.reused = index.contains_key(&key);
+                for old in job.earlier_recipes() {
+                    slot.reused |= index
                         .remove(blake3::Hash::from(old).to_hex().as_str())
-                        .is_some()
-                }) || index.contains_key(&key);
+                        .is_some();
+                }
                 index.insert(key, slot);
             }
             Err(e) => log(job.name(), format_args!("could not keep dev session: {e}")),

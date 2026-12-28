@@ -109,6 +109,9 @@ Jato caches Rust compilations across checkouts.
 Use dev while editing. It favors compile speed, uses a private target in
 each checkout and shares verified results. Bare jato dev means dev build.
 On a dev action, --cargo-profile keeps Cargo's usual profile.
+Dev cache keys ignore inherited shell variables by default, including for
+test passes. Cargo and toolchain settings and declared inputs still count.
+Use JATO_KEY_ENV=NAME,OTHER for variables your build or tests depend on.
 On dev build, --export-executables DIR saves selected programs in a fresh
 directory under DIR and prints a JSON list of their absolute paths.
 Use cargo for the project's own profiles, target and Cargo settings.

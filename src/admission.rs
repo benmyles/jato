@@ -79,11 +79,19 @@ fn program(request: &Request) -> Option<PathBuf> {
     manifest::which(&request.program, &dirs)
 }
 
-/// Hash the command as supplied, including byte strings a macro can inspect
-/// without asking rustc to record an environment dependency. The wrapper's
-/// transport has already been removed where it is removed before exec.
-/// No variable names or values need to be added to the recipe log.
+/// Keep the old literal encoding available only to verify earlier units.
+/// The program and all non-environment inputs have the same representation.
 pub(crate) fn recipe(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8]) -> Option<Digest> {
+    let mut hash = prefix(job, epoch, mask, salt, cpu)?;
+    field(&mut hash, command::DEV_EPOCH);
+    for (name, value) in crate::managed::environment::inputs(&job.request.env) {
+        field(&mut hash, name.as_bytes());
+        field(&mut hash, value.as_bytes());
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
+fn prefix(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8]) -> Option<blake3::Hasher> {
     let request = &job.request;
     let mut hash = blake3::Hasher::new_derive_key("jato managed command v1");
     field(&mut hash, epoch.as_bytes());
@@ -109,6 +117,18 @@ pub(crate) fn recipe(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8])
     for arg in &request.args {
         field(&mut hash, arg.as_bytes());
     }
+    Some(hash)
+}
+
+pub(crate) fn literal(
+    job: &Job,
+    epoch: &str,
+    mask: u32,
+    salt: &[u8],
+    cpu: &[u8],
+) -> Option<Digest> {
+    let mut hash = prefix(job, epoch, mask, salt, cpu)?;
+    let request = &job.request;
     hash.update(&(request.env.len() as u64).to_le_bytes());
     for (name, value) in &request.env {
         field(&mut hash, name.as_bytes());
@@ -143,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn every_variable_counts_even_when_the_compiler_never_reports_it() {
+    fn variables_added_to_the_launch_count_even_if_the_compiler_never_reports_them() {
         let temp = tempfile::tempdir().unwrap();
         let mut job = command(temp.path());
         for scope in [Scope::Unit, Scope::Build] {

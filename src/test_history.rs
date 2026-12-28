@@ -106,6 +106,8 @@ struct Invocation {
     cwd: PathBuf,
     executable: PathBuf,
     stamp: Stamp,
+    #[cfg(target_os = "linux")]
+    supervisor: Option<std::os::unix::net::UnixStream>,
 }
 
 impl Invocation {
@@ -122,7 +124,10 @@ impl Invocation {
         let environment: Env = env::vars_os()
             .filter(|(k, _)| k != "JATO_SESSION" && k != runner)
             .collect();
+        #[cfg(target_os = "linux")]
+        let supervisor = crate::session::test_environment(&environment).ok();
         let mut h = command::observed_hasher("jato dev test selection v1");
+        field(&mut h, command::DEV_EPOCH);
         h.update(&bytes);
         h.update(&meta.mode().to_le_bytes());
         h.update(&command::umask().to_le_bytes());
@@ -132,7 +137,7 @@ impl Invocation {
         for arg in args {
             field(&mut h, arg.as_bytes());
         }
-        for (name, value) in &environment {
+        for (name, value) in crate::managed::environment::inputs(&environment) {
             field(&mut h, name.as_bytes());
             field(&mut h, value.as_bytes());
         }
@@ -142,6 +147,8 @@ impl Invocation {
             cwd,
             executable,
             stamp,
+            #[cfg(target_os = "linux")]
+            supervisor,
         })
     }
 
@@ -291,10 +298,17 @@ pub(crate) fn run(words: &[OsString]) -> Result<i32> {
     let Ok(mut store) = Store::open() else {
         return command::passthrough(fresh());
     };
-    let Ok(test) = Invocation::new(&mut store, program, args, &runner) else {
+    let Ok(mut test) = Invocation::new(&mut store, program, args, &runner) else {
         return command::passthrough(fresh());
     };
-    if test.passed(&mut store).unwrap_or(false) {
+    let passed = test.passed(&mut store).unwrap_or(false);
+    #[cfg(target_os = "linux")]
+    if let Some(mut supervisor) = test.supervisor.take()
+        && passed
+    {
+        let _ = crate::wire::send(&mut supervisor, &[0]);
+    }
+    if passed {
         let name = test
             .executable
             .file_name()

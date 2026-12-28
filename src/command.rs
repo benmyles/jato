@@ -98,6 +98,9 @@ pub(crate) fn cargo_lock_or_cache(
 /// Before v64 an in-place rewrite could carry an earlier file's
 /// permissions into an empty target under a different mask.
 macro_rules! observation_epoch {
+    (dev) => {
+        b"jato dev project environment v2"
+    };
     () => {
         "v64"
     };
@@ -120,6 +123,7 @@ const EPOCH: &str = observation_epoch!("whole build");
 const TEST_BUILD_EPOCH: &str = observation_epoch!("whole test build");
 const UNIT_EPOCH: &str = observation_epoch!("command");
 pub(crate) const SCRIPT_EPOCH: &str = observation_epoch!("build script");
+pub(crate) const DEV_EPOCH: &[u8] = observation_epoch!(dev);
 
 /// Side tables whose keys do not already contain a recipe or a build key.
 pub(crate) fn observed_hasher(context: &str) -> blake3::Hasher {
@@ -1106,6 +1110,7 @@ pub struct Job {
     /// The former dev encoding of this same launch, before the observer
     /// added its constant JATO_OBSERVED=1. Read only, never for publishing.
     pub(crate) earlier_live: Option<Digest>,
+    earlier_env: std::sync::OnceLock<Option<Digest>>,
     /// Whether the compiler is told to write the roots' aliases in place of
     /// their real locations.
     remap: bool,
@@ -1424,6 +1429,7 @@ impl Job {
             mixed_target: None,
             selected_by_caller: false,
             earlier_live: None,
+            earlier_env: Default::default(),
             remap,
             escapes,
             descriptor: true,
@@ -1555,6 +1561,7 @@ impl Job {
             mixed_target: None,
             selected_by_caller: false,
             earlier_live: None,
+            earlier_env: Default::default(),
             remap,
             escapes: false,
             descriptor: false,
@@ -1600,6 +1607,7 @@ impl Job {
             mixed_target: None,
             selected_by_caller: false,
             earlier_live: None,
+            earlier_env: Default::default(),
             remap: false,
             escapes: false,
             descriptor: false,
@@ -1906,11 +1914,7 @@ impl Job {
     /// and Clippy runs can immediately reuse prior check/build/test dep entries.
     fn legacy_unit_recipes(&self, own_mask: u32, other_masks: &[u32]) -> Vec<(u32, Digest)> {
         if admission::exact_only() {
-            return self
-                .earlier_live
-                .map(|key| (own_mask, key))
-                .into_iter()
-                .collect();
+            return self.earlier_recipes().map(|key| (own_mask, key)).collect();
         }
         if self.scope != Scope::Unit {
             return Vec::new();
@@ -2010,6 +2014,24 @@ impl Job {
             mask,
             &self.salt,
             native.as_deref().unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn literal_recipe(&self) -> Option<Digest> {
+        let native = (self.facts.native_cpu || self.scope == Scope::Build).then(cpu);
+        admission::literal(
+            self,
+            self.epoch(),
+            umask(),
+            &self.salt,
+            native.as_deref().unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn earlier_recipes(&self) -> impl Iterator<Item = Digest> + '_ {
+        self.earlier_live.into_iter().chain(
+            std::iter::once_with(|| *self.earlier_env.get_or_init(|| self.literal_recipe()))
+                .flatten(),
         )
     }
 
@@ -5134,6 +5156,9 @@ fn unit_candidates(
     }
     out[own_len..].sort_by_key(|a| std::cmp::Reverse(a.2.id));
     let canonical_len = out.len();
+    if admission::exact_only() && canonical_len != 0 {
+        return Ok(out);
+    }
     for (mask, legacy_recipe) in job.legacy_unit_recipes(own_mask, &other_masks) {
         if legacy_recipe == *recipe {
             continue;
@@ -5523,7 +5548,9 @@ fn search(
             }
             if nearest.is_none() {
                 if admission::exact_only() {
-                    brief = detail.and_then(|change| change.brief(&manifest, &job.roots));
+                    brief = detail
+                        .and_then(|change| change.brief(&manifest, &job.roots))
+                        .or_else(|| manifest.environment_change(&why));
                 }
                 nearest = Some(why);
                 input_mismatch = detail;

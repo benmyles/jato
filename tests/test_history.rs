@@ -36,6 +36,7 @@ fn command(base: &Path, program: &str) -> Command {
         .env("JATO_BUSY", "0")
         .env("JATO_EDIT_WINDOW", "0")
         .env("JATO_STAMPS_MB", "4")
+        .env("JATO_KEY_ENV", "APP_MODE")
         .env("APP_MODE", "green")
         .env_remove("RUSTFLAGS");
     cmd
@@ -317,9 +318,19 @@ fn a_changed_assertion_or_runtime_input_can_fail_a_previous_pass() {
 fn a_changed_runtime_environment_can_turn_a_warm_pass_into_a_failure() {
     let temp = workspace();
     let base = temp.path();
-    repeat(base);
+    let run = |call: &str| {
+        let mut cmd = test(base, "dev");
+        cmd.env("CODEX_TOOL_CALL_ID", call)
+            .env("INVOCATION_ID", call)
+            .env("WINDOW_TITLE", call);
+        cmd
+    };
+    // Another shell can reuse both passes. APP_MODE is a declared input.
+    let first = check(&mut run("first"), ALL, &[]);
+    let both = [executable(&first, "north"), executable(&first, "south")];
+    check(&mut run("next"), &[], &both);
     for _ in 0..2 {
-        let out = test(base, "dev").env("APP_MODE", "red").output().unwrap();
+        let out = run("next").env("APP_MODE", "red").output().unwrap();
         assert_eq!(out.status.code(), Some(101), "{out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(

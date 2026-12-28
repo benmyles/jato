@@ -6,7 +6,7 @@
 //! `jato __script <exe> [args...]`. That process asks the active build
 //! supervisor (`JATO_SESSION`) to look up or record the build script keyed on
 //! the build-script binary's content digest, arguments, working directory, and
-//! environment (literal in dev), verified against every file, directory, symlink,
+//! input environment, verified against every file, directory, symlink,
 //! subprocess, and nested C/Rust tool compilation observed while the script
 //! ran. Passing, hermetic scripts whose surviving writes stay inside `OUT_DIR`
 //! are cached and replayed (restoring `OUT_DIR` outputs, Cargo stdout
@@ -223,7 +223,7 @@ pub struct ScriptChildren {
 /// emits in `manifest.env`. `PATH` is omitted because `manifest.which` records
 /// and verifies every `PATH` lookup; `LD_LIBRARY_PATH` is verified via
 /// loader-equivalence in `manifest.env`.
-fn script_keyed_env(name: &[u8]) -> bool {
+pub(crate) fn script_keyed_env(name: &[u8]) -> bool {
     if (name.starts_with(b"JATO_") && !matches!(name, b"JATO_REMAP" | b"JATO_RELOCATE"))
         || name == b"LD_PRELOAD"
         || name == crate::manifest::LIBRARY_PATH
@@ -341,9 +341,7 @@ pub fn script_roots(req: &ScriptRequest, target: Option<&Path>) -> Roots {
 pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest) -> Digest {
     let mut hash = blake3::Hasher::new_derive_key(command::SCRIPT_EPOCH);
     if crate::managed::active() {
-        // A script can use arbitrary environment variables without emitting
-        // a rerun directive. Keep this separate from the portable recipes.
-        field(&mut hash, b"managed script v1");
+        field(&mut hash, command::DEV_EPOCH);
         hash.update(binary_digest);
         field(&mut hash, req.cwd.as_os_str().as_bytes());
         field(&mut hash, req.binary.as_os_str().as_bytes());
@@ -357,7 +355,7 @@ pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest)
         for arg in &req.args {
             field(&mut hash, arg.as_bytes());
         }
-        for (name, value) in &req.env {
+        for (name, value) in crate::managed::environment::inputs(&req.env) {
             field(&mut hash, name.as_bytes());
             field(&mut hash, value.as_bytes());
         }
@@ -515,9 +513,11 @@ pub fn lookup(
                 if manifest.placed(roots).is_err() {
                     continue;
                 }
-                if let Err((_, mismatch)) = manifest.holds_detailed(&mut here, store) {
+                if let Err((reason, mismatch)) = manifest.holds_detailed(&mut here, store) {
                     if cause.is_none() && crate::misses::active() {
-                        *cause = mismatch.and_then(|m| m.brief(&manifest, roots));
+                        *cause = mismatch
+                            .and_then(|m| m.brief(&manifest, roots))
+                            .or_else(|| manifest.environment_change(&reason));
                     }
                     continue;
                 }
@@ -1647,6 +1647,19 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
     }
     let mut vars: Env = own_environment().collect();
     if crate::managed::active() {
+        // Cargo's private test runner selects test invocations only. Do
+        // not pass it to build scripts, their probes or nested Cargos.
+        let runner = crate::test_history::runner_name();
+        if let Some(value) = vars.get(OsStr::new(&runner))
+            && crate::install_lock::executable().is_ok_and(|path| {
+                let mut expected = path.into_os_string();
+                expected.push(" __dev_test");
+                *value == expected
+            })
+            && !command::declares_env_name(&vars, runner.as_bytes())
+        {
+            vars.remove(OsStr::new(&runner));
+        }
         vars.insert("JATO_SCRIPT_DIRECT".into(), "1".into());
         vars.insert("JATO_OBSERVED".into(), "1".into());
         vars.remove(OsStr::new("JATO_STATE_DIR"));
@@ -1703,6 +1716,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
             let work = r.optional()?.map(|p| PathBuf::from(os(p)));
             let socket = os(r.bytes()?);
             let recipe = r.digest()?;
+            crate::managed::environment::receive(&mut r, &vars)?;
             vars.insert("JATO_SESSION".into(), socket);
             let req = ScriptRequest {
                 cwd: env::current_dir()?,

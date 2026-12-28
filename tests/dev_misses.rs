@@ -80,20 +80,23 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
         fs::copy(source, &next).unwrap();
         fs::rename(next, &jato).unwrap();
     };
-    let test = || {
+    let test = |capture: bool| {
         let mut cmd = dev_with(root, &jato);
         if std::env::var_os("RUSTUP_HOME").is_none()
             && let Some(dir) = std::env::home_dir()
         {
             cmd.env("RUSTUP_HOME", dir.join(".rustup"));
         }
-        let (stdout, stderr) = run(cmd.env("HOME", &home).env("JATO_LOG", "debug").args([
-            "test",
-            "--lib",
-            "--",
-            "--nocapture",
-            "--test-threads=1",
-        ]));
+        cmd.env("HOME", &home)
+            .env("JATO_LOG", "debug")
+            .args(["test", "--lib", "--"]);
+        if !capture {
+            cmd.arg("--nocapture");
+        }
+        let (stdout, stderr) = run(cmd.arg("--test-threads=1"));
+        if capture {
+            return (String::new(), stderr);
+        }
         let line = stdout
             .lines()
             .find_map(|s| s.split_once("wrapper="))
@@ -105,16 +108,23 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
     let current = Path::new(env!("CARGO_BIN_EXE_jato"));
     let earlier = std::env::var_os("JATO_TEST_DEV_EARLIER").map(PathBuf::from);
     install(earlier.as_deref().unwrap_or(current));
-    let (before, _) = test();
+    let (before, _) = test(false);
     install(current);
-    let (after, trace) = test();
+    let (_, captured) = test(true);
+    assert!(
+        captured.contains("[rustc] hit")
+            && captured.contains("[sample] hit")
+            && !captured.contains("[rustc] miss:"),
+        "{captured}"
+    );
+    let (after, trace) = test(false);
     assert_eq!(before, after);
     assert!(
         trace.contains("[rustc] hit") && trace.contains("[sample] hit"),
         "{trace}"
     );
     fs::write(root.join("project/src/lib.rs"), lib(42)).unwrap();
-    let (edit, trace) = test();
+    let (edit, trace) = test(false);
     assert_eq!(edit, before.replace("value=41", "value=42"));
     assert!(
         trace.contains("[sample] gave rustc the previous dev session"),
@@ -141,11 +151,14 @@ fn miss<'a>(stderr: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn dev_explains_each_missed_compilation_once_and_keeps_cargo_stdout() {
-    let temp = project(r#"pub const FIRST: &str = env!("SAMPLE_TOKEN");"#);
+    // SAMPLE_TOKEN is an explicit input even though rustc never reads it.
+    let temp = project("pub fn first() {}");
     let source = temp.path().join("project/src/lib.rs");
     let check = |token: &str| {
         let mut cmd = dev(temp.path());
-        cmd.arg("check").env("SAMPLE_TOKEN", token);
+        cmd.arg("check")
+            .env("JATO_KEY_ENV", "SAMPLE_TOKEN")
+            .env("SAMPLE_TOKEN", token);
         cmd
     };
     let old = "old-private-value";
@@ -157,7 +170,7 @@ fn dev_explains_each_missed_compilation_once_and_keeps_cargo_stdout() {
     assert!(repeat.contains("[sample] hit"), "{repeat}");
     assert!(!repeat.contains("[sample] miss:"), "{repeat}");
 
-    fs::write(&source, r#"pub const LABEL: &str = env!("SAMPLE_TOKEN");"#).unwrap();
+    fs::write(&source, "pub fn edited() {}").unwrap();
     let (_, edit) = run(&mut check(old));
     assert_eq!(miss(&edit, "sample"), "src/lib.rs changed", "{edit}");
 
@@ -193,15 +206,67 @@ fn dev_explains_each_missed_compilation_once_and_keeps_cargo_stdout() {
     );
 }
 
+fn invocation(dir: &Path, id: &str) -> Command {
+    let mut cmd = dev(dir);
+    cmd.env("CODEX_TOOL_CALL_ID", id)
+        .env("INVOCATION_ID", id)
+        .env("SHELL_SCRATCH_LABEL", id);
+    cmd
+}
+
+#[test]
+fn dev_reuses_compilers_across_shells_but_checks_env_macro_inputs() {
+    let temp = project(r#"pub const LABEL: &str = env!("BUILD_LABEL");"#);
+    let check = |id: &str, label: &str| {
+        run(invocation(temp.path(), id)
+            .env("JATO_LOG", "debug")
+            .env("BUILD_LABEL", label)
+            .arg("check"))
+        .1
+    };
+    check("one", "before");
+    let repeat = check("two", "before");
+    let warnings = repeat
+        .lines()
+        .filter(|s| s.contains("warning:") && s.contains("cache hit"))
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "{repeat}");
+    for key in [
+        "CODEX_TOOL_CALL_ID",
+        "INVOCATION_ID",
+        "SHELL_SCRATCH_LABEL",
+        "JATO_KEY_ENV=",
+    ] {
+        assert!(warnings[0].contains(key), "{repeat}");
+    }
+    assert!(!warnings[0].contains("two"));
+    assert!(
+        repeat.contains("[sample] hit") && repeat.contains("[rustc] hit"),
+        "{repeat}"
+    );
+    for name in ["sample", "rustc", "___"] {
+        assert!(!repeat.contains(&format!("[{name}] miss:")), "{repeat}");
+    }
+    let changed = check("two", "after");
+    assert!(
+        miss(&changed, "sample").contains("BUILD_LABEL"),
+        "{changed}"
+    );
+    assert!(!changed.contains("[sample] hit"), "{changed}");
+}
+
 #[cfg(target_env = "gnu")]
 #[test]
 fn live_test_reports_script_and_native_misses_on_stderr() {
-    let temp = project(r#"#[test] fn live() { println!("ran live"); }"#);
+    let temp =
+        project(r#"#[test] fn live() { println!("ran live {}", env!("COMPILED_SETTING")); }"#);
     let root = temp.path().join("project");
     fs::write(
         root.join("build.rs"),
         r#"use std::{env, path::PathBuf, process::Command};
 fn main() {
+    println!("cargo:rerun-if-env-changed=PROJECT_SETTING");
+    println!("cargo:rustc-env=COMPILED_SETTING={}", env::var("PROJECT_SETTING").unwrap());
     let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("probe.o");
     assert!(Command::new("cc").args(["-c", "probe.c", "-o"]).arg(object).status().unwrap().success());
 }"#,
@@ -213,14 +278,32 @@ fn main() {
     )
     .unwrap();
     let header = root.join("value.h");
-    let test = || run(dev(temp.path()).args(["test", "--lib", "--", "--nocapture"]));
+    let test = |id: &str, setting: &str| {
+        let mut cmd = invocation(temp.path(), id);
+        cmd.env("PROJECT_SETTING", setting)
+            .args(["test", "--lib", "--", "--nocapture"]);
+        cmd
+    };
     fs::write(&header, "#define VALUE 1\n").unwrap();
-    let (stdout, cold) = test();
-    assert!(stdout.contains("ran live"), "{stdout}");
+    let (stdout, cold) = run(&mut test("one", "first"));
+    assert!(stdout.contains("ran live first"), "{stdout}");
     miss(&cold, "script:sample");
     miss(&cold, "cc probe.c");
+    let (_, repeat) = run(test("two", "first").env("JATO_LOG", "debug"));
+    assert!(repeat.contains("[script:sample] hit"), "{repeat}");
+    assert!(!repeat.contains("[cc probe.c] miss:"), "{repeat}");
+    let (stdout, setting) = run(test("two", "second").env("JATO_LOG", "debug"));
+    assert!(stdout.contains("ran live second"), "{stdout}");
+    assert!(
+        miss(&setting, "script:sample").contains("PROJECT_SETTING"),
+        "{setting}"
+    );
+    assert!(
+        setting.contains("reused 1 of 1 native commands"),
+        "{setting}"
+    );
     fs::write(header, "#define VALUE 2\n").unwrap();
-    let (_, changed) = test();
+    let (_, changed) = run(&mut test("two", "second"));
     assert!(
         miss(&changed, "cc probe.c").contains("value.h"),
         "{changed}"

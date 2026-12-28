@@ -1,5 +1,23 @@
 # Work journal
 
+## 2026-12-27 · Shell changes and test capture
+
+The same dev test asked for a new proc-macro2, quote and libc script
+result on every agent call. Dev now compares the environment Cargo
+supplies with the caller's. Inherited shell settings stay outside the
+new dev keys. Toolchain settings, Cargo inputs, environment dependencies
+in dep-info and script output, and names in `JATO_KEY_ENV` still count.
+One warning on a hit lists changed shell names. Old compiler keys can
+still supply results when the original inputs are available.
+
+The old wrapper lookup also expected the private test runner on a
+captured run. A compiler first used with `--nocapture` had no such
+setting. The upgrade test now switches between the two. A separate
+two-package fixture switched live, captured, captured again and live
+while varying shell depth, call and invocation IDs and diagnostic
+settings. The three warm runs had zero misses. A one-job JSON build
+repeated with another invocation ID returned 25 valid Cargo messages.
+
 ## 2026-12-27 · Reuse across installs and large selections
 
 In a one-job workspace, the focused and workspace Cargo JSON reports

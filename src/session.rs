@@ -32,6 +32,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 const REQ_COMPILER: u8 = 0;
+const REQ_TEST_ENV: u8 = 2;
 
 const HIT: u8 = 0;
 const RUN: u8 = 1;
@@ -53,7 +54,7 @@ fn compiler_environment(env: &mut Env) -> u8 {
         let key = OsStr::new(name);
         if let Some(value) = env.get(key)
             && std::env::var_os(key).as_ref() == Some(value)
-            && !command::declares_env_name(env, name.as_bytes())
+            && !crate::managed::environment::keyed(env, key, value)
         {
             env.remove(key);
             unset |= 1 << i;
@@ -70,6 +71,20 @@ fn os(bytes: &[u8]) -> OsString {
 
 fn address(name: &OsStr) -> io::Result<SocketAddr> {
     SocketAddr::from_abstract_name(name.as_bytes())
+}
+
+/// The runner starts after Cargo prepared the environment. Only the
+/// supervisor knows which of these values came from the outer shell.
+pub(crate) fn test_environment(env: &Env) -> Result<UnixStream> {
+    let socket = std::env::var_os("JATO_SESSION").context("no test supervisor")?;
+    let mut stream = UnixStream::connect_addr(&address(&socket)?)?;
+    anyhow::ensure!(wire::same_user(&stream), "different test supervisor");
+    let mut w = Writer(vec![REQ_TEST_ENV]);
+    w.number(std::process::id().into());
+    wire::send(&mut stream, &w.0)?;
+    let reply = wire::receive(&mut stream)?;
+    crate::managed::environment::receive(&mut Reader(&reply), env)?;
+    Ok(stream)
 }
 
 // ---- the wrapper's side ---------------------------------------------------
@@ -1238,6 +1253,21 @@ impl Server {
         );
         match kind {
             REQ_COMPILER => self.serve_compiler(stream, r, peer),
+            REQ_TEST_ENV
+                if crate::managed::active()
+                    && observe::runs_this_jato(peer)
+                    && self
+                        .cargo_parent(peer)
+                        .is_some_and(|p| self.selected_by_caller(p)) =>
+            {
+                let mut w = Writer(Vec::new());
+                crate::managed::environment::send(&mut w);
+                wire::send(&mut stream, &w.0)?;
+                if wire::receive(&mut stream).is_ok_and(|reply| reply == [HIT]) {
+                    crate::misses::reused();
+                }
+                Ok(())
+            }
             crate::scripts_cache::REQ_SCRIPT => self.serve_script(stream, r, peer),
             _ => wire::send(&mut stream, &[DECLINE]).map_err(Into::into),
         }
@@ -1324,6 +1354,7 @@ impl Server {
         if let Ok(Some((outcome, manifest))) =
             crate::scripts_cache::lookup(&req, &script_roots, &recipe, &mut store, &mut cause)
         {
+            crate::misses::reused();
             if let Mode::Watched { scopes, .. } = &self.mode {
                 self.used(
                     &script_roots,
@@ -1450,6 +1481,7 @@ impl Server {
                 );
                 w.bytes(req.env[OsStr::new("JATO_SESSION")].as_bytes());
                 w.0.extend_from_slice(&recipe);
+                crate::managed::environment::send(&mut w);
                 wire::send(&mut stream, &w.0)?;
                 while let Ok(done) = wire::receive(&mut stream) {
                     if let Some(data) = done.strip_prefix(&[2]) {
@@ -1717,6 +1749,7 @@ impl Server {
         };
         if let Some((outcome, manifest)) = found {
             if let Some(sessions) = &self.sessions {
+                crate::misses::reused();
                 sessions.hit(&job, &recipe);
             }
             self.used_unit(&job, &manifest, run, None);
@@ -3653,6 +3686,10 @@ pub(crate) fn managed(
     if reuse == Reuse::Live {
         return live_cargo(cmd);
     }
+    let shell = crate::managed::environment::start(
+        &std::env::current_dir()?,
+        &cmd.get_args().map(OsStr::to_owned).collect::<Vec<_>>(),
+    );
     let begun = Instant::now();
     let Some(mut prepared) = prepare_session(&cmd, "cargo", false)? else {
         return live_cargo(cmd);
@@ -3671,6 +3708,8 @@ pub(crate) fn managed(
         "Cargo resolved a different managed target"
     );
     target.sessions = Some(sessions);
+    let quiet = cargo_display(&prepared.job).is_some_and(|d| d.quiet);
+    let _shell = crate::misses::shell(&checkout.root, quiet, shell);
     target.exported = checkout
         .export
         .as_ref()
@@ -3687,7 +3726,7 @@ pub(crate) fn managed(
         };
         crate::misses::start(
             &checkout.root,
-            cargo_display(job).is_some_and(|d| d.quiet),
+            quiet,
             action == "test",
             checkout.target() != checkout.physical_target(),
             action == "build"
@@ -3722,6 +3761,7 @@ pub(crate) fn managed(
                     target.exported.as_ref(),
                 )?;
                 finish_hit(job, store, Some(target), begun, found);
+                crate::misses::reused();
                 return Ok(outcome.code);
             }
         }

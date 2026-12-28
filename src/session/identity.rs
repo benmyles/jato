@@ -22,12 +22,13 @@ struct Previous {
     path: PathBuf,
     _lease: File,
     scripts_off: bool,
+    runner: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Launch {
     flags: u8,
-    previous: Option<&'static Path>,
+    previous: Option<&'static Previous>,
 }
 
 fn runner(path: &Path) -> OsString {
@@ -81,14 +82,17 @@ impl Launch {
             return launch;
         }
         static CHOSEN: OnceLock<Option<Previous>> = OnceLock::new();
-        let Some(previous) = CHOSEN.get_or_init(|| choose(job, store, ours)) else {
+        let can_supply = !env.contains_key(OsStr::new(&name))
+            && !command::declares_env_name(env, name.as_bytes());
+        let Some(previous) = CHOSEN.get_or_init(|| choose(job, store, can_supply)) else {
             return launch;
         };
-        launch.previous = Some(&previous.path);
+        launch.previous = Some(previous);
         let env = &mut job.request.env;
         env.insert(WRAPPER_KEY.into(), previous.path.as_os_str().to_owned());
-        if ours {
+        if can_supply && previous.runner {
             env.insert(name.into(), runner(&previous.path));
+            launch.flags |= RUNNER;
         }
         if previous.scripts_off
             && !env.contains_key(OsStr::new(SCRIPTS))
@@ -109,7 +113,10 @@ impl Launch {
         }
         let mut w = Writer(vec![UNSET, self.flags, kind]);
         if self.flags & WRAPPER != 0 {
-            w.optional(self.previous.map(|p| p.as_os_str().as_bytes()));
+            w.optional(self.previous.map(|p| p.path.as_os_str().as_bytes()));
+            if self.flags & RUNNER != 0 {
+                w.0.push(self.previous.is_some_and(|p| p.runner).into());
+            }
         }
         w
     }
@@ -126,9 +133,9 @@ fn earlier(job: &mut Job) -> Option<crate::scan::Digest> {
         return None;
     }
     let (key, value) = job.request.env.remove_entry(key)?;
-    let old = job.recipe();
+    let old = job.literal_recipe();
     job.request.env.insert(key, value);
-    Some(old)
+    old
 }
 
 /// Explain the one-time relink only when the index actually contains
@@ -139,7 +146,8 @@ pub(super) fn previously_uninstrumented(job: &mut Job, store: &Store) -> bool {
         return false;
     };
     let known = |key| store.candidates(&key).is_ok_and(|v| !v.is_empty());
-    let seen = known(job.recipe()) || job.earlier_live.is_some() && earlier(job).is_some_and(known);
+    let seen = job.literal_recipe().is_some_and(known)
+        || job.earlier_live.is_some() && earlier(job).is_some_and(known);
     job.request.args.push(input);
     seen
 }
@@ -148,9 +156,9 @@ pub(super) fn previously_uninstrumented(job: &mut Job, store: &Store) -> bool {
 // request supplies a cheap index probe, never evidence for an actual hit.
 // Only existing, leased names for this same public installation qualify.
 // No helper is launched by discovering another executable on disk.
-fn choose(job: &mut Job, store: &Store, ours: bool) -> Option<Previous> {
+fn choose(job: &mut Job, store: &Store, can_supply: bool) -> Option<Previous> {
     let present = |key| store.candidates(&key).is_ok_and(|v| !v.is_empty());
-    if present(job.recipe()) {
+    if present(job.recipe()) || job.literal_recipe().is_some_and(present) {
         return None;
     }
     let original = job.request.env.clone();
@@ -166,27 +174,38 @@ fn choose(job: &mut Job, store: &Store, ours: bool) -> Option<Previous> {
             continue;
         }
         for path in &images {
-            job.request.env.clone_from(&original);
-            job.request
-                .env
-                .insert(WRAPPER_KEY.into(), path.as_os_str().to_owned());
-            if ours {
+            // Test capture belongs to the test runner. Earlier compilers
+            // could see its name. Prefer the environment that also works
+            // for live tests and builds, regardless of today's selection.
+            for use_runner in [false, true] {
+                if use_runner && !can_supply {
+                    continue;
+                }
+                job.request.env.clone_from(&original);
                 job.request
                     .env
-                    .insert(test_history::runner_name().into(), runner(path));
-            }
-            if scripts_off {
-                job.request.env.insert(SCRIPTS.into(), "0".into());
-            }
-            if (present(job.recipe()) || scripts_off && earlier(job).is_some_and(present))
-                && let Some(lease) = install_lock::hold_previous(path)
-            {
-                selected = Some(Previous {
-                    path: path.clone(),
-                    _lease: lease,
-                    scripts_off,
-                });
-                break 'choices;
+                    .insert(WRAPPER_KEY.into(), path.as_os_str().to_owned());
+                if use_runner {
+                    job.request
+                        .env
+                        .insert(test_history::runner_name().into(), runner(path));
+                }
+                if scripts_off {
+                    job.request.env.insert(SCRIPTS.into(), "0".into());
+                }
+                if (present(job.recipe())
+                    || job.literal_recipe().is_some_and(present)
+                    || scripts_off && earlier(job).is_some_and(present))
+                    && let Some(lease) = install_lock::hold_previous(path)
+                {
+                    selected = Some(Previous {
+                        path: path.clone(),
+                        _lease: lease,
+                        scripts_off,
+                        runner: use_runner,
+                    });
+                    break 'choices;
+                }
             }
         }
     }
@@ -204,6 +223,7 @@ pub(super) fn apply(r: &mut Reader<'_>, flags: u8) -> Result<()> {
         let previous = r
             .optional()?
             .map(|v| PathBuf::from(OsString::from_vec(v.to_vec())));
+        let with_runner = flags & RUNNER != 0 && r.byte()? != 0;
         // SAFETY: the wrapper has not started any threads. The same verified
         // supervisor that supplies argv selected these compiler settings.
         unsafe {
@@ -213,7 +233,7 @@ pub(super) fn apply(r: &mut Reader<'_>, flags: u8) -> Result<()> {
                 std::env::remove_var(WRAPPER_KEY);
             }
             if flags & RUNNER != 0 {
-                if let Some(path) = &previous {
+                if let Some(path) = previous.as_ref().filter(|_| with_runner) {
                     std::env::set_var(test_history::runner_name(), runner(path));
                 } else {
                     std::env::remove_var(test_history::runner_name());

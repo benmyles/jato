@@ -1064,7 +1064,8 @@ fn dev_keeps_unselected_packages_and_rustc_reuses_unchanged_objects() {
     assert_eq!(updated.len(), 3);
     assert!(both.is_disjoint(&updated));
     assert_eq!(new.intersection(&updated).count(), 2);
-    let repeat = compile(&lib, "six");
+    // A different Cargo selection still asks for the same compilation.
+    let repeat = compile(&["build", "-p", "app", "--lib"], "six");
     assert!(repeat.contains("[app] hit"), "{repeat}");
     assert_eq!(updated, slots(&root));
     let index: serde_json::Value = serde_json::from_slice(
@@ -1284,7 +1285,7 @@ fn dev_retires_superseded_snapshots_and_compilations_on_each_edit() {
     let (_, repeat) = build(4);
     assert!(repeat.contains("[cargo] hit"), "{repeat}");
     let (_, next) = build(5);
-    assert!(next.contains("[app] hit"), "{next}");
+    assert!(next.contains("[cargo] hit"), "{next}");
 }
 
 #[cfg(target_env = "gnu")]
@@ -1312,6 +1313,7 @@ fn dev_reuses_script_outputs_and_native_tools_across_live_test_selections() {
     )
     .unwrap();
     fs::write(root.join("other/src/lib.rs"), "#[test] fn other() {}").unwrap();
+    fs::write(root.join("addend"), "0").unwrap();
     fs::write(root.join("value.inc"), "%define VALUE 39\n").unwrap();
     fs::write(root.join("value.asm"), "%include \"value.inc\"\ndb VALUE\n").unwrap();
     fs::write(root.join("extra.h"), "#define EXTRA 3\n").unwrap();
@@ -1329,6 +1331,7 @@ fn main() {
     assert!(Command::new("ar").arg("crs").arg(dir.join("libextra.a")).arg(&obj).status().unwrap().success());
     println!("cargo:rustc-link-search=native={}",dir.display());
     println!("cargo:rustc-link-lib=static=extra");
+    println!("cargo:rustc-env=ADDEND={}", std::fs::read_to_string("addend").unwrap());
     println!("cargo:rustc-env=SCRIPT_VALUE={}", env::var("SCRIPT_INPUT").unwrap());
 }"#).unwrap();
     fs::write(root.join("src/lib.rs"),r#"extern "C" { fn extra() -> i32; }
@@ -1336,7 +1339,8 @@ fn main() {
     assert_eq!(std::env::var("LD_PRELOAD").unwrap(), "::");
     assert!(std::env::var_os("JATO_STAND_INS").is_none());
     assert!(std::env::var_os("JATO_SCRIPT_DIRECT").is_none());
-    let value = include_bytes!(concat!(env!("OUT_DIR"), "/num"))[0] as i32;
+    let value = include_bytes!(concat!(env!("OUT_DIR"), "/num"))[0] as i32
+        + env!("ADDEND").parse::<i32>().unwrap();
     println!("actual {} {} {}", unsafe { extra() } + value, env!("SCRIPT_VALUE"), std::env::var("CODEX_TOOL_CALL_ID").unwrap());
 }"#).unwrap();
     commit_project(&root);
@@ -1346,6 +1350,7 @@ fn main() {
             .env("LD_PRELOAD", "::")
             .env("CODEX_TOOL_CALL_ID", id)
             .env("SCRIPT_INPUT", script)
+            .env("JATO_KEY_ENV", "SCRIPT_INPUT")
             .args([
                 "dev",
                 "test",
@@ -1372,17 +1377,21 @@ fn main() {
     let repeat = run(false, "one", "first", 42);
     assert!(repeat.contains("[script:app] hit"), "{repeat}");
     let agent = run(false, "two", "first", 42);
-    assert!(agent.contains("reused 2 of 2 native commands"), "{agent}");
+    assert!(agent.contains("[script:app] hit"), "{agent}");
+    // Only the script reads this file. Both native compilations still match.
+    fs::write(root.join("addend"), "1").unwrap();
+    let script = run(false, "two", "first", 43);
+    assert!(script.contains("reused 2 of 2 native commands"), "{script}");
     let header = root.join("value.inc");
     let time = header.metadata().unwrap().modified().unwrap();
     fs::write(&header, "%define VALUE 40\n").unwrap();
     File::open(&header).unwrap().set_modified(time).unwrap();
-    let asm = run(false, "two", "first", 43);
+    let asm = run(false, "two", "first", 44);
     assert!(asm.contains("reused 1 of 2 native commands"), "{asm}");
     fs::write(root.join("extra.h"), "#define EXTRA 4\n").unwrap();
-    let c = run(false, "two", "first", 44);
+    let c = run(false, "two", "first", 45);
     assert!(c.contains("reused 1 of 2 native commands"), "{c}");
-    let env = run(false, "two", "second", 44);
+    let env = run(false, "two", "second", 45);
     assert!(!env.contains("[script:app] hit"), "{env}");
 }
 
@@ -1409,7 +1418,7 @@ fn main() {
 }"#,
     )
     .unwrap();
-    // Only the generator knows which file and variable it uses.
+    // The caller names the generator's variable. Only the generator knows its file.
     let generator = root.join("support/pick");
     let write = |version| {
         fs::write(
@@ -1429,6 +1438,7 @@ fn main() {
         let mut cmd = jato(&root);
         cmd.env("JATO_TOOLS", "0")
             .env("CODEX_TOOL_CALL_ID", id)
+            .env("JATO_KEY_ENV", "CODEX_TOOL_CALL_ID")
             .env("JATO_LOG", "debug")
             .args(["dev", "build", "--locked"]);
         if quiet {

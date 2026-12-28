@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+pub(crate) mod environment;
 mod export;
 mod state;
 pub(crate) use export::Export;
@@ -26,7 +27,7 @@ pub(crate) fn active() -> bool {
 }
 
 /// Group successive snapshots for cleanup only. The exact recipe still
-/// decides hits, including every variable seen by Cargo and build scripts.
+/// decides hits, including the project and toolchain environment.
 /// A bind mount preserves the checkout's identity even when two worktrees
 /// see the same path. Keep different Cargo selections independent.
 pub(crate) fn build_history(job: &command::Job) -> Option<crate::scan::Digest> {

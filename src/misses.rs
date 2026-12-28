@@ -14,6 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MAX_UNITS: usize = 4096;
@@ -21,6 +22,144 @@ const MAX_BYTES: usize = 8 << 20;
 const UNKNOWN: &str = "no matching record (cold or unknown)";
 
 static SINK: OnceLock<Sink> = OnceLock::new();
+static REUSED: AtomicBool = AtomicBool::new(false);
+static OBSERVED: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+pub(crate) fn observed(name: &str) {
+    if let Ok(mut seen) = OBSERVED.lock() {
+        seen.insert(name.to_owned());
+    }
+}
+
+const PRIORITY: [&str; 5] = [
+    "CODEX_TOOL_CALL_ID",
+    "INVOCATION_ID",
+    "SHLVL",
+    "JATO_LOG",
+    "JATO_RECIPES",
+];
+const MAX_SHELL_BYTES: usize = 64 << 10;
+const MAX_SHELL_KEYS: usize = 512;
+type ShellValues = BTreeMap<String, u64>;
+
+struct Shell {
+    path: PathBuf,
+    quiet: bool,
+    values: ShellValues,
+}
+
+/// One snapshot for the whole command, including a whole build hit which
+/// never starts the unit reporter. Keep no file open while Cargo runs.
+pub(crate) fn shell(checkout_root: &Path, quiet: bool, ignored: &Env) -> impl Drop + use<> {
+    REUSED.store(false, Ordering::Relaxed);
+    Shell {
+        path: checkout_root.join("env-v1"),
+        quiet,
+        values: shell_values(ignored),
+    }
+}
+
+pub(crate) fn reused() {
+    REUSED.store(true, Ordering::Relaxed);
+}
+
+fn shell_values(ignored: &Env) -> ShellValues {
+    let extra = PRIORITY
+        .iter()
+        .filter(|_| ignored.len() > MAX_SHELL_KEYS)
+        .filter_map(|name| ignored.get_key_value(OsStr::new(name)));
+    ignored
+        .iter()
+        .take(MAX_SHELL_KEYS)
+        .chain(extra)
+        .filter_map(|(key, value)| {
+            let key = key.to_str().filter(|k| variable(k))?;
+            Some((key.to_owned(), fingerprint(value.as_bytes())))
+        })
+        .collect()
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        if let Some(warning) = shell_change(
+            &self.path,
+            &self.values,
+            self.quiet,
+            REUSED.load(Ordering::Relaxed),
+        ) {
+            command::tell("dev", warning);
+        }
+    }
+}
+
+fn shell_change(path: &Path, now: &ShellValues, quiet: bool, hit: bool) -> Option<String> {
+    let before: Option<ShellValues> = read_history(path, MAX_SHELL_BYTES);
+    if before.as_ref() == Some(now) {
+        return None;
+    }
+    let _ = write_history(path, now, MAX_SHELL_BYTES);
+    if quiet || !hit {
+        return None;
+    }
+    let before = before.filter(|v| v.len() <= MAX_SHELL_KEYS + PRIORITY.len())?;
+    let explicit = std::env::var_os("JATO_KEY_ENV").unwrap_or_default();
+    let mut changed = changed_names(now, &before);
+    if let Ok(seen) = OBSERVED.lock() {
+        changed.retain(|name| !seen.contains(*name));
+    }
+    changed.retain(|&name| {
+        // A variable still in the shell but newly set in Cargo's [env]
+        // or explicitly named by the caller is no longer ignored.
+        if !now.contains_key(name) && std::env::var_os(name).is_some() {
+            return false;
+        }
+        // In a large shell, a new key may push a name over the limit.
+        if !PRIORITY.contains(&name)
+            && ((now.len() >= MAX_SHELL_KEYS && !now.contains_key(name))
+                || (before.len() >= MAX_SHELL_KEYS && !before.contains_key(name)))
+        {
+            return false;
+        }
+        now.contains_key(name)
+            || !explicit
+                .as_bytes()
+                .split(|&b| b == b',')
+                .any(|key| key == name.as_bytes())
+    });
+    changed.sort_unstable_by_key(|&name| {
+        (
+            PRIORITY
+                .iter()
+                .position(|&key| key == name)
+                .unwrap_or(PRIORITY.len()),
+            name,
+        )
+    });
+    let mut keys = String::new();
+    let mut shown = 0;
+    for name in &changed {
+        if keys.len() + 1 + name.len() > 112 {
+            break;
+        }
+        if !keys.is_empty() {
+            keys.push(',');
+        }
+        keys.push_str(name);
+        shown += 1;
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    let more = if shown == changed.len() {
+        String::new()
+    } else {
+        format!(" (+{} more)", changed.len() - shown)
+    };
+    Some(format!(
+        "warning: cache hit despite changed shell variables {keys}{more}. To key them, set JATO_KEY_ENV={keys}"
+    ))
+}
 
 enum Sink {
     Local(Reporter),
@@ -264,6 +403,21 @@ fn variable(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+fn changed_names<'a, T: Eq>(
+    now: &'a BTreeMap<String, T>,
+    before: &'a BTreeMap<String, T>,
+) -> Vec<&'a str> {
+    let mut names = now
+        .keys()
+        .chain(before.keys())
+        .filter(|name| variable(name) && now.get(*name) != before.get(*name))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 #[derive(Serialize, Deserialize)]
 struct Inputs {
     recipe: u64,
@@ -283,6 +437,7 @@ impl Inputs {
         }
         let vars = (env.len() <= 512).then(|| {
             env.iter()
+                .filter(|(key, value)| crate::managed::environment::keyed(env, key, value))
                 .filter_map(|(key, value)| {
                     let key = key.to_str().filter(|k| variable(k))?;
                     Some((key.to_owned(), Some(fingerprint(value.as_bytes()))))
@@ -325,14 +480,8 @@ impl Inputs {
             return Some("working directory changed".into());
         }
         if let (Some(vars), Some(before)) = (&self.vars, &old.vars) {
-            let mut names = vars
-                .keys()
-                .chain(before.keys())
-                .filter(|name| variable(name) && vars.get(*name) != before.get(*name))
-                .collect::<Vec<_>>();
-            names.sort_unstable();
-            names.dedup();
-            if names.iter().any(|name| name.as_str() == "NUM_JOBS") {
+            let names = changed_names(vars, before);
+            if names.contains(&"NUM_JOBS") {
                 return Some("NUM_JOBS changed — match the Cargo jobs setting (-j)".into());
             }
             if testing
@@ -384,25 +533,38 @@ fn size(inputs: &Inputs) -> usize {
         .sum::<usize>()
 }
 
+fn read_history<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> Option<T> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > limit as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > limit {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_history(path: &Path, data: &impl Serialize, limit: usize) -> Option<()> {
+    let bytes = serde_json::to_vec(data).ok()?;
+    if bytes.len() > limit {
+        return None;
+    }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
+    file.write_all(&bytes).ok()?;
+    file.persist(path).ok()?;
+    Some(())
+}
+
 impl History {
     fn load(path: &Path) -> Option<Self> {
-        let file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_BYTES as u64 {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > MAX_BYTES {
-            return None;
-        }
-        let mut history: Self = serde_json::from_slice(&bytes).ok()?;
+        let mut history: Self = read_history(path, MAX_BYTES)?;
         if history.units.len() > MAX_UNITS || history.common.len() > 512 {
             return None;
         }
@@ -457,14 +619,7 @@ impl History {
         if !self.dirty {
             return Some(());
         }
-        let bytes = serde_json::to_vec(self).ok()?;
-        if bytes.len() > MAX_BYTES {
-            return None;
-        }
-        let mut file = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
-        file.write_all(&bytes).ok()?;
-        file.persist(path).ok()?;
-        Some(())
+        write_history(path, self, MAX_BYTES)
     }
 }
 
@@ -472,8 +627,70 @@ impl History {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_hit_with_changed_ignored_variables_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env-v1");
+        let first = shell_values(
+            &[
+                ("INVOCATION_ID".into(), "private-one".into()),
+                ("REMOVED_DIAGNOSTIC_INPUT".into(), "gone".into()),
+            ]
+            .into(),
+        );
+        let next = shell_values(
+            &[
+                ("INVOCATION_ID".into(), "private-two".into()),
+                ("ADDED_DIAGNOSTIC_INPUT".into(), "new".into()),
+                ("private\nname".into(), "invalid".into()),
+            ]
+            .into(),
+        );
+        assert!(shell_change(&path, &first, false, true).is_none());
+        let original = File::open(&path).unwrap();
+        assert!(shell_change(&path, &first, false, true).is_none());
+        assert_eq!(
+            original.metadata().unwrap().ino(),
+            path.metadata().unwrap().ino()
+        );
+        let warning = shell_change(&path, &next, false, true).unwrap();
+        assert!(
+            warning.contains("cache hit")
+                && warning.contains(
+                    "JATO_KEY_ENV=INVOCATION_ID,ADDED_DIAGNOSTIC_INPUT,REMOVED_DIAGNOSTIC_INPUT"
+                ),
+            "{warning}"
+        );
+        assert!(!warning.contains("private"));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("private"));
+        assert!(shell_change(&path, &first, false, false).is_none());
+        assert!(shell_change(&path, &first, false, true).is_none());
+        assert!(shell_change(&path, &next, true, true).is_none());
+        assert!(shell_change(&path, &next, false, true).is_none());
+    }
+
+    #[test]
+    fn many_changes_still_fit_one_line_and_include_launch_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env-v1");
+        let shell = |value: &str| {
+            let mut env: Env = (0..600)
+                .map(|i| (format!("A_{i}").into(), value.into()))
+                .collect();
+            env.extend(PRIORITY.map(|name| (OsString::from(name), OsString::from(value))));
+            shell_values(&env)
+        };
+        assert!(shell_change(&path, &shell("private-old"), false, false).is_none());
+        let warning = shell_change(&path, &shell("private-new"), false, true).unwrap();
+        assert_eq!(warning.lines().count(), 1);
+        assert!(warning.len() < 400 && warning.contains("more"), "{warning}");
+        assert!(warning.contains(&PRIORITY.join(",")), "{warning}");
+        assert!(!warning.contains("private"));
+    }
+
     fn event(recipe: u8, env: &[(&str, &str)]) -> Event {
-        let environment = env.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+        let mut environment: Env = env.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+        environment.insert("JATO_KEY_ENV".into(), "TOKEN,TEST_TOKEN,NUM_JOBS".into());
         Event {
             key: 1,
             name: "library".into(),

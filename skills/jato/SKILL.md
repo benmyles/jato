@@ -74,7 +74,7 @@ can refer to a target replaced by the next dev command.
 
 **A dev skip means previously passed.** Jato records successful test
 executable invocations separately from compiled code. It can skip a match
-with the same binary, arguments, environment and observed inputs. A
+with the same binary, arguments, keyed environment and observed inputs. A
 filtered pass covers its filter only. A build with `--no-run` supplies no
 pass. Time, randomness and other external state can defeat this shortcut.
 
@@ -97,6 +97,14 @@ request. On a miss, `gave rustc the previous dev session` means rustc
 can check its saved work. Keep the same build environment. Use a separate
 `JATO_CACHE_DIR` and an isolated target for clean comparisons.
 
+**Dev ignores inherited shell variables in cache keys by default.**
+This includes scripts, compilers and cached test passes. Cargo-generated
+settings, toolchain settings, Cargo `[env]`, compiler environment
+dependencies and `cargo:rerun-if-env-changed` still count. For other
+inputs such as a runtime test mode, use `JATO_KEY_ENV=APP_MODE,REGION`
+consistently. Without a declaration a hit can reuse an old result despite
+a changed value. A warning names changed shell keys once per command.
+
 Dev leaves inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
 `JATO_RECIPES` out of managed compiler launches. Cargo, build scripts
 and live tests keep them. If code needs one during compilation, include
@@ -110,7 +118,7 @@ hits and offers of saved rustc state.
 
 A `[build_script_build] hit` reuses the compiled script. A
 `[script:PACKAGE] hit` restores its outputs and Cargo directives. A new
-tool-call ID can require running the script while its C and NASM
-commands still hit. Check the native reuse count with `JATO_LOG=debug`.
+tool-call ID alone can reuse both. When the script runs again, its C
+and NASM commands can still hit. Check the native reuse count with `JATO_LOG=debug`.
 Keep the same Cargo jobs setting across invocations when possible.
 Changing it changes `NUM_JOBS` for scripts and their tools.

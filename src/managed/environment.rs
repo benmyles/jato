@@ -1,0 +1,183 @@
+//! Managed builds take the project and toolchain environment as inputs.
+//! Compare against the actual launcher so Cargo and build scripts can
+//! add their own settings without needing another list of variable names.
+use crate::{command, facts, manifest::Env};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::OnceLock;
+
+static SHELL: OnceLock<Env> = OnceLock::new();
+
+fn toolchain(name: &[u8]) -> bool {
+    if matches!(
+        name,
+        b"JATO_LOG" | b"JATO_RECIPES" | b"JATO_WHY_RUN" | b"JATO_TEST_STATS"
+    ) {
+        return false;
+    }
+    if matches!(
+        name,
+        b"PATH"
+            | b"CARGO"
+            | b"NUM_JOBS"
+            | b"MAKEFLAGS"
+            | b"MFLAGS"
+            | b"RUSTDOC"
+            | b"RUSTC_WRAPPER"
+            | b"RUSTC_WORKSPACE_WRAPPER"
+            | b"RUSTUP_HOME"
+            | b"RUSTFLAGS"
+            | b"RUSTDOCFLAGS"
+            | b"LANGUAGE"
+    ) || [b"JATO_".as_slice(), b"CARGO_", b"LD_", b"DYLD_"]
+        .iter()
+        .any(|p| name.starts_with(p))
+        || facts::keyed(name)
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if !matches!(
+        name,
+        b"CI" | b"NO_COLOR" | b"CLICOLOR" | b"CLICOLOR_FORCE" | b"TZ"
+    ) && crate::scripts_cache::script_keyed_env(name)
+    {
+        return true;
+    }
+    false
+}
+
+/// The value of a name explicitly set in Cargo's [env] matters even if
+/// Cargo would use an equal value inherited from the shell.
+fn explicit(text: &str, shell: &mut Env) -> Option<()> {
+    let table = text.parse::<toml::Table>().ok()?;
+    if table.contains_key("include") {
+        return None;
+    }
+    if let Some(values) = table.get("env") {
+        for name in values.as_table()?.keys() {
+            shell.remove(OsStr::new(name));
+        }
+    }
+    Some(())
+}
+
+fn original(cwd: &Path, args: &[OsString]) -> Option<Env> {
+    let mut shell: Env = std::env::vars_os()
+        .filter(|(name, _)| !toolchain(name.as_bytes()))
+        .collect();
+    for dir in crate::cargo_config_dirs(cwd) {
+        if let Some((_, text)) = crate::read_cargo_config(&dir).ok()? {
+            explicit(&text, &mut shell)?;
+        }
+    }
+    let mut args = args.iter().take_while(|s| *s != "--");
+    while let Some(arg) = args.next() {
+        let (name, value) = crate::cargo_option(arg);
+        if name == b"--config" {
+            let setting = value.or_else(|| args.next().map(OsString::as_os_str))?;
+            explicit(setting.to_str()?, &mut shell)?;
+        } else if crate::takes_value(arg) {
+            args.next();
+        }
+    }
+    if let Some(names) = std::env::var_os("JATO_KEY_ENV") {
+        for name in names.as_bytes().split(|b| *b == b',') {
+            shell.remove(OsStr::from_bytes(name));
+        }
+    }
+    Some(shell)
+}
+
+pub(crate) fn start(cwd: &Path, args: &[OsString]) -> &'static Env {
+    // Unknown settings cannot prove that a variable is just ambient.
+    SHELL.get_or_init(|| original(cwd, args).unwrap_or_default())
+}
+
+pub(crate) fn keyed(env: &Env, name: &OsStr, value: &OsStr) -> bool {
+    // The socket is transport, including when a live script has a
+    // separate supervisor. A caller can explicitly ask to key it too.
+    (name != "JATO_SESSION"
+        && SHELL
+            .get()
+            .and_then(|shell| shell.get(name))
+            .is_none_or(|v| v != value))
+        || command::declares_env_name(env, name.as_bytes())
+}
+
+pub(crate) fn inputs(env: &Env) -> impl Iterator<Item = (&OsString, &OsString)> {
+    env.iter().filter(|(k, v)| keyed(env, k, v))
+}
+
+// The supervisor is the only process that saw the original environment.
+// Its script and test observers inherit the decision, never the values.
+// An override in either child stays a real input.
+#[cfg(target_os = "linux")]
+pub(crate) fn send(w: &mut crate::wire::Writer) {
+    let shell = SHELL.get();
+    w.number(shell.map_or(0, Env::len) as u64);
+    for (name, value) in shell.into_iter().flatten() {
+        w.bytes(name.as_bytes());
+        w.0.extend_from_slice(blake3::hash(value.as_bytes()).as_bytes());
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn receive(r: &mut crate::wire::Reader<'_>, env: &Env) -> anyhow::Result<()> {
+    let mut shell = Env::new();
+    for _ in 0..r.count()? {
+        let name = OsStr::from_bytes(r.bytes()?);
+        let expected = r.digest()?;
+        if let Some(value) = env.get(name)
+            && blake3::hash(value.as_bytes()).as_bytes() == &expected
+        {
+            shell.insert(name.to_owned(), value.clone());
+        }
+    }
+    let _ = SHELL.set(shell);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shell_metadata_is_separate_from_cargo_and_toolchain_settings() {
+        for name in [
+            "INVOCATION_ID",
+            "CODEX_TOOL_CALL_ID",
+            "SHLVL",
+            "JATO_LOG",
+            "JATO_RECIPES",
+            "DYNAMIC_LABEL",
+            "TERM",
+        ] {
+            assert!(!toolchain(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "RUSTFLAGS",
+            "CC",
+            "AR",
+            "PATH",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "RUSTUP_TOOLCHAIN",
+            "CARGO_PROFILE_DEV_DEBUG",
+            "CARGO_CFG_TARGET_OS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "NUM_JOBS",
+            "JATO_KEY_ENV",
+        ] {
+            assert!(toolchain(name.as_bytes()), "{name}");
+        }
+        let mut shell: Env = [
+            ("SETTING".into(), "same".into()),
+            ("OTHER".into(), "unused".into()),
+        ]
+        .into();
+        explicit("[env]\nSETTING='same'", &mut shell).unwrap();
+        assert_eq!(shell.len(), 1);
+        assert!(shell.contains_key(OsStr::new("OTHER")));
+    }
+}

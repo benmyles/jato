@@ -95,6 +95,15 @@ per miss to stderr, for example `jato [app] miss: src/main.rs changed`.
 Use `-q` to suppress these lines. Use `JATO_LOG=debug` to see hits and
 `gave rustc the previous dev session`. See [miss explanations](docs/managed.md#miss-explanations)
 for how Jato compares requests and protects environment values.
+
+**Dev cache keys ignore inherited shell variables by default.** This
+applies to whole builds, compilers, native tools, build scripts and
+test passes. Cargo-generated settings, toolchain settings and explicit
+project inputs still count. Use `JATO_KEY_ENV=APP_MODE,REGION` every
+time if those variables affect a build or test. Without a declaration,
+changing a shell variable can reuse a stale result. A warning lists
+changed names when Jato gets a hit. See [environment inputs](docs/managed.md#environment-inputs).
+
 Dev omits inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
 `JATO_RECIPES` from compiler launches. List any of these needed at
 compile time in `JATO_KEY_ENV`, separated by commas. Cargo, build scripts
@@ -113,7 +122,7 @@ to tune the limits and how rollback works.
 ## What a skipped test means
 
 Cargo still selects the test executables. Jato remembers a successful
-execution of a particular binary with its arguments, environment and
+execution of a particular binary with its arguments, keyed environment and
 observed inputs. When a match is found, it reports the skip on stderr.
 
 ```text

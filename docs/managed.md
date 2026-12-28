@@ -84,7 +84,7 @@ its normal stream of messages and generation-scoped artifact paths.
 On GNU/Linux x86-64 and AArch64, dev links a small startup routine into
 Cargo's build scripts. It hands the invocation to Jato without loading
 a library into live tests or programs. A script can be answered only
-when its executable, arguments, directory, environment, umask and observed
+when its executable, arguments, directory, keyed environment, umask and observed
 inputs match. Passing scripts whose effects can be reproduced inside
 `OUT_DIR` can supply generated files, diagnostics and Cargo directives.
 Use `JATO_CACHE_SCRIPTS=0` to disable this in dev.
@@ -96,11 +96,37 @@ when the script runs again requires a supported tool on `PATH`.
 Unexpected effects or incomplete observation leave the command to run.
 
 The compiler of a script, the script itself and the native tools it
-starts have separate records. A change of `CODEX_TOOL_CALL_ID` reaches
-the script and can require it to run. A NASM, C or C++ command found
+starts have separate records. A change of `CODEX_TOOL_CALL_ID` alone
+can reuse all three. A NASM, C or C++ command found
 through `PATH` can still hit if its own inputs match. These tools follow
 the same launch-variable policy as rustc. Set `JATO_TOOLS=0` to disable
 individual native tool caching. A script can still use a complete record.
+
+## Environment inputs
+
+Dev leaves inherited shell variables out of cache keys by default,
+including for cached tests. The same rule applies to a whole build,
+a compiler, a build script and the tools it starts. Jato compares the
+environment at launch with the one the child received. Cargo-generated
+settings, changes made by scripts, Cargo `[env]` names, toolchain inputs
+such as `RUSTFLAGS`, `PATH`, `CC` and `LD_PRELOAD`, and names declared
+in `JATO_KEY_ENV` remain inputs. If Jato cannot read the Cargo settings
+it keeps the full environment. Cargo mode retains its own input rules.
+
+Jato checks rustc's recorded `env!` and `option_env!` dependencies and
+a script's `cargo:rerun-if-env-changed=NAME` declarations. Set
+`JATO_KEY_ENV=NAME,OTHER` for other project inputs, including values
+queried at runtime by a test, procedural macro, script or helper. Set
+it consistently for the project. Otherwise, a change can reuse old
+code, generated files or a test pass. Use `JATO_CACHE_TESTS=0` to
+require live dev tests. Programs and live tests keep the caller's values.
+
+When Jato reuses a result after ignored shell settings change, it warns
+once on stderr with the changed names and the opt-in syntax. The
+comparison is against the preceding dev command in the checkout. It
+stores fingerprints and names only, and bounds long lists. Quiet mode
+suppresses the warning. A hit does not establish that the project is
+independent of every variable.
 
 ## Miss explanations
 
@@ -115,8 +141,8 @@ hits. Use `-q` for quiet output and `JATO_LOG=debug` for the hit trace.
 On a miss, Jato can compare the request with a bounded history kept
 under the checkout lock. It records fingerprints of arguments and
 values, with variable names for comparison. Up to 4,096 descriptions
-fit in a file capped at 8 MiB. A hit needs no history lookup, and the
-history can never supply a cache hit.
+fit in a file capped at 8 MiB. A separate small snapshot compares shell settings once per command.
+Neither file can authorize reuse.
 
 ## Incremental compilation and cleanup
 
@@ -126,7 +152,7 @@ Cargo controls incremental compilation for explicit profiles. Setting
 On a miss, Jato clones a finished session into Cargo's incremental
 directory only for a matching compiler command in the same checkout.
 Rustc checks the original session against the current sources. Changes
-to the compiler, flags or compiler environment require a new session.
+to the compiler, flags or keyed environment require a new session.
 
 The checkout lock covers a small index of private sessions. A successful
 generation publishes its index with the target. The index carries forward
@@ -170,17 +196,15 @@ target directories and explicit output overrides.
 ## Private and shared evidence
 
 A dev recipe includes the actual command, working directory, executable
-identity, environment and creation mask. Jato removes the shell's
+identity, keyed environment and creation mask. Jato removes the shell's
 previous directory from the shared build's environment and sets `PWD`
 to the directory Cargo sees. For managed compilations it removes
 `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and `JATO_RECIPES` when their
 values match the caller's. Cargo and build scripts can supply different
 values. To pass an inherited value through to the compiler, name it in
 `JATO_KEY_ENV`, for example `JATO_KEY_ENV=SHLVL,CODEX_TOOL_CALL_ID`.
-The complete compiler environment still counts, even for a macro that
-reads a variable without telling rustc. Cargo, build scripts, programs
-and tests retain the original values. A changed value can still invalidate
-a whole build or test pass. Reuse requires matching observations, including
+Cargo, build scripts, programs and tests retain the original values.
+Declare any that affect their results. Reuse requires matching observations, including
 missing names, directory listings and file contents. A network connection,
 an incomplete observation or an output outside the private target rules
 out recording the build.
@@ -192,7 +216,9 @@ and the launched compiler. During an upgrade an earlier compiler request
 can still match when the earlier executable name belongs to this same
 installation, remains available under a lease and reproduces the
 compiler environment. The ordinary input checks still apply. If the
-earlier name is unavailable, Jato may need to compile again. Build
+earlier name or its original environment is unavailable, Jato may need
+to compile again. Old literal keys cannot be recovered from an unknown
+random identifier. Build
 scripts compiled before the native tool observer require a new link
 input when that observer is enabled.
 
