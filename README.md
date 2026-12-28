@@ -84,6 +84,11 @@ can come straight from the cache. The changed library and the application
 can compile again. A failed command leaves the previous successful private
 build available.
 
+After an install, dev can still restore a whole build recorded with a
+previous [leased Jato executable](docs/managed.md#private-and-shared-evidence).
+The earlier image must still be available and the recorded inputs must
+match. A project that watches `RUSTC_WRAPPER` can require a fresh build.
+
 The default dev profile enables incremental compilation for workspace
 crates. Each checkout keeps finished rustc sessions across edits and
 package changes. Cargo starts with an empty target. On a compiler miss,

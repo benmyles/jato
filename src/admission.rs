@@ -79,19 +79,61 @@ fn program(request: &Request) -> Option<PathBuf> {
     manifest::which(&request.program, &dirs)
 }
 
-/// Keep the old literal encoding available only to verify earlier units.
-/// The program and all non-environment inputs have the same representation.
-pub(crate) fn recipe(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8]) -> Option<Digest> {
-    let mut hash = prefix(job, epoch, mask, salt, cpu)?;
-    field(&mut hash, command::DEV_EPOCH);
-    for (name, value) in crate::managed::environment::inputs(&job.request.env) {
-        field(&mut hash, name.as_bytes());
-        field(&mut hash, value.as_bytes());
+/// The environment is the last part of the key. Keep the verified
+/// prefix during a dev build lookup so trying older wrapper paths
+/// never requires reading the Cargo executable a second time.
+#[derive(Clone)]
+pub(crate) struct Prefix(blake3::Hasher);
+
+impl Prefix {
+    pub(crate) fn recipe(self, job: &Job) -> Digest {
+        self.with_environment(job, None)
     }
-    Some(*hash.finalize().as_bytes())
+
+    fn with_environment(self, job: &Job, wrapper: Option<&OsStr>) -> Digest {
+        let mut hash = self.0;
+        field(&mut hash, command::DEV_EPOCH);
+        for (name, value) in crate::managed::environment::inputs(&job.request.env) {
+            field(&mut hash, name.as_bytes());
+            if let Some(path) = wrapper
+                && name == "RUSTC_WRAPPER"
+            {
+                field(&mut hash, path.as_bytes());
+            } else {
+                field(&mut hash, value.as_bytes());
+            }
+        }
+        *hash.finalize().as_bytes()
+    }
+
+    /// Only Jato's own Cargo launcher may vary. The real request, including
+    /// the environment checked against the manifest, stays unchanged. These
+    /// keys can locate a snapshot, never start an earlier executable.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn earlier_builds(&self, job: &Job) -> Vec<(PathBuf, Digest)> {
+        let env = &job.request.env;
+        let Some(current) = crate::install_lock::image() else {
+            return Vec::new();
+        };
+        if job.scope != Scope::Build
+            || env
+                .get(OsStr::new("RUSTC_WRAPPER"))
+                .is_none_or(|p| p != current)
+            || command::declares_env_name(env, b"RUSTC_WRAPPER")
+        {
+            return Vec::new();
+        }
+        crate::install_lock::previous_images()
+            .into_iter()
+            .map(|path| {
+                let key = self.clone().with_environment(job, Some(path.as_os_str()));
+                (path, key)
+            })
+            .collect()
+    }
 }
 
-fn prefix(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8]) -> Option<blake3::Hasher> {
+pub(crate) fn prefix(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8]) -> Option<Prefix> {
     let request = &job.request;
     let mut hash = blake3::Hasher::new_derive_key("jato managed command v1");
     field(&mut hash, epoch.as_bytes());
@@ -117,9 +159,10 @@ fn prefix(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8]) -> Option<
     for arg in &request.args {
         field(&mut hash, arg.as_bytes());
     }
-    Some(hash)
+    Some(Prefix(hash))
 }
 
+/// The literal encoding remains available only to verify earlier units.
 pub(crate) fn literal(
     job: &Job,
     epoch: &str,
@@ -127,7 +170,7 @@ pub(crate) fn literal(
     salt: &[u8],
     cpu: &[u8],
 ) -> Option<Digest> {
-    let mut hash = prefix(job, epoch, mask, salt, cpu)?;
+    let Prefix(mut hash) = prefix(job, epoch, mask, salt, cpu)?;
     let request = &job.request;
     hash.update(&(request.env.len() as u64).to_le_bytes());
     for (name, value) in &request.env {
@@ -156,6 +199,10 @@ mod tests {
             spare: false,
         };
         Job::build(request, "cargo", Roots::default(), vec![])
+    }
+
+    fn recipe(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8]) -> Option<Digest> {
+        Some(prefix(job, epoch, mask, salt, cpu)?.recipe(job))
     }
 
     fn key(job: &Job) -> Digest {

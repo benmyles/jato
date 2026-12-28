@@ -2006,9 +2006,9 @@ impl Job {
         }
     }
 
-    fn exact_recipe(&self, mask: u32) -> Option<Digest> {
+    fn exact_prefix(&self, mask: u32) -> Option<admission::Prefix> {
         let native = (self.facts.native_cpu || self.scope == Scope::Build).then(cpu);
-        admission::recipe(
+        admission::prefix(
             self,
             self.epoch(),
             mask,
@@ -2037,14 +2037,27 @@ impl Job {
 
     /// Recheck the requested executable on lookup and again after execution.
     /// An unresolved executable may run, but cannot give or take a result.
-    fn admits(&self, recipe: &Digest) -> bool {
-        !admission::exact_only() || self.exact_recipe(umask()).as_ref() == Some(recipe)
+    fn admits(&self, recipe: &Digest, cache: Option<&mut LookupCache>) -> bool {
+        if !admission::exact_only() {
+            return true;
+        }
+        let Some(prefix) = self.exact_prefix(umask()) else {
+            return false;
+        };
+        let Some(cache) = cache else {
+            return prefix.recipe(self) == *recipe;
+        };
+        cache.dev_prefix = (prefix.clone().recipe(self) == *recipe).then(|| Box::new(prefix));
+        cache.dev_prefix.is_some()
     }
 
     fn recipe_and(&self, mask: u32, env_mode: RecipeEnv, mut said: Option<&mut Vec<u8>>) -> Digest {
         if admission::exact_only() {
             // An unavailable identity is rejected by admits() at both gates.
-            let recipe = self.exact_recipe(mask).unwrap_or_default();
+            let recipe = self
+                .exact_prefix(mask)
+                .map(|p| p.recipe(self))
+                .unwrap_or_default();
             if let Some(said) = said {
                 let _ = writeln!(said, "managed {}", blake3::Hash::from(recipe));
             }
@@ -4352,6 +4365,7 @@ impl CachedManifest {
 /// build manifests are decoded once and unchanged inputs are stat'd once.
 #[derive(Default)]
 pub struct LookupCache {
+    dev_prefix: Option<Box<admission::Prefix>>,
     pub(crate) miss: Option<String>,
     candidates: Option<Vec<crate::cas::Candidate>>,
     manifests: HashMap<Digest, CachedManifest>,
@@ -4757,7 +4771,11 @@ fn lookup(
     recipe: &Digest,
     mut lookup: Lookup<'_>,
 ) -> Result<Option<(Outcome, Manifest)>> {
-    if !job.admits(recipe) {
+    let build = match &mut lookup {
+        Lookup::Build(cache) => Some(&mut **cache),
+        Lookup::Unit(_) => None,
+    };
+    if !job.admits(recipe, build) {
         if admission::exact_only() {
             lookup.reason(Some("program changed or could not be verified".into()));
         } else {
@@ -5193,6 +5211,37 @@ fn append_earlier_units(
     Ok(())
 }
 
+/// Hold the old wrapper names through verification and restore. The
+/// current Cargo request supplies all environment and file checks.
+fn earlier_managed(
+    job: &Job,
+    store: &Store,
+    recipe: &Digest,
+    out: &mut Vec<UnitCandidate>,
+    build: Option<&LookupCache>,
+) -> Result<Vec<std::fs::File>> {
+    if build.is_none() {
+        append_earlier_units(job, store, recipe, &[], out)?;
+        return Ok(Vec::new());
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(prefix) = build.and_then(|cache| cache.dev_prefix.as_deref()) {
+        let mask = umask();
+        let mut leases = Vec::new();
+        for (image, key) in prefix.earlier_builds(job) {
+            let records = store.candidates(&key)?;
+            if !records.is_empty()
+                && let Some(lease) = crate::install_lock::hold_previous(&image)
+            {
+                leases.push(lease);
+                out.extend(records.into_iter().map(|record| (mask, key, record)));
+            }
+        }
+        return Ok(leases);
+    }
+    Ok(Vec::new())
+}
+
 fn search(
     job: &Job,
     store: &mut Store,
@@ -5218,7 +5267,8 @@ fn search(
     let own_mask = umask();
     // Dev uses only the caller's umask. Defer even computing the earlier
     // recipe keys until we have exhausted this command's current records.
-    let mut earlier = !tree && admission::exact_only();
+    let mut earlier = admission::exact_only();
+    let mut _leases;
     let mut candidates = if tree {
         let found = if let Some(cached) = cache.as_ref().and_then(|c| c.candidates.as_ref()) {
             cached.clone()
@@ -5237,7 +5287,7 @@ fn search(
         unit_candidates(job, store, recipe)?
     };
     if earlier && candidates.is_empty() {
-        append_earlier_units(job, store, recipe, &[], &mut candidates)?;
+        _leases = earlier_managed(job, store, recipe, &mut candidates, cache.as_deref())?;
         earlier = false;
     }
     // For someone finding out why two commands were not the same one:
@@ -5375,7 +5425,7 @@ fn search(
         // an earlier one still holds. Keep the first mismatch for reporting.
         // If an archive is pending, retry the current records once it lands.
         if idx == candidates.len() && earlier && wait_rlibs.is_empty() {
-            append_earlier_units(job, store, recipe, &[], &mut candidates)?;
+            _leases = earlier_managed(job, store, recipe, &mut candidates, cache.as_deref())?;
             earlier = false;
         }
         let Some((from_mask, cand_recipe, candidate)) = candidates.get(idx) else {
@@ -5927,7 +5977,7 @@ fn search(
             job.explain("restored the complete build");
             explain_kept(job, candidate);
             store.keep_here(&candidate.key);
-            note_build(&job.roots, recipe, &candidate.key);
+            note_build(&job.roots, cand_recipe, &candidate.key);
             let finished = Instant::now();
             let finalize = finished.duration_since(files_ready);
             let other = finished
@@ -19229,7 +19279,7 @@ fn record(
         timing.tool_decline = crate::stamps::Counter::tool_declined_incomplete;
         return Err(why.clone());
     }
-    if !job.admits(recipe) {
+    if !job.admits(recipe, None) {
         return Err(format!(
             "could not verify the program {} was unchanged",
             Path::new(&job.request.program).display()

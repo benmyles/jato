@@ -259,7 +259,17 @@ an incomplete observation or an output outside the private target rules
 out recording the build.
 
 Each Cargo process uses a leased Jato executable so an installation
-cannot change its helpers mid-build. New managed compiler requests omit
+cannot change its helpers mid-build. On a whole-build miss, dev checks
+up to eight recent images of the same installation. Only Jato's own
+`RUSTC_WRAPPER` name can differ in this lookup. Jato holds a lease on
+each matching prior image and verifies the record against the original
+command key and the current inputs. It never starts the older Jato.
+An explicit `JATO_KEY_ENV=RUSTC_WRAPPER` prevents this lookup. A script
+watching the wrapper with `cargo:rerun-if-env-changed` still sees the
+change. A missing image or a failed check leaves planning to the current
+Cargo and its individual compiler results.
+
+New managed compiler requests omit
 Jato's private wrapper and test runner names from both the cache key
 and the launched compiler. During an upgrade an earlier compiler request
 can still match when the earlier executable name belongs to this same

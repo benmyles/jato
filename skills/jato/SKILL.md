@@ -136,3 +136,7 @@ tool-call ID alone can reuse both. When the script runs again, its C
 and NASM commands can still hit. Check the native reuse count with `JATO_LOG=debug`.
 Keep the same Cargo jobs setting across invocations when possible.
 Changing it changes `NUM_JOBS` for scripts and their tools.
+
+After a Jato update, keep the same command and cache. Dev can reuse
+whole builds from recent verified installations. If Cargo has to plan
+again, check the individual compiler hits before assuming a cold build.

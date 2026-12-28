@@ -144,6 +144,66 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
     assert!(trace.contains("[sample] hit"), "{trace}");
 }
 
+#[test]
+fn replacing_jato_rechecks_the_whole_compile_only_test_build() {
+    let temp = project(r#"#[test] fn read() { assert!(!env!("GENERATED").is_empty()); }"#);
+    let root = temp.path();
+    let flag = root.join("project/flag");
+    fs::write(&flag, "plain").unwrap();
+    fs::write(
+        root.join("project/build.rs"),
+        r#"fn main() {
+    let mut value = std::fs::read_to_string("flag").unwrap();
+    if value == "watch" {
+        println!("cargo:rerun-if-env-changed=RUSTC_WRAPPER");
+        value = std::env::var("RUSTC_WRAPPER").unwrap();
+    }
+    println!("cargo:rustc-env=GENERATED={value}");
+}"#,
+    )
+    .unwrap();
+    let current = Path::new(env!("CARGO_BIN_EXE_jato"));
+    let earlier = std::env::var_os("JATO_TEST_BUILD_EARLIER").map(PathBuf::from);
+    // Create Cargo's home and lockfile before the measured build.
+    run(Command::new(env!("CARGO"))
+        .current_dir(root.join("project"))
+        .env("CARGO_HOME", root.join("cargo"))
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .args(["generate-lockfile", "--offline"]));
+    let build = || {
+        run(installed(root).env("JATO_WHOLE_BUILDS", "1").args([
+            "test",
+            "--locked",
+            "--no-run",
+            "--workspace",
+            "--tests",
+        ]))
+        .1
+    };
+    replace(root, earlier.as_deref().unwrap_or(current));
+    let first = build();
+    assert!(first.contains("[cargo] stored"), "{first}");
+    replace(root, current);
+    let restored = build();
+    assert!(
+        restored.contains("[cargo] hit") && !restored.contains("[rustc]"),
+        "{restored}"
+    );
+
+    // The script read this file without naming it in a rerun directive.
+    fs::write(&flag, "watch").unwrap();
+    let edit = build();
+    assert!(miss(&edit, "cargo").contains("flag"), "{edit}");
+    assert!(edit.contains("[cargo] stored"), "{edit}");
+    replace(root, current);
+    let watched = build();
+    assert!(
+        miss(&watched, "cargo").contains("RUSTC_WRAPPER"),
+        "{watched}"
+    );
+    assert!(watched.contains("[sample] miss:"), "{watched}");
+}
+
 #[cfg(target_env = "gnu")]
 #[test]
 fn replacing_jato_rechecks_and_keeps_build_script_outputs() {

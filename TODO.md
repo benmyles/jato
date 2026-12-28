@@ -16,6 +16,7 @@ records measurements and reproducible seeds.
 - [x] Recheck earlier script results across installation and delay live compiler misses for unfinished upstream archives.
 - [x] Check build-script results in both package roles and keep test history settings out of compile-only builds.
 - [x] Reuse a verified older compiler result after a launcher change or an intervening build with a different dependency.
+- [x] Try complete dev builds across installs and respect project inputs that watch the wrapper.
 - [x] Keep runtime assignments in test history and bound repeated file observations separately from distinct paths.
 - [ ] Measure how often a second oversized selection displaces recently edited crates under the checkout limit.
 - [ ] Measure an entire large workspace across consecutive edits and worktrees.

@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-27 · Complete dev builds across an install
+
+An unchanged one-job workspace test with `--locked --no-run --workspace
+--tests` missed on `RUSTC_WRAPPER` after replacing ad256bd with 6f413b9.
+Both executables used verified private images, but only compiler and
+script lookups considered the previous name.
+
+Dev now checks recent names from the same installation after a whole
+miss. In private upgrades from ad256bd the complete test build hit with
+and without a build script. The JSON run restored 38 outputs and marked
+the same artifacts fresh. An edit to a file the script read made Cargo
+plan again. Watching `RUSTC_WRAPPER` or including it in `JATO_KEY_ENV`
+also prevented reuse.
+
 ## 2026-12-27 · Test environments and returning to an earlier selection
 
 The native test runner receives `--test-env` settings over the supervisor
