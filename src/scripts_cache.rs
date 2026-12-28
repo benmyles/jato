@@ -1758,11 +1758,8 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
         // not pass it to build scripts, their probes or nested Cargos.
         let runner = crate::test_history::runner_name();
         if let Some(value) = vars.get(OsStr::new(&runner))
-            && crate::install_lock::executable().is_ok_and(|path| {
-                let mut expected = path.into_os_string();
-                expected.push(" __dev_test");
-                *value == expected
-            })
+            && crate::install_lock::executable()
+                .is_ok_and(|path| crate::test_history::owns_runner(&path, value))
             && !command::declares_env_name(&vars, runner.as_bytes())
         {
             vars.remove(OsStr::new(&runner));

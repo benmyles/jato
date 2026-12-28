@@ -494,7 +494,7 @@ impl Inputs {
                 })
             {
                 return Some(format!(
-                    "{name} changed — if test-only, set it in the test runner"
+                    "{name} changed — if test-only, use --test-env {name}=VALUE"
                 ));
             }
             if let Some(first) = names.first() {
@@ -726,10 +726,7 @@ mod tests {
         assert!(history.explain(first(), true).is_none());
         assert!(history.explain(first(), true).is_none());
         let hint = history.explain(next(), true).unwrap();
-        assert!(
-            hint.contains("TEST_TOKEN") && hint.contains("test runner"),
-            "{hint}"
-        );
+        assert!(hint.contains("--test-env TEST_TOKEN=VALUE"), "{hint}");
         assert!(!hint.contains("private"));
         assert_eq!(
             history.explain(first(), false).unwrap(),

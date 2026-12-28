@@ -75,7 +75,10 @@ fn address(name: &OsStr) -> io::Result<SocketAddr> {
 
 /// The runner starts after Cargo prepared the environment. Only the
 /// supervisor knows which of these values came from the outer shell.
-pub(crate) fn test_environment(env: &Env) -> Result<UnixStream> {
+pub(crate) fn test_environment(
+    env: &Env,
+    explicit: bool,
+) -> Result<(UnixStream, crate::test_history::Runtime)> {
     let socket = std::env::var_os("JATO_SESSION").context("no test supervisor")?;
     let mut stream = UnixStream::connect_addr(&address(&socket)?)?;
     anyhow::ensure!(wire::same_user(&stream), "different test supervisor");
@@ -83,8 +86,10 @@ pub(crate) fn test_environment(env: &Env) -> Result<UnixStream> {
     w.number(std::process::id().into());
     wire::send(&mut stream, &w.0)?;
     let reply = wire::receive(&mut stream)?;
-    crate::managed::environment::receive(&mut Reader(&reply), env)?;
-    Ok(stream)
+    let mut r = Reader(&reply);
+    crate::managed::environment::receive(&mut r, env)?;
+    let settings = crate::test_history::Runtime::receive(&mut r, explicit)?;
+    Ok((stream, settings))
 }
 
 // ---- the wrapper's side ---------------------------------------------------
@@ -1160,6 +1165,25 @@ impl Server {
         cargo.then_some(parent)
     }
 
+    // Cargo starts a unit test runner directly. For a doctest the same
+    // runner is started by the toolchain's rustdoc under the outer Cargo.
+    fn test_parent(&self, pid: u32) -> bool {
+        if self
+            .cargo_parent(pid)
+            .is_some_and(|p| self.selected_by_caller(p))
+        {
+            return true;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let Some(doc) = observe::parent(pid) else {
+            return false;
+        };
+        observe::parent(doc) == Some(self.cargo)
+            && std::fs::read_link(format!("/proc/{}/exe", self.cargo))
+                .and_then(|path| path.with_file_name("rustdoc").metadata())
+                .is_ok_and(|meta| observe::running(doc) == Some((meta.dev(), meta.ino())))
+    }
+
     fn accept(self: &Arc<Self>, listener: UnixListener) -> std::thread::JoinHandle<()> {
         let server = Arc::clone(self);
         std::thread::spawn(move || {
@@ -1256,12 +1280,11 @@ impl Server {
             REQ_TEST_ENV
                 if crate::managed::active()
                     && observe::runs_this_jato(peer)
-                    && self
-                        .cargo_parent(peer)
-                        .is_some_and(|p| self.selected_by_caller(p)) =>
+                    && self.test_parent(peer) =>
             {
                 let mut w = Writer(Vec::new());
                 crate::managed::environment::send(&mut w);
+                crate::test_history::Runtime::send(&mut w);
                 wire::send(&mut stream, &w.0)?;
                 if wire::receive(&mut stream).is_ok_and(|reply| reply == [HIT]) {
                     crate::misses::reused();

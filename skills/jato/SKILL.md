@@ -88,6 +88,14 @@ To repeat a dev test live with normal output capture, use
 This bypasses both lookup and recording of test passes. Older 0.23
 builds ignore the setting. Use `jato dev test -- --nocapture` there.
 
+For a runtime setting such as a language, check that `jato --help` lists
+`--test-env`. Use `jato dev test --test-env APP_LANGUAGE=de` and repeat
+the option before `--` for other settings. This keys only test passes.
+It needs the native runner without `--config`, `--target` or `--no-run`.
+Keep secrets out of command lines. Doctests and uncaptured tests still
+run live. If debug output reports a test observation limit, split the
+selection into smaller filters and account for every test.
+
 Unoptimized code can use more stack per call. For a stack overflow,
 repeat the same selection live with and without `--cargo-profile`.
 Keep the source, toolchain and thread count fixed for the comparison.
@@ -102,7 +110,7 @@ can check its saved work. Keep the same build environment. Use a separate
 This includes scripts, compilers and cached test passes. Cargo-generated
 settings, toolchain settings, Cargo `[env]`, compiler environment
 dependencies and `cargo:rerun-if-env-changed` still count. For other
-inputs such as a runtime test mode, use `JATO_KEY_ENV=APP_MODE,REGION`
+inputs that affect builds, use `JATO_KEY_ENV=APP_MODE,REGION`
 consistently. Without a declaration a hit can reuse an old result despite
 a changed value. A warning names changed shell keys once per command.
 

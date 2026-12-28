@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+mod runtime;
+pub(crate) use runtime::Runtime;
+
 /// Only the local development runner consults this history.
 pub(crate) const PRODUCER: &str = "test run";
 const PASS: &[u8] = b"jato successful development test v1";
@@ -34,46 +37,53 @@ pub(crate) fn runner_name() -> String {
     format!("CARGO_TARGET_{target}_RUNNER")
 }
 
-/// Leave Cargo's runners, cross-target settings and custom configurations
-/// alone. A target runner receives precisely the test binary and arguments
-/// Cargo would have executed, including filters after the separator.
-pub(crate) fn offer(cmd: &mut Command, args: &[OsString], program: &Path) {
-    if !cfg!(target_os = "linux")
-        || disabled()
-        || !observe::available()
-        || args.iter().any(|arg| {
-            matches!(
-                arg.as_bytes().split(|b| *b == b'=').next(),
-                Some(
-                    b"--list"
-                        | b"--nocapture"
-                        | b"--no-capture"
-                        | b"--show-output"
-                        | b"--help"
-                        | b"-h"
-                        | b"--target"
-                        | b"--config"
-                        | b"--doc"
-                )
-            )
-        })
-        || env::vars_os().any(|(k, _)| {
-            let name = k.as_bytes();
-            matches!(
-                name,
-                b"CARGO_BUILD_TARGET" | b"RUSTDOC" | b"CARGO_BUILD_RUSTDOC"
-            ) || (name.starts_with(b"CARGO_TARGET_") && name.ends_with(b"_RUNNER"))
-        })
-    {
-        return;
+pub(crate) fn owns_runner(path: &Path, value: &OsStr) -> bool {
+    matches!(
+        value.as_bytes().strip_prefix(path.as_os_str().as_bytes()),
+        Some(b" __dev_test" | b" __dev_test_env")
+    )
+}
+
+fn live_output(args: &[OsString]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            crate::cargo_option(arg).0,
+            b"--list"
+                | b"--nocapture"
+                | b"--no-capture"
+                | b"--show-output"
+                | b"--help"
+                | b"-h"
+                | b"--doc"
+        )
+    })
+}
+
+/// Do not replace an existing runner or guess which target Cargo will use.
+fn native_runner(args: &[OsString]) -> bool {
+    if args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        matches!(
+            crate::cargo_option(arg).0,
+            b"--target" | b"--config" | b"-C"
+        )
+    }) || env::vars_os().any(|(k, _)| {
+        let name = k.as_bytes();
+        matches!(
+            name,
+            b"CARGO_BUILD_TARGET" | b"RUSTDOC" | b"CARGO_BUILD_RUSTDOC"
+        ) || (name.starts_with(b"CARGO_TARGET_") && name.ends_with(b"_RUNNER"))
+    }) {
+        return false;
     }
-    let Ok(cwd) = env::current_dir() else { return };
+    let Ok(cwd) = env::current_dir() else {
+        return false;
+    };
     for dir in crate::cargo_config_dirs(&cwd) {
         match crate::read_cargo_config(&dir) {
             Ok(None) => (),
             Ok(Some((_, text))) => {
                 let Ok(table) = text.parse::<toml::Table>() else {
-                    return;
+                    return false;
                 };
                 if table.contains_key("include")
                     || table
@@ -84,20 +94,51 @@ pub(crate) fn offer(cmd: &mut Command, args: &[OsString], program: &Path) {
                         .and_then(|v| v.as_table())
                         .is_some_and(|targets| targets.values().any(|s| s.get("runner").is_some()))
                 {
-                    return;
+                    return false;
                 }
             }
-            Err(_) => return,
+            Err(_) => return false,
         }
+    }
+    true
+}
+
+/// Cargo still starts the tests. A test with explicit runtime settings
+/// needs the runner even when history is off or output is uncaptured.
+pub(crate) fn offer(
+    cmd: &mut Command,
+    args: &[OsString],
+    program: &Path,
+    runtime: Option<Runtime>,
+) -> Result<()> {
+    if runtime.is_none()
+        && (!cfg!(target_os = "linux")
+            || disabled()
+            || !observe::available()
+            || live_output(args)
+            || !native_runner(args))
+    {
+        return Ok(());
     }
     // Cargo splits a runner in the environment on whitespace.
     let Some(program) = program
         .to_str()
         .filter(|p| !p.contains(char::is_whitespace))
     else {
-        return;
+        ensure!(
+            runtime.is_none(),
+            "--test-env needs a Jato executable path without whitespace"
+        );
+        return Ok(());
     };
-    cmd.env(runner_name(), format!("{program} __dev_test"));
+    let action = if let Some(runtime) = runtime {
+        runtime.register()?;
+        "__dev_test_env"
+    } else {
+        "__dev_test"
+    };
+    cmd.env(runner_name(), format!("{program} {action}"));
+    Ok(())
 }
 
 struct Invocation {
@@ -106,12 +147,16 @@ struct Invocation {
     cwd: PathBuf,
     executable: PathBuf,
     stamp: Stamp,
-    #[cfg(target_os = "linux")]
-    supervisor: Option<std::os::unix::net::UnixStream>,
 }
 
 impl Invocation {
-    fn new(store: &mut Store, program: &OsStr, args: &[OsString], runner: &str) -> Result<Self> {
+    fn new(
+        store: &mut Store,
+        program: &OsStr,
+        args: &[OsString],
+        mut environment: Env,
+        settings: &Runtime,
+    ) -> Result<Self> {
         let cwd = env::current_dir()?;
         let executable = cwd.join(program);
         let meta = fs::metadata(&executable)?;
@@ -121,12 +166,13 @@ impl Invocation {
         );
         let stamp = Stamp::of(&meta);
         let bytes = store.digest_known(&executable, stamp)?;
-        let environment: Env = env::vars_os()
-            .filter(|(k, _)| k != "JATO_SESSION" && k != runner)
-            .collect();
-        #[cfg(target_os = "linux")]
-        let supervisor = crate::session::test_environment(&environment).ok();
-        let mut h = command::observed_hasher("jato dev test selection v1");
+        // Leave all existing pass keys intact. Explicit runtime settings
+        // get their own domain, even when a value equals the ambient one.
+        let mut h = command::observed_hasher(if settings.vars.is_empty() {
+            "jato dev test selection v1"
+        } else {
+            "jato dev test selection with runtime settings v1"
+        });
         field(&mut h, command::DEV_EPOCH);
         h.update(&bytes);
         h.update(&meta.mode().to_le_bytes());
@@ -138,8 +184,18 @@ impl Invocation {
             field(&mut h, arg.as_bytes());
         }
         for (name, value) in crate::managed::environment::inputs(&environment) {
-            field(&mut h, name.as_bytes());
-            field(&mut h, value.as_bytes());
+            if !settings.vars.contains_key(name) {
+                field(&mut h, name.as_bytes());
+                field(&mut h, value.as_bytes());
+            }
+        }
+        if !settings.vars.is_empty() {
+            field(&mut h, b"");
+            for (name, value) in &settings.vars {
+                field(&mut h, name.as_bytes());
+                field(&mut h, value.as_bytes());
+                environment.insert(name.clone(), value.clone());
+            }
         }
         Ok(Self {
             key: *h.finalize().as_bytes(),
@@ -147,8 +203,6 @@ impl Invocation {
             cwd,
             executable,
             stamp,
-            #[cfg(target_os = "linux")]
-            supervisor,
         })
     }
 
@@ -276,34 +330,50 @@ pub(crate) fn run(words: &[OsString]) -> Result<i32> {
     if !crate::managed::active() || env::var_os(&runner).is_none() {
         return crate::invalid(words);
     }
+    let cargo = crate::tool_is_parent("cargo");
+    if !cargo && !crate::tool_is_parent("rustdoc") {
+        return crate::invalid(words);
+    }
+    let explicit = words[0] == "__dev_test_env";
+    let environment: Env = env::vars_os()
+        .filter(|(k, _)| k != "JATO_SESSION" && k != runner.as_str())
+        .collect();
+    #[cfg(target_os = "linux")]
+    let (supervisor, settings) = if explicit || cargo && !disabled() {
+        match crate::session::test_environment(&environment, explicit) {
+            Ok((s, settings)) => (Some(s), settings),
+            Err(e) if explicit => return Err(e.context("receiving --test-env settings")),
+            Err(_) => (None, Runtime::default()),
+        }
+    } else {
+        (None, Runtime::default())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let settings = {
+        ensure!(!explicit, "--test-env requires a native test runner");
+        Runtime::default()
+    };
     let fresh = || {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .env_remove(&runner)
-            .env_remove("JATO_SESSION");
+            .env_remove("JATO_SESSION")
+            .envs(&settings.vars);
         cmd
     };
-    // Cargo passes the target runner to rustdoc too. Its temporary test
-    // programs run live, just as they do with an explicit --doc.
-    if !crate::tool_is_parent("cargo") {
-        return if crate::tool_is_parent("rustdoc") {
-            command::passthrough(fresh())
-        } else {
-            crate::invalid(words)
-        };
-    }
-    if disabled() {
+    // Temporary rustdoc executables are always live.
+    if !cargo || disabled() || settings.live {
         return command::passthrough(fresh());
     }
     let Ok(mut store) = Store::open() else {
         return command::passthrough(fresh());
     };
-    let Ok(mut test) = Invocation::new(&mut store, program, args, &runner) else {
+    let Ok(test) = Invocation::new(&mut store, program, args, environment, &settings) else {
         return command::passthrough(fresh());
     };
     let passed = test.passed(&mut store).unwrap_or(false);
     #[cfg(target_os = "linux")]
-    if let Some(mut supervisor) = test.supervisor.take()
+    if let Some(mut supervisor) = supervisor
         && passed
     {
         let _ = crate::wire::send(&mut supervisor, &[0]);

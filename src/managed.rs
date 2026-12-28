@@ -441,6 +441,7 @@ pub(crate) fn development(
     options: CargoOptions,
     share: bool,
     export: Option<PathBuf>,
+    tests: Option<crate::test_history::Runtime>,
 ) -> Result<i32> {
     ensure!(
         env::var_os("JATO_SESSION").is_none(),
@@ -474,6 +475,14 @@ pub(crate) fn development(
             let value = toml::Value::String(path.to_owned());
             outer.insert(1, format!("--config=build.build-dir={value}").into());
         }
+        let reuse = Reuse::for_command(args, name)?;
+        let tests = match tests {
+            Some(settings) if reuse == Reuse::Live || !crate::observe::available() => {
+                settings.plain(&mut outer)?;
+                None
+            }
+            tests => tests,
+        };
         let mut cmd = crate::native_cargo(&outer, options)?;
         cmd.env("CARGO_TARGET_DIR", &target)
             .env_remove("CARGO_BUILD_TARGET_DIR")
@@ -486,14 +495,13 @@ pub(crate) fn development(
             cmd.env("PWD", env::current_dir()?);
             cmd.env_remove("OLDPWD");
         }
-        let reuse = Reuse::for_command(args, name)?;
         if reuse != Reuse::Live {
             let executable = crate::install_lock::executable()?;
             cmd.env("RUSTC_WRAPPER", &executable);
             // A compile-only test never invokes a runner. Adding our own
             // here would make the build depend on the test history switch.
             if name == "test" && !crate::builds_only(name, args) {
-                crate::test_history::offer(&mut cmd, args, &executable);
+                crate::test_history::offer(&mut cmd, args, &executable, tests)?;
             }
         }
         let status = crate::session::managed(cmd, &checkout, reuse, Arc::clone(&sessions))?;

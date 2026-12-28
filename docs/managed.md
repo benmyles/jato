@@ -145,6 +145,38 @@ stores fingerprints and names only, and bounds long lists. Quiet mode
 suppresses the warning. A hit does not establish that the project is
 independent of every variable.
 
+## Test-only settings
+
+Use `jato dev test --test-env LANGUAGE_CODE=de --test-env CHECK_WORDS=1`
+for a native test invocation. The option also accepts
+`--test-env=NAME=VALUE`. Put it before `--` and quote each assignment as
+one argument. Empty values, spaces and additional equals signs work.
+The last assignment to a name wins. Order among distinct names has no
+effect on reuse.
+
+The supervisor passes the assignments directly to the test runner.
+Compilers and build scripts still see their original environment. Jato
+checks the effective test settings even for values equal to those in
+the caller's shell. The ordinary invocation and each set of overrides
+have separate histories. All other pass conditions still apply.
+
+Doctests, `--nocapture` and `JATO_CACHE_TESTS=0` receive the settings
+and run live. Use the native target without a configured runner,
+`--target`, `--config`, a custom rustdoc or `--no-run`. Jato declines
+conflicts before starting the build. On a plain Cargo fallback, Cargo
+uses `/usr/bin/env` as its runner and all tests run live. Use UTF-8
+values for that path. Keep secrets out of command lines.
+
+For a successful test that keeps running, look for
+`[dev test] running again next time` with `JATO_LOG=debug`. Each test
+executable can now make up to 1,048,576 observed calls when it repeatedly
+visits the same paths. After the first 32,768 events, Jato continues only
+while fewer than 32,768 distinct paths are recorded. If a limit stops
+observation, Jato discards the pass. Smaller filters can help. Each
+filter must cover its intended tests and have its own successful run.
+Sockets, locks, persistent writes and other incomplete observations can
+still require live execution.
+
 ## Miss explanations
 
 Dev reports each missed request on stderr after waits and retries. The
@@ -235,8 +267,12 @@ installation, remains available under a lease and reproduces the
 compiler environment. The ordinary input checks still apply. If the
 earlier name or its original environment is unavailable, Jato may need
 to compile again. Old literal keys cannot be recovered from an unknown
-random identifier. Build
-scripts compiled before the native tool observer require a new link
+random identifier. After verifying an old hit, Jato can publish its
+manifest under the current environment policy without duplicating the
+output files. This lets a later launch from a different shell or tool
+use the same result. If a current record fails the input checks, Jato
+still examines compatible earlier records. A warm current match incurs
+no extra search. Build scripts compiled before the native tool observer require a new link
 input when that observer is enabled.
 
 For a script already compiled with the observer, Jato can look up records

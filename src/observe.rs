@@ -2326,6 +2326,22 @@ mod imp {
     }
 
     const MAX_PATHS: usize = 400_000;
+    const MAX_TEST_PATHS: usize = 32_768;
+    const MAX_TEST_EVENTS: u64 = 1_048_576;
+    const TEST_PATH_LIMIT: &str = "test observation reached its distinct path limit (32,768). Split the test filter into smaller runs";
+    const TEST_EVENT_LIMIT: &str = "test observation reached its event limit (1,048,576). Split the test filter into smaller runs";
+
+    // After the original allowance, repeated calls can still update the
+    // same few Access records. Bound both the inputs and the work per test.
+    fn test_limit(events: u64, paths: usize) -> Option<&'static str> {
+        if events >= MAX_TEST_EVENTS {
+            Some(TEST_EVENT_LIMIT)
+        } else if events >= MAX_TEST_PATHS as u64 && paths >= MAX_TEST_PATHS {
+            Some(TEST_PATH_LIMIT)
+        } else {
+            None
+        }
+    }
 
     /// `name` as a path from the directory `base`, which is empty for a
     /// name that starts at the root. `.` and empty components are dropped.
@@ -2385,6 +2401,7 @@ mod imp {
 
     struct Tracker {
         report: Report,
+        testing: bool,
         config: Config,
         link_modes: Option<HashMap<PathBuf, LinkMode>>,
         buffer: Vec<u8>,
@@ -3323,6 +3340,14 @@ mod imp {
             if self.report.paths.len() >= MAX_PATHS {
                 self.incomplete("more paths than can be recorded");
                 return;
+            }
+            // One event can add several paths, for instance both names
+            // of a rename. Check again before admitting another name.
+            if self.testing
+                && self.now > MAX_TEST_PATHS as u64
+                && self.report.paths.len() >= MAX_TEST_PATHS
+            {
+                return self.incomplete(TEST_PATH_LIMIT);
             }
             // lstat tells a link from what it leads to. Only links cost a
             // second call. Opening a directory does not examine its entries.
@@ -4445,7 +4470,6 @@ mod imp {
     /// that asked for a record of its own.
     struct State {
         whole: Tracker,
-        testing: bool,
         supervisor: Option<Vec<u8>>,
         early_rechecks: Rechecks,
         nested_rechecks: Rechecks,
@@ -4684,13 +4708,13 @@ mod imp {
             let skip = std::env::var_os("JATO_SKIP_SYNC").is_none_or(|v| v != "0");
             let made_again = target.into_iter().chain(shown_at).filter(|_| skip);
             Self {
-                testing: false,
                 made_again: made_again.map(Path::to_owned).collect(),
                 early_rechecks: Rechecks::default(),
                 nested_rechecks: Rechecks::default(),
                 supervisor: supervisor.map(|s| s.as_bytes().to_vec()),
                 whole: Tracker {
                     report: Report::for_config(&config),
+                    testing: false,
                     link_modes: None,
                     config,
                     buffer: Vec::new(),
@@ -4741,18 +4765,17 @@ mod imp {
         /// Once a test must run again, keep answering its calls without
         /// collecting more input. Include the preload notes in the bound.
         fn test_done(&mut self) -> bool {
-            if !self.testing {
+            if !self.whole.testing {
                 return false;
             }
-            if self.events >= 32_768 {
-                self.whole
-                    .incomplete("test observation reached its event limit");
+            if let Some(limit) = test_limit(self.events, self.whole.report.paths.len()) {
+                self.whole.incomplete(limit);
             }
             self.whole.report.incomplete.is_some()
         }
 
         fn record_call(&mut self, data: &Data, tid: u32) -> bool {
-            if self.testing {
+            if self.whole.testing {
                 let call = data.nr as u32;
                 if matches!(call, FLOCK | FCNTL) {
                     self.whole.incomplete("a test used an advisory file lock");
@@ -5137,6 +5160,11 @@ mod imp {
                 let caller = program.filter(|theirs| {
                     running(leader).as_ref() == Some(theirs) || self.been.contains(theirs)
                 });
+                // A test may start many short-lived threads even though
+                // they all use the same files. Recheck callers on demand.
+                if self.whole.testing && self.program.len() >= MAX_TEST_PATHS {
+                    self.program.clear();
+                }
                 self.program.insert(
                     tid,
                     ObservedProgram {
@@ -5422,6 +5450,7 @@ mod imp {
                     ScopeKind::Compiler,
                     Tracker {
                         report: Report::for_config(&config),
+                        testing: false,
                         link_modes: (scope == crate::cas::OutputScope::Compiler).then(HashMap::new),
                         config,
                         buffer: Vec::new(),
@@ -5458,6 +5487,7 @@ mod imp {
                     ScopeKind::Script(under),
                     Tracker {
                         report: Report::for_config(&config),
+                        testing: false,
                         link_modes: None,
                         config,
                         buffer: Vec::new(),
@@ -5624,6 +5654,16 @@ mod imp {
         assert!(child.wait().unwrap().success());
         assert!(!zombie);
         assert!(!may_still_run(pid));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn repeated_test_accesses_cost_events_but_no_more_paths() {
+        assert_eq!(test_limit(32_767, 32_768), None);
+        assert_eq!(test_limit(32_768, 32_767), None);
+        assert_eq!(test_limit(32_768, 32_768), Some(TEST_PATH_LIMIT));
+        assert_eq!(test_limit(1_048_575, 1), None);
+        assert_eq!(test_limit(1_048_576, 1), Some(TEST_EVENT_LIMIT));
     }
 
     #[cfg(test)]
@@ -6009,7 +6049,7 @@ fcntl.fcntl(fd, fcntl.F_GETFD)
         // that exec, so the listener has to be served from another thread
         // before the spawn returns.
         let mut state = State::new(config, supervisor, reading);
-        state.testing = testing;
+        state.whole.testing = testing;
         if testing {
             state.made_again.clear();
         }
@@ -6100,7 +6140,7 @@ fcntl.fcntl(fd, fcntl.F_GETFD)
             let _ = unsafe { libc::write(self.wake.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
             let survivors = self.thread.join();
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.testing && matches!(survivors, Ok(Some(_))) {
+            if state.whole.testing && matches!(survivors, Ok(Some(_))) {
                 state.notes = None;
             }
             state.take_notes();

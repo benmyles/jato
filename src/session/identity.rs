@@ -68,7 +68,7 @@ impl Launch {
         let name = test_history::runner_name();
         let ours = env
             .get(OsStr::new(&name))
-            .is_some_and(|v| *v == runner(&current))
+            .is_some_and(|v| test_history::owns_runner(&current, v))
             && !command::declares_env_name(env, name.as_bytes());
         // A fresh checkout uses no installation-dependent compiler variables.
         // Variables set by a project or explicitly requested remain inputs.

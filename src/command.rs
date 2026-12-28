@@ -4381,7 +4381,16 @@ pub fn reuse_unit(
     recipe: &Digest,
     checked: &mut UnitLookup,
 ) -> Result<Option<(Outcome, Manifest)>> {
-    lookup(job, store, recipe, Lookup::Unit(checked))
+    let found = lookup(job, store, recipe, Lookup::Unit(checked))?;
+    // Publish only after leaving the reader transaction. The verified
+    // manifest references the existing objects. No compiler output is
+    // copied and an eviction during publication cannot undo this hit.
+    if let Some((_, manifest)) = &found
+        && let Some((detail, cost)) = checked.upgrade.take()
+    {
+        let _ = store.commit(job.producer(), recipe, manifest, &detail, cost, &mut []);
+    }
+    Ok(found)
 }
 
 /// Look for a recorded result that holds here and put its files in place.
@@ -4399,6 +4408,9 @@ pub fn reuse_cached(
 #[derive(Default)]
 pub struct UnitLookup {
     pub(crate) miss: Option<String>,
+    // A restored result from the old literal shell encoding can answer
+    // future calls also when a different launcher supplies the shell.
+    upgrade: Option<(Vec<u8>, u64)>,
     // Keep exactly the variants seen by a missed lookup. Asking again
     // after the miss can hide a publication that landed during the check.
     candidates: Vec<crate::cas::Candidate>,
@@ -5131,19 +5143,21 @@ enum AppliedBuild {
     NeedsCargo,
 }
 
-fn unit_candidates(
-    job: &Job,
-    store: &Store,
-    recipe: &Digest,
-) -> Result<Vec<(u32, Digest, crate::cas::Candidate)>> {
-    let own_mask = umask();
-    let mut out: Vec<(u32, Digest, crate::cas::Candidate)> = store
+type UnitCandidate = (u32, Digest, crate::cas::Candidate);
+
+fn current_candidates(store: &Store, recipe: &Digest) -> Result<Vec<UnitCandidate>> {
+    let mask = umask();
+    Ok(store
         .candidates(recipe)?
         .into_iter()
-        .map(|c| (own_mask, *recipe, c))
-        .collect();
+        .map(|c| (mask, *recipe, c))
+        .collect())
+}
+
+fn unit_candidates(job: &Job, store: &Store, recipe: &Digest) -> Result<Vec<UnitCandidate>> {
+    let mut out = current_candidates(store, recipe)?;
     let other_masks = if job.shares_umask() {
-        other_umasks(store, own_mask)
+        other_umasks(store, umask())
     } else {
         Vec::new()
     };
@@ -5155,11 +5169,19 @@ fn unit_candidates(
         }
     }
     out[own_len..].sort_by_key(|a| std::cmp::Reverse(a.2.id));
+    append_earlier_units(job, store, recipe, &other_masks, &mut out)?;
+    Ok(out)
+}
+
+fn append_earlier_units(
+    job: &Job,
+    store: &Store,
+    recipe: &Digest,
+    other_masks: &[u32],
+    out: &mut Vec<UnitCandidate>,
+) -> Result<()> {
     let canonical_len = out.len();
-    if admission::exact_only() && canonical_len != 0 {
-        return Ok(out);
-    }
-    for (mask, legacy_recipe) in job.legacy_unit_recipes(own_mask, &other_masks) {
+    for (mask, legacy_recipe) in job.legacy_unit_recipes(umask(), other_masks) {
         if legacy_recipe == *recipe {
             continue;
         }
@@ -5168,7 +5190,7 @@ fn unit_candidates(
         }
     }
     out[canonical_len..].sort_by_key(|a| std::cmp::Reverse(a.2.id));
-    Ok(out)
+    Ok(())
 }
 
 fn search(
@@ -5194,7 +5216,10 @@ fn search(
         job.measured_primary(None);
     }
     let own_mask = umask();
-    let candidates: Vec<(u32, Digest, crate::cas::Candidate)> = if tree {
+    // Dev uses only the caller's umask. Defer even computing the earlier
+    // recipe keys until we have exhausted this command's current records.
+    let mut earlier = !tree && admission::exact_only();
+    let mut candidates = if tree {
         let found = if let Some(cached) = cache.as_ref().and_then(|c| c.candidates.as_ref()) {
             cached.clone()
         } else {
@@ -5206,9 +5231,15 @@ fn search(
             found
         };
         found.into_iter().map(|c| (own_mask, *recipe, c)).collect()
+    } else if earlier {
+        current_candidates(store, recipe)?
     } else {
         unit_candidates(job, store, recipe)?
     };
+    if earlier && candidates.is_empty() {
+        append_earlier_units(job, store, recipe, &[], &mut candidates)?;
+        earlier = false;
+    }
     // For someone finding out why two commands were not the same one:
     // each as it is known, in a file named for it.
     if let Some(dir) = env::var_os("JATO_RECIPES") {
@@ -5339,7 +5370,17 @@ fn search(
     // is turned down for its place before anything else is looked at,
     // which alone says nothing of whether it would have been of use.
     let mut elsewhere = OtherCheckouts::default();
-    for (idx, (from_mask, cand_recipe, candidate)) in candidates.iter().enumerate() {
+    for idx in 0.. {
+        // A different dependency can make every current result miss while
+        // an earlier one still holds. Keep the first mismatch for reporting.
+        // If an archive is pending, retry the current records once it lands.
+        if idx == candidates.len() && earlier && wait_rlibs.is_empty() {
+            append_earlier_units(job, store, recipe, &[], &mut candidates)?;
+            earlier = false;
+        }
+        let Some((from_mask, cand_recipe, candidate)) = candidates.get(idx) else {
+            break;
+        };
         let from_mask = *from_mask;
         // Read the first candidate for a precise miss reason. A location
         // hint can rule out an exact hit after that. Keep the full candidate
@@ -5967,6 +6008,12 @@ fn search(
         };
         if let Some(c) = cache.as_deref_mut() {
             c.seen = here.into_seen();
+        } else if cand_recipe != recipe
+            && admission::exact_only()
+            && let Lookup::Unit(checked) = lookup
+            && manifest.key(cand_recipe) == candidate.key
+        {
+            checked.upgrade = Some((restored.detail, restored.cost_ms));
         }
         return Ok(Some((outcome, manifest)));
     }

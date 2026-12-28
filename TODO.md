@@ -15,6 +15,8 @@ records measurements and reproducible seeds.
 - [x] Separate inherited shell changes from project inputs, including tests, script helpers and a change of test capture mode across an upgrade.
 - [x] Recheck earlier script results across installation and delay live compiler misses for unfinished upstream archives.
 - [x] Check build-script results in both package roles and keep test history settings out of compile-only builds.
+- [x] Reuse a verified older compiler result after a launcher change or an intervening build with a different dependency.
+- [x] Keep runtime assignments in test history and bound repeated file observations separately from distinct paths.
 - [ ] Measure how often a second oversized selection displaces recently edited crates under the checkout limit.
 - [ ] Measure an entire large workspace across consecutive edits and worktrees.
   - [ ] Repeat the warm edit comparison in `bench/dev_edits.py` on a real application. Separate rustc's state writes from unpacking cached programs.

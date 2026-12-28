@@ -92,8 +92,9 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
     };
     let temp = project(&lib(41));
     let root = temp.path();
-    let test = |capture: bool| {
+    let test = |capture: bool, launcher: &str| {
         let mut cmd = installed(root);
+        cmd.env("_", launcher);
         cmd.args(["test", "--lib", "--"]);
         if !capture {
             cmd.arg("--nocapture");
@@ -113,28 +114,34 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
     let current = Path::new(env!("CARGO_BIN_EXE_jato"));
     let earlier = std::env::var_os("JATO_TEST_DEV_EARLIER").map(PathBuf::from);
     replace(root, earlier.as_deref().unwrap_or(current));
-    let (before, _) = test(false);
+    let (before, _) = test(false, "initial");
     replace(root, current);
-    let (_, captured) = test(true);
+    let (_, captured) = test(true, "initial");
     assert!(
         captured.contains("[rustc] hit")
             && captured.contains("[sample] hit")
             && !captured.contains("[rustc] miss:"),
         "{captured}"
     );
-    let (after, trace) = test(false);
+    let (after, trace) = test(false, "indirect");
     assert_eq!(before, after);
     assert!(
         trace.contains("[rustc] hit") && trace.contains("[sample] hit"),
         "{trace}"
     );
     fs::write(root.join("project/src/lib.rs"), lib(42)).unwrap();
-    let (edit, trace) = test(false);
+    let (edit, trace) = test(false, "initial");
     assert_eq!(edit, before.replace("value=41", "value=42"));
     assert!(
         trace.contains("[sample] gave rustc the previous dev session"),
         "{trace}"
     );
+    // A result for the edit under the current recipe must not hide a
+    // still-valid result for the original input under an older encoding.
+    fs::write(root.join("project/src/lib.rs"), lib(41)).unwrap();
+    let (original, trace) = test(false, "initial");
+    assert_eq!(original, before);
+    assert!(trace.contains("[sample] hit"), "{trace}");
 }
 
 #[cfg(target_env = "gnu")]
@@ -391,6 +398,10 @@ fn a_build_script_can_compile_differently_as_a_dependency() {
         let reason = miss(&trace, "build_script_build");
         if earlier.is_some() {
             assert!(reason.contains("new build-script link input"), "{trace}");
+            // Each old test linked a different leaf archive. Once the
+            // first hit is promoted, the second old result must remain
+            // reachable even though that new record exists.
+            assert!(trace.contains("[sample] hit"), "{trace}");
         } else if !primary {
             assert!(reason.contains("CARGO_PRIMARY_PACKAGE"), "{trace}");
         }

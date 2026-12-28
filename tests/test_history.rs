@@ -181,19 +181,32 @@ fn rustdoc_runs_both_individual_and_merged_doctests_even_after_a_unit_pass() {
             format!("[package]\nname='north'\nversion='1.0.0'\nedition='{edition}'\n"),
         )
         .unwrap();
+        let runtime = if edition == "2024" {
+            "assert_eq!(std::env::var(\"DOC_SETTING\").as_deref(), Ok(\"a b=c\"));"
+        } else {
+            ""
+        };
         fs::write(
             package.join("src/lib.rs"),
             r#"/// ```
 /// assert_eq!(north::value(), 3);
+/// RUNTIME
 /// ```
 /// ```
 /// assert_eq!(std::fs::read_to_string("color").unwrap(), "blue");
 /// ```
 pub fn value() -> i32 { 3 }
-#[test] fn unit() { assert_eq!(value(), 3); }"#,
+#[test] fn unit() { assert_eq!(value(), 3); }"#
+                .replace("RUNTIME", runtime),
         )
         .unwrap();
-        let run = || test(base, "dev").args(["-p", "north"]).output().unwrap();
+        let run = || {
+            let mut cmd = test(base, "dev");
+            if edition == "2024" {
+                cmd.args(["--test-env", "DOC_SETTING=a b=c"]);
+            }
+            cmd.args(["-p", "north"]).output().unwrap()
+        };
         fs::write(package.join("color"), "blue").unwrap();
         let first = run();
         assert!(first.status.success(), "{first:?}");
@@ -345,6 +358,88 @@ fn a_changed_runtime_environment_can_turn_a_warm_pass_into_a_failure() {
 }
 
 #[test]
+fn test_env_selects_a_pass_without_changing_the_build() {
+    let temp = workspace();
+    let base = temp.path();
+    let north = base.join("work/north");
+    fs::write(
+        north.join("build.rs"),
+        r#"fn main() {
+    println!("cargo:rerun-if-env-changed=SAMPLE_FILE");
+    println!("cargo:rerun-if-env-changed=SAMPLE_WORD");
+    assert_eq!(std::env::var("SAMPLE_FILE").as_deref(), Ok("color"));
+    assert!(std::env::var_os("SAMPLE_WORD").is_none());
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        north.join("src/lib.rs"),
+        r#"#[test] fn sample() {
+    assert_eq!(env!("SAMPLE_FILE"), "color");
+    assert!(option_env!("SAMPLE_WORD").is_none());
+    let file = std::env::var("SAMPLE_FILE").unwrap();
+    let word = std::env::var("SAMPLE_WORD").unwrap_or_else(|_| "blue".into());
+    assert!(std::fs::read_to_string(file).unwrap() == word, "wrong sample");
+}"#,
+    )
+    .unwrap();
+    fs::write(north.join("tree"), "sample=cedar").unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = test(base, "dev");
+        cmd.args(["-p", "north", "--lib"])
+            .args(args)
+            .env("SAMPLE_FILE", "color")
+            .env_remove("SAMPLE_WORD")
+            .env("JATO_LOG", "debug")
+            .env("JATO_TEST_STATS", "1");
+        cmd
+    };
+    let misses = || {
+        let bytes = fs::read(base.join("cache/test-stats.json")).unwrap();
+        let stats: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        ["miss", "script_miss"].map(|key| stats["counters"][key].as_u64().unwrap_or(0))
+    };
+    let first = check(&mut run(&[]), &["sample"], &[]);
+    let cold = misses();
+    let name = executable(&first, "north");
+    let verify = |cmd: &mut Command, skip: bool| {
+        let log = if skip {
+            check(cmd, &[], &[name])
+        } else {
+            check(cmd, &["sample"], &[])
+        };
+        assert!(!log.contains("sample=cedar"), "{log}");
+        assert_eq!(misses(), cold, "{log}");
+    };
+
+    // An explicit value counts even when the shell already supplied it.
+    let same = ["--test-env", "SAMPLE_FILE=color"];
+    let file = "--test-env=SAMPLE_FILE=tree";
+    let word = "--test-env=SAMPLE_WORD=sample=cedar";
+    let other = [file, word];
+    verify(&mut run(&same), false);
+    verify(&mut run(&other), false);
+    verify(&mut run(&same), true);
+    verify(&mut run(&[word, file]), true);
+    verify(&mut run(&[]), true);
+
+    // Only the override can pass now, including in both live modes.
+    edit(&north.join("color"), "pink");
+    verify(&mut run(&other), true);
+    verify(run(&other).env("JATO_CACHE_TESTS", "0"), false);
+    verify(run(&other).args(["--", "--nocapture"]), false);
+    let failed = run(&[file, "--test-env=SAMPLE_WORD=sample=maple"])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("wrong sample"));
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("sample=maple"));
+    assert_eq!(misses(), cold);
+    // Without a supervisor Cargo supplies the environment to the test.
+    check(run(&other).env("JATO_DISABLE", "1"), &["sample"], &[]);
+}
+
+#[test]
 fn a_custom_cargo_runner_can_reject_previously_passing_tests() {
     let temp = workspace();
     let base = temp.path();
@@ -366,6 +461,16 @@ runner = ["sh", "-c", "echo rejected-by-runner >&2; exit 42"]
         "{out:?}"
     );
     assert!(!stderr.contains("previously passed"), "{out:?}");
+    let guarded = test(base, "dev")
+        .args(["--test-env", "SAMPLE_WORD=private-value"])
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&guarded.stderr);
+    assert!(
+        !guarded.status.success() && message.contains("--test-env"),
+        "{message}"
+    );
+    assert!(!message.contains("private-value") && !message.contains("rejected-by-runner"));
 }
 
 #[test]

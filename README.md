@@ -133,6 +133,19 @@ observed inputs. When a match is found, it reports the skip on stderr.
 jato: skipped parser-abc123 (previously passed)
 ```
 
+For settings used only when the tests run, use `--test-env` before
+`--`. Each combination has its own pass history. The compiler and
+build scripts keep the same inputs.
+
+```sh
+jato dev test -p editor --lib --test-env APP_LANGUAGE=de --test-env CHECK_WORDS=1
+```
+
+This option uses Cargo's native runner. Omit custom runner settings,
+`--config`, `--target` and `--no-run`. See [test-only settings](docs/managed.md#test-only-settings)
+for live runs and limits. Command-line arguments can be visible to other
+processes. Keep secrets off the command line.
+
 The unit is one invocation of a test executable. Changing a unit test
 can rerun every test in that library's harness. A filtered pass covers
 only that filter. A compile-only run with `--no-run` needs no test runner
@@ -227,6 +240,11 @@ current interface.
 Use a private cache on local storage. Its default location is
 `$XDG_CACHE_HOME/jato`, usually `~/.cache/jato`. Set `JATO_CACHE_DIR`
 to choose another directory and `JATO_MAX_SIZE` to set a cache budget.
+The default is 10% of the filesystem size, with a minimum of 10 GiB
+and a maximum of 100 GiB. This budget covers the shared object store.
+The checkout's incremental sessions have a separate limit. A capacity
+miss means a result for that command was evicted. Its inputs could
+also have changed since then.
 For a trace of a build, set `JATO_LOG=debug`.
 
 ## Agent setup

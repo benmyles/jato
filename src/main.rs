@@ -117,6 +117,8 @@ directory under DIR and prints a JSON list of their absolute paths.
 Use cargo for the project's own profiles, target and Cargo settings.
 Dev test skips previous passes with matching code, arguments and observed
 inputs. Set JATO_CACHE_TESTS=0 to run dev tests without using or saving passes.
+On dev test, repeat --test-env NAME=VALUE to set variables for the tests
+and key only their passes. Use it before -- with the native test runner.
 Cargo test runs every selected test. Programs and benchmarks run live.
 Without filesystem support for file cloning, both modes warn and run plain Cargo.
 Use install-agent-kit to install or refresh the bundled agent skill.
@@ -934,7 +936,7 @@ fn run() -> Result<i32> {
         }
         Some("dev") => true,
         Some("cargo") => false,
-        Some("__dev_test") => return test_history::run(&args),
+        Some("__dev_test" | "__dev_test_env") => return test_history::run(&args),
         Some("__answer") if args.len() == 2 => {
             let fd = args[1].to_str().and_then(|s| s.parse().ok());
             return Ok(observe::answer(fd.context("bad descriptor")?));
@@ -962,6 +964,19 @@ fn run() -> Result<i32> {
     };
     let mut words = args[1..].to_vec();
     let mut end = cargo_end(&words);
+    let tests = if words[..end]
+        .iter()
+        .any(|s| cargo_option(s).0 == b"--test-env")
+    {
+        if !development || name != "test" {
+            bail!("--test-env is available on jato dev test");
+        }
+        let settings = test_history::Runtime::take(&mut words)?;
+        end = cargo_end(&words);
+        Some(settings)
+    } else {
+        None
+    };
     let mut fast = development;
     if development {
         for i in (1..end).rev() {
@@ -987,6 +1002,9 @@ fn run() -> Result<i32> {
         false
     });
     if !ready {
+        if let Some(settings) = tests {
+            settings.plain(&mut words)?;
+        }
         if let Some(export) = export {
             return managed::Export::open(export)?.plain(&mut words);
         }
@@ -1005,7 +1023,7 @@ fn run() -> Result<i32> {
     if development {
         let share = env::var_os("JATO_MOUNT").is_none_or(|v| v != "0");
         configure_managed();
-        return reported(managed::development(words, options, share, export));
+        return reported(managed::development(words, options, share, export, tests));
     }
     if env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
         || caller_wraps_rustc(words, &env::current_dir()?)

@@ -1,5 +1,25 @@
 # Work journal
 
+## 2026-12-27 · Test environments and returning to an earlier selection
+
+The native test runner receives `--test-env` settings over the supervisor
+connection. In a one-package test the default run and two sets of
+assignments kept separate passes. Reordering assignments hit. A bad
+value failed. The compiler and script miss counts stayed flat. Doctests
+ran live with the requested settings on stable and 1.89.
+
+A test that examined the same file 34,000 times used to exhaust the
+event budget. With separate limits for paths and events its second run
+skipped. Editing a different file read at the very end made it fail.
+
+An earlier test command hit until a different selection supplied a
+different library archive. The new result then hid an older matching
+one. On return to the first selection the compiler now checks both
+sets of records and hits. A Python launcher also missed probes after a
+shell launch because the old literal environment included `_`. Publishing
+the verified manifest under the current key kept all three hits with
+Python's normal environment and piped export output.
+
 ## 2026-12-27 · Compile-only tests and package selection
 
 Changing `JATO_CACHE_TESTS` on `test --no-run` added or removed Jato's

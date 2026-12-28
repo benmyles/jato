@@ -61,6 +61,7 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         "diag --crate-name example",
         "clippy-driver rustc -vV",
         "__dev_test /usr/bin/true",
+        "__dev_test_env /usr/bin/true",
         "/usr/bin/true",
         "./program",
         "hover foo",
@@ -123,6 +124,7 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         assert!(help.contains("JATO_CACHE_TESTS=0"));
         assert!(help.contains("ignore inherited shell variables"));
         assert!(help.contains("JATO_KEY_ENV=NAME,OTHER"));
+        assert!(help.contains("--test-env NAME=VALUE"));
         for old in [
             "jato managed",
             "jato diag",
@@ -133,6 +135,34 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
             assert!(!help.contains(old));
         }
     }
+}
+
+#[test]
+fn test_env_rejects_invalid_or_conflicting_options_before_building() {
+    let temp = project();
+    let base = temp.path();
+    for args in [
+        "dev test --test-env",
+        "dev test --test-env --",
+        "dev test --test-env NAME",
+        "dev test --test-env =private-value",
+        "dev test --test-env=1BAD=private-value",
+        "dev test --no-run --test-env X=private-value",
+        "dev test --target x86_64-unknown-linux-gnu --test-env X=private-value",
+        "dev test --config build.jobs=1 --test-env X=private-value",
+        "dev build --test-env X=private-value",
+        "cargo test --test-env X=private-value",
+    ] {
+        let out = jato(base).args(args.split_whitespace()).output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            message.contains("--test-env") && !message.contains("private-value"),
+            "{message}"
+        );
+    }
+    assert!(!base.join("cache").exists());
+    assert!(!base.join("home").exists());
 }
 
 #[test]
@@ -170,6 +200,8 @@ fn run_keeps_positional_arguments_out_of_the_cargo_options() {
                 "--cargo-profile",
                 "--help",
                 "--release",
+                "--test-env",
+                "APP=one",
                 "--target-dir",
                 "other",
                 "--",
@@ -181,7 +213,7 @@ fn run_keeps_positional_arguments_out_of_the_cargo_options() {
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
             format!(
-                r#"{level} ["hello", "--cargo-profile", "--help", "--release", "--target-dir", "other", "--", "last"]"#
+                r#"{level} ["hello", "--cargo-profile", "--help", "--release", "--test-env", "APP=one", "--target-dir", "other", "--", "last"]"#
             )
         );
         assert!(!work.join("other").exists());
