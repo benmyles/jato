@@ -456,9 +456,9 @@ pub(crate) fn development(
     // Open the spool after the lock Cargo inherits. Moving the lock to a
     // different descriptor renumbers Cargo's jobserver in every compiler's
     // environment, even for crates unaffected by this build selection.
-    checkout.export = export.map(Export::open).transpose()?;
-    let sessions = Arc::new(Sessions::open(&checkout.root));
     let name = args[0].to_str().context("expected a Cargo action")?;
+    checkout.export = export.map(|dir| Export::open(dir, name)).transpose()?;
+    let sessions = Arc::new(Sessions::open(&checkout.root));
     crate::why::begin(name);
     let result = (|| {
         checkout.begin()?;

@@ -14,6 +14,7 @@ records measurements and reproducible seeds.
 - [x] Compare GCC and NASM objects after Cargo changes the output directory and encoded Rust flags. Keep environment-dependent NASM results exact.
 - [ ] Measure eligibility on more compiler installations and investigate Clang and additional object formats.
 - [x] Export the programs Cargo selected without changing the shared workspace or the compiler jobserver descriptors.
+- [x] Export only test executables for dev test --no-run and distinguish same-named suites across a whole hit, an edit and a later build.
 - [x] Check reuse across Jato replacements and keep the previous set of sessions through one oversized selection.
 - [x] Report dev misses with input names, quiet mode and evidence for changes to the compiler environment.
 - [x] Separate inherited shell changes from project inputs, including tests, script helpers and a change of test capture mode across an upgrade.

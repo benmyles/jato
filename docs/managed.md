@@ -82,6 +82,45 @@ caller a fresh directory. Its lifetime is the caller's to manage.
 Exports contain the executable files alone. Provide any shared libraries,
 runtime data or working directory the programs need.
 
+### Test executables
+
+For a separate test launcher, keep the usual package, feature and target
+selection. Add `--no-run` and `--export-executables DIR` to `jato dev test`.
+
+```sh
+jato dev test --locked --offline -p client --no-run --export-executables "$PWD/suites"
+```
+
+Only executables from Cargo artifacts with `profile.test` set to
+`true` appear. For example, the library test, binary test and integration
+test of one package can all have the same target name.
+
+```json
+{
+  "directory": "/home/me/suites/jato-abc123",
+  "executables": [
+    {"kind": "lib", "name": "client", "manifest_path": "client/Cargo.toml", "path": "/home/me/suites/jato-abc123/0/client-a1"},
+    {"kind": "bin", "name": "client", "manifest_path": "client/Cargo.toml", "path": "/home/me/suites/jato-abc123/1/client-b2"},
+    {"kind": "test", "name": "client", "manifest_path": "client/Cargo.toml", "path": "/home/me/suites/jato-abc123/2/client-c3"}
+  ]
+}
+```
+
+`kind` is Cargo's first target kind. When Cargo reports a package manifest
+inside the current workspace, `manifest_path` is its workspace-relative
+path. Use the returned absolute `path`
+directly. The order and numbered subdirectories can change.
+
+Ordinary binaries built for integration tests are excluded. Cargo can
+include custom test executables with `harness = false`. Doctests do not
+produce standalone executables here. A test relying on a compile-time
+`CARGO_BIN_EXE_*` path or other files in Cargo's private target may need
+to run under `jato dev test` instead. Exporting records no test passes.
+
+The first export can require Cargo to plan the test build. Compiler
+requests still use the ordinary shared view, and repeating the export
+can restore the entire build into a fresh generation.
+
 Cargo's own `--message-format` option remains available separately with
 its normal stream of messages and generation-scoped artifact paths.
 

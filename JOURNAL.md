@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-27 · Exporting test executables
+
+In a private Git checkout, switching from a warm test to public Cargo
+JSON changed the build paths and missed the probes. A build with
+`--tests` and executable export hit the compilers but included the
+ordinary binary beside three test executables with the same name.
+
+`dev test --no-run --export-executables DIR` now uses the shared view
+and selects Cargo artifacts with `profile.test`. The library, binary and
+integration tests remained distinct. A custom test with `harness = false`
+was included. The first export reused the warm compilers and script.
+The repeat restored all 135 outputs and published new paths. Two packages
+with a test of the same name had distinct relative manifest paths.
+
 ## 2026-12-27 · Permissions of embedded files
 
 A five-file library built on 0513b4b missed after a checkout changed

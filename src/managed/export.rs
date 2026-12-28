@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) struct Export {
     base: PathBuf,
+    tests: bool,
     pub messages: File,
 }
 
@@ -20,7 +21,14 @@ struct Artifact {
     reason: String,
     executable: Option<PathBuf>,
     target: Option<Target>,
+    profile: Option<Profile>,
+    manifest_path: Option<PathBuf>,
     success: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    test: bool,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +41,10 @@ struct Target {
 struct Executable {
     name: String,
     path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_path: Option<PathBuf>,
 }
 
 pub(super) struct Ready {
@@ -85,7 +97,7 @@ impl Export {
         Ok(Some(base))
     }
 
-    pub(crate) fn open(base: PathBuf) -> Result<Self> {
+    pub(crate) fn open(base: PathBuf, action: &str) -> Result<Self> {
         fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
         let base = base.canonicalize()?;
         ensure!(
@@ -101,6 +113,7 @@ impl Export {
         );
         Ok(Self {
             messages: tempfile::tempfile_in(&base)?,
+            tests: action == "test",
             base,
         })
     }
@@ -123,6 +136,13 @@ impl Export {
     pub(super) fn stage(&self, target: Option<&Path>) -> Result<Ready> {
         let mut input = &self.messages;
         input.rewind()?;
+        // Use the workspace as Cargo saw it. A raw package ID for a path
+        // dependency can contain a private mount name.
+        let workspace = if self.tests {
+            crate::roots::workspace_above(&std::env::current_dir()?)
+        } else {
+            None
+        };
         let mut finished = false;
         let mut files = BTreeMap::new();
         for record in
@@ -136,8 +156,30 @@ impl Export {
                 && let (Some(path), Some(item)) = (record.executable, record.target)
                 && !item.kind.iter().any(|k| k == "custom-build")
             {
+                // target.test says the target *can* be tested. Cargo can
+                // also build its ordinary executable for integration tests.
+                // Only profile.test identifies this particular artifact.
+                if self.tests && !record.profile.context("missing Cargo test profile")?.test {
+                    continue;
+                }
                 ensure!(path.is_absolute(), "Cargo reported a relative executable");
-                files.insert(path, item.name);
+                let kind = if self.tests {
+                    Some(
+                        item.kind
+                            .into_iter()
+                            .next()
+                            .context("missing Cargo target kind")?,
+                    )
+                } else {
+                    None
+                };
+                let manifest_path = workspace.as_ref().and_then(|root| {
+                    let rel = record.manifest_path.as_ref()?.strip_prefix(root).ok()?;
+                    rel.components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        .then(|| rel.to_owned())
+                });
+                files.insert(path, (item.name, kind, manifest_path));
             }
         }
         ensure!(finished, "Cargo did not report a successful build");
@@ -149,7 +191,7 @@ impl Export {
         let held = target
             .map(crate::target_cleanup::Target::open)
             .transpose()?;
-        for (i, (source, name)) in files.into_iter().enumerate() {
+        for (i, (source, (name, kind, manifest_path))) in files.into_iter().enumerate() {
             // Never follow a symlink in a managed generation. Keep argv[0]'s
             // basename even if two selected examples have the same name.
             #[cfg(target_os = "linux")]
@@ -182,7 +224,12 @@ impl Export {
                 "executable changed while exporting {name}"
             );
             to.set_permissions(fs::Permissions::from_mode(mode))?;
-            executables.push(Executable { name, path });
+            executables.push(Executable {
+                name,
+                path,
+                kind,
+                manifest_path,
+            });
         }
         Ok(Ready {
             directory,

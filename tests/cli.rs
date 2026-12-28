@@ -125,6 +125,7 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         assert!(help.contains("ignore inherited shell variables"));
         assert!(help.contains("JATO_KEY_ENV=NAME,OTHER"));
         assert!(help.contains("JATO_KEY_ENV=PATH,LANG,LC_ALL"));
+        assert!(help.contains("dev test --no-run, --export-executables DIR"));
         assert!(help.contains("--test-env NAME=VALUE"));
         for old in [
             "jato managed",
@@ -135,6 +136,28 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         ] {
             assert!(!help.contains(old));
         }
+    }
+}
+
+#[test]
+fn harness_export_requires_an_actual_compile_only_test() {
+    let temp = project();
+    let base = temp.path();
+    for args in [
+        "dev test --export-executables saved",
+        "dev test --export-executables saved -- --no-run",
+        "dev test --no-run --export-executables saved --message-format=json",
+        "dev test --no-run --export-executables",
+        "dev test --no-run --export-executables=one --export-executables two",
+        "dev bench --no-run --export-executables saved",
+        "cargo test --no-run --export-executables saved",
+    ] {
+        let out = jato(base).args(args.split_whitespace()).output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--export-executables"));
+        assert!(!base.join("work/saved").exists());
+        assert!(!base.join("cache").exists());
+        assert!(!base.join("home").exists());
     }
 }
 
@@ -203,6 +226,8 @@ fn run_keeps_positional_arguments_out_of_the_cargo_options() {
                 "--release",
                 "--test-env",
                 "APP=one",
+                "--export-executables",
+                "kept",
                 "--target-dir",
                 "other",
                 "--",
@@ -214,7 +239,7 @@ fn run_keeps_positional_arguments_out_of_the_cargo_options() {
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
             format!(
-                r#"{level} ["hello", "--cargo-profile", "--help", "--release", "--test-env", "APP=one", "--target-dir", "other", "--", "last"]"#
+                r#"{level} ["hello", "--cargo-profile", "--help", "--release", "--test-env", "APP=one", "--export-executables", "kept", "--target-dir", "other", "--", "last"]"#
             )
         );
         assert!(!work.join("other").exists());

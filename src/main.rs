@@ -116,6 +116,8 @@ Dev can give build tools a stable PATH and locale across equivalent shell
 launches. Use JATO_KEY_ENV=PATH,LANG,LC_ALL to keep their literal settings.
 On dev build, --export-executables DIR saves selected programs in a fresh
 directory under DIR and prints a JSON list of their absolute paths.
+On dev test --no-run, --export-executables DIR saves only test executables
+and reports each target's name, kind and persistent absolute path.
 Use cargo for the project's own profiles, target and Cargo settings.
 Dev test skips previous passes with matching code, arguments and observed
 inputs. Set JATO_CACHE_TESTS=0 to run dev tests without using or saving passes.
@@ -992,7 +994,13 @@ fn run() -> Result<i32> {
     if words[..end].iter().any(|a| a == "-h" || a == "--help") {
         return command::passthrough(native_cargo(&words, CargoOptions::default())?);
     }
-    let export = if development && name == "build" {
+    let export = if words[..end]
+        .iter()
+        .any(|a| cargo_option(a).0 == b"--export-executables")
+    {
+        if !development || !(name == "build" || name == "test" && builds_only(name, &words)) {
+            bail!("--export-executables requires jato dev build or jato dev test --no-run");
+        }
         let export = managed::Export::take(&mut words)?;
         end = cargo_end(&words);
         export
@@ -1008,7 +1016,7 @@ fn run() -> Result<i32> {
             settings.plain(&mut words)?;
         }
         if let Some(export) = export {
-            return managed::Export::open(export)?.plain(&mut words);
+            return managed::Export::open(export, name)?.plain(&mut words);
         }
         return command::passthrough(native_cargo(&words, CargoOptions::default())?);
     }

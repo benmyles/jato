@@ -34,6 +34,7 @@ alone leaves agent instructions unchanged.
 | --- | --- |
 | Build during development | `jato dev build` or `jato dev` |
 | Keep programs across later builds | `jato dev build --export-executables DIR -p PKG` |
+| Export test executables for a separate runner | `jato dev test --no-run --export-executables DIR -p PKG` |
 | Check types without linking | `jato dev check -p PKG` |
 | Run a binary | `jato dev run -p PKG --bin NAME -- ARGS...` |
 | Run a focused test | `jato dev test -p PKG --lib FILTER` |
@@ -71,6 +72,14 @@ After success read the single JSON object on stdout. Each entry in
 returned `directory` until the programs are no longer needed. The caller
 owns it. A failed command supplies no usable list. Ordinary Cargo JSON
 can refer to a target replaced by the next dev command.
+
+For test suites use `dev test --no-run --export-executables DIR` without
+`--message-format`. The same JSON list includes only test executables.
+Use `kind` (`lib`, `bin`, `test` for integration tests), `name`, and the
+workspace-relative `manifest_path` when present to distinguish suites.
+Run the absolute `path` with the required fixtures. The export contains
+no ordinary helper binaries. Report a compile-only result separately
+from actual test results.
 
 **A dev skip means previously passed.** Jato records successful test
 executable invocations separately from compiled code. It can skip a match

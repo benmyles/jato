@@ -1931,3 +1931,131 @@ fn exports_keep_normal_cargo_json_separate_and_handle_compiler_only_builds() {
         assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
     }
 }
+
+#[test]
+fn no_run_exports_only_cargos_test_executables_with_their_target_kinds() {
+    use std::collections::BTreeMap;
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::write(root.join("src/lib.rs"), "#[test] fn library() {}").unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { panic!("ordinary executable"); } #[test] fn binary() {}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    fs::write(root.join("tests/app.rs"), "#[test] fn integration() {}").unwrap();
+    commit_project(&root);
+
+    let test = || {
+        let mut cmd = jato(&root);
+        cmd.env("JATO_LOG", "debug").args([
+            "dev",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "app",
+        ]);
+        cmd
+    };
+    success(test().args(["--", "--nocapture"]));
+    let base = temp.path().join("kept tests");
+    let export = |selection: &[&str]| {
+        let out = success(
+            test()
+                .args(selection)
+                .args(["--no-run", "--export-executables"])
+                .arg(&base),
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            !text.contains(".jato-view-") && !text.contains(".jato-managed-"),
+            "{text}"
+        );
+        let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let dir = Path::new(result["directory"].as_str().unwrap());
+        assert_eq!(dir.parent(), Some(base.as_path()));
+        let mut suites = BTreeMap::new();
+        for row in result["executables"].as_array().unwrap() {
+            assert_eq!(row["name"], "app");
+            assert_eq!(row["manifest_path"], "Cargo.toml");
+            let path = PathBuf::from(row["path"].as_str().unwrap());
+            assert!(path.is_absolute() && path.starts_with(dir));
+            let kind = row["kind"].as_str().unwrap().to_owned();
+            assert!(suites.insert(kind, path).is_none(), "{text}");
+        }
+        (String::from_utf8(out.stderr).unwrap(), suites)
+    };
+    let (initial, original) = export(&[]);
+    assert!(
+        initial.contains("[rustc] hit") && initial.contains("[app] hit"),
+        "{initial}"
+    );
+    assert!(
+        !initial
+            .lines()
+            .any(|s| s.contains("] miss:") && !s.contains("[cargo]")),
+        "{initial}"
+    );
+    let (repeat, restored) = export(&[]);
+    assert!(repeat.contains("[cargo] hit"), "{repeat}");
+    assert_ne!(original, restored);
+    // A changed test that fails if run is legal in a compile-only export.
+    fs::write(
+        root.join("tests/app.rs"),
+        "#[test] fn changed() { panic!(); }",
+    )
+    .unwrap();
+    let (_, updated) = export(&["--test", "app"]);
+    assert_eq!(updated.len(), 1);
+    let list = |path: &Path| {
+        String::from_utf8(success(Command::new(path).current_dir(temp.path()).arg("--list")).stdout)
+            .unwrap()
+    };
+    assert!(list(&updated["test"]).contains("changed: test"));
+    // No public JSON stream was consumed or modified on the ordinary path.
+    let json = success(test().args([
+        "--lib",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    ]));
+    let messages: Vec<serde_json::Value> = String::from_utf8(json.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(messages.last().unwrap()["reason"], "build-finished");
+    assert!(messages.iter().any(|a| {
+        a["profile"]["test"] == true
+            && a["executable"]
+                .as_str()
+                .is_some_and(|p| Path::new(p).is_file())
+    }));
+    for suites in [original, restored] {
+        assert_eq!(suites.len(), 3);
+        for (kind, name) in [
+            ("lib", "library"),
+            ("bin", "binary"),
+            ("test", "integration"),
+        ] {
+            assert!(list(&suites[kind]).contains(&format!("{name}: test")));
+        }
+    }
+    let before = fs::read_dir(&base).unwrap().count();
+    fs::write(root.join("tests/app.rs"), "compile_error!(\"bad suite\");").unwrap();
+    let failure = test()
+        .args(["--no-run", "--test", "app", "--export-executables"])
+        .arg(&base)
+        .output()
+        .unwrap();
+    assert!(
+        !failure.status.success() && failure.stdout.is_empty(),
+        "{failure:?}"
+    );
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("bad suite"));
+    assert_eq!(fs::read_dir(&base).unwrap().count(), before);
+}

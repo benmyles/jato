@@ -3788,7 +3788,7 @@ pub(crate) fn managed(
         let (action, args) = crate::subcommand(&job.request.args)
             .map(|(i, name)| (name, &job.request.args[i + 1..]))
             .unwrap_or(("", &[]));
-        let has = |key| {
+        let has = |key: &[u8]| {
             args.iter()
                 .take_while(|a| *a != "--")
                 .any(|a| crate::cargo_option(a).0 == key)
@@ -3798,10 +3798,10 @@ pub(crate) fn managed(
             quiet,
             action == "test",
             checkout.target() != checkout.physical_target(),
-            action == "build"
+            (action == "build" || action == "test" && has(b"--no-run"))
                 && checkout.export.is_none()
-                && has(b"--message-format".as_slice())
-                && !has(b"--manifest-path".as_slice()),
+                && has(b"--message-format")
+                && !has(b"--manifest-path"),
         )
     };
     if reuse == Reuse::Compilers {

@@ -65,6 +65,7 @@ crates during ordinary checks and builds.
 
 ```sh
 jato dev build --export-executables "$PWD/programs" -p server -p helper
+jato dev test --no-run --export-executables "$PWD/suites" -p server
 ```
 
 On success, stdout contains a [JSON list of programs](docs/managed.md#export-executables)
@@ -73,7 +74,9 @@ clones or copies each binary into a new directory under `programs` while
 it holds the checkout lock. The next build leaves those copies in place.
 Remove the returned directory when finished. Use this option on its own
 without `--message-format` to keep the usual shared checkout paths during
-compilation.
+compilation. The test command exports only test executables, with
+`kind` and `name` to distinguish library tests, binary tests and
+integration tests. It runs no tests.
 
 ## What happens on an edit
 
