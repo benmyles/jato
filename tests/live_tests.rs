@@ -50,6 +50,7 @@ impl Project {
             .env_remove("JATO_LOG")
             .env_remove("JATO_DISABLE")
             .env_remove("JATO_SESSION")
+            .env_remove("JATO_OBSERVE")
             .env_remove("JATO_OBSERVED")
             .env_remove("RUSTC_WRAPPER")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
@@ -65,6 +66,79 @@ impl Project {
             .output()
             .unwrap()
     }
+}
+
+/// Compare with this process so a filter imposed by the test environment
+/// is allowed. Check a child of the harness as well as the harness itself.
+#[test]
+fn compiler_only_observation_keeps_cargo_tests_and_their_children_live() {
+    let p = Project::new(
+        "cargo",
+        r#"
+/// ```
+/// assert!(std::env::var_os("JATO_OBSERVED").is_none());
+/// ```
+pub fn sample() {}
+#[test] fn selected() {
+    assert!(std::env::var_os("JATO_OBSERVED").is_none());
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat /proc/self/status"]).output().unwrap();
+    assert!(child.status.success());
+    for status in [std::fs::read_to_string("/proc/self/status").unwrap(),
+                   String::from_utf8(child.stdout).unwrap()] {
+        for line in status.lines().filter(|s| s.starts_with("Seccomp") || s.starts_with("NoNewPrivs:")) {
+            println!("observed {line}");
+        }
+    }
+    assert!(!std::path::Path::new("fail").exists());
+}
+"#,
+    );
+    let run = |args: &[&str]| {
+        p.command()
+            .env_remove("JATO_WHOLE_BUILDS")
+            .env("JATO_LOG", "debug")
+            .env("JATO_OBSERVE", "compilers")
+            .args(["test", "--workspace"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let prepared = run(&["--no-run"]);
+    assert!(prepared.status.success(), "{prepared:?}");
+    assert!(!String::from_utf8_lossy(&prepared.stderr).contains("observing compilers only"));
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    for clean in [false, true] {
+        if clean {
+            fs::remove_dir_all(p.dir.path().join("target")).unwrap();
+        }
+        let out = run(&["--no-fail-fast", "--", "--show-output"]);
+        let log = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{log}\n{stdout}");
+        assert!(log.contains("observing compilers only"), "{log}");
+        assert_eq!(log.contains("Compiling live "), clean, "{log}");
+        if clean {
+            assert!(log.contains("[live] hit"), "{log}");
+        }
+        assert!(
+            stdout.contains("selected ... ok") && stdout.contains("sample (line"),
+            "{stdout}"
+        );
+        for line in status
+            .lines()
+            .filter(|s| s.starts_with("Seccomp") || s.starts_with("NoNewPrivs:"))
+        {
+            assert_eq!(
+                stdout.matches(&format!("observed {line}\n")).count(),
+                2,
+                "{stdout}"
+            );
+        }
+    }
+    fs::write(p.dir.path().join("project/fail"), "").unwrap();
+    let failed = run(&["--lib", "--", "--exact", "selected"]);
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
 }
 
 #[test]

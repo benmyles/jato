@@ -122,6 +122,7 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
             assert!(help.contains(mode));
         }
         assert!(help.contains("JATO_CACHE_TESTS=0"));
+        assert!(help.contains("JATO_OBSERVE=compilers"));
         assert!(help.contains("ignore inherited shell variables"));
         assert!(help.contains("JATO_KEY_ENV=NAME,OTHER"));
         assert!(help.contains("JATO_MAX_SIZE"));

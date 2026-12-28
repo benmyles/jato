@@ -4213,13 +4213,23 @@ fn note_cargo_exit(
 /// user programs, which may themselves start another build.
 pub(crate) fn cargo_execution(cmd: Command) -> Result<i32> {
     match prepare_session(&cmd, "cargo", false, None) {
-        Ok(Some(prepared)) => supervise_unwatched(
-            cmd,
-            prepared.job,
-            prepared.store,
-            None,
-            prepared.dirs.target.as_deref(),
-        ),
+        Ok(Some(prepared)) => {
+            // The kernel listener follows Cargo through every exec. It
+            // cannot be detached at the first test, and Cargo can still
+            // start compilers later. Only an explicit request to rely on
+            // Cargo's freshness decisions may omit the outer observer.
+            // Keep the supervisor and each compiler's own observation.
+            let target = if std::env::var_os("JATO_OBSERVE").is_some_and(|v| v == "compilers") {
+                log(
+                    "cargo",
+                    "using Cargo freshness for live execution, observing compilers only",
+                );
+                None
+            } else {
+                prepared.dirs.target.as_deref()
+            };
+            supervise_unwatched(cmd, prepared.job, prepared.store, None, target)
+        }
         Ok(None) => command::passthrough(cmd),
         Err(e) => {
             log("cargo", format_args!("leaving execution to Cargo: {e:#}"));

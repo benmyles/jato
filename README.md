@@ -242,22 +242,31 @@ and linker versions when reporting the issue.
 
 ### Timing and process-sensitive checks
 
-Jato can observe Cargo and its children to check a warm target before
-Cargo launches a program. On Linux this adds overhead to file operations
-and sets `NoNewPrivs` on the observed process tree. For latency measurements,
-tests of inherited process settings, or a test that needs its own seccomp
-listener, use ordinary Cargo for execution. You can still accelerate the
-compilation in the same checkout and target directory.
+By default Jato checks a warm target before Cargo launches a program.
+On Linux, tests and their subprocesses inherit the observer's seccomp
+filter and `NoNewPrivs`. File operations can take longer, particularly in
+tests that start many processes. A test that needs its own seccomp
+listener can fail.
+
+For timing in an unchanged checkout, build first. On the live pass you
+can leave freshness decisions to Cargo and still cache compilations.
 
 ```sh
 jato cargo test --workspace --locked --no-run
-cargo test --workspace --locked
+JATO_OBSERVE=compilers jato cargo test --workspace --locked
 ```
 
-Keep the package, profile, feature and target options the same and pass
-test harness arguments to the second command. Cargo may still compile
-doctests. Tools that must invoke Jato can use `JATO_DISABLE=1` with
-`jato cargo` to pass that command through to Cargo without acceleration.
+Keep the inputs, environment, toolchain, target directory and build
+options fixed between passes. Pass test harness arguments to the second
+command. Cargo still selects and runs the tests, including doctests,
+and may request more compilations. Jato observes those compilers
+separately. The setting applies only to live `jato cargo test`, `bench`
+and `run`. It leaves `--no-run` builds and all dev commands unchanged.
+
+After edits, use the default checks again. Cargo alone can miss
+backdated edits, undeclared build inputs or replaced outputs. For a
+fully plain run, use `cargo test` or `JATO_DISABLE=1 jato cargo test`,
+which also turns off Jato's compiler cache.
 
 ## Install and upgrade
 

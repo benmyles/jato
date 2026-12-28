@@ -129,6 +129,9 @@ inputs. Set JATO_CACHE_TESTS=0 to run dev tests without using or saving passes.
 On dev test, repeat --test-env NAME=VALUE to set variables for the tests
 and key only their passes. Use it before -- with the native test runner.
 Cargo test runs every selected test. Programs and benchmarks run live.
+For timing on an unchanged target, JATO_OBSERVE=compilers lets Cargo
+decide freshness on live cargo test, bench and run. It keeps compiler
+caching and leaves the tests and programs outside Jato's observer.
 Without filesystem support for file cloning, both modes warn and run plain Cargo.
 Use install-agent-kit to install or refresh the bundled agent skill.
 

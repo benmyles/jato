@@ -109,6 +109,14 @@ For a fresh verdict, release checks, CI or suspected flaky tests, use
 `jato cargo test` with the required selection. Report skipped executables
 as skipped. Keep test-harness and program arguments after `--`.
 
+For timing or tests that need their own seccomp listener, first run
+`jato cargo test --no-run` with the required build options. If help lists
+`JATO_OBSERVE=compilers`, use it only on the live `jato cargo test` pass
+with the same selection, inputs, toolchain and target. Tests and their
+children run outside Jato's observer. Jato still caches compilers. Cargo
+alone decides what is fresh on that pass. Use the default checks again
+after edits, especially for generated inputs or backdated files.
+
 To repeat a dev test live with normal output capture, use
 `JATO_CACHE_TESTS=0 jato dev test` when `jato --help` lists the setting.
 This bypasses both lookup and recording of test passes. Older 0.23
