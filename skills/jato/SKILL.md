@@ -33,6 +33,7 @@ alone leaves agent instructions unchanged.
 | Need | Command |
 | --- | --- |
 | Build during development | `jato dev build` or `jato dev` |
+| Keep programs across later builds | `jato dev build --export-executables DIR -p PKG` |
 | Check types without linking | `jato dev check -p PKG` |
 | Run a binary | `jato dev run -p PKG --bin NAME -- ARGS...` |
 | Run a focused test | `jato dev test -p PKG --lib FILTER` |
@@ -63,6 +64,14 @@ and package switches in one checkout. Use `CARGO_INCREMENTAL=0` to
 disable it. Jato cleans up superseded builds and state on each run.
 Leave the private target and cache in place between edits.
 
+For a launcher that needs persistent programs, check that `jato --help`
+lists `--export-executables`. Use that option without `--message-format`.
+After success read the single JSON object on stdout. Each entry in
+`executables` has a Cargo target `name` and an absolute `path`. Keep the
+returned `directory` until the programs are no longer needed. The caller
+owns it. A failed command supplies no usable list. Ordinary Cargo JSON
+can refer to a target replaced by the next dev command.
+
 **A dev skip means previously passed.** Jato records successful test
 executable invocations separately from compiled code. It can skip a match
 with the same binary, arguments, environment and observed inputs. A
@@ -92,3 +101,8 @@ Dev leaves inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
 `JATO_RECIPES` out of managed compiler launches. Cargo, build scripts
 and live tests keep them. If code needs one during compilation, include
 its name in the comma-separated `JATO_KEY_ENV` list.
+
+A `[build_script_build] hit` reuses the compiled script. A
+`[script:PACKAGE] hit` restores its outputs and Cargo directives. A new
+tool-call ID can require running the script while its C and NASM
+commands still hit. Check the native reuse count with `JATO_LOG=debug`.

@@ -66,7 +66,7 @@ mod session {
         _: crate::managed::Reuse,
         _: std::sync::Arc<crate::managed::Sessions>,
     ) -> Result<i32> {
-        checkout.attach(&mut cmd);
+        checkout.attach(&mut cmd)?;
         Ok(crate::command::exit_code(cmd.status()?))
     }
 }
@@ -107,6 +107,8 @@ Jato caches Rust compilations across checkouts.
 Use dev while editing. It favors compile speed, uses a private target in
 each checkout and shares verified results. Bare jato dev means dev build.
 On a dev action, --cargo-profile keeps Cargo's usual profile.
+On dev build, --export-executables DIR saves selected programs in a fresh
+directory under DIR and prints a JSON list of their absolute paths.
 Use cargo for the project's own profiles, target and Cargo settings.
 Dev test skips previous passes with matching code, arguments and observed
 inputs. Set JATO_CACHE_TESTS=0 to run dev tests without using or saving passes.
@@ -369,7 +371,6 @@ fn configure_managed() {
         env::set_var("JATO_MANAGED", "1");
         env::set_var("JATO_NOTES", "0");
         env::set_var("JATO_JOBSERVER", "0");
-        env::set_var("JATO_CACHE_SCRIPTS", "0");
         env::set_var("JATO_MOUNT", "0");
         env::set_var("JATO_SAVED_STATE", "0");
         env::set_var("JATO_ASYNC_RECORD", "0");
@@ -969,11 +970,21 @@ fn run() -> Result<i32> {
     if words[..end].iter().any(|a| a == "-h" || a == "--help") {
         return command::passthrough(native_cargo(&words, CargoOptions::default())?);
     }
+    let export = if development && name == "build" {
+        let export = managed::Export::take(&mut words)?;
+        end = cargo_end(&words);
+        export
+    } else {
+        None
+    };
     let ready = session::check_storage(&words[..end], development).unwrap_or_else(|e| {
         eprintln!("jato: warning: could not verify file cloning {e:#}. Running plain Cargo.");
         false
     });
     if !ready {
+        if let Some(export) = export {
+            return managed::Export::open(export)?.plain(&mut words);
+        }
         return command::passthrough(native_cargo(&words, CargoOptions::default())?);
     }
     // Make the program boundary explicit for downstream Cargo option readers.
@@ -989,7 +1000,7 @@ fn run() -> Result<i32> {
     if development {
         let share = env::var_os("JATO_MOUNT").is_none_or(|v| v != "0");
         configure_managed();
-        return reported(managed::development(words, options, share));
+        return reported(managed::development(words, options, share, export));
     }
     if env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
         || caller_wraps_rustc(words, &env::current_dir()?)

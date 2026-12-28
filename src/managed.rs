@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+mod export;
 mod state;
+pub(crate) use export::Export;
 pub(crate) use state::Sessions;
 
 pub(crate) fn active() -> bool {
@@ -127,6 +129,7 @@ pub(crate) struct Checkout {
     root: PathBuf,
     lock: File,
     view: Option<PathBuf>,
+    pub(crate) export: Option<Export>,
 }
 
 impl Checkout {
@@ -220,6 +223,7 @@ impl Checkout {
             root,
             lock,
             view: None,
+            export: None,
         };
         this.recover()?;
         Ok(this)
@@ -363,7 +367,10 @@ impl Checkout {
     // On supervisor death an orphaned Cargo must finish using this
     // directory before recovery can take it away. Only pass the lock to
     // the writer, never to a separate command started by the supervisor.
-    pub(crate) fn attach(&self, cmd: &mut Command) {
+    pub(crate) fn attach(&self, cmd: &mut Command) -> Result<()> {
+        if let Some(export) = &self.export {
+            cmd.stdout(export.messages.try_clone()?);
+        }
         let fd = self.lock.as_raw_fd();
         // SAFETY: the caller holds the lock until spawn returns. fcntl
         // is async-signal-safe and the descriptor belongs to this child.
@@ -375,6 +382,7 @@ impl Checkout {
                 Ok(())
             });
         }
+        Ok(())
     }
 }
 
@@ -427,13 +435,22 @@ fn shared_checkout(work: &Path, args: &[OsString]) -> Option<PathBuf> {
     Some(root.into())
 }
 
-pub(crate) fn development(args: &[OsString], options: CargoOptions, share: bool) -> Result<i32> {
+pub(crate) fn development(
+    args: &[OsString],
+    options: CargoOptions,
+    share: bool,
+    export: Option<PathBuf>,
+) -> Result<i32> {
     ensure!(
         env::var_os("JATO_SESSION").is_none(),
         "cannot start a managed build inside another build"
     );
     let work = workspace(args)?;
     let mut checkout = Checkout::acquire(&work)?;
+    // Open the spool after the lock Cargo inherits. Moving the lock to a
+    // different descriptor renumbers Cargo's jobserver in every compiler's
+    // environment, even for crates unaffected by this build selection.
+    checkout.export = export.map(Export::open).transpose()?;
     let sessions = Arc::new(Sessions::open(&checkout.root));
     let name = args[0].to_str().context("expected a Cargo action")?;
     crate::why::begin(name);
@@ -447,6 +464,11 @@ pub(crate) fn development(args: &[OsString], options: CargoOptions, share: bool)
         // nested Cargos with their own --target-dir to share one build lock.
         let target = checkout.target();
         let mut outer = args.to_vec();
+        if checkout.export.is_some() {
+            // This JSON stays inside the checkout lock. Cargo's public
+            // --message-format output still uses the caller's paths.
+            Export::request(&mut outer);
+        }
         if let Some(path) = target.to_str() {
             let value = toml::Value::String(path.to_owned());
             outer.insert(1, format!("--config=build.build-dir={value}").into());
@@ -473,7 +495,15 @@ pub(crate) fn development(args: &[OsString], options: CargoOptions, share: bool)
         }
         let status = crate::session::managed(cmd, &checkout, reuse, Arc::clone(&sessions))?;
         if status == 0 {
+            let ready = checkout
+                .export
+                .as_ref()
+                .map(|e| e.stage(Some(&target)))
+                .transpose()?;
             checkout.commit(&sessions)?;
+            if let Some(ready) = ready {
+                ready.publish()?;
+            }
         }
         Ok(status)
     })();

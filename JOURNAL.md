@@ -1,5 +1,28 @@
 # Work journal
 
+## 2026-12-27 · Native builds and persistent executables
+
+Dev cached the compiler of a build script but disabled observation of
+the script. A small constructor now hands a managed build script to
+Jato. A live test keeps its own loader and can start its own observer.
+The script can hit as a unit. If its environment changes, NASM and C
+commands can still hit individually.
+
+An isolated fixture used the published rav1d 1.1.0 build script and
+assembly sources with a stub Rust library, nasm-rs 0.3.2 and a static
+liblzma-sys 0.4.9. A narrower test selection and a fresh agent call
+each reused 45 assembly commands, the NASM version query and 77 C
+commands. The rav1d script took 50.1 seconds cold and 0.75 seconds on
+the new call. Changing a NASM include or C header in the small fixture
+invalidated just its own native object.
+
+Public Cargo JSON needs real paths. A launcher can now ask for copies
+of the executables instead. The export keeps the shared view, including
+on a whole hit. Opening the capture file before the checkout lock
+changed Cargo's jobserver descriptors. The spool now opens afterwards.
+Dev also accounts for the observer flag at compiler launch when going
+from live tests to a build. Both transitions kept the dependency hits.
+
 ## 2026-12-27 · Dev edits from separate agent calls
 
 Changing only `CODEX_TOOL_CALL_ID` caused 14 compiler misses in a

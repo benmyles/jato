@@ -151,6 +151,10 @@ fn inventory(session: &Path) -> Result<(u64, String)> {
 }
 
 impl Sessions {
+    pub(crate) fn location(&self) -> &Path {
+        &self.directory
+    }
+
     pub(super) fn open(root: &Path) -> Self {
         let mut index = load(&root.join("current"));
         bounded(&mut index);

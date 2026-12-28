@@ -61,6 +61,20 @@ Cargo still applies a configured `build.rustc-workspace-wrapper` in both
 modes. For example, setting it to `clippy-driver` also lints workspace
 crates during ordinary checks and builds.
 
+## Keep executables after a dev build
+
+```sh
+jato dev build --export-executables "$PWD/programs" -p server -p helper
+```
+
+On success, stdout contains a [JSON list of programs](docs/managed.md#export-executables)
+and their persistent absolute paths. Jato takes the list from Cargo and
+clones or copies each binary into a new directory under `programs` while
+it holds the checkout lock. The next build leaves those copies in place.
+Remove the returned directory when finished. Use this option on its own
+without `--message-format` to keep the usual shared checkout paths during
+compilation.
+
 ## What happens on an edit
 
 A matching whole build restores into a fresh target. When an input changes,
@@ -82,6 +96,11 @@ Dev omits inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
 `JATO_RECIPES` from compiler launches. List any of these needed at
 compile time in `JATO_KEY_ENV`, separated by commas. Cargo, build scripts
 and live tests keep their environment.
+
+Dev also caches [build-script outputs and native compilations](docs/managed.md#build-scripts-and-native-tools).
+With `JATO_LOG=debug`, a `[script:package] hit` means Jato restored the
+script's outputs and Cargo instructions. A script that runs again can
+still reuse individual NASM and C compilations.
 
 Every dev run cleans up replaced private builds and sessions. By default
 Jato retains up to 2 GiB of incremental state per checkout for up to

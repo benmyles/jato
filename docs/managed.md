@@ -26,25 +26,6 @@ dev command can replace it as soon as the lock is released, even if it
 only checks a different package. Use `jato dev run` to execute a binary
 while the lock is held.
 
-If overlapping builds need separate copies of a standalone program, let
-Cargo invoke a target runner to copy it before the command returns. For
-example, make this script executable on an x86_64 GNU/Linux host.
-
-```sh
-#!/bin/sh
-set -eu
-cp --reflink=auto -- "$1" "${OUT:?choose a unique output file}"
-```
-
-```sh
-OUT="$PWD/saved-cli" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/copy" \
-  jato dev run --bin cli
-```
-
-Use an absolute runner path without spaces and a different destination
-outside the private target for each invocation. The runner replaces the
-normal launch. The copy excludes shared libraries and runtime resources.
-
 Dev keeps the outer Cargo's build directory in the private target. A
 build script can give each nested Cargo a separate `--target-dir` for
 its own artifacts, intermediate files and locks. Cargo settings that
@@ -62,6 +43,58 @@ for the previous build and the one in progress. Keep personal files out
 of these directories. Build scripts, programs and tests have normal
 access to your machine. Changes outside the private target, including
 lockfile updates, are outside rollback.
+
+## Export executables
+
+For a launcher that needs programs from several packages, replace
+`--message-format=json-render-diagnostics` with `--export-executables DIR`.
+Jato can then use the same shared view as a regular dev build. The
+destination argument never reaches Cargo or rustc.
+
+```sh
+jato dev build --export-executables "$PWD/programs" -p server -p helper
+```
+
+A successful command writes one JSON object to stdout. Diagnostics go
+to stderr. An example result follows.
+
+```json
+{
+  "directory": "/home/me/programs/jato-ab1234",
+  "executables": [
+    {"name": "server", "path": "/home/me/programs/jato-ab1234/0/server"},
+    {"name": "helper", "path": "/home/me/programs/jato-ab1234/1/helper"}
+  ]
+}
+```
+
+Read the returned paths directly. Each `name` is Cargo's target name.
+Only executables reported for this build appear. A library-only build
+can return an empty array. Check the exit status before reading the
+result. A failed build publishes no list. A cache hit still gives the
+caller a fresh directory. Its lifetime is the caller's to manage.
+Exports contain the executable files alone. Provide any shared libraries,
+runtime data or working directory the programs need.
+
+Cargo's own `--message-format` option remains available separately with
+its normal stream of messages and generation-scoped artifact paths.
+
+## Build scripts and native tools
+
+On GNU/Linux x86-64 and AArch64, dev links a small startup routine into
+Cargo's build scripts. It hands the invocation to Jato without loading
+a library into live tests or programs. A script can be answered only
+when its executable, arguments, directory, environment, umask and observed
+inputs match. Passing scripts whose effects can be reproduced inside
+`OUT_DIR` can supply generated files, diagnostics and Cargo directives.
+Use `JATO_CACHE_SCRIPTS=0` to disable this in dev.
+
+The compiler of a script, the script itself and the native tools it
+starts have separate records. A change of `CODEX_TOOL_CALL_ID` reaches
+the script and can require it to run. A NASM, C or C++ command found
+through `PATH` can still hit if its own inputs match. These tools follow
+the same launch-variable policy as rustc. Set `JATO_TOOLS=0` to disable
+individual native tool caching. A script can still use a complete record.
 
 ## Incremental compilation and cleanup
 

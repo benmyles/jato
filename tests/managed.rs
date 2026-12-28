@@ -1246,3 +1246,336 @@ fn dev_retires_superseded_snapshots_and_compilations_on_each_edit() {
     let (_, next) = build(5);
     assert!(next.contains("[app] hit"), "{next}");
 }
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn dev_reuses_script_outputs_and_native_tools_across_live_test_selections() {
+    if !Command::new("nasm")
+        .arg("-v")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("src/main.rs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['other']\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("other/src")).unwrap();
+    fs::write(
+        root.join("other/Cargo.toml"),
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(root.join("other/src/lib.rs"), "#[test] fn other() {}").unwrap();
+    fs::write(root.join("value.inc"), "%define VALUE 39\n").unwrap();
+    fs::write(root.join("value.asm"), "%include \"value.inc\"\ndb VALUE\n").unwrap();
+    fs::write(root.join("extra.h"), "#define EXTRA 3\n").unwrap();
+    fs::write(
+        root.join("extra.c"),
+        "#include \"extra.h\"\nint extra(void) {return EXTRA;}",
+    )
+    .unwrap();
+    fs::write(root.join("build.rs"), r#"use std::{env, process::Command, path::PathBuf};
+fn main() {
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj = dir.join("extra.o");
+    assert!(Command::new("nasm").args(["-f","bin","value.asm","-o"]).arg(dir.join("num")).status().unwrap().success());
+    assert!(Command::new("cc").args(["-c","extra.c","-o"]).arg(&obj).status().unwrap().success());
+    assert!(Command::new("ar").arg("crs").arg(dir.join("libextra.a")).arg(&obj).status().unwrap().success());
+    println!("cargo:rustc-link-search=native={}",dir.display());
+    println!("cargo:rustc-link-lib=static=extra");
+    println!("cargo:rustc-env=SCRIPT_VALUE={}", env::var("SCRIPT_INPUT").unwrap());
+}"#).unwrap();
+    fs::write(root.join("src/lib.rs"),r#"extern "C" { fn extra() -> i32; }
+#[test] fn live() {
+    assert_eq!(std::env::var("LD_PRELOAD").unwrap(), "::");
+    assert!(std::env::var_os("JATO_STAND_INS").is_none());
+    assert!(std::env::var_os("JATO_SCRIPT_DIRECT").is_none());
+    let value = include_bytes!(concat!(env!("OUT_DIR"), "/num"))[0] as i32;
+    println!("actual {} {} {}", unsafe { extra() } + value, env!("SCRIPT_VALUE"), std::env::var("CODEX_TOOL_CALL_ID").unwrap());
+}"#).unwrap();
+    commit_project(&root);
+    let run = |both: bool, id: &str, script: &str, value: i32| {
+        let mut cmd = jato(&root);
+        cmd.env("JATO_LOG", "debug")
+            .env("LD_PRELOAD", "::")
+            .env("CODEX_TOOL_CALL_ID", id)
+            .env("SCRIPT_INPUT", script)
+            .args([
+                "dev",
+                "test",
+                "-j",
+                "3",
+                "--locked",
+                "--no-fail-fast",
+                "-p",
+                "app",
+            ]);
+        if both {
+            cmd.args(["-p", "other"]);
+        }
+        let out = success(cmd.args(["--lib", "--", "--nocapture", "--test-threads=1", "live"]));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains(&format!("actual {value} {script} {id}")),
+            "{stdout}"
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let first = run(true, "one", "first", 42);
+    assert!(first.contains("reused 0 of 2 native commands"), "{first}");
+    let repeat = run(false, "one", "first", 42);
+    assert!(repeat.contains("[script:app] hit"), "{repeat}");
+    let agent = run(false, "two", "first", 42);
+    assert!(agent.contains("reused 2 of 2 native commands"), "{agent}");
+    let header = root.join("value.inc");
+    let time = header.metadata().unwrap().modified().unwrap();
+    fs::write(&header, "%define VALUE 40\n").unwrap();
+    File::open(&header).unwrap().set_modified(time).unwrap();
+    let asm = run(false, "two", "first", 43);
+    assert!(asm.contains("reused 1 of 2 native commands"), "{asm}");
+    fs::write(root.join("extra.h"), "#define EXTRA 4\n").unwrap();
+    let c = run(false, "two", "first", 44);
+    assert!(c.contains("reused 1 of 2 native commands"), "{c}");
+    let env = run(false, "two", "second", 44);
+    assert!(!env.contains("[script:app] hit"), "{env}");
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn dev_scripts_recheck_inputs_decline_side_effects_and_respect_opt_out() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::write(
+        root.join("build.rs"),
+        r#"use std::{fs,env,path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let msg = fs::read_to_string("input").unwrap();
+    fs::write(out.join("message"),&msg).unwrap();
+    if msg == "fail" { panic!("script failed") }
+    if msg == "writes" { fs::write("effect", "done").unwrap(); }
+}"#,
+    )
+    .unwrap();
+    let input = root.join("input");
+    fs::write(&input, "start").unwrap();
+    commit_project(&root);
+    let build = |scripts: &str, quiet: bool| {
+        let mut cmd = jato(&root);
+        cmd.env("JATO_CACHE_SCRIPTS", scripts)
+            .env("JATO_LOG", "debug")
+            .args(["dev", "build", "--locked"]);
+        if quiet {
+            cmd.arg("-q");
+        }
+        cmd
+    };
+    let run = |scripts: &str, quiet: bool| {
+        let out = success(&mut build(scripts, quiet));
+        let message = success(&mut Command::new(dev(&root).join("app"))).stdout;
+        assert_eq!(message, fs::read(&input).unwrap());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let first = run("1", false);
+    assert!(first.contains("[script:app] stored"), "{first}");
+    let repeat = run("1", true);
+    assert!(repeat.contains("[script:app] hit"), "{repeat}");
+    fs::write(&input, "fail").unwrap();
+    let fail = build("1", false).output().unwrap();
+    assert!(
+        !fail.status.success() && String::from_utf8_lossy(&fail.stderr).contains("script failed"),
+        "{fail:?}"
+    );
+    fs::write(&input, "writes").unwrap();
+    for _ in 0..2 {
+        let log = run("1", false);
+        assert!(log.contains("[script:app] not stored"), "{log}");
+        fs::remove_file(root.join("effect")).unwrap();
+    }
+    fs::write(&input, "normal").unwrap();
+    assert!(!run("0", false).contains("[script:app]"));
+}
+
+#[test]
+fn executable_exports_keep_the_shared_compiler_requests_and_survive_later_builds() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::remove_file(root.join("src/main.rs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['shared','desk','helper']\nresolver='2'\n",
+    )
+    .unwrap();
+    for package in ["shared", "desk", "helper"] {
+        let dir = root.join(package);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let mut manifest =
+            format!("[package]\nname='{package}'\nversion='0.1.0'\nedition='2021'\n");
+        if package == "shared" {
+            fs::write(dir.join("src/lib.rs"), "pub fn answer()->u32 {42}").unwrap();
+        } else {
+            manifest.push_str("[dependencies]\nshared={path='../shared'}\n");
+            fs::write(
+                dir.join("src/lib.rs"),
+                "#[test] fn check(){ assert_eq!(shared::answer(),42); }",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("src/main.rs"),
+                format!("fn main() {{print!(\"{package} {{}}\",shared::answer())}}"),
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    }
+    commit_project(&root);
+    let parent = temp.path().join("kept programs");
+    fs::create_dir(&parent).unwrap();
+    fs::write(parent.join("unrelated"), "mine").unwrap();
+    let mut initial = jato(&root);
+    let first = success(
+        initial
+            .env("CODEX_TOOL_CALL_ID", "one")
+            .env("JATO_LOG", "debug")
+            .args([
+                "dev",
+                "test",
+                "-j",
+                "3",
+                "--locked",
+                "-p",
+                "desk",
+                "-p",
+                "helper",
+                "--lib",
+                "--",
+                "--nocapture",
+            ]),
+    );
+    let shared = String::from_utf8_lossy(&first.stderr).contains(".jato-view-");
+    let command = |both| {
+        let mut cmd = jato(&root);
+        cmd.env("CODEX_TOOL_CALL_ID", "two")
+            .env("JATO_LOG", "debug")
+            .args([
+                "dev",
+                "build",
+                "-j",
+                "3",
+                "--locked",
+                "--export-executables",
+            ])
+            .arg(&parent)
+            .args(["-p", "desk"]);
+        if both {
+            cmd.args(["-p", "helper"]);
+        }
+        cmd
+    };
+    let export = |cmd: &mut Command, expected: usize| {
+        let out = success(cmd);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            !stdout.contains(".jato-view-") && !stdout.contains(".jato-managed-"),
+            "{stdout}"
+        );
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let directory = Path::new(report["directory"].as_str().unwrap());
+        assert_eq!(directory.parent(), Some(parent.as_path()));
+        let mut programs = std::collections::BTreeMap::new();
+        for item in report["executables"].as_array().unwrap() {
+            let path = PathBuf::from(item["path"].as_str().unwrap());
+            assert!(path.is_absolute() && path.starts_with(directory));
+            programs.insert(item["name"].as_str().unwrap().to_owned(), path);
+        }
+        assert_eq!(programs.len(), expected);
+        (String::from_utf8(out.stderr).unwrap(), programs)
+    };
+    let (log, original) = export(&mut command(true), 2);
+    assert!(
+        log.contains("[rustc] hit") && log.contains("[shared] hit"),
+        "{log}"
+    );
+    if shared {
+        assert!(log.contains(".jato-view-"), "{log}");
+    }
+    let run = |p: &Path| success(&mut Command::new(p)).stdout;
+    assert_eq!(run(&original["desk"]), b"desk 42");
+    assert_eq!(run(&original["helper"]), b"helper 42");
+    let (log, cached) = export(&mut command(true), 2);
+    assert!(log.contains("[cargo] hit"), "{log}");
+    assert_ne!(original, cached);
+    assert_eq!(run(&cached["desk"]), b"desk 42");
+    fs::write(root.join("desk/src/main.rs"), "fn main() {print!(\"new\")}").unwrap();
+    let (_, changed) = export(&mut command(false), 1);
+    assert_eq!(run(&changed["desk"]), b"new");
+    assert_eq!(run(&original["desk"]), b"desk 42");
+    assert_eq!(run(&original["helper"]), b"helper 42");
+    assert_eq!(fs::read(parent.join("unrelated")).unwrap(), b"mine");
+    let before = fs::read_dir(&parent).unwrap().count();
+    fs::write(
+        root.join("desk/src/main.rs"),
+        "compile_error!(\"bad edit\");",
+    )
+    .unwrap();
+    let fail = command(false).output().unwrap();
+    assert!(!fail.status.success() && fail.stdout.is_empty(), "{fail:?}");
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("bad edit"));
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), before);
+    assert_eq!(run(&changed["desk"]), b"new");
+}
+
+#[test]
+fn exports_keep_normal_cargo_json_separate_and_handle_compiler_only_builds() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {print!(\"ready\")}").unwrap();
+    commit_project(&root);
+    let output =
+        success(jato(&root).args(["dev", "build", "--message-format=json-render-diagnostics"]));
+    let messages: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let bin = messages
+        .iter()
+        .find_map(|m| m["executable"].as_str())
+        .unwrap();
+    assert_eq!(success(&mut Command::new(bin)).stdout, b"ready");
+    for key in ["compiler", "live"] {
+        let mut cmd = jato(&root);
+        cmd.args(["dev", "build", "--export-executables=../programs"]);
+        if key == "compiler" {
+            cmd.env("JATO_WHOLE_BUILDS", "0");
+        } else {
+            cmd.env("JATO_DISABLE", "1");
+        }
+        let out = success(&mut cmd);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let bin = Path::new(report["executables"][0]["path"].as_str().unwrap());
+        assert!(bin.starts_with(temp.path().join("programs")));
+        assert_eq!(success(&mut Command::new(bin)).stdout, b"ready");
+    }
+    for options in [
+        &["--export-executables"][..],
+        &["--export-executables="],
+        &["--export-executables", "bin", "--message-format=json"],
+        &["--export-executables=foo", "--export-executables=bar"],
+    ] {
+        let out = jato(&root)
+            .args(["dev", "build"])
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    }
+}

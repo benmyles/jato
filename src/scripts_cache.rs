@@ -1,11 +1,12 @@
 //! Observed Cargo build-script execution caching.
 //!
-//! When a supervised Cargo build runs, `libjato_script.so` intercepts Cargo's
-//! execution of `<TARGET>/.../build/.../build-script-*` and hands off to
+//! The ordinary Cargo path uses `libjato_script.so`. Managed dev links a
+//! constructor only into build scripts so live programs keep their own
+//! loader environment. Both paths hand the script to
 //! `jato __script <exe> [args...]`. That process asks the active build
 //! supervisor (`JATO_SESSION`) to look up or record the build script keyed on
 //! the build-script binary's content digest, arguments, working directory, and
-//! normalized environment, verified against every file, directory, symlink,
+//! environment (literal in dev), verified against every file, directory, symlink,
 //! subprocess, and nested C/Rust tool compilation observed while the script
 //! ran. Passing, hermetic scripts whose surviving writes stay inside `OUT_DIR`
 //! are cached and replayed (restoring `OUT_DIR` outputs, Cargo stdout
@@ -42,6 +43,7 @@ pub const HIT: u8 = 0;
 pub const RUN: u8 = 1;
 pub const DECLINE: u8 = 2;
 pub const RUN_OWN: u8 = 5;
+pub const RUN_MANAGED: u8 = 6;
 
 #[cfg(all(
     target_os = "linux",
@@ -53,6 +55,57 @@ const SCRIPT_SHIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libjato_scr
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 const SCRIPT_SHIM: &[u8] = &[];
+
+/// Link the handoff into build scripts in dev. Giving LD_PRELOAD to
+/// Cargo would also change every live program, runner and test it starts.
+pub(crate) fn managed_link(job: &mut command::Job, cache: &Path) {
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/managed-script.o"));
+    #[cfg(not(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    const OBJECT: &[u8] = &[];
+    if OBJECT.is_empty()
+        || !job.selected_by_caller
+        || !job.facts.links
+        || !job.facts.emits_link
+        || job.facts.test_harness
+        || job.facts.machine.is_some()
+        || job.request.env.contains_key(OsStr::new("CARGO_BIN_NAME"))
+        || !job.name().starts_with("build_script_")
+        || job
+            .request
+            .env
+            .get(OsStr::new("JATO_CACHE_SCRIPTS"))
+            .is_some_and(|v| v == "0")
+    {
+        return;
+    }
+    let Some(target) = job.roots.path(roots::TARGET) else {
+        return;
+    };
+    let Some(out) = job
+        .facts
+        .hint
+        .as_ref()
+        .and_then(|out| out.strip_prefix(target).ok())
+    else {
+        return;
+    };
+    if !out.components().any(|c| c.as_os_str() == "build") {
+        return;
+    }
+    let name = format!("jato-script-{}.o", blake3::hash(OBJECT).to_hex());
+    if let Some(file) = observe::cached_library(cache, &name, OBJECT) {
+        let mut arg = OsString::from("-Clink-arg=");
+        arg.push(file);
+        job.request.args.push(arg);
+    }
+}
 
 fn os(bytes: &[u8]) -> OsString {
     OsString::from_vec(bytes.to_vec())
@@ -149,6 +202,7 @@ pub struct ScriptRequest {
 
 #[derive(Default)]
 pub struct ScriptChildren {
+    pub reused: usize,
     /// The first source compiled separately for the script's own Cargo.
     /// Only the whole build can account for what that compiler examined.
     pub separate_compilation: Option<PathBuf>,
@@ -286,6 +340,30 @@ pub fn script_roots(req: &ScriptRequest, target: Option<&Path>) -> Roots {
 
 pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest) -> Digest {
     let mut hash = blake3::Hasher::new_derive_key(command::SCRIPT_EPOCH);
+    if crate::managed::active() {
+        // A script can use arbitrary environment variables without emitting
+        // a rerun directive. Keep this separate from the portable recipes.
+        field(&mut hash, b"managed script v1");
+        hash.update(binary_digest);
+        field(&mut hash, req.cwd.as_os_str().as_bytes());
+        field(&mut hash, req.binary.as_os_str().as_bytes());
+        for root in [roots::WORK, roots::TARGET] {
+            field(
+                &mut hash,
+                roots.path(root).map_or(&[], |p| p.as_os_str().as_bytes()),
+            );
+        }
+        field(&mut hash, &(req.args.len() as u64).to_le_bytes());
+        for arg in &req.args {
+            field(&mut hash, arg.as_bytes());
+        }
+        for (name, value) in &req.env {
+            field(&mut hash, name.as_bytes());
+            field(&mut hash, value.as_bytes());
+        }
+        field(&mut hash, &umask().to_le_bytes());
+        return *hash.finalize().as_bytes();
+    }
     if let Some(identity) = roots.link_identity() {
         field(&mut hash, &identity);
     }
@@ -341,6 +419,47 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+pub(crate) fn managed_paths(req: &ScriptRequest, target: &Path) -> bool {
+    let Some(out) = out_dir_of(req) else {
+        return false;
+    };
+    req.args.is_empty()
+        && req
+            .env
+            .get(OsStr::new("JATO_MANAGED"))
+            .is_some_and(|v| v == "1")
+        && req
+            .env
+            .get(OsStr::new("JATO_CACHE_SCRIPTS"))
+            .is_none_or(|v| v != "0")
+        && req.binary.file_name().is_some_and(|name| {
+            name.as_bytes().starts_with(b"build-script-")
+                || name.as_bytes().starts_with(b"build_script_")
+        })
+        && out.ends_with("out")
+        && [req.binary.as_path(), out.as_path()].iter().all(|p| {
+            p.strip_prefix(target).is_ok_and(|rel| {
+                rel.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    && rel.components().any(|c| c.as_os_str() == "build")
+            }) && p.canonicalize().is_ok_and(|real| real == **p)
+        })
+}
+
+fn managed_outputs(req: &ScriptRequest, roots: &Roots, manifest: &Manifest) -> bool {
+    let Some(out) = out_dir_of(req) else {
+        return false;
+    };
+    crate::cas::invalid_destination(manifest, true).is_none()
+        && manifest.saved.is_empty()
+        && manifest.removed.is_empty()
+        && manifest.outputs.iter().all(|o| {
+            roots
+                .join(o.root, &o.path)
+                .is_some_and(|path| path.starts_with(&out))
+        })
+}
+
 /// Look up a cached passing build-script execution.
 pub fn lookup(
     req: &ScriptRequest,
@@ -376,6 +495,9 @@ pub fn lookup(
                         continue;
                     }
                 };
+                if crate::managed::active() && !managed_outputs(req, roots, &manifest) {
+                    continue;
+                }
                 let has_dirty_out_input = manifest.inputs.iter().any(|i| {
                     i.root == roots::TARGET
                         && i.state.is_file()
@@ -876,6 +998,9 @@ pub fn record(
     for (path, access) in paths {
         // The build-script binary is already keyed by digest in `recipe`.
         if *path == req.binary {
+            if access.written || access.removed {
+                return Err("the script changed its own executable".into());
+            }
             continue;
         }
         let (root, rel) = roots.split(path);
@@ -888,6 +1013,22 @@ pub fn record(
         }
         let place = (root, rel.to_owned());
         let now = fs::symlink_metadata(path);
+        if crate::managed::active()
+            && (access.written || access.removed)
+            && (root != roots::TARGET
+                || !path.starts_with(&out_dir)
+                || crate::mount::has_parent(rel))
+            && (access.kind != Kind::Absent
+                || access.link.is_some()
+                || !now
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+        {
+            return Err(format!(
+                "it changed a path outside OUT_DIR at {}",
+                path.display()
+            ));
+        }
         if repopulated.contains_key(&place) {
             let state =
                 State::before_replacement(store, report, root, rel, access).ok_or_else(|| {
@@ -1333,6 +1474,27 @@ pub fn record(
     manifest.supplied_in_target(roots, &made);
     manifest.normalize();
     manifest.check_repopulated_files(roots, report, &repopulated)?;
+    if crate::managed::active() {
+        if !managed_outputs(req, roots, &manifest) {
+            return Err("an output lies outside the script's managed directory".into());
+        }
+        // A directory with a retained output is recreated by that output.
+        // An empty directory would be silently lost on replay.
+        let parents: HashSet<_> = manifest
+            .outputs
+            .iter()
+            .flat_map(|output| output.path.ancestors().skip(1))
+            .collect();
+        for (path, access) in &report.paths {
+            if access.created
+                && path.starts_with(&out_dir)
+                && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+                && !parents.contains(roots.split(path).1)
+            {
+                return Err(format!("it left an empty directory at {}", path.display()));
+            }
+        }
+    }
     timing.next("publish");
     let committed = store.commit_with_missing(
         "build script",
@@ -1374,6 +1536,11 @@ fn direct_command(binary: &OsStr, rest: &[OsString], strip_session: bool) -> Com
     let mut cmd = Command::new(binary);
     cmd.args(rest);
     cmd.env("JATO_SCRIPT_DIRECT", "1");
+    if crate::managed::active() {
+        // Managed scripts were linked with the handoff. Preserve the
+        // caller's LD_PRELOAD byte for byte, including an empty value.
+        return cmd;
+    }
     if strip_session {
         cmd.env_remove("JATO_SESSION");
         if let (Some(dir), Some(path)) = (env::var_os(crate::tools::DIRECTORY), env::var_os("PATH"))
@@ -1404,10 +1571,13 @@ fn run_script_piped(
     observed: Option<observe::Config>,
     strip_session: bool,
 ) -> Result<(Ran, Report)> {
+    run_command_piped(direct_command(binary, rest, strip_session), observed)
+}
+
+fn run_command_piped(mut cmd: Command, observed: Option<observe::Config>) -> Result<(Ran, Report)> {
     let begun = Instant::now();
-    let mut cmd = direct_command(binary, rest, strip_session);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child, session) = match observed {
+    let (child, session) = match observed {
         Some(config) => {
             let (child, session) = observe::spawn(&mut cmd, config)?;
             (child, Some(session))
@@ -1415,6 +1585,12 @@ fn run_script_piped(
         None => (cmd.spawn()?, None),
     };
     drop(cmd);
+    let ran = wait_script(child, begun)?;
+    let report = session.map(observe::Session::finish).unwrap_or_default();
+    Ok((ran, report))
+}
+
+pub(crate) fn wait_script(mut child: std::process::Child, begun: Instant) -> Result<Ran> {
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let command::Streams {
@@ -1426,20 +1602,17 @@ fn run_script_piped(
         let _ = child.kill();
     }
     let status = child.wait()?;
-    let report = session.map(observe::Session::finish).unwrap_or_default();
-    Ok((
-        Ran {
-            code: exit_code(status),
-            success: status.success(),
-            stdout,
-            stderr,
-            millis: begun.elapsed().as_millis() as u64,
-        },
-        report,
-    ))
+    Ok(Ran {
+        code: exit_code(status),
+        success: status.success(),
+        stdout,
+        stderr,
+        millis: begun.elapsed().as_millis() as u64,
+    })
 }
 
 pub fn runner(args: &[OsString]) -> Result<i32> {
+    command::started();
     let Some((binary, rest)) = args.split_first() else {
         anyhow::bail!("missing build-script binary");
     };
@@ -1461,7 +1634,21 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
     for arg in rest {
         w.bytes(arg.as_bytes());
     }
-    let vars: Vec<_> = own_environment().collect();
+    let mut vars: Env = own_environment().collect();
+    if crate::managed::active() {
+        vars.insert("JATO_SCRIPT_DIRECT".into(), "1".into());
+        vars.insert("JATO_OBSERVED".into(), "1".into());
+        vars.remove(OsStr::new("JATO_STATE_DIR"));
+        if let Ok(cache) = crate::cache_dir() {
+            let mut tools = Command::new(binary);
+            crate::tools::offer(&mut tools, &cache);
+            for (name, value) in tools.get_envs() {
+                if let Some(value) = value {
+                    vars.insert(name.to_owned(), value.to_owned());
+                }
+            }
+        }
+    }
     w.number(vars.len() as u64);
     for (k, v) in &vars {
         w.bytes(k.as_bytes());
@@ -1482,7 +1669,11 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
             Ok(code)
         }
         RUN => {
-            let (ran, _) = run_script_piped(binary, rest, None, false)?;
+            let mut cmd = direct_command(binary, rest, false);
+            if crate::managed::active() {
+                cmd.env_clear().envs(&vars);
+            }
+            let (ran, _) = run_command_piped(cmd, None)?;
             let mut w = Writer(Vec::new());
             w.number(ran.code as u32 as u64);
             w.0.push(ran.success.into());
@@ -1493,6 +1684,33 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 let _ = wire::receive(&mut stream);
             }
             Ok(ran.code)
+        }
+        RUN_MANAGED if crate::managed::active() => {
+            let dir = PathBuf::from(os(r.bytes()?));
+            let target = PathBuf::from(os(r.bytes()?));
+            let work = r.optional()?.map(|p| PathBuf::from(os(p)));
+            let socket = os(r.bytes()?);
+            let recipe = r.digest()?;
+            vars.insert("JATO_SESSION".into(), socket);
+            let req = ScriptRequest {
+                cwd: env::current_dir()?,
+                binary: binary.into(),
+                args: rest.to_vec(),
+                env: vars,
+            };
+            let roots = Roots {
+                target: roots::Root::target(&target),
+                work: work.as_deref().and_then(roots::Root::new),
+            };
+            let Some((code, result)) = crate::session::managed_script(&req, &roots, &dir, &recipe)?
+            else {
+                return direct();
+            };
+            let mut w = Writer(Vec::new());
+            w.0.push(result.is_ok().into());
+            w.bytes(result.unwrap_or_else(|why| why).as_bytes());
+            let _ = wire::send(&mut stream, &w.0);
+            Ok(code)
         }
         RUN_OWN => {
             let store_dir = PathBuf::from(os(r.bytes()?));

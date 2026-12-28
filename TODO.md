@@ -8,6 +8,8 @@ records measurements and reproducible seeds.
 
 - [x] Reproduce per-call compiler misses with isolated live tests. Check reuse after an edit and a change of package selection.
 - [x] Verify incremental object reuse, rollback, session limits and routine retirement of superseded dev builds.
+- [x] Exercise NASM includes, C headers, script replay and native hits across package selections and agent calls.
+- [x] Export the programs Cargo selected without changing the shared workspace or the compiler jobserver descriptors.
 - [ ] Measure an entire large workspace across consecutive edits and worktrees.
   - [ ] Repeat the warm edit comparison in `bench/dev_edits.py` on a real application. Separate rustc's state writes from unpacking cached programs.
   - [ ] Separate compilation CPU, test execution, input verification and cache I/O.

@@ -115,7 +115,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
     };
     let mut r = Reader(&reply);
     let mut kind = r.byte()?;
-    if kind == UNSET && !tool && crate::managed::active() {
+    if kind == UNSET && crate::managed::active() {
         let unset = r.byte()?;
         kind = r.byte()?;
         // A macro can read any variable. Remove exactly what the supervisor
@@ -801,6 +801,9 @@ enum Mode {
 }
 
 struct Server {
+    /// When Cargo is running tests live, each script has its own observer.
+    /// Only native tools descended from that script may use this listener.
+    script_root: Option<u32>,
     mode: Mode,
     roots: Roots,
     sessions: Option<Arc<crate::managed::Sessions>>,
@@ -1096,6 +1099,7 @@ impl Server {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(children) = map.get_mut(&pid) {
+                children.reused += usize::from(observed.is_none());
                 children
                     .parts
                     .push((manifest.clone(), job.roots.clone(), window, reads.clone()));
@@ -1191,34 +1195,42 @@ impl Server {
                             tender.return_store(store);
                         }
                     });
-                let mut active: Vec<std::sync::Weak<UnixStream>> = Vec::new();
-                for stream in listener.incoming().flatten() {
-                    if server.stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Some(peer) = wire::same_user_pid(&stream) else {
-                        continue;
-                    };
-                    let stream = Arc::new(stream);
-                    active.retain(|s| s.strong_count() != 0);
-                    active.push(Arc::downgrade(&stream));
-                    let server = &server;
-                    scope.spawn(move || {
-                        if let Err(e) = server.serve(&stream, peer) {
-                            server.unusable(&format!("a compiler's request failed: {e:#}"));
-                        }
-                    });
-                }
+                server.connections(listener, scope);
                 for tender in [&attic, &leftovers, &room].into_iter().flatten() {
                     tender.thread().unpark();
                 }
-                // Cargo has exited. Release abandoned clients, then join even a
-                // recorder queued behind a long index write before using its parts.
-                for stream in active.into_iter().filter_map(|s| s.upgrade()) {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                }
             })
         })
+    }
+
+    fn connections<'scope>(
+        &'scope self,
+        listener: UnixListener,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+    ) {
+        let mut active: Vec<std::sync::Weak<UnixStream>> = Vec::new();
+        for stream in listener.incoming().flatten() {
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(peer) = wire::same_user_pid(&stream) else {
+                continue;
+            };
+            let stream = Arc::new(stream);
+            active.retain(|s| s.strong_count() != 0);
+            active.push(Arc::downgrade(&stream));
+            let server = self;
+            scope.spawn(move || {
+                if let Err(e) = server.serve(&stream, peer) {
+                    server.unusable(&format!("a compiler's request failed: {e:#}"));
+                }
+            });
+        }
+        // The command has exited. Release abandoned clients, then join even a
+        // recorder queued behind a long index write before using its parts.
+        for stream in active.into_iter().filter_map(|s| s.upgrade()) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     /// Serve one wrapper request (compiler/tool or build script) from its
@@ -1250,12 +1262,39 @@ impl Server {
             let name = os(r.bytes()?);
             env.insert(name, os(r.bytes()?));
         }
-        let req = crate::scripts_cache::ScriptRequest {
+        let mut req = crate::scripts_cache::ScriptRequest {
             cwd,
             binary,
             args,
             env,
         };
+        if crate::managed::active() {
+            let Some(target) = self.roots.path(crate::roots::TARGET) else {
+                return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
+            };
+            if self.script_root.is_some()
+                || !self
+                    .cargo_parent(pid)
+                    .is_some_and(|p| self.selected_by_caller(p))
+                || !crate::admission::same_umask(pid)
+                || !observe::runs_this_jato(pid)
+                || !crate::scripts_cache::managed_paths(&req, target)
+            {
+                return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
+            }
+            if matches!(self.mode, Mode::Unwatched { .. }) {
+                let mut hash = blake3::Hasher::new_derive_key("jato private script session v1");
+                command::field(&mut hash, req.binary.as_os_str().as_bytes());
+                command::field(&mut hash, req.env[OsStr::new("OUT_DIR")].as_bytes());
+                if let Some(sessions) = &self.sessions {
+                    command::field(&mut hash, sessions.location().as_os_str().as_bytes());
+                }
+                req.env.insert(
+                    "JATO_SESSION".into(),
+                    format!("jato-{}", hash.finalize().to_hex()).into(),
+                );
+            }
+        }
         let label = crate::scripts_cache::script_label(&req);
         let mut store = self.store();
         let mut script_roots =
@@ -1399,6 +1438,36 @@ impl Server {
                 scopes.absorb(report, under);
                 let _ = wire::send(&mut stream, &[0]);
             }
+            Mode::Unwatched { .. } if crate::managed::active() => {
+                let mut w = Writer(vec![crate::scripts_cache::RUN_MANAGED]);
+                w.bytes(store.dir.as_os_str().as_bytes());
+                w.bytes(
+                    self.roots
+                        .path(crate::roots::TARGET)
+                        .unwrap()
+                        .as_os_str()
+                        .as_bytes(),
+                );
+                w.optional(
+                    script_roots
+                        .path(crate::roots::WORK)
+                        .map(|p| p.as_os_str().as_bytes()),
+                );
+                w.bytes(req.env[OsStr::new("JATO_SESSION")].as_bytes());
+                w.0.extend_from_slice(&recipe);
+                wire::send(&mut stream, &w.0)?;
+                if let Ok(done) = wire::receive(&mut stream) {
+                    let mut r = Reader(&done);
+                    let stored = r.byte()? != 0;
+                    let message = String::from_utf8_lossy(r.bytes()?);
+                    if stored {
+                        log(&label, format_args!("stored: {message}"));
+                    } else {
+                        store.count("script_uncacheable", 1);
+                        log(&label, format_args!("not stored: {message}"));
+                    }
+                }
+            }
             Mode::Unwatched { .. } => {
                 let mut w = Writer(vec![RUN_OWN]);
                 w.bytes(store.dir.as_os_str().as_bytes());
@@ -1464,6 +1533,14 @@ impl Server {
                 return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
             }
             env.remove(OsStr::new("JATO_SESSION"));
+            // When only compilers are watched, spawn_supervised installs
+            // these settings at compiler launch. Under a watched Cargo
+            // they have already been applied. Key the actual environment
+            // in both cases without marking live tests as observed.
+            if matches!(self.mode, Mode::Unwatched { .. }) {
+                env.insert("JATO_OBSERVED".into(), "1".into());
+                env.remove(OsStr::new("JATO_STATE_DIR"));
+            }
         }
         // What a compiler starts is part of that compiler's work, and is
         // already being recorded as such. A build-script scope still allows
@@ -1474,24 +1551,38 @@ impl Server {
         {
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         }
-        let parent = if tool { None } else { self.cargo_parent(pid) };
+        let parent = if tool || self.script_root.is_some() {
+            None
+        } else {
+            self.cargo_parent(pid)
+        };
         let cargo = parent.is_some();
         // A compiler a script invokes directly is part of that script.
         // It may see a temporary probe directory between creation and
         // removal. Its own manifest would mistake that intermediate state
         // for a prerequisite of the whole build. Keep one observation of
         // the complete sequence, with no separately replayable answer.
-        if crate::managed::active() && !cargo {
+        let enclosing_script = match &self.mode {
+            Mode::Watched { scopes, .. } if !cargo => scopes.enclosing_script(pid).or_else(|| {
+                let root = self.script_root?;
+                let mut ancestor = pid;
+                for _ in 0..64 {
+                    ancestor = observe::parent(ancestor)?;
+                    if ancestor == root {
+                        return Some((0, 0));
+                    }
+                }
+                None
+            }),
+            _ => None,
+        };
+        if crate::managed::active() && !(cargo || tool && enclosing_script.is_some()) {
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         }
         let unset = if crate::managed::active() {
             compiler_environment(&mut env)
         } else {
             0
-        };
-        let enclosing_script = match &self.mode {
-            Mode::Watched { scopes, .. } if !cargo => scopes.enclosing_script(pid),
-            _ => None,
         };
         // The build script in whose doing a compiler was started that is
         // none of Cargo's own.
@@ -1517,6 +1608,9 @@ impl Server {
             Job::unit(request, self.roots.path(crate::roots::TARGET))
         };
         job.selected_by_caller = parent.is_some_and(|pid| self.selected_by_caller(pid));
+        if crate::managed::active() && !tool {
+            crate::scripts_cache::managed_link(&mut job, &self.template.dir);
+        }
         // A compilation under a script's Cargo goes to the whole build
         // alone, even on a hit or a failure the script uses as an answer.
         // Tell the script before replying. A linked unit can finish
@@ -2040,7 +2134,9 @@ impl Server {
                         // doing, as it would have been without a record of
                         // its own.
                         Err(_) if job.tool || !ran.success => {
-                            if let Some((script_pid, _)) = enclosing_script {
+                            if let Some((script_pid, _)) =
+                                enclosing_script.filter(|(pid, _)| *pid != 0)
+                            {
                                 scopes.absorb_into(script_pid, report);
                             } else {
                                 scopes.absorb(report, under);
@@ -3143,6 +3239,7 @@ fn prepare_session(
 /// Cargo can build in paths which cannot be safely marked in cached text.
 /// Keep the locked location for target accounting independently of replay.
 struct LockedTarget {
+    exported: Option<std::fs::File>,
     _guard: crate::ofd_lock::OfdLock,
     _writers: crate::index::TargetWriters,
     canonical: PathBuf,
@@ -3308,6 +3405,7 @@ fn lock_target_as(
         None
     };
     Ok(Some(LockedTarget {
+        exported: None,
         _guard: lock,
         _writers: crate::index::TargetWriters::begin(),
         canonical,
@@ -3398,11 +3496,15 @@ fn display_build(
     manifest: &Manifest,
     display: CargoDisplay,
     begun: Instant,
+    output: Option<&std::fs::File>,
 ) -> Result<()> {
     // Cargo reports each artifact it did not have to rebuild.
     let fresh =
         String::from_utf8_lossy(&outcome.stdout).replace("\"fresh\":false", "\"fresh\":true");
-    io::stdout().write_all(fresh.as_bytes())?;
+    match output {
+        Some(mut file) => file.write_all(fresh.as_bytes())?,
+        None => io::stdout().write_all(fresh.as_bytes())?,
+    }
     let elapsed = begun.elapsed().as_secs_f64();
     let target_ctx = job
         .roots
@@ -3426,6 +3528,105 @@ fn live_cargo(mut cmd: Command) -> Result<i32> {
     Ok(command::exit_code(wait_for(&mut child, stops)?))
 }
 
+/// Live tests need to be free to start their own observer. Watch only
+/// the script and split out native tools using that same listener, just
+/// as we split them out under a watched Cargo. Linux will not attach a
+/// second listener to a tool that is already under observation.
+pub(crate) fn managed_script(
+    req: &crate::scripts_cache::ScriptRequest,
+    roots: &Roots,
+    directory: &Path,
+    recipe: &crate::scan::Digest,
+) -> Result<Option<(i32, Result<String, String>)>> {
+    let socket = &req.env[OsStr::new("JATO_SESSION")];
+    let mut cmd = Command::new(&req.binary);
+    cmd.args(&req.args).env_clear().envs(&req.env);
+    let Ok(listener) = address(socket).and_then(|addr| UnixListener::bind_addr(&addr)) else {
+        return Ok(None);
+    };
+    let Ok(mut store) = Store::open_at(directory.to_owned()) else {
+        return Ok(None);
+    };
+    let mut ignore = vec![directory.to_owned()];
+    ignore.extend(crate::roots::own_jato_paths().iter().cloned());
+    let config = observe::Config {
+        roots: roots.clone(),
+        fast: None,
+        ignore,
+        unlisted: Vec::new(),
+        state: None,
+        programs_in: None,
+        vouched: Default::default(),
+        mount: None,
+        shown: None,
+        predecessors: None,
+        recheck: None,
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let begun = Instant::now();
+    let Ok((child, session)) = observe::spawn_supervised(&mut cmd, config, socket.to_str()) else {
+        return Ok(None);
+    };
+    drop(cmd);
+    let shared = Arc::new(SharedStamps::for_cargo());
+    store.set_shared_stamps(shared.clone());
+    let server = Server {
+        script_root: Some(child.id()),
+        sessions: None,
+        clippy: false,
+        mode: Mode::Watched {
+            scopes: session.scopes(),
+            parts: Box::new(Mutex::new(Parts::starting_from(None))),
+            in_place_edit: false,
+        },
+        roots: roots.clone(),
+        cargo: 0,
+        stores: Mutex::new(Vec::new()),
+        shared,
+        template: store.for_worker(),
+        stop: AtomicBool::new(false),
+        recorders: Recorders::new(),
+        in_flight: InFlightRlibs::default(),
+        script_children: Mutex::new([(0, Default::default())].into()),
+    };
+    let ran = std::thread::scope(|scope| {
+        scope.spawn(|| server.connections(listener, scope));
+        let result = crate::scripts_cache::wait_script(child, begun);
+        server.stop.store(true, Ordering::Release);
+        let _ = address(socket).and_then(|addr| UnixStream::connect_addr(&addr));
+        result
+    })?;
+    let mut report = session.finish();
+    server.shared.join_sync();
+    Store::flush_pool(&mut server.stores.lock().unwrap());
+    if let Mode::Watched { parts, .. } = server.mode
+        && let Some(why) = parts.into_inner().unwrap().unusable
+    {
+        report.incomplete = Some(why);
+    }
+    let children = server
+        .script_children
+        .into_inner()
+        .unwrap()
+        .remove(&0)
+        .unwrap();
+    let result = crate::scripts_cache::record(
+        req, roots, recipe, &ran, &report, &children, &mut store,
+    )
+    .map(|m| {
+        format!(
+            "ran {} ms, {} inputs, {} outputs, reused {} of {} native commands",
+            ran.millis,
+            m.inputs.len(),
+            m.outputs.len(),
+            children.reused,
+            children.parts.len()
+        )
+    });
+    store.flush();
+    Ok(Some((ran.code, result)))
+}
+
 pub(crate) fn managed(
     mut cmd: Command,
     checkout: &crate::managed::Checkout,
@@ -3433,7 +3634,7 @@ pub(crate) fn managed(
     sessions: Arc<crate::managed::Sessions>,
 ) -> Result<i32> {
     use crate::managed::Reuse;
-    checkout.attach(&mut cmd);
+    checkout.attach(&mut cmd)?;
     if reuse == Reuse::Live {
         return live_cargo(cmd);
     }
@@ -3455,6 +3656,11 @@ pub(crate) fn managed(
         "Cargo resolved a different managed target"
     );
     target.sessions = Some(sessions);
+    target.exported = checkout
+        .export
+        .as_ref()
+        .map(|e| e.messages.try_clone())
+        .transpose()?;
     if reuse == Reuse::Compilers {
         // Cargo owns test and program execution. Its compiler invocations
         // can still be answered by their complete individual manifests.
@@ -3471,7 +3677,14 @@ pub(crate) fn managed(
         Ok(Some((outcome, manifest))) => {
             if let Some(display) = replay_display(job, &outcome.stderr) {
                 let found = Instant::now();
-                display_build(job, &outcome, &manifest, display, begun)?;
+                display_build(
+                    job,
+                    &outcome,
+                    &manifest,
+                    display,
+                    begun,
+                    target.exported.as_ref(),
+                )?;
                 finish_hit(job, store, Some(target), begun, found);
                 return Ok(outcome.code);
             }
@@ -3485,7 +3698,7 @@ pub(crate) fn managed(
         Supervised::Ran(code) => Ok(code),
         Supervised::Unwatched(mut cmd) => {
             checkout.reset()?;
-            checkout.attach(&mut cmd);
+            checkout.attach(&mut cmd)?;
             live_cargo(cmd)
         }
         Supervised::Doubted(_) => bail!("could not verify a build from an empty target"),
@@ -3565,7 +3778,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                     None,
                 );
             };
-            display_build(job, &outcome, &manifest, display, begun)?;
+            display_build(job, &outcome, &manifest, display, begun, None)?;
             finish_hit(job, store, target_lock.as_ref(), begun, lookup_done);
             return Ok(outcome.code);
         }
@@ -3873,6 +4086,7 @@ fn supervise_unwatched(
     let shared = Arc::new(SharedStamps::for_cargo());
     store.set_shared_stamps(shared.clone());
     let server = Arc::new(Server {
+        script_root: None,
         sessions: target_lock.and_then(|t| t.sessions.clone()),
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
         mode: match &observation {
@@ -4139,16 +4353,31 @@ fn supervise_once(
         store.count(job.counter("miss"), 1);
     }
 
-    // No other process can use this name, and it needs no cleaning up.
-    let socket = format!(
-        "jato-{}-{:x}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-    let listener = UnixListener::bind_addr(&address(OsStr::new(&socket))?)?;
+    // A managed checkout holds its own lock. Give its scripts the same
+    // transport name on each invocation, including after a selection
+    // change. An occupied name always gets a separate, fresh listener.
+    let private = target_lock
+        .and_then(|t| t.sessions.as_ref())
+        .and_then(|sessions| {
+            let key = blake3::hash(sessions.location().as_os_str().as_bytes());
+            let socket = format!("jato-dev-{key}");
+            let listener = UnixListener::bind_addr(&address(OsStr::new(&socket)).ok()?).ok()?;
+            Some((socket, listener))
+        });
+    let (socket, listener) = if let Some(pair) = private {
+        pair
+    } else {
+        let socket = format!(
+            "jato-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let listener = UnixListener::bind_addr(&address(OsStr::new(&socket))?)?;
+        (socket, listener)
+    };
     let mut fallback = copy_of(&cmd);
     cmd.env("JATO_SESSION", &socket);
     cmd.stdout(Stdio::piped());
@@ -4249,7 +4478,9 @@ fn supervise_once(
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
     // A verification retry must not publish stale JSON. Spill large
     // streams to a private file until Cargo’s outputs are verified.
-    let mut pending = verify_units.then(|| tempfile::spooled_tempfile_in(64 << 10, &store.dir));
+    let exported = target_lock.and_then(|t| t.exported.as_ref());
+    let mut pending = (verify_units && exported.is_none())
+        .then(|| tempfile::spooled_tempfile_in(64 << 10, &store.dir));
     // The managed generation already isolates this build. Pre-creating
     // the tag here would make a later read of it a pre-build input.
     let new_target = cargo_target
@@ -4285,6 +4516,7 @@ fn supervise_once(
     store.set_shared_stamps(shared.clone());
     let in_place_edit = start.as_ref().is_some_and(|s| s.in_place);
     let server = Arc::new(Server {
+        script_root: None,
         sessions: target_lock.and_then(|t| t.sessions.clone()),
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
         mode: Mode::Watched {
@@ -4318,9 +4550,10 @@ fn supervise_once(
     let capture = command::Capture::default();
     let (stdout, stderr, streamed) = std::thread::scope(|scope| {
         let spool = pending.as_mut();
-        let copy_out = scope.spawn(|| match spool {
-            Some(file) => capture.tee(out, file),
-            None => capture.tee(out, io::stdout()),
+        let copy_out = scope.spawn(|| match (spool, exported) {
+            (Some(file), _) => capture.tee(out, file),
+            (None, Some(file)) => capture.tee(out, file),
+            (None, None) => capture.tee(out, io::stdout()),
         });
         let (stderr, streamed) = capture.tee(from, io::stderr());
         let (stdout, streamed_out) = copy_out

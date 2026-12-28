@@ -5388,7 +5388,15 @@ mod imp {
             mut outputs: impl Iterator<Item = PathBuf>,
         ) -> u64 {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ScopeKind::Script(_), tracker)) = state.scopes.get_mut(&script) {
+            // Zero names the outermost script in a standalone observation.
+            let tracker = if script == 0 {
+                Some(&mut state.whole)
+            } else if let Some((ScopeKind::Script(_), tracker)) = state.scopes.get_mut(&script) {
+                Some(tracker)
+            } else {
+                None
+            };
+            if let Some(tracker) = tracker {
                 let report = &mut tracker.report;
                 if report.during_tool.is_none() {
                     report.during_tool = outputs

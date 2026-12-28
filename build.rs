@@ -15,6 +15,7 @@ fn main() {
         "src/fast/shim.rs",
         "src/fast/abi.rs",
         "src/fast/script_shim.rs",
+        "src/fast/managed_script.c",
         "third_party/libmdbx/mdbx.c",
         "third_party/libmdbx/mdbx.h",
         "third_party/libmdbx/jato_mdbx.c",
@@ -52,6 +53,18 @@ fn main() {
     // The read-note library is built for Linux x86_64 and aarch64.
     let is_linux = target.contains("linux");
     let wanted = (target.starts_with("x86_64") || target.starts_with("aarch64")) && is_linux;
+    // A link input for build-script binaries only. A C object has no
+    // dependency on the rustc version that compiled Jato itself.
+    if wanted && target.ends_with("-gnu") {
+        let objects = cc::Build::new()
+            .cargo_metadata(false)
+            .pic(true)
+            .debug(false)
+            .opt_level(2)
+            .file("src/fast/managed_script.c")
+            .compile_intermediates();
+        fs::copy(&objects[0], out_dir.join("managed-script.o")).expect("build script object");
+    }
     let built = wanted
         && Command::new(&rustc)
             .args([
