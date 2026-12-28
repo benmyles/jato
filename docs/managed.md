@@ -117,6 +117,33 @@ and leaves it unset for a dependency. A script can read the marker with
 another relink. If both compilations produce identical executables, the
 script itself can still hit when its other inputs match.
 
+### Native object reuse
+
+Cargo can change both `CARGO_ENCODED_RUSTFLAGS` and the unit directory
+above `OUT_DIR` for a change to Rust linker flags. Dev still checks both
+values for the script. A native tool started by that script first looks
+for its ordinary exact result. A second key lets one quiet, successful
+GCC C compilation or NASM assembly supply a fresh ELF object with the
+same filename under a new unit directory in the same target. A qualifying
+run stores one record. Old exact records remain usable. An old record
+alone cannot establish that the output can move.
+
+This requires the script's original values, a recognized native tool
+and helpers, a supported command line and a complete observation. Jato
+checks the other arguments and keyed settings, the actual input files
+and the contents and mode of the object. NASM can read generated
+definitions through a literal relative include. The corresponding file
+in the new directory must still match. Uses of NASM environment or path
+expansion, custom compiler wrappers, split debug output, additional
+products, diagnostics and ambiguous path uses keep exact keys.
+
+The current implementation recognizes the system GCC driver and assembler
+and system or Linuxbrew NASM on Linux. Use `JATO_KEY_ENV=OUT_DIR` or
+`JATO_KEY_ENV=CARGO_ENCODED_RUSTFLAGS` to require exact matching of
+those inputs. `JATO_LOG=debug` reports the object hits and the number
+of native requests reused by a live script. An unchanged script can
+hit without asking for any native command.
+
 ## Environment inputs
 
 Dev leaves inherited shell variables out of cache keys by default,

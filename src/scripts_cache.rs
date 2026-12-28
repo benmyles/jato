@@ -203,6 +203,7 @@ pub struct ScriptRequest {
 
 #[derive(Default)]
 pub struct ScriptChildren {
+    native_env: Option<(OsString, OsString)>,
     pub reused: usize,
     /// The first source compiled separately for the script's own Cargo.
     /// Only the whole build can account for what that compiler examined.
@@ -213,6 +214,27 @@ pub struct ScriptChildren {
         observe::ToolWindow,
         crate::command::ChildReads,
     )>,
+}
+
+impl ScriptChildren {
+    pub(super) fn of(req: &ScriptRequest) -> Self {
+        let native_env = req
+            .env
+            .get(OsStr::new("OUT_DIR"))
+            .zip(req.env.get(OsStr::new("CARGO_ENCODED_RUSTFLAGS")))
+            .map(|(out, flags)| (out.clone(), flags.clone()));
+        Self {
+            native_env,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn inherited(&self, env: &Env) -> bool {
+        self.native_env.as_ref().is_some_and(|(out, flags)| {
+            env.get(OsStr::new("OUT_DIR")) == Some(out)
+                && env.get(OsStr::new("CARGO_ENCODED_RUSTFLAGS")) == Some(flags)
+        })
+    }
 }
 
 /// Environment variables included in a build script's recipe key.

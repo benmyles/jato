@@ -9,6 +9,8 @@ records measurements and reproducible seeds.
 - [x] Reproduce per-call compiler misses with isolated live tests. Check reuse after an edit and a change of package selection.
 - [x] Verify incremental object reuse, rollback, session limits and routine retirement of superseded dev builds.
 - [x] Exercise NASM includes, C headers, script replay and native hits across package selections and agent calls.
+- [x] Compare GCC and NASM objects after Cargo changes the output directory and encoded Rust flags. Keep environment-dependent NASM results exact.
+- [ ] Measure eligibility on more compiler installations and investigate Clang and additional object formats.
 - [x] Export the programs Cargo selected without changing the shared workspace or the compiler jobserver descriptors.
 - [x] Check reuse across Jato replacements and keep the previous set of sessions through one oversized selection.
 - [x] Report dev misses with input names, quiet mode and evidence for changes to the compiler environment.

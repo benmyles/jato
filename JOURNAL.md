@@ -1,5 +1,23 @@
 # Work journal
 
+## 2026-12-27 · Native objects after a Rust flag change
+
+Changing a Rust linker flag on 81eb4d8 missed all four native commands
+in a private fixture. Cargo changed the encoded flags and the script's
+output directory. Two NASM sources read those values and really did
+produce different bytes. A C object and an assembly with a generated
+include were identical.
+
+Dev now keeps one separate key for eligible GCC and NASM objects. The
+script still ran on the flag change, both sensitive objects rebuilt
+and the two unchanged ones hit. Backdated edits to the C header and
+assembly definitions invalidated both. Exact script and native results
+from 81eb4d8 still hit.
+
+In a second one-job fixture a linker thread cap change from six to
+eight reused all four objects from libspa, aws-lc-sys and rav1d. Each
+matched an independent compile with script and tool caching off.
+
 ## 2026-12-27 · Complete dev builds across an install
 
 An unchanged one-job workspace test with `--locked --no-run --workspace

@@ -119,6 +119,12 @@ With `JATO_LOG=debug`, a `[script:package] hit` means Jato restored the
 script's outputs and Cargo instructions. A script that runs again can
 still reuse individual NASM and C compilations.
 
+Changing Rust flags can give a build script a new `OUT_DIR`. Dev can
+reuse eligible GCC and NASM objects in the new directory after checking
+their inputs. The script still receives the new flags and runs when
+they change. See [native object reuse](docs/managed.md#native-object-reuse)
+for the limits and upgrade behavior.
+
 Cargo sets `CARGO_PRIMARY_PACKAGE` when a package is selected directly.
 Dev keeps separate compiler results for the same package used as a
 dependency. A build script can read that distinction at compile time.

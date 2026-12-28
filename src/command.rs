@@ -98,6 +98,9 @@ pub(crate) fn cargo_lock_or_cache(
 /// Before v64 an in-place rewrite could carry an earlier file's
 /// permissions into an empty target under a different mask.
 macro_rules! observation_epoch {
+    (native_object) => {
+        b"jato managed native object v1"
+    };
     (dev) => {
         b"jato dev project environment v2"
     };
@@ -119,6 +122,8 @@ macro_rules! observation_epoch {
     };
 }
 
+const NATIVE_OBJECT: &[u8] = observation_epoch!(native_object);
+mod native;
 const EPOCH: &str = observation_epoch!("whole build");
 const TEST_BUILD_EPOCH: &str = observation_epoch!("whole test build");
 const UNIT_EPOCH: &str = observation_epoch!("command");
@@ -1199,6 +1204,7 @@ pub struct Job {
     primary_lints: std::sync::OnceLock<PrimaryLints>,
     /// A compiler other than rustc, started by a build script.
     pub tool: bool,
+    pub(crate) native_prefix: Option<Box<std::sync::OnceLock<blake3::Hasher>>>,
     path: Vec<PathBuf>,
     /// Further facts that tell this command from others like it.
     pub salt: Vec<u8>,
@@ -1455,6 +1461,7 @@ impl Job {
             own_compiler: Default::default(),
             primary_lints: Default::default(),
             tool: false,
+            native_prefix: None,
             salt: Vec::new(),
         };
         if !admission::exact_only() {
@@ -1587,6 +1594,7 @@ impl Job {
             own_compiler: Default::default(),
             primary_lints: Default::default(),
             tool: true,
+            native_prefix: None,
             salt,
         }
     }
@@ -1633,6 +1641,7 @@ impl Job {
             own_compiler: Default::default(),
             primary_lints: Default::default(),
             tool: false,
+            native_prefix: None,
             salt,
         }
     }
@@ -5197,7 +5206,7 @@ fn append_earlier_units(
     recipe: &Digest,
     other_masks: &[u32],
     out: &mut Vec<UnitCandidate>,
-) -> Result<()> {
+) -> Result<Option<native::Object>> {
     let canonical_len = out.len();
     for (mask, legacy_recipe) in job.legacy_unit_recipes(umask(), other_masks) {
         if legacy_recipe == *recipe {
@@ -5208,7 +5217,18 @@ fn append_earlier_units(
         }
     }
     out[canonical_len..].sort_by_key(|a| std::cmp::Reverse(a.2.id));
-    Ok(())
+    // Include the object key in the post-lock publication check as well
+    // as the initial search. All ordinary keys retain priority.
+    let native = job
+        .native_prefix
+        .as_ref()
+        .and_then(|_| native::Object::for_lookup(job));
+    if let Some(object) = &native {
+        let key = object.key;
+        let mask = umask();
+        out.extend(store.candidates(&key)?.into_iter().map(|c| (mask, key, c)));
+    }
+    Ok(native)
 }
 
 /// Hold the old wrapper names through verification and restore. The
@@ -5219,9 +5239,10 @@ fn earlier_managed(
     recipe: &Digest,
     out: &mut Vec<UnitCandidate>,
     build: Option<&LookupCache>,
+    native: &mut Option<native::Object>,
 ) -> Result<Vec<std::fs::File>> {
     if build.is_none() {
-        append_earlier_units(job, store, recipe, &[], out)?;
+        *native = append_earlier_units(job, store, recipe, &[], out)?;
         return Ok(Vec::new());
     }
     #[cfg(target_os = "linux")]
@@ -5269,6 +5290,7 @@ fn search(
     // recipe keys until we have exhausted this command's current records.
     let mut earlier = admission::exact_only();
     let mut _leases;
+    let mut native = None;
     let mut candidates = if tree {
         let found = if let Some(cached) = cache.as_ref().and_then(|c| c.candidates.as_ref()) {
             cached.clone()
@@ -5287,7 +5309,14 @@ fn search(
         unit_candidates(job, store, recipe)?
     };
     if earlier && candidates.is_empty() {
-        _leases = earlier_managed(job, store, recipe, &mut candidates, cache.as_deref())?;
+        _leases = earlier_managed(
+            job,
+            store,
+            recipe,
+            &mut candidates,
+            cache.as_deref(),
+            &mut native,
+        )?;
         earlier = false;
     }
     // For someone finding out why two commands were not the same one:
@@ -5425,7 +5454,14 @@ fn search(
         // an earlier one still holds. Keep the first mismatch for reporting.
         // If an archive is pending, retry the current records once it lands.
         if idx == candidates.len() && earlier && wait_rlibs.is_empty() {
-            _leases = earlier_managed(job, store, recipe, &mut candidates, cache.as_deref())?;
+            _leases = earlier_managed(
+                job,
+                store,
+                recipe,
+                &mut candidates,
+                cache.as_deref(),
+                &mut native,
+            )?;
             earlier = false;
         }
         let Some((from_mask, cand_recipe, candidate)) = candidates.get(idx) else {
@@ -5490,6 +5526,12 @@ fn search(
                 }
             }
         };
+        let native_object = native.as_ref().filter(|plan| &plan.key == cand_recipe);
+        if let Some(plan) = native_object
+            && !plan.place(&mut manifest)
+        {
+            continue;
+        }
         if admission::exact_only()
             && let Some(path) = crate::cas::invalid_destination(&manifest, true)
         {
@@ -6059,6 +6101,7 @@ fn search(
         if let Some(c) = cache.as_deref_mut() {
             c.seen = here.into_seen();
         } else if cand_recipe != recipe
+            && native_object.is_none()
             && admission::exact_only()
             && let Lookup::Unit(checked) = lookup
             && manifest.key(cand_recipe) == candidate.key
@@ -24532,6 +24575,14 @@ fn record(
             return Ok(manifest);
         }
     }
+    // Keep the normal recipe for all other commands. A relocatable
+    // object needs one record and one copy of its bytes.
+    let object_key = if managed && job.tool {
+        native::record_key(job, &manifest, report, ran)
+    } else {
+        None
+    };
+    let recipe = object_key.as_ref().unwrap_or(recipe);
     let mut stored = Err("an output was evicted while it was being recorded".into());
     let encoded = (job.scope == Scope::Build)
         .then(|| crate::cas::Encoded::new(&manifest, recipe))

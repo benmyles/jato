@@ -1507,6 +1507,132 @@ fn main() {
     assert!(!env.contains("[script:app] hit"), "{env}");
 }
 
+#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn dev_reuses_native_objects_across_rust_linker_flag_changes() {
+    use object::{Object, ObjectSection};
+    if !Path::new("/usr/bin/gcc").is_file()
+        || !["/usr/bin/nasm", "/home/linuxbrew/.linuxbrew/bin/nasm"]
+            .iter()
+            .any(|path| Path::new(path).is_file())
+    {
+        return;
+    }
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(root.join("pod.h"), "#define VALUE 41\n").unwrap();
+    fs::write(
+        root.join("pod.c"),
+        "#include \"pod.h\"\nconst unsigned char pod = VALUE;\n",
+    )
+    .unwrap();
+    fs::write(root.join("config.in"), "%define VALUE 41\n").unwrap();
+    fs::write(
+        root.join("bits.asm"),
+        "%include \"config.asm\"\nsection .rodata\ndb VALUE\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("flags.asm"),
+        "%defstr S %!CARGO_ENCODED_RUSTFLAGS\nsection .rodata\ndb S,0\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("location.asm"),
+        "%defstr S %!OUT_DIR\nsection .rodata\ndb S,0\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"use std::{env, fs, process::Command};
+fn main() {
+    let out = env::var("OUT_DIR").unwrap();
+    fs::copy("config.in", format!("{out}/config.asm")).unwrap();
+    assert!(Command::new("gcc").args(["-O0", "-fPIC", "-o", &format!("{out}/pod.o"),
+        "-c", "pod.c"]).status().unwrap().success());
+    for name in ["bits", "flags", "location"] {
+        assert!(Command::new("nasm").args(["-felf64", "-g", "-Fdwarf", &format!("-I{out}/"),
+            "-I./", &format!("{name}.asm"), "-o", &format!("{out}/{name}.o")])
+            .status().unwrap().success());
+    }
+}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join(".cargo")).unwrap();
+    let configure = |threads| {
+        let flag = format!("-Clink-arg=-Wl,--threads={threads}");
+        fs::write(
+            root.join(".cargo/config.toml"),
+            format!("[build]\nrustflags=['{flag}']\n"),
+        )
+        .unwrap();
+        flag
+    };
+    let first = configure(2);
+    commit_project(&root);
+    let check = |flag: &str, value: u8| {
+        // With an explicit target the host linker building the script
+        // needn't understand lld's --threads.
+        let mut command = jato(&root);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+        ];
+        paths.extend(std::env::split_paths(&path));
+        command.env("PATH", std::env::join_paths(paths).unwrap());
+        let output = success(command.env("JATO_LOG", "debug").args([
+            "dev",
+            "check",
+            "--locked",
+            "--target",
+            env!("JATO_BUILD_TARGET"),
+            "--message-format=json",
+        ]));
+        let log = String::from_utf8(output.stderr).unwrap();
+        let dir = output
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+            .find_map(|v| v["out_dir"].as_str().map(PathBuf::from))
+            .unwrap();
+        for (name, expected) in [
+            ("pod.o", vec![value]),
+            ("bits.o", vec![value]),
+            ("flags.o", format!("{flag}\0").into_bytes()),
+            ("location.o", format!("{}\0", dir.display()).into_bytes()),
+        ] {
+            let bytes = fs::read(dir.join(name)).unwrap();
+            let object = object::File::parse(bytes.as_slice()).unwrap();
+            let data = object.section_by_name(".rodata").unwrap().data().unwrap();
+            assert_eq!(data, expected, "{name}: {log}");
+        }
+        (dir, log)
+    };
+    let (before, _) = check(&first, 41);
+    let next = configure(3);
+    let (after, flags) = check(&next, 41);
+    assert_ne!(before, after);
+    assert!(flags.contains("[gcc pod.o] hit"), "{flags}");
+    assert!(flags.contains("[nasm bits.asm] hit"), "{flags}");
+    assert!(!flags.contains("[nasm flags.asm] hit"), "{flags}");
+    assert!(!flags.contains("[nasm location.asm] hit"), "{flags}");
+
+    for (name, text) in [
+        ("pod.h", "#define VALUE 42\n"),
+        ("config.in", "%define VALUE 42\n"),
+    ] {
+        let path = root.join(name);
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, text).unwrap();
+        File::open(path).unwrap().set_modified(time).unwrap();
+    }
+    let (_, edited) = check(&next, 42);
+    assert!(!edited.contains("[gcc pod.o] hit"), "{edited}");
+    assert!(!edited.contains("[nasm bits.asm] hit"), "{edited}");
+}
+
 #[cfg(target_env = "gnu")]
 #[test]
 fn a_custom_build_script_observes_an_arbitrary_generator_without_tool_wrappers() {

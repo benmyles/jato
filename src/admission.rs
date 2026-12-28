@@ -155,6 +155,11 @@ pub(crate) fn prefix(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8])
             field(&mut hash, root.resolved().as_os_str().as_bytes());
         }
     }
+    // Preserve the checked identity for an alternate object lookup. Do
+    // not reread the compiler executable to vary its output argument.
+    if let Some(prefix) = &job.native_prefix {
+        prefix.get_or_init(|| hash.clone());
+    }
     hash.update(&(request.args.len() as u64).to_le_bytes());
     for arg in &request.args {
         field(&mut hash, arg.as_bytes());

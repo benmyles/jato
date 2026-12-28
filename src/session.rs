@@ -1436,7 +1436,7 @@ impl Server {
                 self.script_children
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(pid, crate::scripts_cache::ScriptChildren::default());
+                    .insert(pid, crate::scripts_cache::ScriptChildren::of(&req));
                 let obs = observe::Config {
                     roots: script_roots.clone(),
                     fast: observe::fast_library(&store.dir),
@@ -1673,6 +1673,20 @@ impl Server {
         } else {
             Job::unit(request, self.roots.path(crate::roots::TARGET))
         };
+        // Only consider the settings Cargo handed to this script. An
+        // override by the script or its helpers is always a literal input.
+        if tool
+            && crate::managed::active()
+            && let Some((script, _)) = enclosing_script
+            && self
+                .script_children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&script)
+                .is_some_and(|s| s.inherited(&job.request.env))
+        {
+            job.native_prefix = Some(Box::default());
+        }
         job.selected_by_caller = parent.is_some_and(|pid| self.selected_by_caller(pid));
         let original_args = job.request.args.len();
         if crate::managed::active() && !tool {
@@ -3674,7 +3688,7 @@ pub(crate) fn managed_script(
         stop: AtomicBool::new(false),
         recorders: Recorders::new(),
         in_flight: InFlightRlibs::default(),
-        script_children: Mutex::new([(0, Default::default())].into()),
+        script_children: Mutex::new([(0, crate::scripts_cache::ScriptChildren::of(req))].into()),
     };
     let ran = std::thread::scope(|scope| {
         scope.spawn(|| server.connections(listener, scope));
