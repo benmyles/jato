@@ -213,3 +213,6 @@ the new directory. Leave the existing cache in place.
 After a Jato update, keep the same command and cache. Dev can reuse
 whole builds from recent verified installations. If Cargo has to plan
 again, check the individual compiler hits before assuming a cold build.
+After an interrupted upgrade, retry with the same settings. New rustc
+probe results can coexist with older dependency results. Leave Jato's
+leased executables and wrapper settings in place so it can verify both.

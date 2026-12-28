@@ -88,32 +88,41 @@ pub(crate) struct Prefix(blake3::Hasher);
 
 impl Prefix {
     pub(crate) fn recipe(self, job: &Job) -> Digest {
-        self.with_environment(job, None, Policy::Project)
+        self.project(&job.request.env)
     }
 
-    pub(crate) fn earlier_units(self, job: &Job) -> [Option<Digest>; 3] {
-        let budget = inherited_budget(&job.request.env).then(|| {
+    pub(crate) fn project(self, env: &manifest::Env) -> Digest {
+        self.with_environment(env, None, Policy::Project)
+    }
+
+    pub(crate) fn earlier_units(self, env: &manifest::Env) -> [Option<Digest>; 3] {
+        let budget = inherited_budget(env).then(|| {
             self.clone()
-                .with_environment(job, None, Policy::WithBudgets)
+                .with_environment(env, None, Policy::WithBudgets)
         });
         let controls = self
             .clone()
-            .with_environment(job, None, Policy::WithControls);
-        [Some(controls), budget, Some(self.literal(job))]
+            .with_environment(env, None, Policy::WithControls);
+        [Some(controls), budget, Some(self.literal(env))]
     }
 
-    pub(crate) fn literal(self, job: &Job) -> Digest {
-        self.with_environment(job, None, Policy::Literal)
+    pub(crate) fn literal(self, env: &manifest::Env) -> Digest {
+        self.with_environment(env, None, Policy::Literal)
     }
 
-    fn with_environment(self, job: &Job, wrapper: Option<&OsStr>, policy: Policy) -> Digest {
+    fn with_environment(
+        self,
+        env: &manifest::Env,
+        wrapper: Option<&OsStr>,
+        policy: Policy,
+    ) -> Digest {
         let mut hash = self.0;
         if policy == Policy::Literal {
-            hash.update(&(job.request.env.len() as u64).to_le_bytes());
+            hash.update(&(env.len() as u64).to_le_bytes());
         } else {
             field(&mut hash, command::DEV_EPOCH);
         }
-        for (name, value) in policy.inputs(&job.request.env) {
+        for (name, value) in policy.inputs(env) {
             field(&mut hash, name.as_bytes());
             if let Some(path) = wrapper
                 && name == "RUSTC_WRAPPER"
@@ -148,7 +157,7 @@ impl Prefix {
         for path in crate::install_lock::previous_images() {
             let key = |policy| {
                 self.clone()
-                    .with_environment(job, Some(path.as_os_str()), policy)
+                    .with_environment(env, Some(path.as_os_str()), policy)
             };
             earlier.push((path.clone(), key(Policy::Project)));
             earlier.push((path.clone(), key(Policy::WithControls)));

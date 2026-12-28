@@ -60,6 +60,7 @@ records measurements and reproducible seeds.
 
 - [x] Compare live tests under the default observer, compiler-only observation and Cargo with a private multi-process terminal fixture.
 - [x] Keep recently installed images eligible for build, compiler and script lookups after older leases are renewed.
+- [x] Recover older compiler launches when a partial upgrade has already cached the probes. Exercise an edited dependency and repeated installations.
 - [ ] Investigate how to keep the pre-launch freshness checks without observing the program itself. Compare live benchmarks as well as test workloads.
 - [ ] Capture a trace of a large package's repeated `jato cargo test --lib` builds. Check why Cargo asks for each compiler again, separately from workspace doctests.
 - [ ] Measure the cost of revalidating an existing target when switching Cargo actions.

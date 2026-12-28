@@ -87,7 +87,7 @@ fn shared(file: &File, path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{hold_previous, previous_for_script, previous_images};
+pub(crate) use linux::{compiler_images, hold_previous, previous_for_script, previous_images};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -223,32 +223,35 @@ mod linux {
                 .then_some((lease, pinned))
         }
 
-        fn recent(&self) -> Vec<PathBuf> {
+        fn retained(&self) -> Vec<(SystemTime, SystemTime, PathBuf)> {
             let Ok(entries) = fs::read_dir(self.root) else {
                 return Vec::new();
             };
+            entries
+                .take(4096)
+                .flatten()
+                .filter_map(|entry| {
+                    let image = entry.path().join("jato");
+                    let (lease, installed) = self.check(&image)?;
+                    Some((installed, lease.modified().unwrap_or(installed), image))
+                })
+                .collect()
+        }
+
+        fn recent(&self) -> Vec<PathBuf> {
             // An upgrade lookup can renew several old leases. That must
             // not push the last installation out of the search. Pinning
             // creates the directory entries, renewing only touches the
             // lease file. Both times rank candidates, neither proves a hit.
-            let mut pinned = Vec::new();
-            let mut used = Vec::new();
-            for entry in entries.take(4096).flatten() {
-                let image = entry.path().join("jato");
-                let Some((lease, installed)) = self.check(&image) else {
-                    continue;
-                };
-                for (list, time) in [
-                    (&mut pinned, installed),
-                    (&mut used, lease.modified().unwrap_or(installed)),
-                ] {
-                    list.push((time, image.clone()));
-                    list.sort_unstable_by(|a, b| b.cmp(a));
-                    list.truncate(8);
-                }
-            }
-            let mut found = Vec::new();
-            for (_, image) in pinned.into_iter().chain(used) {
+            let mut retained = self.retained();
+            retained.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+            let mut found: Vec<_> = retained
+                .iter()
+                .take(8)
+                .map(|(_, _, path)| path.clone())
+                .collect();
+            retained.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+            for (_, _, image) in retained.into_iter().take(8) {
                 if !found.contains(&image) {
                     found.push(image);
                 }
@@ -310,6 +313,19 @@ mod linux {
 
     pub(crate) fn previous_images() -> Vec<PathBuf> {
         Images::current().map(|i| i.recent()).unwrap_or_default()
+    }
+
+    // An old compiler can still name the first installation that warmed
+    // a checkout. It cannot be republished under a different environment.
+    // Once per supervisor, try the retained images from the same bounded
+    // directory scan. Only matching launch environments need a lease.
+    pub(crate) fn compiler_images() -> Vec<PathBuf> {
+        let Some(images) = Images::current() else {
+            return Vec::new();
+        };
+        let mut retained = images.retained();
+        retained.sort_unstable_by(|a, b| b.cmp(a));
+        retained.into_iter().map(|(_, _, path)| path).collect()
     }
 
     pub(crate) fn hold_previous(path: &Path) -> Option<File> {

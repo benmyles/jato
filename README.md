@@ -93,6 +93,9 @@ After an install, dev can still restore a whole build recorded with a
 previous [leased Jato executable](docs/managed.md#private-and-shared-evidence).
 The earlier image must still be available and the recorded inputs must
 match. A project that watches `RUSTC_WRAPPER` can require a fresh build.
+If an upgrade stopped after a few compilations, retry the same command.
+Jato checks for older compiler results even when the new rustc probes
+already hit. Keep the cache and the leased executables in place.
 
 The default dev profile enables incremental compilation for workspace
 crates. Each checkout keeps finished rustc sessions across edits and

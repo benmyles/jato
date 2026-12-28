@@ -119,6 +119,31 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
         .map(PathBuf::from);
     replace(root, earlier.as_deref().unwrap_or(current));
     let (before, _) = test(false, "initial");
+    let images = root.join("home/.local/state/jato/images");
+    let legacy = std::env::var_os("JATO_TEST_DEV_EARLIER").map(|_| {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+        // The original compiler still sees its leased wrapper name.
+        // Populate later installation slots without building or copying
+        // any additional tools. No old image is executed during lookup.
+        let original = fs::read_dir(&images)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        for _ in 0..12 {
+            let file = images.join("placeholder");
+            fs::write(&file, "unused").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+            let m = file.metadata().unwrap();
+            let dir = images.join(format!("{:x}-{:x}", m.dev(), m.ino()));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            fs::rename(file, dir.join("jato")).unwrap();
+            fs::write(dir.join("lease"), "").unwrap();
+            symlink(root.join("home/jato"), dir.join("source")).unwrap();
+        }
+        original
+    });
     replace(root, current);
     let (_, captured) = test(true, "initial");
     assert!(
@@ -133,6 +158,26 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
         trace.contains("[rustc] hit") && trace.contains("[sample] hit"),
         "{trace}"
     );
+    if let Some(original) = legacy {
+        // An interrupted rewarm can leave just the first probes under
+        // today's spelling. Use a different target to warm those probes
+        // while the old lease is unavailable. Then make it eligible again.
+        let away = root.join("away");
+        fs::rename(&original, &away).unwrap();
+        fs::write(root.join("project/src/main.rs"), "fn main() {}").unwrap();
+        let (_, partial) =
+            run(installed(root).args(["test", "--bin", "sample", "--", "--nocapture"]));
+        assert!(partial.contains("[rustc] miss:"), "{partial}");
+        fs::rename(away, original).unwrap();
+        let (again, recovered) = test(false, "initial");
+        assert_eq!(again, before);
+        assert!(
+            recovered.contains("[rustc] hit")
+                && recovered.contains("[sample] hit")
+                && !recovered.contains("] miss:"),
+            "{recovered}"
+        );
+    }
     fs::write(root.join("project/src/lib.rs"), lib(42)).unwrap();
     let (edit, trace) = test(false, "initial");
     assert_eq!(edit, before.replace("value=41", "value=42"));

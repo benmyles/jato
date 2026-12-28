@@ -1812,8 +1812,9 @@ impl Server {
         if observe::runs_this_jato(pid) {
             job.enable_mount(&store.dir);
         }
-        let launch = identity::Launch::for_job(&mut job, &store, unset, build_env, inherited_tools);
-        let recipe = job.compiler_recipe(&store);
+        let mut launch =
+            identity::Launch::for_job(&mut job, &store, unset, build_env, inherited_tools);
+        let recipe = launch.recipe(&mut job, &store);
         job.settle_hidden(&store, &recipe);
         let reply = |mut stream: &UnixStream, outcome: &Outcome| {
             let mut w = Writer(vec![HIT]);

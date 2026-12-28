@@ -576,10 +576,22 @@ installation, remains available under a lease and reproduces the
 compiler environment. The ordinary input checks still apply. If the
 earlier name or its original environment is unavailable, Jato may need
 to compile again. Old literal keys cannot be recovered from an unknown
-random identifier. After verifying an old hit, Jato can publish its
-manifest under the current environment policy without duplicating the
-output files. This lets a later launch from a different shell or tool
-use the same result. If a current record fails the input checks, Jato
+random identifier.
+
+The first compiler probe can have both current and earlier records.
+This happens, for example, when an upgrade started recompiling dependencies
+before the command was interrupted. If a compiler request lacks a current
+record, Jato can check the probe against retained images from the same
+installation. It does this search once per supervisor, within its scan
+of 4,096 directory entries. It holds up to eight matching launches.
+Each unit can use its own matching launch. A probe hit cannot authorize
+a dependency hit. An explicit wrapper or runner setting stays in force.
+
+After verifying an old hit, Jato can publish its manifest under the
+current environment policy without duplicating the output files. This
+lets a different shell or tool use the same result. A compiler that
+received an older wrapper name still needs that same name.
+If a current record fails the input checks, Jato
 still examines compatible earlier records. A warm current match incurs
 no extra search. Build scripts compiled before the native tool observer require a new link
 input when that observer is enabled.

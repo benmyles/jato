@@ -2,7 +2,7 @@
 //! The name of that private copy need not change compiler inputs on every
 //! install. Apply all managed launch changes on both sides of exec.
 use super::{Job, Reader, Store, UNSET, Writer};
-use crate::{command, install_lock, test_history};
+use crate::{admission::Prefix, command, install_lock, manifest::Env, scan::Digest, test_history};
 use anyhow::Result;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -29,6 +29,7 @@ struct Previous {
 pub(super) struct Launch {
     flags: u8,
     previous: Option<&'static Previous>,
+    direct: bool,
     changes: crate::managed::launch::Changes,
 }
 
@@ -49,6 +50,7 @@ impl Launch {
         let mut launch = Self {
             flags: unset,
             previous: None,
+            direct: false,
             changes,
         };
         if !crate::managed::active() || !(job.selected_by_caller || job.tool || nested) {
@@ -113,33 +115,36 @@ impl Launch {
             env.remove(OsStr::new(&name));
             launch.flags |= RUNNER;
         }
-        if job.tool {
-            return launch;
-        }
-        static CHOSEN: OnceLock<Option<Previous>> = OnceLock::new();
-        let can_supply = !env.contains_key(OsStr::new(&name))
-            && !command::declares_env_name(env, name.as_bytes());
-        let Some(previous) = CHOSEN.get_or_init(|| choose(job, store, can_supply)) else {
-            return launch;
-        };
-        launch.previous = Some(previous);
-        let env = &mut job.request.env;
-        env.insert(WRAPPER_KEY.into(), previous.path.as_os_str().to_owned());
-        if can_supply && previous.runner {
-            env.insert(name.into(), runner(&previous.path));
-            launch.flags |= RUNNER;
-        }
-        if previous.scripts_off
-            && !env.contains_key(OsStr::new(SCRIPTS))
-            && !command::declares_env_name(env, SCRIPTS.as_bytes())
-        {
-            env.insert(SCRIPTS.into(), "0".into());
-            launch.flags |= SCRIPTS_OFF;
-        }
-        if previous.scripts_off {
-            job.earlier_live = earlier(job);
-        }
+        launch.direct = !job.tool;
         launch
+    }
+
+    pub(super) fn recipe(&mut self, job: &mut Job, store: &Store) -> Digest {
+        if !self.direct {
+            return job.compiler_recipe(store, None);
+        }
+        let Some(prefix) = job.exact_prefix(command::umask()) else {
+            return job.compiler_recipe(store, None);
+        };
+        static CHOICES: OnceLock<Choices> = OnceLock::new();
+        let choices = CHOICES.get_or_init(|| Choices {
+            current: known(&mut job.request.env, store, &prefix, false),
+            probe: (prefix.clone(), job.request.env.clone()),
+            older: OnceLock::new(),
+        });
+        if let Some(previous) = choices.select(&mut job.request.env, store, &prefix) {
+            self.previous = Some(previous);
+            self.flags |= apply_launch(
+                &mut job.request.env,
+                &previous.path,
+                previous.scripts_off,
+                previous.runner,
+            );
+            if previous.scripts_off {
+                job.earlier_live = earlier(&mut job.request.env, &prefix);
+            }
+        }
+        job.compiler_recipe(store, Some(prefix))
     }
 
     pub(super) fn prefix(self, kind: u8) -> Writer {
@@ -167,18 +172,18 @@ impl Launch {
 
 // Only the observer itself may account for the missing variable. On the
 // old live path every recorded compiler started with this exact value.
-fn earlier(job: &mut Job) -> Option<crate::scan::Digest> {
+fn earlier(env: &mut Env, prefix: &Prefix) -> Option<Digest> {
     let key = OsStr::new(OBSERVED);
-    if job.request.env.get(key).is_none_or(|v| v != "1")
+    if env.get(key).is_none_or(|v| v != "1")
         || std::env::var_os(key).is_some()
-        || command::declares_env_name(&job.request.env, OBSERVED.as_bytes())
+        || command::declares_env_name(env, OBSERVED.as_bytes())
     {
         return None;
     }
-    let (key, value) = job.request.env.remove_entry(key)?;
-    let old = job.literal_recipe();
-    job.request.env.insert(key, value);
-    old
+    let (key, value) = env.remove_entry(key)?;
+    let old = prefix.clone().literal(env);
+    env.insert(key, value);
+    Some(old)
 }
 
 /// Explain the one-time relink only when the index actually contains
@@ -188,9 +193,11 @@ pub(super) fn previously_uninstrumented(job: &mut Job, store: &Store) -> bool {
     let Some(input) = job.request.args.pop() else {
         return false;
     };
-    let known = |key| store.candidates(&key).is_ok_and(|v| !v.is_empty());
-    let seen = job.literal_recipe().is_some_and(known)
-        || job.earlier_live.is_some() && earlier(job).is_some_and(known);
+    let seen = job.exact_prefix(command::umask()).is_some_and(|prefix| {
+        present(store, prefix.clone().literal(&job.request.env))
+            || job.earlier_live.is_some()
+                && earlier(&mut job.request.env, &prefix).is_some_and(|key| present(store, key))
+    });
     job.request.args.push(input);
     seen
 }
@@ -245,76 +252,140 @@ fn choose_nested(
     })
 }
 
-// Select one literal launch environment for the build. The first compiler
-// request supplies a cheap index probe, never evidence for an actual hit.
-// Only existing, leased names for this same public installation qualify.
-// No helper is launched by discovering another executable on disk.
-fn choose(job: &mut Job, store: &Store, can_supply: bool) -> Option<Previous> {
-    let present = |key| store.candidates(&key).is_ok_and(|v| !v.is_empty());
-    if present(job.recipe())
-        || job
-            .previous_env_recipes()
+fn present(store: &Store, key: Digest) -> bool {
+    store.candidates(&key).is_ok_and(|v| !v.is_empty())
+}
+
+fn supply_runner(env: &Env) -> bool {
+    let name = test_history::runner_name();
+    !env.contains_key(OsStr::new(&name)) && !command::declares_env_name(env, name.as_bytes())
+}
+
+fn eligible(env: &Env, scripts_off: bool, with_runner: bool, can_supply: bool) -> bool {
+    (!with_runner || can_supply)
+        && (!scripts_off
+            || (env.get(OsStr::new(SCRIPTS)).is_none_or(|v| v == "0")
+                && !command::declares_env_name(env, SCRIPTS.as_bytes())))
+}
+
+fn apply_launch(env: &mut Env, path: &Path, scripts_off: bool, with_runner: bool) -> u8 {
+    env.insert(WRAPPER_KEY.into(), path.as_os_str().to_owned());
+    let mut flags = 0;
+    if with_runner {
+        env.insert(test_history::runner_name().into(), runner(path));
+        flags |= RUNNER;
+    }
+    if scripts_off && !env.contains_key(OsStr::new(SCRIPTS)) {
+        env.insert(SCRIPTS.into(), "0".into());
+        flags |= SCRIPTS_OFF;
+    }
+    flags
+}
+
+// Vary only the environment suffix. The program, flags, mask and roots
+// are identical for these index probes. The actual lookup independently
+// verifies the executable and every input under the chosen launch.
+fn known(env: &mut Env, store: &Store, prefix: &Prefix, scripts_off: bool) -> bool {
+    present(store, prefix.clone().project(env))
+        || prefix
+            .clone()
+            .earlier_units(env)
             .into_iter()
             .flatten()
-            .any(present)
-    {
-        return None;
-    }
-    let original = job.request.env.clone();
-    let images = install_lock::previous_images();
-    let mut selected = None;
-    'choices: for scripts_off in [true, false] {
-        if scripts_off
-            && (original
-                .get(OsStr::new(SCRIPTS))
-                .is_some_and(|value| value != "0")
-                || command::declares_env_name(&original, SCRIPTS.as_bytes()))
-        {
-            continue;
-        }
-        for path in &images {
-            // Test capture belongs to the test runner. Earlier compilers
-            // could see its name. Prefer the environment that also works
-            // for live tests and builds, regardless of today's selection.
-            for use_runner in [false, true] {
-                if use_runner && !can_supply {
-                    continue;
-                }
-                job.request.env.clone_from(&original);
-                job.request
-                    .env
-                    .insert(WRAPPER_KEY.into(), path.as_os_str().to_owned());
-                if use_runner {
-                    job.request
-                        .env
-                        .insert(test_history::runner_name().into(), runner(path));
-                }
-                if scripts_off {
-                    job.request.env.insert(SCRIPTS.into(), "0".into());
-                }
-                if (present(job.recipe())
-                    || job
-                        .previous_env_recipes()
-                        .into_iter()
-                        .flatten()
-                        .any(present)
-                    || scripts_off && earlier(job).is_some_and(present))
-                    && let Some(lease) = install_lock::hold_previous(path)
-                {
-                    selected = Some(Previous {
-                        path: path.clone(),
-                        stand_ins: None,
-                        _lease: lease,
-                        scripts_off,
-                        runner: use_runner,
-                    });
-                    break 'choices;
+            .any(|k| present(store, k))
+        || scripts_off && earlier(env, prefix).is_some_and(|k| present(store, k))
+}
+
+// Keep the first probe's environment in this supervisor only. If the
+// current cache is warm, no earlier images need to be opened at all.
+struct Choices {
+    current: bool,
+    probe: (Prefix, Env),
+    older: OnceLock<Vec<Previous>>,
+}
+
+impl Choices {
+    fn find(&self, store: &Store) -> Vec<Previous> {
+        let (prefix, original) = &self.probe;
+        let env = &mut original.clone();
+        let mut older = Vec::new();
+        let can_supply = supply_runner(env);
+        let images = install_lock::compiler_images();
+        for scripts_off in [true, false] {
+            for path in &images {
+                for with_runner in [false, true] {
+                    if eligible(env, scripts_off, with_runner, can_supply)
+                        && has_launch(env, store, prefix, path, scripts_off, with_runner)
+                        && let Some(lease) = install_lock::hold_previous(path)
+                    {
+                        older.push(Previous {
+                            path: path.clone(),
+                            _lease: lease,
+                            stand_ins: None,
+                            scripts_off,
+                            runner: with_runner,
+                        });
+                        if older.len() == 8 {
+                            return older;
+                        }
+                    }
                 }
             }
         }
+        older
     }
-    job.request.env = original;
-    selected
+
+    // A partially warmed installation can have a current probe but no
+    // current dependency results. Prefer current records where they exist.
+    // With only one known launch, keep the original fast path on edits.
+    fn select(&self, env: &mut Env, store: &Store, prefix: &Prefix) -> Option<&Previous> {
+        if self.current && known(env, store, prefix, false) {
+            return None;
+        }
+        let older = self.older.get_or_init(|| self.find(store));
+        if older.is_empty() {
+            return None;
+        }
+        let can_supply = supply_runner(env);
+        let mut preferred = None;
+        for old in older {
+            if !eligible(env, old.scripts_off, old.runner, can_supply) {
+                continue;
+            }
+            if !self.current && preferred.is_none() {
+                preferred = Some(old);
+            }
+            if (!self.current && older.len() == 1)
+                || has_launch(env, store, prefix, &old.path, old.scripts_off, old.runner)
+            {
+                return Some(old);
+            }
+        }
+        preferred
+    }
+}
+
+// Only the supervisor's own variables were removed. Put them back for
+// the index probe, then undo exactly those insertions before selecting
+// the environment that goes to both the real lookup and the wrapper.
+fn has_launch(
+    env: &mut Env,
+    store: &Store,
+    prefix: &Prefix,
+    path: &Path,
+    scripts_off: bool,
+    with_runner: bool,
+) -> bool {
+    let flags = apply_launch(env, path, scripts_off, with_runner);
+    let found = known(env, store, prefix, scripts_off);
+    env.remove(OsStr::new(WRAPPER_KEY));
+    if flags & RUNNER != 0 {
+        env.remove(OsStr::new(&test_history::runner_name()));
+    }
+    if flags & SCRIPTS_OFF != 0 {
+        env.remove(OsStr::new(SCRIPTS));
+    }
+    found
 }
 
 pub(super) fn apply(r: &mut Reader<'_>, flags: u8) -> Result<()> {

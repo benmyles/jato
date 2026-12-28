@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-28 · Compiler hits after a partial upgrade
+
+In a private checkout warmed by 365315b, twelve later image slots left
+146b315 unable to find the original compiler environment. It missed
+two probes, hit the repeated probe and recompiled both unchanged crates.
+After warming only a different test target, the probes hit but both
+crates still missed. The first probe had selected one environment for
+every compiler in the command.
+
+The compiler supervisor now keeps the first probe for a deferred search
+of retained installations. It checks the launch for each unit when
+several can apply. Both original crates hit with their previous
+`option_env!("RUSTC_WRAPPER")` values. Editing the leaf rebuilt it
+and its consumer, and the following command hit. No recipe format or
+input validation changed.
+
 ## 2026-12-28 · Live tests and upgrade lookups
 
 Five private PTYs started forty shell and move commands and made 8,000

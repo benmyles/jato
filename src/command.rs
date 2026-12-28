@@ -1939,12 +1939,16 @@ impl Job {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn compiler_recipe(&mut self, store: &Store) -> Digest {
+    pub(crate) fn compiler_recipe(
+        &mut self,
+        store: &Store,
+        original: Option<admission::Prefix>,
+    ) -> Digest {
         if !admission::exact_only() {
             return self.recipe();
         }
         let Some(at) = self.cargo_width() else {
-            return self.recipe();
+            return original.map_or_else(|| self.recipe(), |prefix| prefix.recipe(self));
         };
         // Prefer the pipe form, but preserve a warm terminal build on
         // upgrade. The index chooses a spelling only. Lookup and the real
@@ -1954,9 +1958,15 @@ impl Job {
         let preferred = self.recipe();
         if !known(preferred) {
             self.request.args.insert(at, width);
-            if let Some(prefix) = self.exact_prefix(umask()) {
+            if let Some(prefix) = original.or_else(|| self.exact_prefix(umask())) {
                 let original = prefix.clone().recipe(self);
-                if known(original) || prefix.earlier_units(self).into_iter().flatten().any(known) {
+                if known(original)
+                    || prefix
+                        .earlier_units(&self.request.env)
+                        .into_iter()
+                        .flatten()
+                        .any(known)
+                {
                     return original;
                 }
             }
@@ -2070,7 +2080,7 @@ impl Job {
         }
     }
 
-    fn exact_prefix(&self, mask: u32) -> Option<admission::Prefix> {
+    pub(crate) fn exact_prefix(&self, mask: u32) -> Option<admission::Prefix> {
         let native = (self.facts.native_cpu || self.scope == Scope::Build).then(cpu);
         admission::prefix(
             self,
@@ -2081,15 +2091,11 @@ impl Job {
         )
     }
 
-    pub(crate) fn literal_recipe(&self) -> Option<Digest> {
-        Some(self.exact_prefix(umask())?.literal(self))
-    }
-
     // The launch selector also probes temporary environments. Only cache
     // these keys for the final request. A current hit needs none of them.
     pub(crate) fn previous_env_recipes(&self) -> [Option<Digest>; 3] {
         self.exact_prefix(umask())
-            .map(|p| p.earlier_units(self))
+            .map(|p| p.earlier_units(&self.request.env))
             .unwrap_or_default()
     }
 
