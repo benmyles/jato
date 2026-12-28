@@ -863,6 +863,40 @@ fn rlib_in_target<'a>(input: &'a Input, roots: &Roots) -> Option<&'a Path> {
 }
 
 impl InputMismatch {
+    /// A human-facing path comes from the verified input, never from the
+    /// free-form error message (which can include values and private paths).
+    pub(crate) fn brief(&self, manifest: &Manifest, roots: &Roots) -> Option<String> {
+        let input = self.input(manifest)?;
+        let path = roots.join(input.root, &input.path)?;
+        let changed = match self.change {
+            Changed::Added => "appeared",
+            Changed::Removed => "removed",
+            Changed::Permissions => "permissions changed",
+            Changed::LinkTarget => "link target changed",
+            Changed::Links => "link count changed",
+            Changed::Entries => "directory entries changed",
+            _ => "changed",
+        };
+        if let Some(target) = roots.path(crate::roots::TARGET)
+            && let Ok(rel) = path.strip_prefix(target)
+            && let Some(name) = rel.file_name()
+        {
+            return Some(format!("build input {} {changed}", name.to_string_lossy()));
+        }
+        if let Some(work) = roots.path(WORK)
+            && let Ok(rel) = path.strip_prefix(work)
+            && !crate::mount::has_parent(rel)
+        {
+            let name = if rel.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                rel
+            };
+            return Some(format!("{} {changed}", name.display()));
+        }
+        Some(format!("external input {changed}"))
+    }
+
     pub(crate) fn missing_target_rlib<'a>(
         &self,
         manifest: &'a Manifest,

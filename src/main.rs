@@ -12,6 +12,8 @@ mod kept;
 mod managed;
 mod manifest;
 mod marker;
+#[cfg(target_os = "linux")]
+mod misses;
 mod mount;
 mod observe;
 mod parallel;

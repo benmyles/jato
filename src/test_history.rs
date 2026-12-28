@@ -27,7 +27,7 @@ fn disabled() -> bool {
     env::var_os("JATO_CACHE_TESTS").is_some_and(|v| v == "0")
 }
 
-fn runner_name() -> String {
+pub(crate) fn runner_name() -> String {
     let target = env!("JATO_BUILD_TARGET")
         .replace(['-', '.'], "_")
         .to_ascii_uppercase();

@@ -62,15 +62,7 @@ fn compiler_environment(env: &mut Env) -> u8 {
     unset
 }
 
-// Only managed wrappers running this very executable receive this prefix.
-// Send it with the launch so hits need no extra work or round trip.
-fn compiler_launch(kind: u8, unset: u8) -> Writer {
-    if unset == 0 {
-        Writer(vec![kind])
-    } else {
-        Writer(vec![UNSET, unset, kind])
-    }
-}
+mod identity;
 
 fn os(bytes: &[u8]) -> OsString {
     OsString::from_vec(bytes.to_vec())
@@ -118,6 +110,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
     if kind == UNSET && crate::managed::active() {
         let unset = r.byte()?;
         kind = r.byte()?;
+        identity::apply(&mut r, unset)?;
         // A macro can read any variable. Remove exactly what the supervisor
         // removed from the request, including on a retry of the compiler.
         for (i, name) in LAUNCH_VARS.into_iter().enumerate() {
@@ -720,9 +713,9 @@ fn continue_compiler(
     mut stream: &UnixStream,
     job: &Job,
     argv: &[OsString],
-    unset: u8,
+    launch: identity::Launch,
 ) -> io::Result<()> {
-    let mut w = compiler_launch(CONTINUE, unset);
+    let mut w = launch.prefix(CONTINUE);
     w.number(argv.len() as u64);
     for arg in argv {
         w.bytes(arg.as_bytes());
@@ -1327,8 +1320,9 @@ impl Server {
             Mode::Watched { scopes, .. } => (scopes.under_program(pid), scopes.events()),
             Mode::Unwatched { .. } => (0, 0),
         };
+        let mut cause = None;
         if let Ok(Some((outcome, manifest))) =
-            crate::scripts_cache::lookup(&req, &script_roots, &recipe, &mut store)
+            crate::scripts_cache::lookup(&req, &script_roots, &recipe, &mut store, &mut cause)
         {
             if let Mode::Watched { scopes, .. } = &self.mode {
                 self.used(
@@ -1358,6 +1352,7 @@ impl Server {
             w.bytes(&outcome.stderr);
             return wire::send(&mut stream, &w.0).map_err(Into::into);
         }
+        crate::misses::script(&req, &recipe, &binary_digest, cause.as_deref());
         store.count("script_miss", 1);
         let mut ignore = vec![store.dir.clone()];
         // Installing a new `jato` release atomically replaces `RUSTC_WRAPPER` on
@@ -1456,7 +1451,11 @@ impl Server {
                 w.bytes(req.env[OsStr::new("JATO_SESSION")].as_bytes());
                 w.0.extend_from_slice(&recipe);
                 wire::send(&mut stream, &w.0)?;
-                if let Ok(done) = wire::receive(&mut stream) {
+                while let Ok(done) = wire::receive(&mut stream) {
+                    if let Some(data) = done.strip_prefix(&[2]) {
+                        crate::misses::receive(data);
+                        continue;
+                    }
                     let mut r = Reader(&done);
                     let stored = r.byte()? != 0;
                     let message = String::from_utf8_lossy(r.bytes()?);
@@ -1466,6 +1465,7 @@ impl Server {
                         store.count("script_uncacheable", 1);
                         log(&label, format_args!("not stored: {message}"));
                     }
+                    break;
                 }
             }
             Mode::Unwatched { .. } => {
@@ -1608,9 +1608,11 @@ impl Server {
             Job::unit(request, self.roots.path(crate::roots::TARGET))
         };
         job.selected_by_caller = parent.is_some_and(|pid| self.selected_by_caller(pid));
+        let original_args = job.request.args.len();
         if crate::managed::active() && !tool {
             crate::scripts_cache::managed_link(&mut job, &self.template.dir);
         }
+        let linked_script = job.request.args.len() != original_args;
         // A compilation under a script's Cargo goes to the whole build
         // alone, even on a hit or a failure the script uses as an answer.
         // Tell the script before replying. A linked unit can finish
@@ -1638,6 +1640,7 @@ impl Server {
         if observe::runs_this_jato(pid) {
             job.enable_mount(&store.dir);
         }
+        let launch = identity::Launch::for_job(&mut job, &store, unset);
         let recipe = job.recipe();
         job.settle_hidden(&store, &recipe);
         let reply = |mut stream: &UnixStream, outcome: &Outcome| {
@@ -1713,12 +1716,24 @@ impl Server {
             before,
         };
         if let Some((outcome, manifest)) = found {
+            if let Some(sessions) = &self.sessions {
+                sessions.hit(&job, &recipe);
+            }
             self.used_unit(&job, &manifest, run, None);
             let result = reply(stream, &outcome);
             drop(lock);
             self.return_store(store);
             return result.map_err(Into::into);
         }
+        // All retries, remote pulls and waits for concurrent publications
+        // have finished. Only the wrapper that must run reports a miss.
+        if linked_script
+            && checked.miss.is_none()
+            && identity::previously_uninstrumented(&mut job, &store)
+        {
+            checked.miss = Some("new build-script link input for native caching".into());
+        }
+        crate::misses::unit(&job, &recipe, checked.miss.as_deref());
         // Cargo distinguishes exit 143 from SIGTERM. A workspace
         // driver's query must report its own status to Cargo even when
         // the only observation is of individual compilations.
@@ -1735,7 +1750,7 @@ impl Server {
         {
             job.disable_mount();
             self.return_store(store);
-            return continue_compiler(stream, &job, &job.argv(), unset).map_err(Into::into);
+            return continue_compiler(stream, &job, &job.argv(), launch).map_err(Into::into);
         }
         if let Some(sessions) = &self.sessions {
             sessions.give(&job, &recipe);
@@ -1779,7 +1794,7 @@ impl Server {
                 // Inside a build that is recorded whole, every compilation is.
                 command::choose(&job, &mut store, &recipe, true, *in_place_edit);
                 let argv = job.argv();
-                let mut w = compiler_launch(RUN, unset);
+                let mut w = launch.prefix(RUN);
                 w.number(argv.len() as u64);
                 for arg in &argv {
                     w.bytes(arg.as_bytes());
@@ -2177,7 +2192,7 @@ impl Server {
                         log(job.name(), "left to rustc, unwatched and unrecorded");
                         store.count("continued", 1);
                         drop(lock);
-                        let _ = continue_compiler(stream, &job, &argv, unset);
+                        let _ = continue_compiler(stream, &job, &argv, launch);
                     }
                     Run::Seeding | Run::Continued => {
                         if run == Run::Continued {
@@ -2192,7 +2207,7 @@ impl Server {
                         store.count("continued", 1);
                         let since = std::time::SystemTime::now();
                         let run_started = std::time::Instant::now();
-                        let mut w = compiler_launch(SEED, unset);
+                        let mut w = launch.prefix(SEED);
                         w.number(argv.len() as u64);
                         for arg in &argv {
                             w.bytes(arg.as_bytes());
@@ -2248,7 +2263,7 @@ impl Server {
                         store.count(job.counter("miss"), 1);
                         let async_ok = async_cargo && job.facts.emits_link;
                         let obs = job.observer(&store);
-                        let mut w = compiler_launch(RUN_OWN, unset);
+                        let mut w = launch.prefix(RUN_OWN);
                         w.number(argv.len() as u64);
                         for arg in &argv {
                             w.bytes(arg.as_bytes());
@@ -3661,7 +3676,28 @@ pub(crate) fn managed(
         .as_ref()
         .map(|e| e.messages.try_clone())
         .transpose()?;
+    let reports = |job: &Job| {
+        let (action, args) = crate::subcommand(&job.request.args)
+            .map(|(i, name)| (name, &job.request.args[i + 1..]))
+            .unwrap_or(("", &[]));
+        let has = |key| {
+            args.iter()
+                .take_while(|a| *a != "--")
+                .any(|a| crate::cargo_option(a).0 == key)
+        };
+        crate::misses::start(
+            &checkout.root,
+            cargo_display(job).is_some_and(|d| d.quiet),
+            action == "test",
+            checkout.target() != checkout.physical_target(),
+            action == "build"
+                && checkout.export.is_none()
+                && has(b"--message-format".as_slice())
+                && !has(b"--manifest-path".as_slice()),
+        )
+    };
     if reuse == Reuse::Compilers {
+        let _reports = reports(&prepared.job);
         // Cargo owns test and program execution. Its compiler invocations
         // can still be answered by their complete individual manifests.
         return supervise_unwatched(cmd, prepared.job, prepared.store, Some(target), None);
@@ -3692,6 +3728,8 @@ pub(crate) fn managed(
         Ok(None) => (),
         Err(e) => log("managed", format_args!("snapshot declined: {e:#}")),
     }
+    let _reports = reports(job);
+    crate::misses::unit(job, recipe, lookup.miss.as_deref());
     checkout.reset()?;
     crate::why::build_event("managed", "Cargo is planning in an empty private target");
     match supervise_once(cmd, prepared, "cargo", begun, None, Some(target))? {

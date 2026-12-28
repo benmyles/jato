@@ -1,0 +1,228 @@
+//! Cargo must keep invoking its own leased copy of Jato throughout a build.
+//! The name of that private copy need not change compiler inputs on every
+//! install. Only adjust values Jato itself gave Cargo, on both sides of exec.
+use super::{Job, Reader, Store, UNSET, Writer};
+use crate::{command, install_lock, test_history};
+use anyhow::Result;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+const WRAPPER: u8 = 16;
+const RUNNER: u8 = 32;
+const SCRIPTS_OFF: u8 = 64;
+const STAND_INS: u8 = 128;
+const WRAPPER_KEY: &str = "RUSTC_WRAPPER";
+const SCRIPTS: &str = "JATO_CACHE_SCRIPTS";
+const OBSERVED: &str = "JATO_OBSERVED";
+
+struct Previous {
+    path: PathBuf,
+    _lease: File,
+    scripts_off: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Launch {
+    flags: u8,
+    previous: Option<&'static Path>,
+}
+
+fn runner(path: &Path) -> OsString {
+    let mut value = path.as_os_str().to_owned();
+    value.push(" __dev_test");
+    value
+}
+
+impl Launch {
+    pub(super) fn for_job(job: &mut Job, store: &Store, unset: u8) -> Self {
+        let mut launch = Self {
+            flags: unset,
+            previous: None,
+        };
+        if !crate::managed::active() || !(job.selected_by_caller || job.tool) {
+            return launch;
+        }
+        // A live script supervisor was exec'd through the leased image.
+        // The Cargo supervisor holds that lease for the entire run.
+        let Ok(current) = install_lock::executable() else {
+            return launch;
+        };
+        let env = &mut job.request.env;
+        if job.tool
+            && !command::declares_env_name(env, crate::tools::DIRECTORY.as_bytes())
+            && env.remove(OsStr::new(crate::tools::DIRECTORY)).is_some()
+        {
+            launch.flags |= STAND_INS;
+        }
+        if env
+            .get(OsStr::new(WRAPPER_KEY))
+            .is_none_or(|v| v != current.as_os_str())
+            || command::declares_env_name(env, WRAPPER_KEY.as_bytes())
+        {
+            return launch;
+        }
+        let name = test_history::runner_name();
+        let ours = env
+            .get(OsStr::new(&name))
+            .is_some_and(|v| *v == runner(&current))
+            && !command::declares_env_name(env, name.as_bytes());
+        // A fresh checkout uses no installation-dependent compiler variables.
+        // Variables set by a project or explicitly requested remain inputs.
+        env.remove(OsStr::new(WRAPPER_KEY));
+        launch.flags |= WRAPPER;
+        if ours {
+            env.remove(OsStr::new(&name));
+            launch.flags |= RUNNER;
+        }
+        if job.tool {
+            return launch;
+        }
+        static CHOSEN: OnceLock<Option<Previous>> = OnceLock::new();
+        let Some(previous) = CHOSEN.get_or_init(|| choose(job, store, ours)) else {
+            return launch;
+        };
+        launch.previous = Some(&previous.path);
+        let env = &mut job.request.env;
+        env.insert(WRAPPER_KEY.into(), previous.path.as_os_str().to_owned());
+        if ours {
+            env.insert(name.into(), runner(&previous.path));
+        }
+        if previous.scripts_off
+            && !env.contains_key(OsStr::new(SCRIPTS))
+            && !command::declares_env_name(env, SCRIPTS.as_bytes())
+        {
+            env.insert(SCRIPTS.into(), "0".into());
+            launch.flags |= SCRIPTS_OFF;
+        }
+        if previous.scripts_off {
+            job.earlier_live = earlier(job);
+        }
+        launch
+    }
+
+    pub(super) fn prefix(self, kind: u8) -> Writer {
+        if self.flags == 0 {
+            return Writer(vec![kind]);
+        }
+        let mut w = Writer(vec![UNSET, self.flags, kind]);
+        if self.flags & WRAPPER != 0 {
+            w.optional(self.previous.map(|p| p.as_os_str().as_bytes()));
+        }
+        w
+    }
+}
+
+// Only the observer itself may account for the missing variable. On the
+// old live path every recorded compiler started with this exact value.
+fn earlier(job: &mut Job) -> Option<crate::scan::Digest> {
+    let key = OsStr::new(OBSERVED);
+    if job.request.env.get(key).is_none_or(|v| v != "1")
+        || std::env::var_os(key).is_some()
+        || command::declares_env_name(&job.request.env, OBSERVED.as_bytes())
+    {
+        return None;
+    }
+    let (key, value) = job.request.env.remove_entry(key)?;
+    let old = job.recipe();
+    job.request.env.insert(key, value);
+    Some(old)
+}
+
+/// Explain the one-time relink only when the index actually contains
+/// the compiler request with the previous link arguments. This probe
+/// never supplies the script or authorizes a compiler hit.
+pub(super) fn previously_uninstrumented(job: &mut Job, store: &Store) -> bool {
+    let Some(input) = job.request.args.pop() else {
+        return false;
+    };
+    let known = |key| store.candidates(&key).is_ok_and(|v| !v.is_empty());
+    let seen = known(job.recipe()) || job.earlier_live.is_some() && earlier(job).is_some_and(known);
+    job.request.args.push(input);
+    seen
+}
+
+// Select one literal launch environment for the build. The first compiler
+// request supplies a cheap index probe, never evidence for an actual hit.
+// Only existing, leased names for this same public installation qualify.
+// No helper is launched by discovering another executable on disk.
+fn choose(job: &mut Job, store: &Store, ours: bool) -> Option<Previous> {
+    let present = |key| store.candidates(&key).is_ok_and(|v| !v.is_empty());
+    if present(job.recipe()) {
+        return None;
+    }
+    let original = job.request.env.clone();
+    let images = install_lock::previous_images();
+    let mut selected = None;
+    'choices: for scripts_off in [true, false] {
+        if scripts_off
+            && (original
+                .get(OsStr::new(SCRIPTS))
+                .is_some_and(|value| value != "0")
+                || command::declares_env_name(&original, SCRIPTS.as_bytes()))
+        {
+            continue;
+        }
+        for path in &images {
+            job.request.env.clone_from(&original);
+            job.request
+                .env
+                .insert(WRAPPER_KEY.into(), path.as_os_str().to_owned());
+            if ours {
+                job.request
+                    .env
+                    .insert(test_history::runner_name().into(), runner(path));
+            }
+            if scripts_off {
+                job.request.env.insert(SCRIPTS.into(), "0".into());
+            }
+            if (present(job.recipe()) || scripts_off && earlier(job).is_some_and(present))
+                && let Some(lease) = install_lock::hold_previous(path)
+            {
+                selected = Some(Previous {
+                    path: path.clone(),
+                    _lease: lease,
+                    scripts_off,
+                });
+                break 'choices;
+            }
+        }
+    }
+    job.request.env = original;
+    selected
+}
+
+pub(super) fn apply(r: &mut Reader<'_>, flags: u8) -> Result<()> {
+    if flags & STAND_INS != 0 {
+        // SAFETY: PATH already excludes the stand-ins and the wrapper
+        // hasn't started any threads.
+        unsafe { std::env::remove_var(crate::tools::DIRECTORY) };
+    }
+    if flags & WRAPPER != 0 {
+        let previous = r
+            .optional()?
+            .map(|v| PathBuf::from(OsString::from_vec(v.to_vec())));
+        // SAFETY: the wrapper has not started any threads. The same verified
+        // supervisor that supplies argv selected these compiler settings.
+        unsafe {
+            if let Some(path) = &previous {
+                std::env::set_var(WRAPPER_KEY, path);
+            } else {
+                std::env::remove_var(WRAPPER_KEY);
+            }
+            if flags & RUNNER != 0 {
+                if let Some(path) = &previous {
+                    std::env::set_var(test_history::runner_name(), runner(path));
+                } else {
+                    std::env::remove_var(test_history::runner_name());
+                }
+            }
+            if flags & SCRIPTS_OFF != 0 {
+                std::env::set_var(SCRIPTS, "0");
+            }
+        }
+    }
+    Ok(())
+}

@@ -87,6 +87,9 @@ fn shared(file: &File, path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux::{hold_previous, previous_images};
+
+#[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use std::fs::{self, Metadata, Permissions};
@@ -106,6 +109,17 @@ mod linux {
         cmd.args(args).exec()
     }
 
+    // Keep the handoff to a child process within the grace period without
+    // writing on every invocation.
+    fn renew(file: &File, held: &Metadata) {
+        if held
+            .modified()
+            .is_ok_and(|time| time.elapsed().is_ok_and(|age| age.as_secs() >= 3600))
+        {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+    }
+
     fn lease(dir: &Path) -> Result<File> {
         let path = dir.join("lease");
         // A prune can unlink an old lease between open and lock. A new
@@ -119,18 +133,140 @@ mod linux {
                     dir.symlink_metadata()?.is_dir(),
                     "expected an image directory"
                 );
-                // Keep the handoff to a child process within
-                // the grace period without writing on every invocation.
-                if held
-                    .modified()
-                    .is_ok_and(|time| time.elapsed().is_ok_and(|age| age.as_secs() >= 3600))
-                {
-                    let _ = file.set_modified(std::time::SystemTime::now());
-                }
+                renew(&file, &held);
                 return Ok(file);
             }
         }
         anyhow::bail!("expired image lease")
+    }
+
+    fn owned(path: &Path) -> Option<Metadata> {
+        let meta = path.symlink_metadata().ok()?;
+        (meta.uid() == unsafe { libc::geteuid() }).then_some(meta)
+    }
+
+    fn private(dir: &Path) -> bool {
+        owned(dir).is_some_and(|m| m.is_dir() && m.mode() & 0o077 == 0)
+    }
+
+    fn source(dir: &Path) -> Option<PathBuf> {
+        let link = dir.join("source");
+        if !private(dir) || !owned(&link)?.is_symlink() {
+            return None;
+        }
+        fs::read_link(link).ok().filter(|p| p.is_absolute())
+    }
+
+    // An old spelling can identify a previous compiler invocation. Only
+    // the current image is ever used to launch Jato's helpers.
+    struct Images<'a> {
+        root: &'a Path,
+        public: PathBuf,
+        running: (u64, u64),
+        lease: (u64, u64),
+    }
+
+    impl Images<'_> {
+        fn current() -> Option<Images<'static>> {
+            let guard = GUARD.get()?;
+            let image = guard.image.as_ref()?;
+            let dir = image.parent()?;
+            let root = dir.parent()?;
+            let public = source(dir)?;
+            let installed = crate::roots::startup_jato_paths().first()?;
+            let running = id(&fs::metadata("/proc/self/exe").ok()?);
+            if !private(root)
+                || (installed != image && installed != &public)
+                || id(&owned(image)?) != running
+            {
+                return None;
+            }
+            Some(Images {
+                root,
+                public,
+                running,
+                lease: id(&guard.file.metadata().ok()?),
+            })
+        }
+
+        fn check(&self, image: &Path) -> Option<Metadata> {
+            let dir = image.parent()?;
+            let name = dir.file_name()?.to_str()?;
+            let (dev, ino) = name.split_once('-')?;
+            let dev = u64::from_str_radix(dev, 16).ok()?;
+            let ino = u64::from_str_radix(ino, 16).ok()?;
+            if (dev, ino) == self.running
+                || name != format!("{dev:x}-{ino:x}")
+                || dir.parent()? != self.root
+                || !image.ends_with("jato")
+                || source(dir)? != self.public
+            {
+                return None;
+            }
+            // A hard link proves its original identity. An EXDEV copy's
+            // name describes the source inode, which we can no longer check.
+            let file = owned(image)?;
+            if !file.is_file() || file.mode() & 0o100 == 0 || id(&file) != (dev, ino) {
+                return None;
+            }
+            let lease = owned(&dir.join("lease"))?;
+            (lease.is_file() && lease.nlink() == 1 && id(&lease) != self.lease).then_some(lease)
+        }
+
+        fn recent(&self) -> Vec<PathBuf> {
+            let Ok(entries) = fs::read_dir(self.root) else {
+                return Vec::new();
+            };
+            let mut found = Vec::new();
+            for entry in entries.take(4096).flatten() {
+                let image = entry.path().join("jato");
+                if let Some(time) = self.check(&image).and_then(|m| m.modified().ok())
+                    && !found.iter().any(|(_, p)| p == &image)
+                {
+                    found.push((time, image));
+                    found.sort_unstable_by(|a, b| b.cmp(a));
+                    found.truncate(8);
+                }
+            }
+            found.into_iter().map(|(_, image)| image).collect()
+        }
+
+        fn hold(&self, image: &Path) -> Option<File> {
+            let before = self.check(image)?;
+            // Pin the name with O_PATH before opening a lock descriptor.
+            // Even if a name was swapped, closing an O_PATH descriptor
+            // cannot release the running process's POSIX lease.
+            let path = File::from(
+                rustix::fs::open(
+                    image.with_file_name("lease"),
+                    rustix::fs::OFlags::PATH
+                        | rustix::fs::OFlags::NOFOLLOW
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .ok()?,
+            );
+            if id(&path.metadata().ok()?) != id(&before) {
+                return None;
+            }
+            let file = File::open(format!("/proc/self/fd/{}", path.as_raw_fd())).ok()?;
+            crate::ofd_lock::fcntl_ofd_type(&file, libc::F_OFD_SETLK, libc::F_RDLCK as _, 0)
+                .ok()?;
+            let held = file.metadata().ok()?;
+            if id(&held) != id(&self.check(image)?) {
+                return None;
+            }
+            renew(&file, &held);
+            Some(file)
+        }
+    }
+
+    pub(crate) fn previous_images() -> Vec<PathBuf> {
+        Images::current().map(|i| i.recent()).unwrap_or_default()
+    }
+
+    pub(crate) fn hold_previous(path: &Path) -> Option<File> {
+        Images::current()?.hold(path)
     }
 
     fn digest(path: &Path) -> io::Result<blake3::Hash> {
@@ -250,6 +386,58 @@ mod linux {
             file,
             image: Some(image),
         }))
+    }
+
+    #[test]
+    fn only_previous_images_of_this_installation_can_be_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("images");
+        let public = tmp.path().join("installed");
+        let mut paths = Vec::new();
+        for age in 0..11 {
+            fs::write(&public, b"program").unwrap();
+            fs::set_permissions(&public, Permissions::from_mode(0o700)).unwrap();
+            let (path, lease) = pin(&root, &public, &public.metadata().unwrap()).unwrap();
+            symlink(&public, path.with_file_name("source")).unwrap();
+            lease
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age))
+                .unwrap();
+            paths.push(path);
+            fs::remove_file(&public).unwrap();
+        }
+        let current = paths.pop().unwrap();
+        let images = Images {
+            root: current.parent().unwrap().parent().unwrap(),
+            public,
+            running: id(&current.metadata().unwrap()),
+            lease: id(&current.with_file_name("lease").metadata().unwrap()),
+        };
+        assert!(images.hold(&current).is_none());
+        paths.reverse();
+        assert_eq!(images.recent(), paths[..8]);
+        let old = &paths[0];
+        let held = images.hold(old).unwrap();
+        let writer = File::options()
+            .write(true)
+            .open(old.with_file_name("lease"))
+            .unwrap();
+        let prune =
+            || crate::ofd_lock::fcntl_ofd_type(&writer, libc::F_OFD_SETLK, libc::F_WRLCK as _, 0);
+        assert!(prune().is_err());
+        drop(held);
+        prune().unwrap();
+        assert!(images.hold(old).is_none());
+        drop(writer);
+        let link = old.with_file_name("source");
+        fs::remove_file(&link).unwrap();
+        symlink("/somewhere/else", &link).unwrap();
+        assert!(images.hold(old).is_none());
+        fs::rename(&paths[1], &paths[2]).unwrap();
+        assert!(images.hold(&paths[2]).is_none());
+        let lease = paths[3].with_file_name("lease");
+        fs::remove_file(&lease).unwrap();
+        symlink(current.with_file_name("lease"), &lease).unwrap();
+        assert!(images.hold(&paths[3]).is_none());
     }
 
     #[test]

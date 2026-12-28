@@ -25,6 +25,14 @@ struct Slot {
     bytes: u64,
     saved: u64,
     stamp: String,
+    #[serde(default)]
+    used: u64,
+    #[serde(default)]
+    spared: bool,
+    #[serde(skip)]
+    new: bool,
+    #[serde(skip)]
+    reused: bool,
 }
 
 type Index = BTreeMap<String, Slot>;
@@ -46,25 +54,58 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn bounded(index: &mut Index) {
-    let mut bytes = sweep::target_incremental_max_bytes().unwrap_or(u64::MAX);
-    let mut left = MAX_SLOTS;
+    let bytes = sweep::target_incremental_max_bytes().unwrap_or(u64::MAX);
     let age = sweep::incremental_max_age();
     let at = now();
+    index.retain(|_, s| {
+        valid_id(&s.id) && !age.is_some_and(|d| at.saturating_sub(s.saved) >= d.as_secs())
+    });
+    retain(index, bytes);
+}
+
+// A single invocation larger than the entire budget is a poor predictor
+// of the next edit. Let the previous working set survive one such pass.
+// Repeated requests (including compiler hits) take priority. A second
+// oversized pass can replace anything the intervening work didn't use.
+fn retain(index: &mut Index, mut bytes: u64) {
+    let size = |new_only: bool| {
+        index
+            .values()
+            .filter(|s| !new_only || s.new)
+            .map(|s| u128::from(s.bytes))
+            .sum::<u128>()
+    };
+    if index.len() <= MAX_SLOTS && size(false) <= u128::from(bytes) {
+        return;
+    }
+    let scan =
+        size(true) > u128::from(bytes) || index.values().filter(|s| s.new).count() > MAX_SLOTS;
     let mut entries = std::mem::take(index).into_iter().collect::<Vec<_>>();
-    entries.sort_unstable_by_key(|(_, slot)| std::cmp::Reverse(slot.saved));
-    for (key, slot) in entries {
-        if left == 0 {
-            break;
-        }
-        if slot.bytes <= bytes
-            && valid_id(&slot.id)
-            && !age.is_some_and(|limit| at.saturating_sub(slot.saved) >= limit.as_secs())
-        {
+    let before = entries.len();
+    entries.sort_unstable_by_key(|(_, s)| {
+        std::cmp::Reverse((
+            s.reused,
+            scan && !s.new && !s.spared,
+            s.used.max(s.saved),
+            s.new,
+        ))
+    });
+    for (key, mut slot) in entries {
+        if slot.bytes <= bytes && index.len() < MAX_SLOTS {
+            if scan && !slot.new && !slot.reused {
+                slot.spared = true;
+            }
             bytes -= slot.bytes;
-            left -= 1;
             index.insert(key, slot);
         }
     }
+    log(
+        "dev",
+        format_args!(
+            "dev session retention kept {} of {before} sessions within the checkout budget",
+            index.len()
+        ),
+    );
 }
 
 fn load(current: &Path) -> Index {
@@ -151,6 +192,22 @@ fn inventory(session: &Path) -> Result<(u64, String)> {
 }
 
 impl Sessions {
+    fn find(&self, job: &Job, recipe: &Digest, hit: bool) -> Option<Slot> {
+        let mut index = self.index.lock().unwrap();
+        for key in std::iter::once(recipe).chain(job.earlier_live.as_ref()) {
+            if let Some(slot) = index.get_mut(blake3::Hash::from(*key).to_hex().as_str()) {
+                if hit {
+                    slot.used = now();
+                    slot.spared = false;
+                    slot.reused = true;
+                    return None;
+                }
+                return Some(slot.clone());
+            }
+        }
+        None
+    }
+
     pub(crate) fn location(&self) -> &Path {
         &self.directory
     }
@@ -202,8 +259,7 @@ impl Sessions {
 
     pub(crate) fn give(&self, job: &Job, recipe: &Digest) {
         let Some(dir) = destination(job) else { return };
-        let key = blake3::Hash::from(*recipe).to_hex();
-        let Some(slot) = self.index.lock().unwrap().get(key.as_str()).cloned() else {
+        let Some(slot) = self.find(job, recipe, false) else {
             return;
         };
         let restore = || -> Result<()> {
@@ -217,6 +273,12 @@ impl Sessions {
         match restore() {
             Ok(()) => log(job.name(), "gave rustc the previous dev session"),
             Err(e) => log(job.name(), format_args!("starting without dev state: {e}")),
+        }
+    }
+
+    pub(crate) fn hit(&self, job: &Job, recipe: &Digest) {
+        if job.facts.incremental.is_some() {
+            self.find(job, recipe, true);
         }
     }
 
@@ -292,20 +354,96 @@ impl Sessions {
                 saved: now(),
                 bytes,
                 stamp,
+                used: 0,
+                spared: false,
+                new: true,
+                reused: false,
             })
         };
         match save() {
-            Ok(slot) => {
+            Ok(mut slot) => {
                 log(
                     job.name(),
                     format_args!("kept dev session ({} bytes)", slot.bytes),
                 );
-                self.index
-                    .lock()
-                    .unwrap()
-                    .insert(blake3::Hash::from(*recipe).to_hex().to_string(), slot);
+                let mut index = self.index.lock().unwrap();
+                let key = blake3::Hash::from(*recipe).to_hex().to_string();
+                slot.reused = job.earlier_live.is_some_and(|old| {
+                    index
+                        .remove(blake3::Hash::from(old).to_hex().as_str())
+                        .is_some()
+                }) || index.contains_key(&key);
+                index.insert(key, slot);
             }
             Err(e) => log(job.name(), format_args!("could not keep dev session: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(saved: u64) -> Slot {
+        Slot {
+            id: format!("s-{saved:016x}"),
+            bytes: 1 << 30,
+            saved,
+            stamp: String::new(),
+            used: 0,
+            spared: false,
+            new: true,
+            reused: false,
+        }
+    }
+
+    fn next_command(index: &mut Index) {
+        *index = serde_json::from_slice(&serde_json::to_vec(index).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn one_oversized_selection_spares_the_previous_sessions_once() {
+        let mut index = Index::from([("lib".into(), slot(1)), ("test".into(), slot(2))]);
+        for (start, expected) in [(3, ["lib", "test"]), (6, ["b", "c"])] {
+            next_command(&mut index);
+            for (offset, name) in ["a", "b", "c"].into_iter().enumerate() {
+                index.insert(name.into(), slot(start + offset as u64));
+            }
+            retain(&mut index, 2 << 30);
+            assert_eq!(index.keys().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn the_slot_limit_applies_even_without_a_byte_limit() {
+        let mut index = Index::from([("lib".into(), slot(1))]);
+        next_command(&mut index);
+        for i in 0..=MAX_SLOTS {
+            index.insert(i.to_string(), slot(2 + i as u64));
+        }
+        retain(&mut index, u64::MAX);
+        assert_eq!(index.len(), MAX_SLOTS);
+        assert!(index.contains_key("lib"));
+    }
+
+    #[test]
+    fn a_compiler_hit_and_an_edit_take_priority_over_first_compilations() {
+        let mut index = Index::from([("hit".into(), slot(1)), ("idle".into(), slot(2))]);
+        next_command(&mut index);
+        let hit = index.get_mut("hit").unwrap();
+        hit.used = 4;
+        hit.reused = true;
+        let mut edit = slot(3);
+        edit.reused = true;
+        index.insert("edit".into(), edit);
+        index.insert("new".into(), slot(5));
+        retain(&mut index, 2 << 30);
+        assert_eq!(index.keys().collect::<Vec<_>>(), ["edit", "hit"]);
+
+        // Only the time of the hit survives into the next command.
+        next_command(&mut index);
+        index.insert("next".into(), slot(6));
+        retain(&mut index, 2 << 30);
+        assert_eq!(index.keys().collect::<Vec<_>>(), ["hit", "next"]);
     }
 }

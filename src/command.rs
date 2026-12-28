@@ -1103,6 +1103,9 @@ pub struct Job {
     pub scope: Scope,
     /// Whether the outer Cargo started this compiler.
     pub(crate) selected_by_caller: bool,
+    /// The former dev encoding of this same launch, before the observer
+    /// added its constant JATO_OBSERVED=1. Read only, never for publishing.
+    pub(crate) earlier_live: Option<Digest>,
     /// Whether the compiler is told to write the roots' aliases in place of
     /// their real locations.
     remap: bool,
@@ -1420,6 +1423,7 @@ impl Job {
             scope: Scope::Unit,
             mixed_target: None,
             selected_by_caller: false,
+            earlier_live: None,
             remap,
             escapes,
             descriptor: true,
@@ -1550,6 +1554,7 @@ impl Job {
             scope: Scope::Unit,
             mixed_target: None,
             selected_by_caller: false,
+            earlier_live: None,
             remap,
             escapes: false,
             descriptor: false,
@@ -1594,6 +1599,7 @@ impl Job {
             scope: Scope::Build,
             mixed_target: None,
             selected_by_caller: false,
+            earlier_live: None,
             remap: false,
             escapes: false,
             descriptor: false,
@@ -1899,7 +1905,14 @@ impl Job {
     /// so upgrading keeps existing cached units reachable without a cold cliff
     /// and Clippy runs can immediately reuse prior check/build/test dep entries.
     fn legacy_unit_recipes(&self, own_mask: u32, other_masks: &[u32]) -> Vec<(u32, Digest)> {
-        if admission::exact_only() || self.scope != Scope::Unit {
+        if admission::exact_only() {
+            return self
+                .earlier_live
+                .map(|key| (own_mask, key))
+                .into_iter()
+                .collect();
+        }
+        if self.scope != Scope::Unit {
             return Vec::new();
         }
         let clippy = is_clippy_program(Path::new(&self.request.program));
@@ -4317,6 +4330,7 @@ impl CachedManifest {
 /// build manifests are decoded once and unchanged inputs are stat'd once.
 #[derive(Default)]
 pub struct LookupCache {
+    pub(crate) miss: Option<String>,
     candidates: Option<Vec<crate::cas::Candidate>>,
     manifests: HashMap<Digest, CachedManifest>,
     seen: crate::manifest::SeenCache,
@@ -4362,6 +4376,7 @@ pub fn reuse_cached(
 
 #[derive(Default)]
 pub struct UnitLookup {
+    pub(crate) miss: Option<String>,
     // Keep exactly the variants seen by a missed lookup. Asking again
     // after the miss can hide a publication that landed during the check.
     candidates: Vec<crate::cas::Candidate>,
@@ -4693,6 +4708,15 @@ enum Lookup<'a> {
     Unit(&'a mut UnitLookup),
 }
 
+impl Lookup<'_> {
+    fn reason(&mut self, cause: Option<String>) {
+        match self {
+            Self::Build(b) => b.miss = cause,
+            Self::Unit(u) => u.miss = cause,
+        }
+    }
+}
+
 fn lookup(
     job: &Job,
     store: &mut Store,
@@ -4700,10 +4724,14 @@ fn lookup(
     mut lookup: Lookup<'_>,
 ) -> Result<Option<(Outcome, Manifest)>> {
     if !job.admits(recipe) {
-        log(
-            job.name(),
-            "miss: the program changed or could not be verified",
-        );
+        if admission::exact_only() {
+            lookup.reason(Some("program changed or could not be verified".into()));
+        } else {
+            log(
+                job.name(),
+                "miss: the program changed or could not be verified",
+            );
+        }
         return Ok(None);
     }
     let lookup_start = Instant::now();
@@ -5211,13 +5239,20 @@ fn search(
                     .iter()
                     .find_map(|(_, legacy_recipe)| store.recipe_ghost(legacy_recipe))
             });
+        let evicted = base == crate::index::CAPACITY_REASON;
         let why = match ghost {
             Some(ghost) => format!("{base} ({})", ghost.says()),
             None => base,
         };
         job.explain(&format!("miss: {why}"));
-        log(job.name(), format_args!("miss: {why}"));
-        if job.tool && env::var_os("JATO_LOG").is_some() {
+        if admission::exact_only() {
+            // A stored arbitrary failure message may contain private paths
+            // or values. Only report known causes from the index.
+            lookup.reason(evicted.then(|| crate::index::CAPACITY_REASON.to_owned()));
+        } else {
+            log(job.name(), format_args!("miss: {why}"));
+        }
+        if !admission::exact_only() && job.tool && env::var_os("JATO_LOG").is_some() {
             // Which command, with the roots as the record would have them:
             // what still names a place is what keeps it from being found.
             let line: Vec<u8> = job
@@ -5253,6 +5288,7 @@ fn search(
     let primary_by_name = !tree && job.primary_by_name();
     job.apply_target_dir_said(&mut here);
     let mut nearest = None;
+    let mut brief = None;
     let mut input_mismatch = None;
     // Taken before anything is looked at: a source edited while a build
     // is being put back is newer than the build.
@@ -5486,6 +5522,9 @@ fn search(
                 wait_rlibs = waiting;
             }
             if nearest.is_none() {
+                if admission::exact_only() {
+                    brief = detail.and_then(|change| change.brief(&manifest, &job.roots));
+                }
                 nearest = Some(why);
                 input_mismatch = detail;
                 elsewhere.nearest = !tree && manifest.placed(&job.roots).is_err();
@@ -5950,10 +5989,16 @@ fn search(
         let why = elsewhere.said(job, store, &why, proof.is_some());
         job.explain(&format!("miss: {why}"));
     }
-    log(
-        job.name(),
-        format_args!("miss: {} (of {} recorded)", why, candidates.len()),
-    );
+    if admission::exact_only() {
+        lookup.reason(Some(
+            brief.unwrap_or_else(|| "recorded result could not be verified".into()),
+        ));
+    } else {
+        log(
+            job.name(),
+            format_args!("miss: {} (of {} recorded)", why, candidates.len()),
+        );
+    }
     if let Lookup::Unit(checked) = lookup {
         checked.candidates = candidates.into_iter().map(|(_, _, c)| c).collect();
         checked.proof = proof;

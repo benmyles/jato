@@ -1,5 +1,29 @@
 # Work journal
 
+## 2026-12-27 · Reuse across installs and large selections
+
+In a one-job workspace, the focused and workspace Cargo JSON reports
+agreed on all 11 registry artifacts. Replacing 365315b with 6d5e579
+still missed all eight registry library requests. A new leased wrapper
+name reached the compiler. Dev also changed the script setting and when
+it counted the observer flag. With the earlier launch environment and
+its checks preserved, all three probes and eight libraries hit in both
+live tests and JSON builds with `--no-run`. Four script compilers had
+a new link input. An edited test reused the previous rustc session.
+
+Two 1,495,040-byte sessions in one selection could evict both the
+library and test sessions of a smaller package with a 1,500 KiB limit.
+The next edit now gets both back. An exact unit hit counts as use.
+Oversized selections spare the preceding working set once. The byte,
+age and count limits still apply on each run.
+
+Dev now reports the observed input or a request difference at the
+final miss. The comparison file is private to the checkout. Real tests
+cover an arbitrary generator, a backdated input, a C header, a secret
+value that must stay out of the explanation, quiet output and Cargo
+JSON. Synthetic slot sizes exercise capacity without large builds.
+Jato's own tests default to two test threads and smaller debug data.
+
 ## 2026-12-27 · Native builds and persistent executables
 
 Dev cached the compiler of a build script but disabled observation of
@@ -14,7 +38,11 @@ liblzma-sys 0.4.9. A narrower test selection and a fresh agent call
 each reused 45 assembly commands, the NASM version query and 77 C
 commands. The rav1d script took 50.1 seconds cold and 0.75 seconds on
 the new call. Changing a NASM include or C header in the small fixture
-invalidated just its own native object.
+invalidated just its own native object. The installed executable took
+0.36 seconds for the narrower test on two complete script hits and
+2.39 seconds with a new call ID. The hashes of all 45 assembly objects
+matched. The parallel driver sometimes put them in a different archive
+order, invalidating the Rust consumer.
 
 Public Cargo JSON needs real paths. A launcher can now ask for copies
 of the executables instead. The export keeps the shared view, including

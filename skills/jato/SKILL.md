@@ -102,7 +102,15 @@ Dev leaves inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
 and live tests keep them. If code needs one during compilation, include
 its name in the comma-separated `JATO_KEY_ENV` list.
 
+Dev writes one line per cache miss to stderr. Read the named input or
+variable before retrying. A cold or unknown miss means Jato has no
+verified explanation. Keep stdout for Cargo JSON, executable exports or
+program output. Use `-q` for quiet builds. Use `JATO_LOG=debug` to check
+hits and offers of saved rustc state.
+
 A `[build_script_build] hit` reuses the compiled script. A
 `[script:PACKAGE] hit` restores its outputs and Cargo directives. A new
 tool-call ID can require running the script while its C and NASM
 commands still hit. Check the native reuse count with `JATO_LOG=debug`.
+Keep the same Cargo jobs setting across invocations when possible.
+Changing it changes `NUM_JOBS` for scripts and their tools.

@@ -466,6 +466,7 @@ pub fn lookup(
     roots: &Roots,
     recipe: &Digest,
     store: &mut Store,
+    cause: &mut Option<String>,
 ) -> Result<Option<(Outcome, Manifest)>> {
     if out_dir_of(req).is_none() || !crate::manifest::executable(&req.binary) {
         return Ok(None);
@@ -476,8 +477,12 @@ pub fn lookup(
         let mut matched = None;
         store.read(|store| {
             let candidates = store.candidates(recipe)?;
-            if attempt == 0 && candidates.is_empty() {
-                store.miss_reason(recipe, "build script");
+            if attempt == 0
+                && candidates.is_empty()
+                && store.miss_reason(recipe, "build script").as_deref()
+                    == Some(crate::index::CAPACITY_REASON)
+            {
+                *cause = Some(crate::index::CAPACITY_REASON.to_owned());
             }
             let mut here = Here::new(roots, &req.env, &path, None, false);
             // Decode candidates and prefer clean ones (zero pre-existing
@@ -507,7 +512,13 @@ pub fn lookup(
             }
             decoded.sort_by_key(|(_, _, dirty)| *dirty);
             for (candidate, mut manifest, _) in decoded {
-                if manifest.placed(roots).is_err() || manifest.holds(&mut here, store).is_err() {
+                if manifest.placed(roots).is_err() {
+                    continue;
+                }
+                if let Err((_, mismatch)) = manifest.holds_detailed(&mut here, store) {
+                    if cause.is_none() && crate::misses::active() {
+                        *cause = mismatch.and_then(|m| m.brief(&manifest, roots));
+                    }
                     continue;
                 }
                 let mut damaged = false;
@@ -1686,6 +1697,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
             Ok(ran.code)
         }
         RUN_MANAGED if crate::managed::active() => {
+            crate::misses::forward(&stream);
             let dir = PathBuf::from(os(r.bytes()?));
             let target = PathBuf::from(os(r.bytes()?));
             let work = r.optional()?.map(|p| PathBuf::from(os(p)));
@@ -1828,14 +1840,16 @@ mod tests {
             )
             .unwrap();
             assert_eq!(writes(&store) - before, 1);
-            let (outcome, restored) = lookup(&req, &roots, &recipe, &mut store).unwrap().unwrap();
+            let (outcome, restored) = lookup(&req, &roots, &recipe, &mut store, &mut None)
+                .unwrap()
+                .unwrap();
             assert_eq!(restored.key(&recipe), manifest.key(&recipe));
             assert_eq!(outcome.code, 0);
             assert_eq!(outcome.stdout, stdout);
             assert_eq!(outcome.stderr, b"script diagnostic\n");
         }
         assert!(
-            lookup(&req, &roots, &[44; 32], &mut store)
+            lookup(&req, &roots, &[44; 32], &mut store, &mut None)
                 .unwrap()
                 .is_none()
         );

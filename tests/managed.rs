@@ -969,9 +969,11 @@ fn dev_keeps_unselected_packages_and_rustc_reuses_unchanged_objects() {
         .unwrap();
         fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let compile = |pkg: &str, call: &str| {
+    let compile = |args: &[&str], call: &str| {
         let mut cmd = jato(&root);
-        cmd.args(["dev", "build", "-p", pkg, "--locked"])
+        cmd.arg("dev")
+            .args(args)
+            .arg("--locked")
             .env("CODEX_TOOL_CALL_ID", call)
             .env("JATO_LOG", "debug");
         if let Some(rustc) = &nightly {
@@ -982,14 +984,34 @@ fn dev_keeps_unselected_packages_and_rustc_reuses_unchanged_objects() {
         }
         String::from_utf8(success(&mut cmd).stderr).unwrap()
     };
-    let first = compile("app", "one");
+    let lib = ["build", "-p", "app"];
+    let tests = [
+        "test",
+        "-p",
+        "app",
+        "--lib",
+        "--no-run",
+        "--message-format=json",
+    ];
+    let first = compile(&lib, "one");
     assert!(first.contains("[app] kept dev session"), "{first}");
     let old = slots(&root);
     assert_eq!(old.len(), 1);
-    compile("other", "two");
+    // The same crate has separate state for its test harness. JSON output
+    // also takes Cargo out of the shared checkout view.
+    let test = compile(&tests, "two");
+    assert!(test.contains("[app] kept dev session"), "{test}");
+    assert!(
+        !test.contains("gave rustc the previous dev session"),
+        "{test}"
+    );
     let both = slots(&root);
     assert!(old.is_subset(&both));
     assert_eq!(both.len(), 2);
+    compile(&["build", "-p", "other"], "three");
+    let all = slots(&root);
+    assert!(both.is_subset(&all));
+    assert_eq!(all.len(), 3);
     let original_time = root
         .join("src/edit.rs")
         .metadata()
@@ -1001,7 +1023,7 @@ fn dev_keeps_unselected_packages_and_rustc_reuses_unchanged_objects() {
         .unwrap()
         .set_modified(original_time)
         .unwrap();
-    let changed = compile("app", "three");
+    let changed = compile(&lib, "four");
     assert!(
         changed.contains("[app] gave rustc the previous dev session"),
         "{changed}"
@@ -1011,12 +1033,12 @@ fn dev_keeps_unselected_packages_and_rustc_reuses_unchanged_objects() {
         "{changed}"
     );
     let new = slots(&root);
-    assert_eq!(new.len(), 2);
+    assert_eq!(new.len(), 3);
     assert!(old.is_disjoint(&new));
-    assert_eq!(both.intersection(&new).count(), 1);
+    assert_eq!(all.intersection(&new).count(), 2);
+    let fresh = new.difference(&all).next().unwrap();
     if nightly.is_some() {
         assert!(changed.contains("[incremental]"), "{changed}");
-        let fresh = new.difference(&both).next().unwrap();
         let mut objects: Vec<_> = ignore::WalkBuilder::new(fresh)
             .standard_filters(false)
             .build()
@@ -1032,9 +1054,27 @@ fn dev_keeps_unselected_packages_and_rustc_reuses_unchanged_objects() {
             "expected both a reused and a newly compiled object: {objects:?}"
         );
     }
-    let repeat = compile("app", "four");
+    let test = compile(&tests, "five");
+    assert!(
+        test.contains("[app] gave rustc the previous dev session"),
+        "{test}"
+    );
+    assert!(!test.contains("ignoring cache"), "{test}");
+    let updated = slots(&root);
+    assert_eq!(updated.len(), 3);
+    assert!(both.is_disjoint(&updated));
+    assert_eq!(new.intersection(&updated).count(), 2);
+    let repeat = compile(&lib, "six");
     assert!(repeat.contains("[app] hit"), "{repeat}");
-    assert_eq!(new, slots(&root));
+    assert_eq!(updated, slots(&root));
+    let index: serde_json::Value = serde_json::from_slice(
+        &fs::read(private_root(&root).join("current/sessions.json")).unwrap(),
+    )
+    .unwrap();
+    for slot in index.as_object().unwrap().values() {
+        let hit = slot["id"] == fresh.file_name().unwrap().to_str().unwrap();
+        assert_eq!(slot["used"].as_u64().unwrap() > 0, hit, "{slot}");
+    }
 }
 
 #[test]
@@ -1344,6 +1384,70 @@ fn main() {
     assert!(c.contains("reused 1 of 2 native commands"), "{c}");
     let env = run(false, "two", "second", 44);
     assert!(!env.contains("[script:app] hit"), "{env}");
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn a_custom_build_script_observes_an_arbitrary_generator_without_tool_wrappers() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\nbuild='support/generate.rs'\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("support")).unwrap();
+    fs::write(
+        root.join("support/generate.rs"),
+        r#"use std::{env, path::PathBuf, process::Command};
+fn main() {
+    let program = env::current_dir().unwrap().join("support/pick");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    assert!(Command::new(program).arg(out.join("message")).status().unwrap().success());
+}"#,
+    )
+    .unwrap();
+    // Only the generator knows which file and variable it uses.
+    let generator = root.join("support/pick");
+    let write = |version| {
+        fs::write(
+            &generator,
+            format!(
+                "#!/bin/sh\nset -eu\nread -r word < ingredients\nprintf '%s %s {version}' \"$word\" \"$CODEX_TOOL_CALL_ID\" > \"$1\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write(1);
+    let input = root.join("ingredients");
+    fs::write(&input, "apple\n").unwrap();
+    commit_project(&root);
+    let run = |id: &str, quiet: bool, expected: &str, event: &str| {
+        let mut cmd = jato(&root);
+        cmd.env("JATO_TOOLS", "0")
+            .env("CODEX_TOOL_CALL_ID", id)
+            .env("JATO_LOG", "debug")
+            .args(["dev", "build", "--locked"]);
+        if quiet {
+            cmd.arg("-q");
+        }
+        let log = String::from_utf8(success(&mut cmd).stderr).unwrap();
+        check(&dev(&root), expected);
+        assert!(log.contains(event), "{log}");
+    };
+    run("one", false, "apple one 1", "[script:app] stored");
+    run("one", true, "apple one 1", "[script:app] hit");
+    run("one", true, "apple one 1", "[cargo] hit");
+    let stamp = input.metadata().unwrap().modified().unwrap();
+    fs::write(&input, "peach\n").unwrap();
+    File::open(&input).unwrap().set_modified(stamp).unwrap();
+    run("one", true, "peach one 1", "[script:app] stored");
+    run("two", true, "peach two 1", "[script:app] stored");
+    write(2);
+    run("two", true, "peach two 2", "[script:app] stored");
 }
 
 #[cfg(target_env = "gnu")]

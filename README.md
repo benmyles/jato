@@ -90,8 +90,11 @@ package changes. Cargo starts with an empty target. On a compiler miss,
 Jato can give rustc compatible state from a previous successful build.
 Rustc checks what it can reuse. Set `CARGO_INCREMENTAL=0` to turn it off.
 
-Cargo may print `Compiling` even on a compiler hit. Use `JATO_LOG=debug`
-and look for `jato [crate] hit`, `miss` or `gave rustc the previous dev session`.
+Cargo may print `Compiling` even on a compiler hit. Dev writes one line
+per miss to stderr, for example `jato [app] miss: src/main.rs changed`.
+Use `-q` to suppress these lines. Use `JATO_LOG=debug` to see hits and
+`gave rustc the previous dev session`. See [miss explanations](docs/managed.md#miss-explanations)
+for how Jato compares requests and protects environment values.
 Dev omits inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
 `JATO_RECIPES` from compiler launches. List any of these needed at
 compile time in `JATO_KEY_ENV`, separated by commas. Cargo, build scripts

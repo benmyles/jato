@@ -89,12 +89,34 @@ inputs match. Passing scripts whose effects can be reproduced inside
 `OUT_DIR` can supply generated files, diagnostics and Cargo directives.
 Use `JATO_CACHE_SCRIPTS=0` to disable this in dev.
 
+Observation covers the script and its children, including a generator
+with an unfamiliar name or one invoked by absolute path. A script hit
+can restore work from any such generator. Separate reuse of a child
+when the script runs again requires a supported tool on `PATH`.
+Unexpected effects or incomplete observation leave the command to run.
+
 The compiler of a script, the script itself and the native tools it
 starts have separate records. A change of `CODEX_TOOL_CALL_ID` reaches
 the script and can require it to run. A NASM, C or C++ command found
 through `PATH` can still hit if its own inputs match. These tools follow
 the same launch-variable policy as rustc. Set `JATO_TOOLS=0` to disable
 individual native tool caching. A script can still use a complete record.
+
+## Miss explanations
+
+Dev reports each missed request on stderr after waits and retries. The
+messages identify the target, a changed input or an observed difference
+from a prior request. For example, changing `-j` can change `NUM_JOBS`
+for a script and its native commands. An environment difference names
+the variable and omits its value. A cold or unknown miss means Jato
+has no more specific evidence. A Cargo miss can still lead to compiler
+hits. Use `-q` for quiet output and `JATO_LOG=debug` for the hit trace.
+
+On a miss, Jato can compare the request with a bounded history kept
+under the checkout lock. It records fingerprints of arguments and
+values, with variable names for comparison. Up to 4,096 descriptions
+fit in a file capped at 8 MiB. A hit needs no history lookup, and the
+history can never supply a cache hit.
 
 ## Incremental compilation and cleanup
 
@@ -118,6 +140,12 @@ on a whole-build hit. The default checkout limits are 2 GiB
 (`JATO_INCREMENTAL_MAX_AGE` in seconds) and 4,096 sessions. A zero value
 disables the corresponding byte or age limit. These limits apply to
 retained state. Allow temporary space for the new build and rollback.
+Library and test compilations keep distinct sessions. A compiler hit
+updates the session's use without invoking rustc. If a single new
+selection exceeds the entire budget, the previous working set gets
+priority for one such pass. A subsequent oversized selection can
+replace sessions that have stayed idle. No limit is raised.
+
 The object cache has its own budget. A new dev snapshot supersedes the
 previous one for the same checkout and Cargo arguments. A compiler keeps
 up to two results per command so an undo can still hit. Files shared with
@@ -156,6 +184,17 @@ a whole build or test pass. Reuse requires matching observations, including
 missing names, directory listings and file contents. A network connection,
 an incomplete observation or an output outside the private target rules
 out recording the build.
+
+Each Cargo process uses a leased Jato executable so an installation
+cannot change its helpers mid-build. New managed compiler requests omit
+Jato's private wrapper and test runner names from both the cache key
+and the launched compiler. During an upgrade an earlier compiler request
+can still match when the earlier executable name belongs to this same
+installation, remains available under a lease and reproduces the
+compiler environment. The ordinary input checks still apply. If the
+earlier name is unavailable, Jato may need to compile again. Build
+scripts compiled before the native tool observer require a new link
+input when that observer is enabled.
 
 A test pass has a different identity. It starts with the bytes of the
 executable Cargo actually launched. A previous pass can save the work

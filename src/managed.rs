@@ -126,7 +126,7 @@ fn remove(dir: &Path) -> io::Result<()> {
 /// the cache itself. A private directory is installed with its identity
 /// already in place. Never adopt an unmarked target or follow a substitute.
 pub(crate) struct Checkout {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     lock: File,
     view: Option<PathBuf>,
     pub(crate) export: Option<Export>,
