@@ -384,9 +384,18 @@ still require live execution.
 
 ## Miss explanations
 
+When Cargo adds the terminal width to a direct rustc compilation, dev
+normally uses the same command as for piped output. Rustc then uses its
+default diagnostic layout. This applies to the actual invocation as well
+as its key. Existing builds recorded at the current width can still hit
+on upgrade. Explicit widths, custom compiler drivers and color settings
+keep their usual behavior.
+
 Dev reports each missed request on stderr after waits and retries. The
 messages identify the target, a changed input or an observed difference
-from a prior missed request for that unit. For example, changing `-j` can change `NUM_JOBS`
+from a prior missed request for that unit. That request can come from
+a different action, such as a `run` before a `test` that uses the same
+dependency. For example, changing `-j` can change `NUM_JOBS`
 for a script and its native commands. An environment difference names
 the variable and omits its value. A cold or unknown miss means Jato
 has no more specific evidence. A Cargo miss can still lead to compiler

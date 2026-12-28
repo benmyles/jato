@@ -1813,7 +1813,7 @@ impl Server {
             job.enable_mount(&store.dir);
         }
         let launch = identity::Launch::for_job(&mut job, &store, unset, build_env, inherited_tools);
-        let recipe = job.recipe();
+        let recipe = job.compiler_recipe(&store);
         job.settle_hidden(&store, &recipe);
         let reply = |mut stream: &UnixStream, outcome: &Outcome| {
             let mut w = Writer(vec![HIT]);

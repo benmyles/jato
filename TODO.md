@@ -11,6 +11,7 @@ records measurements and reproducible seeds.
 - [x] Check compiler reuse across checkout read-permission changes on embedded files and keep mode-sensitive procedural macros exact.
 - [x] Verify incremental object reuse, rollback, session limits and routine retirement of superseded dev builds.
 - [x] Keep dev results across shared cache budget changes and verify earlier records with the same limits on upgrade.
+- [x] Reuse dev compilations across terminal widths and pipes. Check compiler arguments with a macro and a custom driver.
 - [x] Preserve completed test compiler work across failing edits within the checkout limit. Exercise changing that limit on warm builds and test passes.
 - [x] Exercise NASM includes, C headers, script replay and native hits across package selections and agent calls.
 - [x] Compare GCC and NASM objects after Cargo changes the output directory and encoded Rust flags. Keep environment-dependent NASM results exact.

@@ -1,5 +1,23 @@
 # Work journal
 
+## 2026-12-28 · A terminal run followed by piped tests
+
+Cargo added only `--diagnostic-width=80` to the shared library's
+compiler arguments in the terminal run. On 5524a7b the first piped
+test recompiled three shared units. With the same default layout at
+both launches, all three hit. Only the test package and its extra
+dependency still needed compilation.
+
+A procedural macro checked the actual arguments. A requested width
+of 73 and a replacement compiler's terminal width of 93 survived.
+Private upgrades from 6fb362a and 5524a7b each kept all eight hits
+on the same terminal. The terminal test also stopped leaking two
+descriptors that changed Cargo's jobserver numbers.
+
+Seed 281226190906 matched Cargo on 51 commands. Stable, nightly
+2026-11-14 and Rust 1.89 passed 45 randomized steps each with seeds
+28122619433517, 28122619518333 and 28122619227678 respectively.
+
 ## 2026-12-28 · Changing the shared cache budget
 
 On 6fb362a, changing only `JATO_MAX_SIZE` from 256 GiB to 512 GiB

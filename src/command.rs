@@ -1913,6 +1913,60 @@ impl Job {
         self.recipe_and(umask(), RecipeEnv::Canonical, None)
     }
 
+    /// Cargo inserts the terminal width between its JSON diagnostics
+    /// and the crate type. Use the same rustc invocation as for a pipe
+    /// in dev. Keep user flags, wrappers and ambiguous cases literal.
+    #[cfg(target_os = "linux")]
+    fn cargo_width(&self) -> Option<usize> {
+        let width = self.facts.width?;
+        let json = self.facts.json_at?;
+        let args = &self.request.args;
+        let next = args.get(json + 2)?.as_bytes();
+        (self.selected_by_caller
+            && !self.tool
+            && self.earlier_live.is_none()
+            && self.facts.compiles()
+            && self.facts.json
+            && args.get(json.checked_sub(1)?)? == "--error-format=json"
+            && args[json].as_bytes().starts_with(b"--json=")
+            && args.get(json + 1)?.as_bytes() == format!("--diagnostic-width={width}").as_bytes()
+            && (next == b"--crate-type" || next.starts_with(b"--emit="))
+            && !args.iter().any(|arg| arg.as_bytes().starts_with(b"@"))
+            && Path::new(&self.request.program).ends_with("rustc")
+            && self.starts_the_compiler()
+            && crate::session::terminal_size()?.ws_col == width)
+            .then_some(json + 1)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn compiler_recipe(&mut self, store: &Store) -> Digest {
+        if !admission::exact_only() {
+            return self.recipe();
+        }
+        let Some(at) = self.cargo_width() else {
+            return self.recipe();
+        };
+        // Prefer the pipe form, but preserve a warm terminal build on
+        // upgrade. The index chooses a spelling only. Lookup and the real
+        // launch use the complete selected command, including on a retry.
+        let known = |key| store.candidates(&key).is_ok_and(|v| !v.is_empty());
+        let width = self.request.args.remove(at);
+        let preferred = self.recipe();
+        if !known(preferred) {
+            self.request.args.insert(at, width);
+            if let Some(prefix) = self.exact_prefix(umask()) {
+                let original = prefix.clone().recipe(self);
+                if known(original) || prefix.earlier_units(self).into_iter().flatten().any(known) {
+                    return original;
+                }
+            }
+            self.request.args.remove(at);
+        }
+        // The argument positions in Facts must match the chosen invocation.
+        self.facts = Facts::parse(&self.request.args, &self.request.cwd);
+        preferred
+    }
+
     /// The recipe this command would have had under another process umask.
     pub fn recipe_with_umask(&self, mask: u32) -> Digest {
         self.recipe_and(mask, RecipeEnv::Canonical, None)

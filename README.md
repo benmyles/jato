@@ -109,6 +109,10 @@ Use `-q` to suppress these lines. Use `JATO_LOG=debug` to see hits and
 `gave rustc the previous dev session`. See [miss explanations](docs/managed.md#miss-explanations)
 for how Jato compares requests and protects environment values.
 
+Dev can share a dependency between a terminal build and a test with
+piped output. It gives rustc the same default diagnostic layout in both
+cases. Explicit compiler flags and Cargo's color choices still apply.
+
 Cargo can start a consumer before its dependency finishes writing a
 library archive. Jato waits when the missing archive is the only
 obstacle to a hit. If the dependency's metadata has changed, the miss

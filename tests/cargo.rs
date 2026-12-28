@@ -21342,6 +21342,14 @@ fn on_terminal(cmd: &mut Command, columns: u16) -> (bool, Vec<u8>) {
         )
     };
     assert_eq!(made, 0);
+    // Only the standard streams should reach Cargo. Extra descriptors
+    // renumber its jobserver pipes and change CARGO_MAKEFLAGS.
+    for fd in [ours, theirs] {
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
     let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
     let mut child = cmd
         .env("TERM", "xterm-256color")
@@ -21369,6 +21377,106 @@ fn on_terminal(cmd: &mut Command, columns: u16) -> (bool, Vec<u8>) {
         written.extend_from_slice(&buffer[..n]);
     }
     (child.wait().unwrap().success(), written)
+}
+
+#[test]
+fn dev_reuses_a_dependency_between_terminal_and_piped_cargo_commands() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let dev = |action: &str| {
+        let mut cmd = p.jato();
+        cmd.env("JATO_LOG", "debug")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["dev", action, "--cargo-profile", "--color=never"]);
+        cmd
+    };
+    let (ok, first) = on_terminal(&mut dev("run"), 80);
+    let first = String::from_utf8_lossy(&first);
+    assert!(ok && first.contains("one:none"), "{first}");
+    let piped = success(dev("test").args(["--bin", "app"]));
+    let trace = String::from_utf8_lossy(&piped.stderr);
+    assert!(trace.contains("[leaf] hit"), "{trace}");
+    let (ok, bytes) = on_terminal(dev("test").args(["--bin", "app"]), 99);
+    let trace = String::from_utf8_lossy(&bytes);
+    assert!(
+        ok && trace.contains("[app] hit") && trace.contains("[leaf] hit"),
+        "{trace}"
+    );
+
+    write(p.root.join("leaf/src/text file"), "two");
+    let edit = success(dev("test").args(["--bin", "app"]));
+    assert!(String::from_utf8_lossy(&edit.stderr).contains("[leaf] miss:"));
+    for width in [60, 120] {
+        let (ok, bytes) = on_terminal(&mut dev("run"), width);
+        let trace = String::from_utf8_lossy(&bytes);
+        assert!(
+            ok && trace.contains("two:none") && trace.contains("[leaf] hit"),
+            "{trace}"
+        );
+    }
+}
+
+#[test]
+fn dev_launches_the_compiler_with_the_width_it_keyed() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    add_macros(&p.root);
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+    );
+    write(
+        p.root.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn width(_: TokenStream) -> TokenStream {
+    std::env::args().find_map(|s| s.strip_prefix("--diagnostic-width=").map(str::to_owned))
+        .unwrap_or("0".into()).parse().unwrap()
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){ let unused_width = 0; println!("width={}", macros::width!()); }"#,
+    );
+    let dev = || {
+        let mut cmd = p.jato();
+        cmd.args(["dev", "run"]);
+        cmd
+    };
+    let (ok, bytes) = on_terminal(&mut dev(), 80);
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        ok && text.contains("width=0") && text.contains("unused_width"),
+        "{text}"
+    );
+    let out = success(dev().arg("--color=never"));
+    assert_eq!(out.stdout, b"width=0\n");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.contains("unused_width") && !text.contains('\x1b'),
+        "{text}"
+    );
+    let explicit = success(dev().env("RUSTFLAGS", "--diagnostic-width=73"));
+    assert_eq!(explicit.stdout, b"width=73\n");
+
+    // A replacement compiler can inspect the argument before rustc sees it.
+    let driver = p.root.join("rustc");
+    write(&driver, "#!/bin/sh\nexec \"$REAL_RUSTC\" \"$@\"\n");
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+    let (ok, bytes) = on_terminal(
+        dev().env("RUSTC", driver).env(
+            "REAL_RUSTC",
+            Path::new(env!("CARGO")).with_file_name("rustc"),
+        ),
+        93,
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(ok && text.contains("width=93"), "{text}");
 }
 
 #[test]
