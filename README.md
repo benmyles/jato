@@ -109,6 +109,11 @@ Use `-q` to suppress these lines. Use `JATO_LOG=debug` to see hits and
 `gave rustc the previous dev session`. See [miss explanations](docs/managed.md#miss-explanations)
 for how Jato compares requests and protects environment values.
 
+Cargo can start a consumer before its dependency finishes writing a
+library archive. Jato waits when the missing archive is the only
+obstacle to a hit. If the dependency's metadata has changed, the miss
+names the changed input and compilation can proceed.
+
 A whole build can miss on permissions while a Rust library still hits.
 For example, dev can reuse unchanged files embedded with `include_bytes!`
 or `include_str!` after a checkout changes their modes from `0600` to

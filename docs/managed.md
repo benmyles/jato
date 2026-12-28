@@ -41,8 +41,10 @@ can still succeed.
 Cargo can start the next compiler before an upstream library has finished
 writing its archive. If that archive is the only missing input and its
 writer is active in this build, Jato waits and checks the result again.
-This also applies to live tests. The eventual archive must satisfy the
-original observation.
+This also applies to live tests. If another input already differs,
+such as the library's `.rmeta`, Jato reports that change and lets the
+compiler start immediately. Any compiler that read the archive still
+requires its recorded bytes to match.
 
 Private working files are outside the object cache's budget. Allow space
 for the previous build and the one in progress. Keep personal files out

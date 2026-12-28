@@ -126,6 +126,10 @@ request. On a miss, `gave rustc the previous dev session` means rustc
 can check its saved work. Keep the same build environment. Use a separate
 `JATO_CACHE_DIR` and an isolated target for clean comparisons.
 
+Cargo can start a consumer while an upstream archive is being written.
+Jato waits if that archive alone prevents a hit. A changed `.rmeta`
+can require a consumer rebuild even while the archive is still pending.
+
 **Dev ignores inherited shell variables in cache keys by default.**
 This includes scripts, compilers and cached test passes. Cargo-generated
 settings, toolchain settings, Cargo `[env]`, compiler environment

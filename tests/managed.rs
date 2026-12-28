@@ -788,29 +788,30 @@ rm "$out/messages"
     )
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    let run = |phase| {
-        fs::write(root.join("mode"), format!("{phase}\n")).unwrap();
-        let out = success(
-            jato(&root)
-                .env("RUSTC", &wrapper)
-                .env(
-                    "REAL_RUSTC",
-                    Path::new(env!("CARGO")).with_file_name("rustc"),
-                )
-                .env("CARGO_INCREMENTAL", "0")
-                .env("JATO_LOG", "debug")
-                .args([
-                    "dev",
-                    "test",
-                    "-j",
-                    "2",
-                    "-p",
-                    "app",
-                    "--lib",
-                    "--",
-                    "--nocapture",
-                ]),
-        );
+    let phase = |mode: &str| {
+        fs::write(root.join("mode"), format!("{mode}\n")).unwrap();
+        let mut cmd = jato(&root);
+        cmd.env("RUSTC", &wrapper)
+            .env(
+                "REAL_RUSTC",
+                Path::new(env!("CARGO")).with_file_name("rustc"),
+            )
+            .env("CARGO_INCREMENTAL", "0")
+            .env("JATO_LOG", "debug")
+            .arg("dev");
+        cmd
+    };
+    let run = |mode| {
+        let out = success(phase(mode).args([
+            "test",
+            "-j",
+            "2",
+            "-p",
+            "app",
+            "--lib",
+            "--",
+            "--nocapture",
+        ]));
         String::from_utf8(out.stderr).unwrap()
     };
     let first = run("ready");
@@ -827,6 +828,44 @@ rm "$out/messages"
         "{changed}"
     );
     assert!(!changed.contains("[app] hit"), "{changed}");
+
+    // On an edit, the missing archive sorts before the changed metadata.
+    // Start the consumer right away and report the reason it cannot hit.
+    let base = root.join("base/src/lib.rs");
+    fs::write(
+        &base,
+        fs::read_to_string(&base).unwrap().replace("x+2", "x+3"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/src/main.rs"),
+        "fn main(){ print!(\"{}\", top::val()); }",
+    )
+    .unwrap();
+    let out = success(
+        phase("edit")
+            .args([
+                "build",
+                "-j",
+                "2",
+                "-p",
+                "app",
+                "--bin",
+                "app",
+                "--export-executables",
+            ])
+            .arg(temp.path().join("exports")),
+    );
+    let log = String::from_utf8_lossy(&out.stderr);
+    let miss = log
+        .lines()
+        .find(|line| line.contains("[top] miss:"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(miss.contains(".rmeta changed"), "{log}");
+    assert!(!log.contains("[top] waiting for "), "{log}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let bin = report["executables"][0]["path"].as_str().unwrap();
+    assert_eq!(success(&mut Command::new(bin)).stdout, b"7");
 }
 
 #[test]

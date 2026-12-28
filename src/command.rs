@@ -5665,31 +5665,31 @@ fn search(
         } else {
             matched
         };
-        let in_flight_rlib_miss = !tree
-            && !job.tool
-            && !in_flight.is_empty()
-            && matches!(&matched, Err((_, Some(change))) if {
-                change
-                    .missing_target_rlib(&manifest, &job.roots)
-                    .is_some_and(|rel| in_flight.contains(rel))
-            });
+        let pending = |rel: &Path| in_flight.contains(rel) && job.rlib_in_search(rel);
+        let missing_archive = match &matched {
+            Err((_, Some(change))) if !tree && !job.tool && !in_flight.is_empty() => change
+                .missing_target_rlib(&manifest, &job.roots)
+                .filter(|rel| pending(rel)),
+            _ => None,
+        };
         if (tree || (here.compiler && !job.tool))
-            && !in_flight_rlib_miss
+            && missing_archive.is_none()
             && let Err((_, Some(change))) = &matched
         {
             edits.learn(store, &candidate.key, &manifest, *change, job.scope);
         }
         if live.is_none()
-            && let Err((why, detail)) = matched
+            && let Err((mut why, mut detail)) = matched
         {
-            if in_flight_rlib_miss
+            if let Some(first) = missing_archive
                 && wait_rlibs.is_empty()
-                && let Some(waiting) =
-                    manifest.missing_in_flight_rlibs(&mut here, store, &in_flight, |rel| {
-                        job.rlib_in_search(rel)
-                    })
             {
-                wait_rlibs = waiting;
+                match manifest.missing_in_flight_rlibs(&mut here, store, first, pending) {
+                    Ok(waiting) => wait_rlibs = waiting,
+                    // A changed input already rules out this candidate.
+                    // Report it instead of the temporarily absent archive.
+                    Err(mismatch) => (why, detail) = mismatch,
+                }
             }
             if nearest.is_none() {
                 if admission::exact_only() {

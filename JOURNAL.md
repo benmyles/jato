@@ -1,5 +1,16 @@
 # Work journal
 
+## 2026-12-28 · A dependency still writing its archive
+
+In a four-crate workspace, d2de6ab waited and hit when only the
+archive was late. After a source edit, a live test and an exported
+build, Jato reported the missing archive even though the second check
+had found changed metadata. It now reports the metadata and starts
+the consumer without waiting. The exported program printed 7 after
+the edit and 6 before it. If the archive arrives between a parallel
+check and its serial recheck, the original pending path still triggers
+a fresh lookup.
+
 ## 2026-12-28 · Incremental compilation after a failed test
 
 On bee2157 a library build followed by two failing edits and a fix

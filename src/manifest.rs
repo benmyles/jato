@@ -1113,7 +1113,7 @@ impl std::fmt::Display for InputMismatch {
     }
 }
 
-type HoldResult = Result<(), (String, Option<InputMismatch>)>;
+type HoldResult<T = ()> = Result<T, (String, Option<InputMismatch>)>;
 
 /// A program the build ran from its target directory, a build script,
 /// with what it and everything it started examined of the build's own
@@ -2945,6 +2945,21 @@ impl Manifest {
         self.holds_detailed(here, store).map_err(|(why, _)| why)
     }
 
+    fn ordered_inputs(&self) -> impl Iterator<Item = (usize, &Input)> {
+        // What is in the workspace changes most often, and what is outside
+        // both roots least. Looking in that order finds a change soonest.
+        let by_root = |root: u8| {
+            self.inputs
+                .iter()
+                .enumerate()
+                .filter(move |(_, input)| input.root == root)
+        };
+        by_root(crate::roots::WORK)
+            .chain(by_root(crate::roots::TARGET))
+            .chain(by_root(crate::roots::ABSOLUTE))
+            .chain(by_root(crate::roots::ORIGINAL))
+    }
+
     pub(crate) fn holds_detailed(&self, here: &mut Here<'_>, store: &mut Store) -> HoldResult {
         self.settled(here).map_err(|why| (why, None))?;
         // On whole builds the read-only check avoids keeping a path and
@@ -2954,19 +2969,7 @@ impl Manifest {
         if self.inputs.len() >= 2_048 || (self.inputs.len() >= 512 && self.is_build_manifest()) {
             return self.holds_parallel(here, store);
         }
-        // What is in the workspace changes most often, and what is outside
-        // both roots least. Looking in that order finds a change soonest.
-        let by_root = |root: u8| {
-            self.inputs
-                .iter()
-                .enumerate()
-                .filter(move |(_, input)| input.root == root)
-        };
-        let ordered = by_root(crate::roots::WORK)
-            .chain(by_root(crate::roots::TARGET))
-            .chain(by_root(crate::roots::ABSOLUTE))
-            .chain(by_root(crate::roots::ORIGINAL));
-        for (position, input) in ordered {
+        for (position, input) in self.ordered_inputs() {
             self.as_recorded(input, here, store)
                 .map_err(|(why, change)| {
                     (why, Some(InputMismatch::new(input, change, position)))
@@ -2975,47 +2978,35 @@ impl Manifest {
         Ok(())
     }
 
-    /// When a compiler candidate failed solely because one or more target
-    /// `.rlib` inputs currently being compiled in-flight in this session are
-    /// absent on disk, return those target-relative `.rlib` paths so the
-    /// session can wait for them and recheck before treating this as a miss.
-    ///
-    /// Returns `None` if any other input or condition fails to match.
+    /// A compiler saw a missing archive with an active writer. Find any
+    /// others to wait for, or return the first independent mismatch that
+    /// makes waiting pointless. Always recheck after waiting, even if the
+    /// first archive appeared between the parallel and serial checks.
     pub(crate) fn missing_in_flight_rlibs(
         &self,
         here: &mut Here<'_>,
         store: &mut Store,
-        in_flight: &std::collections::HashSet<PathBuf>,
-        allowed: impl Fn(&Path) -> bool,
-    ) -> Option<Vec<PathBuf>> {
-        if in_flight.is_empty() || self.settled(here).is_err() {
-            return None;
-        }
-        let by_root = |root: u8| self.inputs.iter().filter(move |input| input.root == root);
-        let ordered = by_root(crate::roots::WORK)
-            .chain(by_root(crate::roots::TARGET))
-            .chain(by_root(crate::roots::ABSOLUTE))
-            .chain(by_root(crate::roots::ORIGINAL));
-        let mut waiting = Vec::new();
-        for input in ordered {
-            match self.as_recorded(input, here, store) {
-                Ok(()) => {}
-                Err((_, Changed::Removed)) => {
-                    if let Some(rel) = rlib_in_target(input, here.roots)
-                        && in_flight.contains(rel)
-                        && allowed(rel)
-                    {
-                        if !waiting.iter().any(|p: &PathBuf| p == rel) {
-                            waiting.push(rel.to_path_buf());
-                        }
-                    } else {
-                        return None;
-                    }
+        first: &Path,
+        pending: impl Fn(&Path) -> bool,
+    ) -> HoldResult<Vec<PathBuf>> {
+        self.settled(here).map_err(|why| (why, None))?;
+        let mut waiting = vec![first.to_path_buf()];
+        for (position, input) in self.ordered_inputs() {
+            let Err((why, change)) = self.as_recorded(input, here, store) else {
+                continue;
+            };
+            if change == Changed::Removed
+                && let Some(rel) = rlib_in_target(input, here.roots)
+                && pending(rel)
+            {
+                if !waiting.iter().any(|p| p == rel) {
+                    waiting.push(rel.to_path_buf());
                 }
-                Err(_) => return None,
+                continue;
             }
+            return Err((why, Some(InputMismatch::new(input, change, position))));
         }
-        (!waiting.is_empty()).then_some(waiting)
+        Ok(waiting)
     }
 
     /// A plain Cargo may have acquired the target while a candidate was
@@ -10157,7 +10148,11 @@ mod tests {
                     root: crate::roots::TARGET,
                     path: rlib_rel.clone(),
                     link: None,
-                    state: State::File([9; 32], 0o644, 1),
+                    state: State::File(
+                        *blake3::hash(b"archive").as_bytes(),
+                        crate::observe::file_mode(&src_meta),
+                        1,
+                    ),
                 },
                 Input {
                     root: crate::roots::TARGET,
@@ -10179,38 +10174,56 @@ mod tests {
         };
         let env = Env::new();
         let mut store = Store::at(cache).unwrap();
-        let mut in_flight = std::collections::HashSet::new();
-        in_flight.insert(rlib_rel.clone());
-
-        // 1. Only the in-flight .rlib is missing -> returns that .rlib to wait on.
+        let pending = |rel: &Path| rel == rlib_rel;
         let mut here = Here::new(&roots, &env, &[], None, false);
         assert_eq!(
-            manifest.missing_in_flight_rlibs(&mut here, &mut store, &in_flight, |_| true),
-            Some(vec![rlib_rel.clone()])
+            manifest
+                .missing_in_flight_rlibs(&mut here, &mut store, &rlib_rel, pending)
+                .unwrap(),
+            vec![rlib_rel.clone()]
         );
 
-        // 2. Disallowed by search/extern filter -> never waits.
+        // A missing archive outside the dependency search is a real miss.
         let mut here = Here::new(&roots, &env, &[], None, false);
-        assert_eq!(
-            manifest.missing_in_flight_rlibs(&mut here, &mut store, &in_flight, |_| false),
-            None
-        );
+        let (_, change) = manifest
+            .missing_in_flight_rlibs(&mut here, &mut store, &rlib_rel, |_| false)
+            .unwrap_err();
+        assert_eq!(change.unwrap().position(), 1);
 
-        // 3. Another target input also mismatches -> never waits.
+        // The archive is first in the record, but the changed metadata
+        // explains why the consumer cannot hit after waiting.
         fs::write(&mid_rmeta, b"changed-mid-rmeta").unwrap();
         let mut here = Here::new(&roots, &env, &[], None, false);
+        let (_, change) = manifest
+            .missing_in_flight_rlibs(&mut here, &mut store, &rlib_rel, pending)
+            .unwrap_err();
         assert_eq!(
-            manifest.missing_in_flight_rlibs(&mut here, &mut store, &in_flight, |_| true),
-            None
+            change.unwrap().brief(&manifest, &roots).as_deref(),
+            Some("build input libmid-2222.rmeta changed")
         );
 
-        // 4. Restore mid_rmeta, edit workspace source -> never waits.
         fs::write(&mid_rmeta, b"mid-rmeta-bytes").unwrap();
         fs::write(&src, b"pub fn x() -> u32 { 2 }\n").unwrap();
         let mut here = Here::new(&roots, &env, &[], None, false);
+        let (_, change) = manifest
+            .missing_in_flight_rlibs(&mut here, &mut store, &rlib_rel, pending)
+            .unwrap_err();
         assert_eq!(
-            manifest.missing_in_flight_rlibs(&mut here, &mut store, &in_flight, |_| true),
-            None
+            change.unwrap().brief(&manifest, &roots).as_deref(),
+            Some("src/lib.rs changed")
+        );
+
+        // A parallel check saw the archive missing. Once the writer has
+        // published matching bytes, a fresh lookup is still required.
+        fs::write(&src, b"pub fn x() -> u32 { 1 }\n").unwrap();
+        let archive = roots.join(crate::roots::TARGET, &rlib_rel).unwrap();
+        fs::write(&archive, b"archive").unwrap();
+        let mut here = Here::new(&roots, &env, &[], None, false);
+        assert_eq!(
+            manifest
+                .missing_in_flight_rlibs(&mut here, &mut store, &rlib_rel, pending)
+                .unwrap(),
+            vec![rlib_rel.clone()]
         );
     }
 }
