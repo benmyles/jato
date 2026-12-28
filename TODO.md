@@ -23,6 +23,7 @@ records measurements and reproducible seeds.
 - [x] Reuse a verified older compiler result after a launcher change or an intervening build with a different dependency.
 - [x] Try complete dev builds across installs and respect project inputs that watch the wrapper.
 - [x] Keep runtime assignments in test history and bound repeated file observations separately from distinct paths.
+- [x] Verify generated compiler drivers in temporary nested targets and preserve eligible compiler hits from earlier installations.
 - [ ] Measure how often a second oversized selection displaces recently edited crates under the checkout limit.
 - [ ] Measure an entire large workspace across consecutive edits and worktrees.
   - [ ] Repeat the warm edit comparison in `bench/dev_edits.py` on a real application. Separate rustc's state writes from unpacking cached programs.

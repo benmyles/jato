@@ -203,6 +203,23 @@ on that command. The ordinary checkout budget, cleanup and rollback
 cover these sessions. An explicitly redirected incremental directory
 outside the child's profile cannot supply a session.
 
+Cargo can run an inner build script that starts its own generated tools.
+For example, the outer script can write compiler and archiver wrappers
+into the temporary target. Jato observes the creation of each tool and
+checks its file and the launching script at each execution. The tool must
+be a newly made, owned, regular executable with one link. Its caller
+must match an observed Cargo build script with verified directives.
+Files read by the tool outside the temporary tree remain inputs. With
+`JATO_LOG=debug`, a refusal identifies the failed check and the path
+relative to `OUT_DIR` when available.
+
+On an upgrade, the first nested compiler request can select a previous
+launch environment while its leased Jato image and identical tool names
+are still available. Jato checks the actual recipe and inputs for each
+unit. A script that could not be stored earlier still runs once to make
+its record. Look for the nested compiler hit count on the script line
+and a script hit on the next unchanged run.
+
 A script that leaves a target beside the outer profile has observable
 effects outside `OUT_DIR`. To make just the published files eligible for
 a script hit during live dev tests, use one fresh directory immediately

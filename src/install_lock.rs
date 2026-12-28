@@ -87,7 +87,7 @@ fn shared(file: &File, path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{hold_previous, previous_images};
+pub(crate) use linux::{hold_previous, previous_for_script, previous_images};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -169,7 +169,10 @@ mod linux {
     impl Images<'_> {
         fn current() -> Option<Images<'static>> {
             let guard = GUARD.get()?;
-            let image = guard.image.as_ref()?;
+            Self::for_image(guard.image.as_ref()?, id(&guard.file.metadata().ok()?))
+        }
+
+        fn for_image(image: &'static Path, lease: (u64, u64)) -> Option<Images<'static>> {
             let dir = image.parent()?;
             let root = dir.parent()?;
             let public = source(dir)?;
@@ -185,7 +188,7 @@ mod linux {
                 root,
                 public,
                 running,
-                lease: id(&guard.file.metadata().ok()?),
+                lease,
             })
         }
 
@@ -259,6 +262,28 @@ mod linux {
             renew(&file, &held);
             Some(file)
         }
+    }
+
+    // A live script supervisor runs through the image leased by the
+    // outer supervisor. It has no install lock of its own. Verify that
+    // image and its lease before considering any other name.
+    pub(crate) fn previous_for_script(
+        mut matches: impl FnMut(&Path) -> bool,
+    ) -> Option<(PathBuf, File)> {
+        let image = crate::roots::startup_jato_paths().first()?;
+        let held = owned(&image.with_file_name("lease"))?;
+        if !image.ends_with("jato") || !held.is_file() || held.nlink() != 1 {
+            return None;
+        }
+        let images = Images::for_image(image, id(&held))?;
+        for prior in images.recent() {
+            if matches(&prior)
+                && let Some(lease) = images.hold(&prior)
+            {
+                return Some((prior, lease));
+            }
+        }
+        None
     }
 
     pub(crate) fn previous_images() -> Vec<PathBuf> {

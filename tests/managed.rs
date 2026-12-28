@@ -1154,7 +1154,21 @@ fn main(){
 fn nested_test(root: &Path, value: &str, expected: &str) -> String {
     let log = root.parent().unwrap().join("nested.log");
     fs::write(&log, "").unwrap();
-    let output = jato(root)
+    let home = root.parent().unwrap().join("home");
+    let local = home.join("jato");
+    let mut cmd = if local.is_file() {
+        let mut cmd = command(root, local.to_str().unwrap());
+        if std::env::var_os("RUSTUP_HOME").is_none()
+            && let Some(dir) = std::env::home_dir()
+        {
+            cmd.env("RUSTUP_HOME", dir.join(".rustup"));
+        }
+        cmd.env("HOME", home);
+        cmd
+    } else {
+        jato(root)
+    };
+    let output = cmd
         .env("JATO_LOG", &log)
         .env("HELPER_INPUT", value)
         .args([
@@ -1226,6 +1240,100 @@ fn nested_cargo_reuses_compilers_and_rolls_back_its_incremental_sessions() {
     assert_eq!(slots(&root), original);
     fs::remove_file(root.join("fail")).unwrap();
     nested_test(&root, "one", "43 one");
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn temporary_nested_cargo_observes_generated_tools_and_retains_compilers_on_upgrade() {
+    let temp = nested_helper(true);
+    let root = temp.path().join("project");
+    let outer = root.join("build.rs");
+    // Match a script which writes its own compiler driver by rename.
+    // A shell reading one input exercises the same calls without a C toolchain.
+    let generated = r##"
+    use std::os::unix::fs::{PermissionsExt,symlink};
+    let tools=target.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let driver=tools.join("driver");
+    let new=tools.join("pending");
+    let _=fs::read_to_string(&driver);
+    fs::write(&new,"#!/bin/sh\ncat input\n").unwrap();
+    fs::set_permissions(&new,fs::Permissions::from_mode(0o755)).unwrap();
+    if std::path::Path::new("use-link").exists() {
+        symlink(&new,&driver).unwrap();
+    }else{fs::rename(new,&driver).unwrap();}
+    cmd.env("PRIVATE_DRIVER",driver);
+    "##;
+    let original = fs::read_to_string(&outer).unwrap();
+    fs::write(
+        &outer,
+        original.replace(
+            "    let output=cmd.",
+            &format!("{generated}\n    let output=cmd."),
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("helper/build.rs"),r#"
+fn main() {
+    for _ in 0..2 {
+        let answer=std::process::Command::new(std::env::var_os("PRIVATE_DRIVER").unwrap()).output().unwrap();
+        assert!(answer.status.success());
+        println!("cargo:rustc-env=FROM_BUILD={}",String::from_utf8(answer.stdout).unwrap());
+    }
+}
+"#).unwrap();
+    let input = root.join("helper/input");
+    fs::write(&input, "one").unwrap();
+    let current = Path::new(env!("CARGO_BIN_EXE_jato"));
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let install = |image: &Path| {
+        fs::copy(image, home.join("next")).unwrap();
+        fs::rename(home.join("next"), home.join("jato")).unwrap();
+    };
+    let earlier = std::env::var_os("JATO_TEST_NESTED_EARLIER").map(PathBuf::from);
+    install(earlier.as_deref().unwrap_or(current));
+    let first = nested_test(&root, "unused", "42 one");
+    if earlier.is_some() {
+        assert!(first.contains("[script:app] not stored:"), "{first}");
+    } else {
+        assert!(first.contains("[script:app] stored:"), "{first}");
+    }
+    install(current);
+    let upgrade = nested_test(&root, "unused", "42 one");
+    if earlier.is_some() {
+        assert!(
+            upgrade.contains("[helper] hit")
+                && upgrade.contains("[leaf] hit")
+                && upgrade.contains("[script:app] stored:")
+                && !upgrade.contains("[rustc] miss:"),
+            "{upgrade}"
+        );
+    }
+    let warm = nested_test(&root, "unused", "42 one");
+    assert!(warm.contains("[script:app] hit"), "{warm}");
+    let date = input.metadata().unwrap().modified().unwrap();
+    fs::write(&input, "two").unwrap();
+    File::open(&input).unwrap().set_modified(date).unwrap();
+    let changed = nested_test(&root, "unused", "42 two");
+    assert!(
+        changed.contains("helper/input changed")
+            && changed.contains("[leaf] hit")
+            && changed.contains("[script:app] stored:"),
+        "{changed}"
+    );
+    fs::write(root.join("use-link"), "").unwrap();
+    let link = nested_test(&root, "unused", "42 two");
+    let refusal = link
+        .lines()
+        .find(|l| l.contains("[script:app] not stored:"))
+        .unwrap_or_else(|| panic!("{link}"));
+    assert!(
+        refusal.contains("link")
+            && refusal.contains("OUT_DIR/scratch/tools/driver")
+            && !refusal.contains(".jato-"),
+        "{refusal}"
+    );
 }
 
 #[cfg(target_env = "gnu")]

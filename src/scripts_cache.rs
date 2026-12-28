@@ -206,6 +206,7 @@ pub struct ScriptRequest {
 #[derive(Default)]
 pub struct ScriptChildren {
     native_env: Option<(OsString, OsString)>,
+    stand_ins: Option<OsString>,
     pub reused: usize,
     out: Option<PathBuf>,
     pub nested: usize,
@@ -234,9 +235,14 @@ impl ScriptChildren {
             .map(|(out, flags)| (out.clone(), flags.clone()));
         Self {
             native_env,
+            stand_ins: req.env.get(OsStr::new(crate::tools::DIRECTORY)).cloned(),
             out: out_dir_of(req),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn inherited_tools(&self, env: &Env) -> bool {
+        self.stand_ins.as_ref() == env.get(OsStr::new(crate::tools::DIRECTORY))
     }
 
     pub(crate) fn starting(&mut self, job: &command::Job) {
@@ -844,10 +850,8 @@ pub fn record(
         let names = report
             .nested_runs
             .as_ref()
-            .and_then(|r| r.verified(dir, report))
-            .ok_or_else(|| {
-                "nested Cargo's script runs or links could not be verified".to_string()
-            })?;
+            .ok_or("no nested Cargo execution trace")?
+            .verified(dir, report)?;
         nested_env.extend(names);
     }
     let canon_out = fs::canonicalize(&out_dir).ok();

@@ -21,6 +21,7 @@ const OBSERVED: &str = "JATO_OBSERVED";
 struct Previous {
     path: PathBuf,
     _lease: File,
+    stand_ins: Option<PathBuf>,
     scripts_off: bool,
     runner: bool,
 }
@@ -43,13 +44,14 @@ impl Launch {
         store: &Store,
         unset: u8,
         changes: crate::managed::launch::Changes,
+        nested: bool,
     ) -> Self {
         let mut launch = Self {
             flags: unset,
             previous: None,
             changes,
         };
-        if !crate::managed::active() || !(job.selected_by_caller || job.tool) {
+        if !crate::managed::active() || !(job.selected_by_caller || job.tool || nested) {
             return launch;
         }
         // A live script supervisor was exec'd through the leased image.
@@ -69,6 +71,33 @@ impl Launch {
             .is_none_or(|v| v != current.as_os_str())
             || command::declares_env_name(env, WRAPPER_KEY.as_bytes())
         {
+            return launch;
+        }
+        if nested {
+            let tools = OsStr::new(crate::tools::DIRECTORY);
+            if command::declares_env_name(env, tools.as_bytes()) {
+                return launch;
+            }
+            let directory = env.remove(tools).map(PathBuf::from);
+            if directory.is_some() {
+                launch.flags |= STAND_INS;
+            }
+            env.remove(OsStr::new(WRAPPER_KEY));
+            launch.flags |= WRAPPER;
+            static EARLIER: OnceLock<Option<Previous>> = OnceLock::new();
+            if let Some(previous) =
+                EARLIER.get_or_init(|| choose_nested(job, store, &current, directory.as_deref()))
+            {
+                launch.previous = Some(previous);
+                job.request
+                    .env
+                    .insert(WRAPPER_KEY.into(), previous.path.as_os_str().to_owned());
+                if let Some(dir) = &previous.stand_ins {
+                    job.request
+                        .env
+                        .insert(tools.to_owned(), dir.as_os_str().to_owned());
+                }
+            }
             return launch;
         }
         let name = test_history::runner_name();
@@ -121,6 +150,13 @@ impl Launch {
         self.changes.send(&mut w);
         if self.flags & WRAPPER != 0 {
             w.optional(self.previous.map(|p| p.path.as_os_str().as_bytes()));
+            if self.flags & STAND_INS != 0 && self.previous.is_some() {
+                w.optional(
+                    self.previous
+                        .and_then(|p| p.stand_ins.as_deref())
+                        .map(|p| p.as_os_str().as_bytes()),
+                );
+            }
             if self.flags & RUNNER != 0 {
                 w.0.push(self.previous.is_some_and(|p| p.runner).into());
             }
@@ -157,6 +193,48 @@ pub(super) fn previously_uninstrumented(job: &mut Job, store: &Store) -> bool {
         || job.earlier_live.is_some() && earlier(job).is_some_and(known);
     job.request.args.push(input);
     seen
+}
+
+// Before nested rustc had a stable environment, it inherited both
+// private names. PATH has already been stripped by the wrapper. Keep
+// the old *literal* launch for a matching installation and tool set.
+// Cargo and the script continue to invoke the current Jato.
+fn choose_nested(
+    job: &mut Job,
+    store: &Store,
+    current: &Path,
+    directory: Option<&Path>,
+) -> Option<Previous> {
+    let known = |job: &Job| store.candidates(&job.recipe()).is_ok_and(|c| !c.is_empty());
+    if known(job) {
+        return None;
+    }
+    let mut stand_ins = None;
+    let found = install_lock::previous_for_script(|path| {
+        if let Some(directory) = directory {
+            let Some(prior) = crate::tools::earlier_directory(directory, current, path) else {
+                return false;
+            };
+            job.request
+                .env
+                .insert(crate::tools::DIRECTORY.into(), prior.as_os_str().to_owned());
+            stand_ins = Some(prior);
+        }
+        job.request
+            .env
+            .insert(WRAPPER_KEY.into(), path.as_os_str().to_owned());
+        known(job)
+    });
+    job.request.env.remove(OsStr::new(WRAPPER_KEY));
+    job.request.env.remove(OsStr::new(crate::tools::DIRECTORY));
+    let (path, _lease) = found?;
+    Some(Previous {
+        path,
+        _lease,
+        stand_ins,
+        runner: false,
+        scripts_off: false,
+    })
 }
 
 // Select one literal launch environment for the build. The first compiler
@@ -207,6 +285,7 @@ fn choose(job: &mut Job, store: &Store, can_supply: bool) -> Option<Previous> {
                 {
                     selected = Some(Previous {
                         path: path.clone(),
+                        stand_ins: None,
                         _lease: lease,
                         scripts_off,
                         runner: use_runner,
@@ -232,12 +311,20 @@ pub(super) fn apply(r: &mut Reader<'_>, flags: u8) -> Result<()> {
         let previous = r
             .optional()?
             .map(|v| PathBuf::from(OsString::from_vec(v.to_vec())));
+        let stand_ins = if previous.is_some() && flags & STAND_INS != 0 {
+            r.optional()?
+        } else {
+            None
+        };
         let with_runner = flags & RUNNER != 0 && r.byte()? != 0;
         // SAFETY: the wrapper has not started any threads. The same verified
         // supervisor that supplies argv selected these compiler settings.
         unsafe {
             if let Some(path) = &previous {
                 std::env::set_var(WRAPPER_KEY, path);
+                if let Some(dir) = stand_ins {
+                    std::env::set_var(crate::tools::DIRECTORY, OsStr::from_bytes(dir));
+                }
             } else {
                 std::env::remove_var(WRAPPER_KEY);
             }

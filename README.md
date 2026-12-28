@@ -139,6 +139,10 @@ individual compilers and workspace rustc sessions even when the enclosing
 script runs. A script that builds a helper in a temporary directory under
 `OUT_DIR` can also cache just its published files during live dev tests.
 
+This also works with freshly generated compiler and archiver wrappers
+that the inner build script runs. Use `JATO_LOG=debug` to see a refusal's
+reason and the affected path under `OUT_DIR`.
+
 Changing Rust flags can give a build script a new `OUT_DIR`. Dev can
 reuse eligible GCC and NASM objects in the new directory after checking
 their inputs. The script still receives the new flags and runs when

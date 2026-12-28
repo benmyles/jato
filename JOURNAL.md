@@ -1,5 +1,20 @@
 # Work journal
 
+## 2026-12-28 · Generated tools in a temporary target
+
+A private two-target musl build with Zig reproduced the refusal on
+947487a. Both build-script runs matched their directives. The four
+generated compiler and archiver wrappers were also executed. Jato now
+checks each tool's creation, type, links and launching script. A symlink
+substitution refused the script record and named the driver.
+
+Replacing Jato changed two names visible to nested rustc. The first
+request can select a matching, leased earlier environment. In the
+fixture using the cc crate, all eleven nested requests hit across the
+upgrade. The script stored two executables with 973 inputs, then hit.
+A backdated C edit rebuilt both affected archives in the direct Zig
+fixture and changed the value printed by the x86-64 program.
+
 ## 2026-12-28 · A build script running Cargo
 
 A private three-package dev test built the same release helper twice.

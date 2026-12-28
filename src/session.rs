@@ -816,7 +816,8 @@ enum Mode {
 
 struct Server {
     /// When Cargo is running tests live, each script has its own observer.
-    /// Only native tools descended from that script may use this listener.
+    /// Descendant native tools and compilers started by the same Cargo
+    /// executable can use this listener.
     script_root: Option<u32>,
     mode: Mode,
     roots: Roots,
@@ -1758,6 +1759,7 @@ impl Server {
             job.native_prefix = Some(Box::default());
         }
         job.selected_by_caller = selected;
+        let mut inherited_tools = false;
         if cargo && self.script_root.is_some() {
             if job.facts.compiles()
                 && !job.facts.hint.as_deref().is_some_and(|out| {
@@ -1774,6 +1776,7 @@ impl Server {
                 .unwrap_or_else(|e| e.into_inner())
                 .get_mut(&0)
             {
+                inherited_tools = children.inherited_tools(&job.request.env);
                 children.starting(&job);
             }
         }
@@ -1809,7 +1812,7 @@ impl Server {
         if observe::runs_this_jato(pid) {
             job.enable_mount(&store.dir);
         }
-        let launch = identity::Launch::for_job(&mut job, &store, unset, build_env);
+        let launch = identity::Launch::for_job(&mut job, &store, unset, build_env, inherited_tools);
         let recipe = job.recipe();
         job.settle_hidden(&store, &recipe);
         let reply = |mut stream: &UnixStream, outcome: &Outcome| {

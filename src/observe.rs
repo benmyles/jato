@@ -3225,8 +3225,8 @@ mod imp {
                 && let Some(runs) = self.report.nested_runs.as_mut()
                 && self.config.roots.split(path).0 == crate::roots::TARGET
             {
-                if script_cargo && matches!(how, Use::Execute) {
-                    runs.execute(path);
+                if matches!(how, Use::Execute) {
+                    runs.execute(path, script_cargo, self.caller, self.report.paths.get(path));
                 } else if matches!(how, Use::Remove { .. })
                     && let Some(a) = self.report.paths.get(path)
                 {
