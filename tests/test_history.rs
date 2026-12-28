@@ -343,6 +343,8 @@ fn a_changed_runtime_environment_can_turn_a_warm_pass_into_a_failure() {
     let both = [executable(&first, "north"), executable(&first, "south")];
     check(
         run("next")
+            .env("JATO_MAX_SIZE", "512GiB")
+            .env("JATO_MIN_FREE", "1MiB")
             .env("JATO_TARGET_INCREMENTAL_MAX_BYTES", "8589934592")
             .env("JATO_INCREMENTAL_MAX_AGE", "3600"),
         &[],

@@ -1116,7 +1116,7 @@ pub struct Job {
     /// The former dev encoding of this same launch, before the observer
     /// added its constant JATO_OBSERVED=1. Read only, never for publishing.
     pub(crate) earlier_live: Option<Digest>,
-    earlier_env: std::sync::OnceLock<Option<Digest>>,
+    earlier_env: std::sync::OnceLock<[Option<Digest>; 2]>,
     /// Whether the compiler is told to write the roots' aliases in place of
     /// their real locations.
     remap: bool,
@@ -2028,20 +2028,20 @@ impl Job {
     }
 
     pub(crate) fn literal_recipe(&self) -> Option<Digest> {
-        let native = (self.facts.native_cpu || self.scope == Scope::Build).then(cpu);
-        admission::literal(
-            self,
-            self.epoch(),
-            umask(),
-            &self.salt,
-            native.as_deref().unwrap_or_default(),
-        )
+        Some(self.exact_prefix(umask())?.literal(self))
     }
 
     pub(crate) fn earlier_recipes(&self) -> impl Iterator<Item = Digest> + '_ {
         self.earlier_live.into_iter().chain(
-            std::iter::once_with(|| *self.earlier_env.get_or_init(|| self.literal_recipe()))
-                .flatten(),
+            std::iter::once_with(|| {
+                *self.earlier_env.get_or_init(|| {
+                    self.exact_prefix(umask())
+                        .map(|prefix| prefix.earlier_units(self))
+                        .unwrap_or_default()
+                })
+            })
+            .flatten()
+            .flatten(),
         )
     }
 

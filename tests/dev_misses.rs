@@ -375,6 +375,98 @@ fn dev_reuses_compilers_across_shells_but_checks_env_macro_inputs() {
 }
 
 #[test]
+fn dev_storage_budgets_preserve_compilers_scripts_and_whole_builds() {
+    let temp = project(r#"#[test] fn works() { assert_eq!(env!("ANSWER"), "42"); }"#);
+    let dir = temp.path();
+    fs::write(
+        dir.join("project/build.rs"),
+        r#"fn main() { println!("cargo:rustc-env=ANSWER=42"); }"#,
+    )
+    .unwrap();
+    let test = |size: &str, reserve: &str, whole: bool| {
+        let mut cmd = installed(dir);
+        cmd.env("JATO_MAX_SIZE", size)
+            .env("JATO_MIN_FREE", reserve)
+            .args(["test", "--cargo-profile", "--lib"]);
+        if whole {
+            cmd.env("JATO_WHOLE_BUILDS", "1").arg("--no-run");
+        } else {
+            cmd.env("JATO_CACHE_TESTS", "0");
+        }
+        run(&mut cmd).1
+    };
+    let current = Path::new(env!("CARGO_BIN_EXE_jato"));
+    let earlier = std::env::var_os("JATO_TEST_BUDGET_EARLIER").map(PathBuf::from);
+    replace(dir, earlier.as_deref().unwrap_or(current));
+    test("256GiB", "1MiB", false);
+    let first = test("256GiB", "1MiB", true);
+    assert!(first.contains("[cargo] stored"), "{first}");
+    if earlier.is_some() {
+        replace(dir, current);
+        let restored = test("256GiB", "1MiB", true);
+        assert!(restored.contains("[cargo] hit"), "{restored}");
+        let live = test("256GiB", "1MiB", false);
+        assert!(!live.contains("] miss:"), "{live}");
+    }
+    for (size, reserve) in [("512GiB", "1MiB"), ("512GiB", "2MiB")] {
+        let trace = test(size, reserve, false);
+        assert!(
+            trace.contains("[sample] hit") && !trace.contains("] miss:"),
+            "{trace}"
+        );
+        #[cfg(target_env = "gnu")]
+        assert!(trace.contains("[script:sample] hit"), "{trace}");
+    }
+    // A previous installation's whole build may have the old budget in
+    // its key. Verify a new whole result across a second limit change.
+    let first = test("512GiB", "2MiB", true);
+    if earlier.is_none() {
+        assert!(first.contains("[cargo] hit"), "{first}");
+    }
+    let repeat = test("256GiB", "2MiB", true);
+    assert!(repeat.contains("[cargo] hit"), "{repeat}");
+}
+
+#[test]
+fn declared_storage_settings_remain_inputs() {
+    let temp = project(r#"pub const SIZE: &str = env!("JATO_MAX_SIZE");"#);
+    let dir = temp.path();
+    fs::write(
+        dir.join("project/build.rs"),
+        r#"fn main() { println!("cargo:rerun-if-env-changed=JATO_MIN_FREE"); }"#,
+    )
+    .unwrap();
+    let check = |size: &str, reserve: &str| {
+        let mut cmd = dev(dir);
+        cmd.env("JATO_MAX_SIZE", size)
+            .env("JATO_MIN_FREE", reserve)
+            .env("JATO_LOG", "debug")
+            .arg("check");
+        cmd
+    };
+    run(&mut check("1GiB", "1MiB"));
+    let (_, changed) = run(&mut check("2GiB", "1MiB"));
+    assert!(
+        miss(&changed, "sample").contains("JATO_MAX_SIZE"),
+        "{changed}"
+    );
+    #[cfg(target_env = "gnu")]
+    {
+        let (_, watched) = run(&mut check("2GiB", "2MiB"));
+        assert!(
+            miss(&watched, "script:sample").contains("JATO_MIN_FREE"),
+            "{watched}"
+        );
+    }
+    run(check("2GiB", "1MiB").env("JATO_KEY_ENV", "JATO_MIN_FREE"));
+    let (_, explicit) = run(check("2GiB", "2MiB").env("JATO_KEY_ENV", "JATO_MIN_FREE"));
+    assert!(
+        miss(&explicit, "sample").contains("JATO_MIN_FREE"),
+        "{explicit}"
+    );
+}
+
+#[test]
 fn test_history_setting_keeps_example_probes_and_compile_only_builds() {
     let temp = project("pub fn answer()->usize{42}");
     let root = temp.path();

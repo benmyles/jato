@@ -458,14 +458,22 @@ replace sessions that have stayed idle. No limit is raised.
 
 If the working set is larger, set a limit such as
 `JATO_TARGET_INCREMENTAL_MAX_BYTES=8GiB` consistently for dev commands
-in that checkout. This reserves no space. A single command with a lower
+in that checkout. Export it before starting Jato. Cargo's `[env]` and
+workspace metadata cannot set the limit in the parent process.
+This reserves no space. A single command with a lower
 limit can trim the sessions again. Raising it cannot recover deleted
 state. Changing the inherited byte and age limits preserves ordinary
 dev build, compiler, script and test keys. Explicit project inputs such
 as `JATO_KEY_ENV` still apply.
 
-The object cache has its own budget. A new dev snapshot supersedes the
-previous one for the same checkout and Cargo arguments. A compiler keeps
+The object cache has its own size limit (`JATO_MAX_SIZE`) and free-space
+reserve (`JATO_MIN_FREE`). Changing either inherited setting also preserves
+dev keys. Eviction can still remove results. On upgrade, Jato can verify
+earlier build, script and compiler records with the current budget values.
+It still checks environment dependencies reported by rustc and scripts.
+
+A new dev snapshot supersedes the previous one for the same checkout
+and Cargo arguments. A compiler keeps
 up to two results per command so an undo can still hit. Files shared with
 other results stay in the cache.
 

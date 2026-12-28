@@ -1,5 +1,20 @@
 # Work journal
 
+## 2026-12-28 · Changing the shared cache budget
+
+On 6fb362a, changing only `JATO_MAX_SIZE` from 256 GiB to 512 GiB
+missed every compiler in a five-package workspace. Changing the checkout
+limit, test capture or shell metadata separately kept all the hits.
+With server stderr on a terminal and test stderr piped, the test step
+compared shared crates with the preceding server misses and reported
+changed arguments.
+
+Dev now treats inherited `JATO_MAX_SIZE` and `JATO_MIN_FREE` like the
+checkout limits. The same sequence hit every warm compiler and script.
+A private upgrade from 6fb362a reused a whole test build, compilers and
+script at the existing budget. Explicit and observed inputs still count.
+Seed 281226195744 matched Cargo on 51 commands.
+
 ## 2026-12-28 · A dependency still writing its archive
 
 In a four-crate workspace, d2de6ab waited and hit when only the

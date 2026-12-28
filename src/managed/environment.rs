@@ -9,7 +9,16 @@ use std::sync::OnceLock;
 
 static SHELL: OnceLock<Env> = OnceLock::new();
 
+const BUDGETS: [&str; 2] = ["JATO_MAX_SIZE", "JATO_MIN_FREE"];
+
+fn budget(name: &[u8]) -> bool {
+    BUDGETS.iter().any(|k| name == k.as_bytes())
+}
+
 fn toolchain(name: &[u8]) -> bool {
+    if budget(name) {
+        return false;
+    }
     if matches!(
         name,
         // Storage, test history and reporting controls do not change
@@ -134,8 +143,35 @@ pub(crate) fn keyed(env: &Env, name: &OsStr, value: &OsStr) -> bool {
         || command::declares_env_name(env, name.as_bytes())
 }
 
+/// Earlier dev commands keyed even inherited cache budgets. Try that
+/// encoding only with the actual values of this launch. Never guess what
+/// the host limit used to be or relax a project's declarations.
+pub(crate) fn inherited_budget(env: &Env) -> bool {
+    BUDGETS.iter().any(|name| {
+        let key = OsStr::new(name);
+        env.get(key).is_some_and(|value| !keyed(env, key, value))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Policy {
+    Project,
+    WithBudgets,
+    Literal,
+}
+
+impl Policy {
+    pub(crate) fn inputs(self, env: &Env) -> impl Iterator<Item = (&OsString, &OsString)> {
+        env.iter().filter(move |(k, v)| {
+            self == Self::Literal
+                || keyed(env, k, v)
+                || (self == Self::WithBudgets && budget(k.as_bytes()))
+        })
+    }
+}
+
 pub(crate) fn inputs(env: &Env) -> impl Iterator<Item = (&OsString, &OsString)> {
-    env.iter().filter(|(k, v)| keyed(env, k, v))
+    Policy::Project.inputs(env)
 }
 
 // The supervisor is the only process that saw the original environment.
@@ -175,11 +211,14 @@ mod tests {
         for name in [
             "INVOCATION_ID",
             "CODEX_TOOL_CALL_ID",
+            "ANTIGRAVITY_SOURCE_METADATA",
             "SHLVL",
             "JATO_LOG",
             "JATO_RECIPES",
             "JATO_CACHE_TESTS",
             "JATO_SUBVOLUME",
+            "JATO_MAX_SIZE",
+            "JATO_MIN_FREE",
             "JATO_TARGET_INCREMENTAL_MAX_BYTES",
             "JATO_INCREMENTAL_MAX_AGE",
             "DYNAMIC_LABEL",

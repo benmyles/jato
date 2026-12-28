@@ -287,6 +287,8 @@ Use a private cache on local storage. Its default location is
 to choose another directory and `JATO_MAX_SIZE` to set a cache budget.
 The default is 10% of the filesystem size, with a minimum of 10 GiB
 and a maximum of 100 GiB. This budget covers the shared object store.
+Use `JATO_MIN_FREE` to reserve free disk space. Changing either inherited
+setting preserves dev cache hits unless the project depends on it.
 The checkout's incremental sessions have a separate limit. A capacity
 miss means a result for that command was evicted. Its inputs could
 also have changed since then.

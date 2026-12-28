@@ -17,6 +17,7 @@ use crate::command::{
     self, Outcome, Ran, decode_detail, encode_detail, exit_code, field, harmless_socket, log,
     own_environment, umask,
 };
+use crate::managed::environment::{Policy, inherited_budget};
 use crate::manifest::{
     Encoding, Env, Here, Input, Manifest, Output, Place, State, path_dirs, which,
 };
@@ -454,12 +455,12 @@ fn managed_recipe(
     req: &ScriptRequest,
     roots: &Roots,
     binary_digest: &Digest,
-    literal: bool,
+    policy: Policy,
 ) -> Digest {
     let mut hash = blake3::Hasher::new_derive_key(command::SCRIPT_EPOCH);
     field(
         &mut hash,
-        if literal {
+        if policy == Policy::Literal {
             b"managed script v1"
         } else {
             command::DEV_EPOCH
@@ -478,11 +479,9 @@ fn managed_recipe(
     for arg in &req.args {
         field(&mut hash, arg.as_bytes());
     }
-    for (name, value) in &req.env {
-        if literal || crate::managed::environment::keyed(&req.env, name, value) {
-            field(&mut hash, name.as_bytes());
-            field(&mut hash, value.as_bytes());
-        }
+    for (name, value) in policy.inputs(&req.env) {
+        field(&mut hash, name.as_bytes());
+        field(&mut hash, value.as_bytes());
     }
     field(&mut hash, &umask().to_le_bytes());
     *hash.finalize().as_bytes()
@@ -490,7 +489,7 @@ fn managed_recipe(
 
 pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest) -> Digest {
     if crate::managed::active() {
-        return managed_recipe(req, roots, binary_digest, false);
+        return managed_recipe(req, roots, binary_digest, Policy::Project);
     }
     let mut hash = blake3::Hasher::new_derive_key(command::SCRIPT_EPOCH);
     if let Some(identity) = roots.link_identity() {
@@ -641,7 +640,15 @@ pub(crate) fn upgrade(
             continue;
         };
         let runner = crate::test_history::runner_name();
-        for (literal, with_runner) in [(false, false), (true, false), (true, true)] {
+        for (policy, with_runner) in [
+            (Policy::Project, false),
+            (Policy::WithBudgets, false),
+            (Policy::Literal, false),
+            (Policy::Literal, true),
+        ] {
+            if policy == Policy::WithBudgets && !inherited_budget(&old.env) {
+                continue;
+            }
             if with_runner {
                 if old.env.contains_key(OsStr::new(&runner))
                     || command::declares_env_name(&old.env, runner.as_bytes())
@@ -652,7 +659,7 @@ pub(crate) fn upgrade(
                 command.push(" __dev_test");
                 old.env.insert(runner.clone().into(), command);
             }
-            let earlier = managed_recipe(&old, roots, binary, literal);
+            let earlier = managed_recipe(&old, roots, binary, policy);
             let candidates = store.candidates(&earlier)?;
             if candidates.is_empty() {
                 continue;

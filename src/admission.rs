@@ -3,6 +3,7 @@
 //! None of those describe the complete invocation being admitted here.
 
 use crate::command::{self, Job, Request, Scope, field};
+use crate::managed::environment::{Policy, inherited_budget};
 use crate::manifest;
 use crate::observe::Stamp;
 use crate::scan::{self, Digest};
@@ -87,13 +88,29 @@ pub(crate) struct Prefix(blake3::Hasher);
 
 impl Prefix {
     pub(crate) fn recipe(self, job: &Job) -> Digest {
-        self.with_environment(job, None)
+        self.with_environment(job, None, Policy::Project)
     }
 
-    fn with_environment(self, job: &Job, wrapper: Option<&OsStr>) -> Digest {
+    pub(crate) fn earlier_units(self, job: &Job) -> [Option<Digest>; 2] {
+        let budget = inherited_budget(&job.request.env).then(|| {
+            self.clone()
+                .with_environment(job, None, Policy::WithBudgets)
+        });
+        [budget, Some(self.literal(job))]
+    }
+
+    pub(crate) fn literal(self, job: &Job) -> Digest {
+        self.with_environment(job, None, Policy::Literal)
+    }
+
+    fn with_environment(self, job: &Job, wrapper: Option<&OsStr>, policy: Policy) -> Digest {
         let mut hash = self.0;
-        field(&mut hash, command::DEV_EPOCH);
-        for (name, value) in crate::managed::environment::inputs(&job.request.env) {
+        if policy == Policy::Literal {
+            hash.update(&(job.request.env.len() as u64).to_le_bytes());
+        } else {
+            field(&mut hash, command::DEV_EPOCH);
+        }
+        for (name, value) in policy.inputs(&job.request.env) {
             field(&mut hash, name.as_bytes());
             if let Some(path) = wrapper
                 && name == "RUSTC_WRAPPER"
@@ -123,13 +140,19 @@ impl Prefix {
         {
             return Vec::new();
         }
-        crate::install_lock::previous_images()
-            .into_iter()
-            .map(|path| {
-                let key = self.clone().with_environment(job, Some(path.as_os_str()));
-                (path, key)
-            })
-            .collect()
+        let mut earlier = Vec::new();
+        let budget = inherited_budget(env);
+        for path in crate::install_lock::previous_images() {
+            let key = |policy| {
+                self.clone()
+                    .with_environment(job, Some(path.as_os_str()), policy)
+            };
+            earlier.push((path.clone(), key(Policy::Project)));
+            if budget {
+                earlier.push((path.clone(), key(Policy::WithBudgets)));
+            }
+        }
+        earlier
     }
 }
 
@@ -165,24 +188,6 @@ pub(crate) fn prefix(job: &Job, epoch: &str, mask: u32, salt: &[u8], cpu: &[u8])
         field(&mut hash, arg.as_bytes());
     }
     Some(Prefix(hash))
-}
-
-/// The literal encoding remains available only to verify earlier units.
-pub(crate) fn literal(
-    job: &Job,
-    epoch: &str,
-    mask: u32,
-    salt: &[u8],
-    cpu: &[u8],
-) -> Option<Digest> {
-    let Prefix(mut hash) = prefix(job, epoch, mask, salt, cpu)?;
-    let request = &job.request;
-    hash.update(&(request.env.len() as u64).to_le_bytes());
-    for (name, value) in &request.env {
-        field(&mut hash, name.as_bytes());
-        field(&mut hash, value.as_bytes());
-    }
-    Some(*hash.finalize().as_bytes())
 }
 
 #[cfg(test)]

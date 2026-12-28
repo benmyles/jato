@@ -69,9 +69,11 @@ After a failed test, Jato restores the last successful build. A harness
 with no previous session can keep its finished compiler state in the
 remaining space. Look for `discarded test compiler session` with
 `JATO_LOG=debug`. If the checkout needs more than the default 2 GiB,
-set `JATO_TARGET_INCREMENTAL_MAX_BYTES` consistently for its dev
-commands. Changing this limit preserves ordinary cache hits. Lowering
-it can remove sessions immediately.
+export `JATO_TARGET_INCREMENTAL_MAX_BYTES` before starting Jato for
+each dev command in that checkout. Cargo's `[env]` cannot set this limit.
+Lowering it can remove sessions immediately. The shared cache uses
+`JATO_MAX_SIZE` and `JATO_MIN_FREE`. Changing these inherited limits
+preserves ordinary dev cache hits.
 
 For a launcher that needs persistent programs, check that `jato --help`
 lists `--export-executables`. Use that option without `--message-format`.
