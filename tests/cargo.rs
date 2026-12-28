@@ -25,6 +25,16 @@ fn write(path: impl AsRef<Path>, data: &str) {
 }
 
 fn scratch() -> tempfile::TempDir {
+    // On Linux the nice value belongs to this test thread. Cargo and all
+    // its children inherit it without a pre_exec hook on every launch.
+    // Yield to interactive work, keeping any non-default priority we got.
+    #[cfg(target_os = "linux")]
+    // SAFETY: both calls address only the calling thread and take no pointers.
+    unsafe {
+        if libc::getpriority(libc::PRIO_PROCESS, 0) == 0 {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+        }
+    }
     let base = std::env::var_os("JATO_TEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -33,6 +43,14 @@ fn scratch() -> tempfile::TempDir {
         .prefix("jato-test-")
         .tempdir_in(base)
         .unwrap()
+}
+
+fn fixture_command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    // Large pages can make even a tiny build touch most of the host-sized
+    // stamp cache. Keep it small for standalone fixtures as well as Project.
+    cmd.env("JATO_STAMPS_MB", "4");
+    cmd
 }
 
 /// An application with one library that includes a text file and reads an
@@ -146,7 +164,7 @@ impl Project {
     }
 
     fn command_with(&self, jato: &Path, root: &Path) -> Command {
-        let mut cmd = Command::new(jato);
+        let mut cmd = fixture_command(jato);
         cmd.current_dir(root)
             .env("CARGO_HOME", self.temp.path().join("cargo"))
             .env("CARGO_TARGET_DIR", root.join("target"))
@@ -207,10 +225,6 @@ impl Project {
             // Every build is given to the cache, as most tests look for it
             // there. The test of what stays in its target says otherwise.
             .env("JATO_PUBLISH_EDITS", "0")
-            // Of the 256 MiB and more that a host with much memory gives this
-            // file, large pages make every test fill the memory with nearly
-            // all, and other programs' files go for it.
-            .env("JATO_STAMPS_MB", "4")
             // What is recorded must not depend on what else this machine
             // is doing. The test of a busy machine says otherwise.
             .env("JATO_BUSY", "0")
@@ -2240,7 +2254,7 @@ fn compilers_share_results_across_process_umasks() {
     let run_cc = |mask: libc::mode_t| {
         let obj = out_dir.join("native.o");
         let _ = fs::remove_file(&obj);
-        let mut cmd = Command::new(&cc_link);
+        let mut cmd = fixture_command(&cc_link);
         cmd.current_dir(&root_owner)
             .stdin(std::process::Stdio::null())
             .env("PATH", &search)
@@ -27779,7 +27793,7 @@ fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
         populate(&copy);
         fs::copy(p.root.join("Cargo.lock"), copy.join("Cargo.lock")).unwrap();
         edit_leaf(&copy, &format!("fresh-{i}"));
-        let mut cmd = Command::new(env!("CARGO"));
+        let mut cmd = fixture_command(env!("CARGO"));
         cmd.current_dir(&copy)
             .env("CARGO_HOME", p.temp.path().join("cargo"))
             .env("CARGO_TARGET_DIR", copy.join("target"))
@@ -34660,7 +34674,7 @@ fn changing_test_selection_after_a_backdated_edit_preserves_unselected_dependenc
 fn cargo_contention(case: &str) {
     let temp = scratch();
     success(
-        Command::new("python3")
+        fixture_command("python3")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/contention.py"))
             .arg(case)
             .arg(temp.path())
@@ -34755,7 +34769,7 @@ fn edited_split_debug_units_keep_the_companions_referenced_by_the_linked_program
     for route in ["cache", "checkout"] {
         let temp = scratch();
         let out = success(
-            Command::new("python3")
+            fixture_command("python3")
                 .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/split_debug.py"))
                 .arg(temp.path())
                 .arg(env!("CARGO_BIN_EXE_jato"))
@@ -36379,7 +36393,7 @@ fn divergent_worktrees_compile_same_crate_in_parallel_without_false_coalescing()
                     barrier: Option<(&Path, &str, &str)>,
                     args: &[&str]|
      -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        let mut cmd = fixture_command(env!("CARGO_BIN_EXE_jato"));
         cmd.arg("cargo").env("JATO_TEST_STATS", "1");
         cmd.current_dir(work)
             .env("JATO_CACHE_DIR", &cache)
@@ -36522,7 +36536,7 @@ fn main() {
 "#,
     );
     let run_copy = |root: &Path, do_swap: bool| {
-        let mut cmd = Command::new(&jato_copy);
+        let mut cmd = fixture_command(&jato_copy);
         cmd.arg("cargo").env("JATO_TEST_STATS", "1");
         cmd.current_dir(root)
             .env("CARGO_HOME", p.temp.path().join("cargo"))
@@ -39045,7 +39059,7 @@ fn whole_build_restore_rewrites_replayed_executable_and_json_paths_to_active_tar
     );
 
     let run = |cache_dir: &Path, cwd: &Path, target_dir: Option<&Path>, args: &[&str]| {
-        let mut cmd = Command::new(jato_exe);
+        let mut cmd = fixture_command(jato_exe);
         cmd.arg("cargo").env("JATO_TEST_STATS", "1");
         cmd.current_dir(cwd)
             .env("JATO_CACHE_DIR", cache_dir)
@@ -47583,7 +47597,7 @@ fn whole_builds_share_across_target_dir_spellings_when_parts_are_kept_and_proved
     let counter = |s: &Value, k: &str| s["counters"][k].as_u64().unwrap_or(0);
 
     let run_wb_in = |ws: &Path, cwd: &Path, c: &Path, mode: &str, extra: &[(&str, &str)]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        let mut cmd = fixture_command(env!("CARGO_BIN_EXE_jato"));
         cmd.arg("cargo").env("JATO_TEST_STATS", "1");
         cmd.current_dir(cwd)
             .env("JATO_CACHE_DIR", c)

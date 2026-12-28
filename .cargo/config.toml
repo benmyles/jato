@@ -1,0 +1,4 @@
+# Each integration test may start its own Cargo and compiler processes.
+# An explicit RUST_TEST_THREADS or --test-threads still wins.
+[env]
+RUST_TEST_THREADS = "2"

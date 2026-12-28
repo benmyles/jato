@@ -42,3 +42,7 @@ harness = false
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+# Keep failure locations without linking full debug data into every test.
+[profile.test]
+debug = "line-tables-only"

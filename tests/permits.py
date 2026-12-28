@@ -20,7 +20,7 @@ for k in list(env):
         "RUSTC_WORKSPACE_WRAPPER", "CARGO_ENCODED_RUSTFLAGS",
     ):
         del env[k]
-env.update(JATO_CACHE_DIR=str(cache), JATO_JOBS=str(pool), JATO_JOBSERVER="1",
+env.update(JATO_CACHE_DIR=str(cache), JATO_JOBS=str(pool), JATO_JOBSERVER="1", JATO_STAMPS_MB="4",
            JATO_CACHE_SCRIPTS="0",
            JATO_EDIT_WINDOW="0", JATO_BUSY="0", CARGO_HOME=str(root/"cargo-home"),
            CARGO_NET_OFFLINE="true", PATH=f"{tools}:{env['PATH']}")
