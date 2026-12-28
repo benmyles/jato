@@ -37,6 +37,7 @@ records measurements and reproducible seeds.
 
 ## Space and contention
 
+- [ ] Measure nested cross-build compiler hits and temporary target cleanup on large dependency graphs. Include two target triples, nested native compilers and an external tool cache that prevents script replay.
 - [ ] Measure private target storage left by removed worktrees.
   - [ ] Track the peak space used by a rollback generation and an in-progress build.
   - [ ] Evaluate reclamation without touching a checkout in use or an unowned directory.

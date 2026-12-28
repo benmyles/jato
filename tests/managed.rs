@@ -1072,6 +1072,208 @@ fn main() {
     assert!(!target(&root).join("release").exists());
 }
 
+#[cfg(target_env = "gnu")]
+fn nested_helper(temporary: bool) -> tempfile::TempDir {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("src/main.rs")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+#[test] fn embedded() {
+    assert!(include_bytes!(concat!(env!("OUT_DIR"), "/product")).len() > 10);
+}
+"#,
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[workspace]\nmembers=['helper','leaf']\n[profile.release]\nincremental=true\nopt-level=1\n");
+    fs::write(manifest, text).unwrap();
+    for name in ["helper", "leaf"] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        let deps = if name == "helper" {
+            "[dependencies]\nleaf={path='../leaf'}\n"
+        } else {
+            ""
+        };
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{deps}"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("leaf/src/lib.rs"),
+        "pub fn number() -> u32 { 42 }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("helper/src/main.rs"),
+        r#"fn main(){print!("{} {}",leaf::number(),env!("FROM_BUILD"));}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("helper/build.rs"),
+        r#"
+fn main() {
+    println!("cargo:rerun-if-env-changed=HELPER_INPUT");
+    println!("cargo:rustc-env=FROM_BUILD={}",std::env::var("HELPER_INPUT").unwrap());
+}
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("build.rs"),r#"
+use std::{env,fs,path::PathBuf,process::Command};
+fn main(){
+    let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let target = if TEMPORARY {
+        out.join("scratch")
+    } else {
+        out.ancestors().find(|p|p.ends_with("build")).unwrap().parent().unwrap().parent().unwrap().join("nested")
+    };
+    assert!(!target.try_exists().unwrap());
+    fs::create_dir(&target).unwrap();
+    let host=env::var("HOST").unwrap();
+    let mut cmd=Command::new(env::var_os("CARGO").unwrap());
+    cmd.args(["build","-j","1","--release","--offline","--locked","-p","helper","--target",&host,"--target-dir"]).arg(&target);
+    for key in ["CARGO_TARGET_DIR","CARGO_BUILD_TARGET_DIR","CARGO_BUILD_BUILD_DIR","OUT_DIR"] {cmd.env_remove(key);}
+    let output=cmd.env("CARGO_PROFILE_RELEASE_INCREMENTAL","true").output().unwrap();
+    assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+    fs::copy(target.join(&host).join("release/helper"),out.join("product")).unwrap();
+    if TEMPORARY { fs::remove_dir_all(target).unwrap(); }
+    if std::path::Path::new("side-effect").exists() { fs::write(".global-cache","written by the script").unwrap(); }
+    if std::path::Path::new("fail").exists() {panic!("stop after building the helper");}
+}
+"#.replace("TEMPORARY",if temporary {"true"}else{"false"})).unwrap();
+    commit_project(&root);
+    temp
+}
+
+#[cfg(target_env = "gnu")]
+fn nested_test(root: &Path, value: &str, expected: &str) -> String {
+    let log = root.parent().unwrap().join("nested.log");
+    fs::write(&log, "").unwrap();
+    let output = jato(root)
+        .env("JATO_LOG", &log)
+        .env("HELPER_INPUT", value)
+        .args([
+            "dev",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "app",
+            "--lib",
+            "--",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let trace = fs::read_to_string(log).unwrap();
+    if root.join("fail").exists() {
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("stop after building"),
+            "{output:?} {trace}"
+        );
+    } else {
+        assert!(output.status.success(), "{output:?} {trace}");
+    }
+    let product = ignore::WalkBuilder::new(dev(root).join("build"))
+        .standard_filters(false)
+        .build()
+        .filter_map(Result::ok)
+        .find(|e| e.file_name() == "product")
+        .unwrap()
+        .into_path();
+    assert!(!product.with_file_name("scratch").exists());
+    assert_eq!(
+        success(&mut Command::new(product)).stdout,
+        expected.as_bytes(),
+        "{trace}"
+    );
+    trace
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn nested_cargo_reuses_compilers_and_rolls_back_its_incremental_sessions() {
+    let temp = nested_helper(false);
+    let root = temp.path().join("project");
+    nested_test(&root, "one", "42 one");
+    let original = slots(&root);
+    let again = nested_test(&root, "one", "42 one");
+    assert!(
+        again.contains("[helper] hit")
+            && again.contains("[leaf] hit")
+            && !again.contains("[script:app] hit"),
+        "{again}"
+    );
+    let source = root.join("leaf/src/lib.rs");
+    let date = source.metadata().unwrap().modified().unwrap();
+    fs::write(&source, "pub fn number() -> u32 { 43 }").unwrap();
+    File::open(&source).unwrap().set_modified(date).unwrap();
+    fs::write(root.join("fail"), "").unwrap();
+    let edit = nested_test(&root, "one", "42 one");
+    assert!(
+        edit.contains("[leaf] gave rustc the previous dev session")
+            && edit.contains("[helper] gave rustc the previous dev session"),
+        "{edit}"
+    );
+    assert_eq!(slots(&root), original);
+    fs::remove_file(root.join("fail")).unwrap();
+    nested_test(&root, "one", "43 one");
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn temporary_nested_cargo_keeps_only_the_published_output_and_all_outside_inputs() {
+    let temp = nested_helper(true);
+    let root = temp.path().join("project");
+    let first = nested_test(&root, "one", "42 one");
+    assert!(
+        first.contains("[script:app] stored:") && first.contains("1 outputs"),
+        "{first}"
+    );
+    let warm = nested_test(&root, "one", "42 one");
+    assert!(
+        warm.contains("[script:app] hit") && !warm.contains("[helper] hit"),
+        "{warm}"
+    );
+    let changed = nested_test(&root, "two", "42 two");
+    assert!(
+        changed.contains("[script:app] miss: environment changed (HELPER_INPUT)")
+            && changed.contains("[leaf] hit"),
+        "{changed}"
+    );
+    let source = root.join("leaf/src/lib.rs");
+    let date = source.metadata().unwrap().modified().unwrap();
+    fs::write(&source, "pub fn number() -> u32 { 44 }").unwrap();
+    File::open(&source).unwrap().set_modified(date).unwrap();
+    let edited = nested_test(&root, "two", "44 two");
+    assert!(
+        edited.contains("[leaf] gave rustc the previous dev session")
+            && !edited.contains("[script:app] hit"),
+        "{edited}"
+    );
+    fs::write(root.join("side-effect"), "").unwrap();
+    for _ in 0..2 {
+        let trace = nested_test(&root, "two", "44 two");
+        assert!(
+            trace.contains("[script:app] not stored:") && trace.contains(".global-cache"),
+            "{trace}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".global-cache")).unwrap(),
+            "written by the script"
+        );
+        fs::remove_file(root.join(".global-cache")).unwrap();
+    }
+}
+
 #[test]
 fn a_temporary_compiler_probe_is_internal_to_the_managed_build() {
     let temp = project();

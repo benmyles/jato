@@ -1072,6 +1072,17 @@ impl Server {
             script,
             before,
         } = run;
+        if cargo
+            && self.script_root.is_some()
+            && !self
+                .script_children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&0)
+                .is_some_and(|children| children.answered(manifest, observed.is_none()))
+        {
+            return;
+        }
         // A record that answered was made somewhere, and says of a file
         // or a directory what others might do with it there. A build and
         // a build script take it in beside what their other parts found
@@ -1107,6 +1118,21 @@ impl Server {
             manifest,
             observed.filter(|_| !cargo && (under != 0 || script.is_some())),
         );
+        if cargo && self.script_root.is_some() {
+            if let Some(children) = self
+                .script_children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&0)
+            {
+                children
+                    .parts
+                    .push((manifest.clone(), job.roots.clone(), window, reads));
+            }
+            // Only this script can use the record. There is no second
+            // whole-build plan to construct in the script supervisor.
+            return;
+        }
         if let Some((pid, _)) = script {
             let mut map = self
                 .script_children
@@ -1520,6 +1546,11 @@ impl Server {
                 build_env.send(&mut w);
                 w.0.extend_from_slice(&recipe);
                 crate::managed::environment::send(&mut w);
+                w.optional(
+                    self.sessions
+                        .as_ref()
+                        .map(|s| s.location().as_os_str().as_bytes()),
+                );
                 wire::send(&mut stream, &w.0)?;
                 while let Ok(done) = wire::receive(&mut stream) {
                     if let Some(data) = done.strip_prefix(&[2]) {
@@ -1529,6 +1560,11 @@ impl Server {
                     let mut r = Reader(&done);
                     let stored = r.byte()? != 0;
                     let message = String::from_utf8_lossy(r.bytes()?);
+                    if let Some(sessions) = &self.sessions
+                        && let Some(updates) = r.optional()?
+                    {
+                        sessions.merge(updates);
+                    }
                     if stored {
                         log(&label, format_args!("stored: {message}"));
                     } else {
@@ -1621,8 +1657,32 @@ impl Server {
         {
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         }
-        let parent = if tool || self.script_root.is_some() {
+        let parent = if tool {
             None
+        } else if let Some(root) = self.script_root {
+            // The observer's leader here is the script. Admit only a
+            // descendant whose immediate parent is the same Cargo binary
+            // which launched the script. A direct rustc probe stays part
+            // of the script and cannot produce a separate answer.
+            observe::parent(pid).filter(|&parent| {
+                let Some(cargo) = observe::running(self.cargo) else {
+                    return false;
+                };
+                if observe::running(parent) != Some(cargo) {
+                    return false;
+                }
+                let mut here = parent;
+                for _ in 0..64 {
+                    if here == root {
+                        return true;
+                    }
+                    let Some(p) = observe::parent(here) else {
+                        return false;
+                    };
+                    here = p;
+                }
+                false
+            })
         } else {
             self.cargo_parent(pid)
         };
@@ -1698,6 +1758,25 @@ impl Server {
             job.native_prefix = Some(Box::default());
         }
         job.selected_by_caller = selected;
+        if cargo && self.script_root.is_some() {
+            if job.facts.compiles()
+                && !job.facts.hint.as_deref().is_some_and(|out| {
+                    self.roots.path(crate::roots::TARGET).is_some_and(|t| {
+                        out.starts_with(t) && out.canonicalize().is_ok_and(|p| p == out)
+                    })
+                })
+            {
+                return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
+            }
+            if let Some(children) = self
+                .script_children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&0)
+            {
+                children.starting(&job);
+            }
+        }
         let original_args = job.request.args.len();
         if crate::managed::active() && !tool {
             crate::scripts_cache::managed_link(&mut job, &self.template.dir);
@@ -3652,6 +3731,7 @@ pub(crate) fn managed_script(
     roots: &Roots,
     directory: &Path,
     recipe: &crate::scan::Digest,
+    sessions: Option<Arc<crate::managed::Sessions>>,
 ) -> Result<Option<(i32, Result<String, String>)>> {
     let socket = &req.env[OsStr::new("JATO_SESSION")];
     let mut cmd = Command::new(&req.binary);
@@ -3679,7 +3759,9 @@ pub(crate) fn managed_script(
     };
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let begun = Instant::now();
-    let Ok((child, session)) = observe::spawn_supervised(&mut cmd, config, socket.to_str()) else {
+    let cargo = std::os::unix::process::parent_id();
+    let Ok((child, session)) = observe::spawn_script(&mut cmd, config, socket.to_str(), cargo)
+    else {
         return Ok(None);
     };
     drop(cmd);
@@ -3687,7 +3769,7 @@ pub(crate) fn managed_script(
     store.set_shared_stamps(shared.clone());
     let server = Server {
         script_root: Some(child.id()),
-        sessions: None,
+        sessions,
         clippy: false,
         mode: Mode::Watched {
             scopes: session.scopes(),
@@ -3695,7 +3777,7 @@ pub(crate) fn managed_script(
             in_place_edit: false,
         },
         roots: roots.clone(),
-        cargo: 0,
+        cargo,
         stores: Mutex::new(Vec::new()),
         shared,
         template: store.for_worker(),
@@ -3729,14 +3811,21 @@ pub(crate) fn managed_script(
         req, roots, recipe, &ran, &report, &children, &mut store,
     )
     .map(|m| {
-        format!(
+        let mut line = format!(
             "ran {} ms, {} inputs, {} outputs, reused {} of {} native commands",
             ran.millis,
             m.inputs.len(),
             m.outputs.len(),
             children.reused,
-            children.parts.len()
-        )
+            children.parts.len().saturating_sub(children.nested)
+        );
+        if children.nested > 0 {
+            line.push_str(&format!(
+                ", reused {} of {} nested compiler requests",
+                children.nested_hits, children.nested
+            ));
+        }
+        line
     });
     store.flush();
     Ok(Some((ran.code, result)))

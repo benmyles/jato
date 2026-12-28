@@ -1116,6 +1116,8 @@ impl DirectoryAttempt {
 
 #[derive(Default, Debug)]
 pub struct Report {
+    #[cfg(target_os = "linux")]
+    pub(crate) nested_runs: Option<Box<crate::scripts_cache::nested::Runs>>,
     /// A live script examined a tool's output while that tool was
     /// running. Only the script recorder needs this name.
     pub(crate) during_tool: Option<PathBuf>,
@@ -3219,6 +3221,18 @@ mod imp {
                 !matches!(how, Use::Probe | Use::ReadLink | Use::Read) || !c.named(path)
             });
             let script_cargo = cargo.is_some();
+            if matches!(how, Use::Execute | Use::Remove { .. })
+                && let Some(runs) = self.report.nested_runs.as_mut()
+                && self.config.roots.split(path).0 == crate::roots::TARGET
+            {
+                if script_cargo && matches!(how, Use::Execute) {
+                    runs.execute(path);
+                } else if matches!(how, Use::Remove { .. })
+                    && let Some(a) = self.report.paths.get(path)
+                {
+                    runs.removing(path, a);
+                }
+            }
             let building = !self.others && self.config.programs_in.is_some();
             let cargo_only = script_cargo || building;
             let build_only = cargo.is_some_and(|c| c.plain_build) || building;
@@ -4486,6 +4500,9 @@ mod imp {
         path_scratch: Vec<u8>,
         /// The command's first process, which is the first to report.
         leader: Option<u32>,
+        // In a live script supervisor the leader is the build script.
+        // Only its real Cargo parent can identify a nested Cargo.
+        script_caller: Option<(u64, u64)>,
         /// The programs the leader has been, after the one that started
         /// it: a toolchain manager's stand-in for Cargo, then Cargo, then
         /// perhaps a subcommand of Cargo's that starts Cargo again for the
@@ -4738,6 +4755,7 @@ mod imp {
                 note_bufs: None,
                 path_scratch: Vec::with_capacity(256),
                 leader: None,
+                script_caller: None,
                 been: Vec::new(),
                 became: 0,
                 program: HashMap::new(),
@@ -4817,9 +4835,10 @@ mod imp {
                     | nr::OPENAT2 => true,
                     _ => false,
                 };
-            let script = scope.is_some_and(|root| {
-                matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
-            });
+            let script = (scope.is_none() && self.script_caller.is_some())
+                || scope.is_some_and(|root| {
+                    matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
+                });
             // Cargo can run again beneath a build script even without
             // a separate script cache. Keep that ancestry when classifying
             // reads and writes. A generated path may also be an input to
@@ -5103,7 +5122,8 @@ mod imp {
             };
             let others =
                 !matches!(scope, Some(None)) || under != 0 || !self.own_program(process, false);
-            let in_script = under != 0
+            let in_script = self.script_caller.is_some() && matches!(scope, Some(None))
+                || under != 0
                 || scope.flatten().is_some_and(|root| {
                     matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
                 });
@@ -5147,7 +5167,7 @@ mod imp {
             let Some(leader) = self.leader else {
                 return false;
             };
-            if tid == leader {
+            if tid == leader && self.script_caller.is_none() {
                 return true;
             }
             // As long as an answer about whose scope a thread is in.
@@ -5158,6 +5178,9 @@ mod imp {
             } else {
                 let program = running(tid);
                 let caller = program.filter(|theirs| {
+                    if let Some(caller) = self.script_caller {
+                        return *theirs == caller;
+                    }
                     running(leader).as_ref() == Some(theirs) || self.been.contains(theirs)
                 });
                 // A test may start many short-lived threads even though
@@ -5920,11 +5943,20 @@ fcntl.fcntl(fd, fcntl.F_GETFD)
         config: Config,
         supervisor: Option<&str>,
     ) -> io::Result<(Child, Session)> {
-        spawn_observed(cmd, config, supervisor, false)
+        spawn_observed(cmd, config, supervisor, false, None)
+    }
+
+    pub fn spawn_script(
+        cmd: &mut Command,
+        config: Config,
+        supervisor: Option<&str>,
+        cargo: u32,
+    ) -> io::Result<(Child, Session)> {
+        spawn_observed(cmd, config, supervisor, false, running(cargo))
     }
 
     pub fn spawn_test(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> {
-        spawn_observed(cmd, config, None, true)
+        spawn_observed(cmd, config, None, true, None)
     }
 
     fn spawn_observed(
@@ -5932,6 +5964,7 @@ fcntl.fcntl(fd, fcntl.F_GETFD)
         config: Config,
         supervisor: Option<&str>,
         testing: bool,
+        script_caller: Option<(u64, u64)>,
     ) -> io::Result<(Child, Session)> {
         static FILTER: std::sync::OnceLock<Vec<Insn>> = std::sync::OnceLock::new();
         let (ours, theirs) = pair(libc::SOCK_SEQPACKET)?;
@@ -6050,6 +6083,11 @@ fcntl.fcntl(fd, fcntl.F_GETFD)
         // before the spawn returns.
         let mut state = State::new(config, supervisor, reading);
         state.whole.testing = testing;
+        if let Some(cargo) = script_caller {
+            state.whole.report.nested_runs = Some(Box::default());
+            state.script_caller = Some(cargo);
+            state.starters.insert(cargo);
+        }
         if testing {
             state.made_again.clear();
         }
@@ -6319,6 +6357,15 @@ mod imp {
     ) -> io::Result<(Child, Session)> {
         Err(io::Error::other("observation is not supported here"))
     }
+    #[cfg(target_os = "linux")]
+    pub fn spawn_script(
+        cmd: &mut Command,
+        config: Config,
+        _: Option<&str>,
+        _: u32,
+    ) -> io::Result<(Child, Session)> {
+        spawn_supervised(cmd, config, None)
+    }
     pub fn spawn_test(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> {
         spawn_supervised(cmd, config, None)
     }
@@ -6330,6 +6377,8 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use imp::spawn_script;
 pub use imp::{Scopes, Session, answer, available, spawn_supervised, spawn_test};
 
 pub fn spawn(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> {

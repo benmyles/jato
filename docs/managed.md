@@ -184,6 +184,70 @@ and leaves it unset for a dependency. A script can read the marker with
 another relink. If both compilations produce identical executables, the
 script itself can still hit when its other inputs match.
 
+### Nested Cargo builds
+
+A build script can build a helper by running the Cargo named in `CARGO`.
+Keep `RUSTC_WRAPPER` and give the child a separate `--target-dir` inside
+the managed target. Let Cargo put its intermediate files there too.
+A script running during a live dev test has its own observer. It now
+recognizes the same Cargo executable starting compilers below the script.
+The individual compilations can hit even if the script itself has to run.
+The first run can still need to compile units Jato never recorded.
+With `JATO_LOG=debug`, look for the nested compiler reuse count on the
+script line. A script miss can coincide with every compiler hitting.
+
+For workspace crates built with incremental compilation, Jato hands
+rustc its own prior session from the matching profile. For a child using
+`--release`, the project can set `CARGO_PROFILE_RELEASE_INCREMENTAL=true`
+on that command. The ordinary checkout budget, cleanup and rollback
+cover these sessions. An explicitly redirected incremental directory
+outside the child's profile cannot supply a session.
+
+A script that leaves a target beside the outer profile has observable
+effects outside `OUT_DIR`. To make just the published files eligible for
+a script hit during live dev tests, use one fresh directory immediately
+under `OUT_DIR` for the child builds. Copy the products out of it, then
+remove the directory before the script succeeds. For example, when the
+helper is a separate package in the workspace, a build script can use
+the following pattern in a function returning `std::io::Result<()>`.
+
+```rust
+use std::{env, fs, io, path::PathBuf, process::Command};
+
+let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+let scratch = out.join("helper-work");
+fs::create_dir(&scratch)?;
+let status = Command::new(env::var_os("CARGO").unwrap())
+    .args(["build", "--locked", "--offline", "--release", "-p", "helper"])
+    .arg("--target-dir").arg(&scratch)
+    .env_remove("CARGO_TARGET_DIR")
+    .env_remove("CARGO_BUILD_TARGET_DIR")
+    .env_remove("CARGO_BUILD_BUILD_DIR")
+    .env_remove("OUT_DIR")
+    .env("CARGO_PROFILE_RELEASE_INCREMENTAL", "true")
+    .status()?;
+if !status.success() {
+    return Err(io::Error::other("helper build failed"));
+}
+fs::copy(scratch.join("release/helper"), out.join("helper"))?;
+fs::remove_dir_all(scratch)?;
+```
+
+Use a directory owned exclusively by the script. The example assumes an
+unconfigured host target. For `--target TRIPLE` copy from
+`TRIPLE/release/helper`. Finish all child builds and copies before
+cleanup. Keep the project's own Cargo rerun directives and normal Cargo
+workflow. A failed script can leave scratch files in an unmanaged target.
+
+Jato requires the directory to be absent at the start and end. It checks
+the other observed inputs of Cargo, compilers and tools, including
+environment names declared by inner build scripts. Unverified script
+runs, links in the temporary tree, extra writes outside `OUT_DIR` (even
+to a tool cache), or incomplete observation can prevent a script hit.
+Keep persistent outputs and data needed at runtime outside the scratch
+directory. A script hit can restore the helper and Cargo directives
+without unpacking the nested target. It does not run any tests.
+
 ### Native object reuse
 
 Cargo can change both `CARGO_ENCODED_RUSTFLAGS` and the unit directory

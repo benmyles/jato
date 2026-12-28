@@ -1,5 +1,26 @@
 # Work journal
 
+## 2026-12-28 · A build script running Cargo
+
+A private three-package dev test built the same release helper twice.
+The script observer declined the inner Rust compilers, then refused the
+script's writes to its sibling target. The fix recognizes the Cargo
+executable that launched the script, verifies its compiler requests and
+passes new workspace sessions back to the checkout for publication.
+
+The unchanged helper and library hit. On the pinned nightly, a library
+edit preserved two object files and compiled one anew with incremental
+verification enabled. A failed outer build left the old sessions and
+helper intact. With a temporary target the script kept one output.
+A backdated edit and a variable declared only by the inner script each
+changed the helper. A script writing its own `.global-cache` stayed live.
+
+A second fixture built both x86-64 and AArch64 musl helpers. With the
+sibling target, all ten nested compiler requests hit on repeat. With
+a temporary target, one script record covered 671 inputs and just the
+two published binaries. An edit reused six compiler requests and handed
+the four changed compilations their prior sessions.
+
 ## 2026-12-27 · Export and Btrfs restores
 
 On a whole hit, dev can now export just the executables named by Cargo.

@@ -152,6 +152,15 @@ hits and offers of saved rustc state.
 
 Cargo sets `CARGO_PRIMARY_PACKAGE` for a directly selected package.
 The same crate used as a dependency can need a separate compilation.
+For nested Cargo, keep the inherited `RUSTC_WRAPPER`, use `CARGO` and
+give the child its own target inside the managed target. On live dev
+tests a script can reuse nested compilations despite a script miss.
+To cache only published files, create one fresh child of `OUT_DIR` for
+the nested target, copy out the products and remove that child before
+success. Writes outside `OUT_DIR` can still prevent a script hit. Never
+delete a user-supplied target. See Jato's `docs/managed.md` for the
+nested helper example.
+
 After a native caching upgrade, each old build-script compiler request
 can need one relink. Check for a hit on the next use of that selection.
 

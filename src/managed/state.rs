@@ -12,7 +12,7 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const INDEX: &str = "sessions.json";
@@ -39,7 +39,7 @@ type Index = BTreeMap<String, Slot>;
 
 pub(crate) struct Sessions {
     directory: PathBuf,
-    index: Mutex<Index>,
+    index: OnceLock<Mutex<Index>>,
 }
 
 fn now() -> u64 {
@@ -129,19 +129,53 @@ fn real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-// The compiler owns this directory. Never seed a path from a nested Cargo,
-// another target, an explicitly redirected -Cincremental, or a registry crate.
+// A second Cargo can have its own profile inside the locked target.
+// Require its actual output directory and incremental directory to
+// belong to the same marked Cargo layout, including cross builds.
+fn nested_profile(job: &Job, target: &Path, dir: &Path) -> Option<()> {
+    let profile = dir.parent()?;
+    let parent = profile.parent()?;
+    let out = job.facts.hint.as_deref()?;
+    let rel = out.strip_prefix(profile).ok()?;
+    if parent == target
+        || !parent.starts_with(target)
+        || !matches!(
+            rel.components().next()?.as_os_str().as_bytes(),
+            b"build" | b"deps" | b"examples"
+        )
+        || out.canonicalize().ok()? != out
+        || !parent
+            .join("CACHEDIR.TAG")
+            .symlink_metadata()
+            .ok()?
+            .is_file()
+        || !profile
+            .join(".cargo-lock")
+            .symlink_metadata()
+            .ok()?
+            .is_file()
+    {
+        return None;
+    }
+    Some(())
+}
+
+// Never seed another target, a redirected -Cincremental or a registry crate.
 fn destination(job: &Job) -> Option<&Path> {
     let dir = job.facts.incremental.as_deref()?;
     let target = job.roots.path(roots::TARGET)?;
     let source = job.facts.source.as_deref()?;
     let relative = dir.strip_prefix(target).ok()?;
-    (job.selected_by_caller
-        && job.facts.compiles()
+    (job.facts.compiles()
+        && !job.tool
         && source.starts_with(job.roots.path(roots::WORK)?)
         && !command::in_cargo_sources(source, &job.request.env)
         && relative.ends_with("incremental")
-        && matches!(relative.components().count(), 2 | 3)
+        && (if job.selected_by_caller {
+            matches!(relative.components().count(), 2 | 3)
+        } else {
+            nested_profile(job, target, dir).is_some()
+        })
         && dir.canonicalize().ok()?.as_path() == dir
         && real_dir(dir))
     .then_some(dir)
@@ -192,8 +226,68 @@ fn inventory(session: &Path) -> Result<(u64, String)> {
 }
 
 impl Sessions {
+    // A managed live script has its own observer. Only load the index if
+    // it really starts a compiler with incremental state. The parent owns
+    // the checkout lock and the only index that can ever be published.
+    pub(crate) fn nested(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            index: OnceLock::new(),
+        }
+    }
+    fn index(&self) -> &Mutex<Index> {
+        self.index.get_or_init(|| {
+            let mut index = load(&self.directory.with_file_name("previous"));
+            bounded(&mut index);
+            Mutex::new(index)
+        })
+    }
+
+    pub(crate) fn updates(&self) -> Option<Vec<u8>> {
+        let mut index = self.index.get()?.lock().unwrap();
+        bounded(&mut index);
+        let changes: Vec<_> = index
+            .iter()
+            .filter(|(_, s)| s.new || s.reused)
+            .map(|(key, slot)| (key, slot, slot.new, slot.reused))
+            .collect();
+        if changes.is_empty() {
+            return None;
+        }
+        serde_json::to_vec(&changes)
+            .ok()
+            .filter(|bytes| bytes.len() <= 2 << 20)
+    }
+
+    pub(crate) fn merge(&self, bytes: &[u8]) {
+        if bytes.len() > 2 << 20 {
+            return;
+        }
+        let Ok(changes) = serde_json::from_slice::<Vec<(String, Slot, bool, bool)>>(bytes) else {
+            return;
+        };
+        let mut index = self.index().lock().unwrap();
+        for (key, mut slot, new, reused) in changes.into_iter().take(MAX_SLOTS) {
+            if !valid_id(&slot.id) || key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            if new {
+                slot.new = true;
+                slot.reused = reused || index.contains_key(&key);
+                index.insert(key, slot);
+            } else if let Some(here) = index.get_mut(&key)
+                && here.id == slot.id
+            {
+                here.used = here.used.max(slot.used);
+                here.reused = true;
+                here.spared = false;
+            }
+        }
+    }
+
     fn find(&self, job: &Job, recipe: &Digest, hit: bool) -> Option<Slot> {
-        let mut index = self.index.lock().unwrap();
+        let mut index = self.index().lock().unwrap();
         for key in std::iter::once(*recipe).chain(job.earlier_recipes()) {
             if let Some(slot) = index.get_mut(blake3::Hash::from(key).to_hex().as_str()) {
                 if hit {
@@ -217,12 +311,12 @@ impl Sessions {
         bounded(&mut index);
         Self {
             directory: root.join("incremental"),
-            index: Mutex::new(index),
+            index: OnceLock::from(Mutex::new(index)),
         }
     }
 
     pub(super) fn publish(&self, current: &Path) -> Result<()> {
-        let mut index = self.index.lock().unwrap();
+        let mut index = self.index().lock().unwrap();
         bounded(&mut index);
         if !index.is_empty() {
             let mut file = tempfile::NamedTempFile::new_in(current)?;
@@ -238,7 +332,7 @@ impl Sessions {
         if !real_dir(&self.directory) {
             return;
         }
-        let index = self.index.lock().unwrap();
+        let index = self.index().lock().unwrap();
         let live = index
             .values()
             .map(|s| s.id.as_str())
@@ -366,7 +460,7 @@ impl Sessions {
                     job.name(),
                     format_args!("kept dev session ({} bytes)", slot.bytes),
                 );
-                let mut index = self.index.lock().unwrap();
+                let mut index = self.index().lock().unwrap();
                 let key = blake3::Hash::from(*recipe).to_hex().to_string();
                 slot.reused = index.contains_key(&key);
                 for old in job.earlier_recipes() {

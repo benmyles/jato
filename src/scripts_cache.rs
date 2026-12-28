@@ -38,6 +38,8 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+pub(crate) mod nested;
+
 pub const REQ_SCRIPT: u8 = 1;
 pub const HIT: u8 = 0;
 pub const RUN: u8 = 1;
@@ -205,6 +207,13 @@ pub struct ScriptRequest {
 pub struct ScriptChildren {
     native_env: Option<(OsString, OsString)>,
     pub reused: usize,
+    out: Option<PathBuf>,
+    pub nested: usize,
+    nested_done: usize,
+    pub nested_hits: usize,
+    scratch: Option<PathBuf>,
+    nested_env: BTreeSet<Vec<u8>>,
+    nested_inputs: usize,
     /// The first source compiled separately for the script's own Cargo.
     /// Only the whole build can account for what that compiler examined.
     pub separate_compilation: Option<PathBuf>,
@@ -225,8 +234,82 @@ impl ScriptChildren {
             .map(|(out, flags)| (out.clone(), flags.clone()));
         Self {
             native_env,
+            out: out_dir_of(req),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn starting(&mut self, job: &command::Job) {
+        self.nested += 1;
+        if !job.facts.compiles() {
+            return;
+        }
+        let root = self.out.as_ref().and_then(|out| {
+            let relative = job.facts.hint.as_ref()?.strip_prefix(out).ok()?;
+            let first = relative.components().next()?;
+            Some(out.join(first))
+        });
+        if let Some(root) = root
+            && self.scratch.get_or_insert_with(|| root.clone()) == &root
+        {
+            return;
+        }
+        self.separate_compilation.get_or_insert_with(|| {
+            job.facts
+                .source
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(&job.request.program))
+        });
+    }
+
+    // In a live script there is no outer whole-build record. Retain the
+    // observations only for as long as a script hit is still possible.
+    pub(crate) fn answered(&mut self, manifest: &Manifest, hit: bool) -> bool {
+        self.nested_hits += usize::from(hit);
+        self.nested_inputs = self.nested_inputs.saturating_add(manifest.inputs.len());
+        if self.separate_compilation.is_some()
+            || self.nested_inputs > 512_000
+            || !manifest.removed.is_empty()
+            || !manifest.saved.is_empty()
+        {
+            return false;
+        }
+        self.nested_done += 1;
+        self.nested_env.extend(
+            manifest
+                .env
+                .iter()
+                .filter(|(key, _)| !key.contains(&0) && !key.contains(&b'='))
+                .map(|(name, _)| name.clone()),
+        );
+        true
+    }
+
+    fn temporary(&self, report: &Report) -> Result<Option<&Path>, String> {
+        if self.nested == 0 {
+            return Ok(None);
+        }
+        if self.nested != self.nested_done {
+            return Err("could not verify all nested compiler observations".into());
+        }
+        let Some(dir) = self.scratch.as_deref() else {
+            return Ok(None);
+        };
+        let access = report
+            .paths
+            .get(dir)
+            .ok_or("nested target creation was not observed")?;
+        if access.kind != Kind::Absent
+            || !access.written
+            || !access.removed
+            || access.link.is_some()
+            || !matches!(dir.symlink_metadata(), Err(e) if e.kind()==io::ErrorKind::NotFound)
+        {
+            return Err(
+                "the nested Cargo target was not created and removed within this script".into(),
+            );
+        }
+        Ok(Some(dir))
     }
 
     pub(super) fn inherited(&self, env: &Env) -> bool {
@@ -718,6 +801,12 @@ pub fn record(
         return Err(why.clone());
     }
     if let Some(source) = &children.separate_compilation {
+        if children.nested > 0 {
+            return Err(format!(
+                "nested Cargo did not use a single temporary target under OUT_DIR, reused {} of {} compiler requests",
+                children.nested_hits, children.nested
+            ));
+        }
         return Err(format!(
             "its Cargo started a compiler for {} whose inputs only the whole build knows",
             source.display()
@@ -748,6 +837,19 @@ pub fn record(
     let Some(out_dir) = out_dir_of(req) else {
         return Err("OUT_DIR is not set".into());
     };
+    let temporary = children.temporary(report)?;
+    let internal = |path: &Path| temporary.is_some_and(|dir| path.starts_with(dir));
+    let mut nested_env = children.nested_env.clone();
+    if let Some(dir) = temporary {
+        let names = report
+            .nested_runs
+            .as_ref()
+            .and_then(|r| r.verified(dir, report))
+            .ok_or_else(|| {
+                "nested Cargo's script runs or links could not be verified".to_string()
+            })?;
+        nested_env.extend(names);
+    }
     let canon_out = fs::canonicalize(&out_dir).ok();
     let in_out_dir = |path: &Path| -> bool {
         path.starts_with(&out_dir)
@@ -781,6 +883,10 @@ pub fn record(
     let mut child_which: HashSet<Vec<u8>> = HashSet::new();
     let mut child_pins: BTreeSet<Place> = BTreeSet::new();
     let mut prior_absence = HashSet::new();
+    if let Some(dir) = temporary {
+        let (root, rel) = roots.split(dir);
+        prior_absence.insert((root, rel.to_owned()));
+    }
     let mut repopulated = HashMap::new();
     let mut scratch_outputs = HashSet::new();
     struct Writers<'a> {
@@ -801,6 +907,9 @@ pub fn record(
             let Some(abs) = child_roots.join(out.root, &out.path) else {
                 return Err("child compiler output could not be located".into());
             };
+            if internal(&abs) && !crate::mount::has_parent(&abs) {
+                continue;
+            }
             let (r, rel) = roots.split(&abs);
             let place = (r, rel.to_owned());
             // Keep the first tool's input. A later tool can only
@@ -896,6 +1005,12 @@ pub fn record(
             let Some(abs) = child_roots.join(input.root, &input.path) else {
                 return Err("child compiler input could not be located".into());
             };
+            if internal(&abs) {
+                if input.link.is_some() || crate::mount::has_parent(&abs) {
+                    return Err("ambiguous nested input".into());
+                }
+                continue;
+            }
             let (root, rel) = if input.root == roots::ORIGINAL {
                 (roots::ORIGINAL, abs.as_path())
             } else {
@@ -1106,7 +1221,9 @@ pub fn record(
     let mut paths: Vec<_> = report
         .paths
         .iter()
-        .filter(|(path, access)| !command::cargo_lock_or_cache(path, access, &report.paths))
+        .filter(|(path, access)| {
+            !internal(path) && !command::cargo_lock_or_cache(path, access, &report.paths)
+        })
         .collect();
     paths.sort_by_key(|(path, _)| *path);
 
@@ -1500,6 +1617,10 @@ pub fn record(
     // declares it needs the string, even when the same libraries load.
     let lib_var = crate::manifest::LIBRARY_PATH;
     let mut watched = command::script_env_deps(stdout);
+    if !nested_env.is_empty() {
+        nested_env.extend(watched);
+        watched = nested_env.into_iter().collect();
+    }
     manifest.loader_only = !watched.iter().any(|n| n == lib_var);
     if manifest.loader_only {
         watched.push(lib_var.to_vec());
@@ -1844,6 +1965,11 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
             crate::managed::launch::Changes::read(&mut r)?.apply(&mut vars);
             let recipe = r.digest()?;
             crate::managed::environment::receive(&mut r, &vars)?;
+            let sessions = r.optional()?.map(|location| {
+                std::sync::Arc::new(crate::managed::Sessions::nested(PathBuf::from(os(
+                    location,
+                ))))
+            });
             vars.insert("JATO_SESSION".into(), socket);
             let req = ScriptRequest {
                 cwd: env::current_dir()?,
@@ -1855,13 +1981,19 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 target: roots::Root::target(&target),
                 work: work.as_deref().and_then(roots::Root::new),
             };
-            let Some((code, result)) = crate::session::managed_script(&req, &roots, &dir, &recipe)?
+            let Some((code, result)) =
+                crate::session::managed_script(&req, &roots, &dir, &recipe, sessions.clone())?
             else {
                 return direct();
             };
             let mut w = Writer(Vec::new());
             w.0.push(result.is_ok().into());
             w.bytes(result.unwrap_or_else(|why| why).as_bytes());
+            let updates = sessions
+                .as_ref()
+                .filter(|_| code == 0)
+                .and_then(|s| s.updates());
+            w.optional(updates.as_deref());
             let _ = wire::send(&mut stream, &w.0);
             Ok(code)
         }
