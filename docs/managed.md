@@ -556,7 +556,10 @@ out recording the build.
 
 Each Cargo process uses a leased Jato executable so an installation
 cannot change its helpers mid-build. On a whole-build miss, dev checks
-up to eight recent images of the same installation. Only Jato's own
+up to eight recently installed images and eight recently used images
+of the same installation, skipping duplicates. Renewing old leases
+leaves the most recent installation in the search. These dates only
+order the search. The same checks apply to each record. Only Jato's own
 `RUSTC_WRAPPER` name can differ in this lookup. Jato holds a lease on
 each matching prior image and verifies the record against the original
 command key and the current inputs. It never starts the older Jato.
@@ -581,8 +584,8 @@ still examines compatible earlier records. A warm current match incurs
 no extra search. Build scripts compiled before the native tool observer require a new link
 input when that observer is enabled.
 
-For a script already compiled with the observer, Jato can look up records
-from an earlier installed image. It checks the image lease and the names
+For a script already compiled with the observer, Jato searches the same
+two sets of images. It checks the image lease and the names
 and destinations of the native tool links. A matching script still has
 to pass the checks for its current inputs, environment declarations and
 outputs. A verified record can then use the current key without copying

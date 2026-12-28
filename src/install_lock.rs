@@ -95,6 +95,7 @@ mod linux {
     use std::fs::{self, Metadata, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::os::unix::process::CommandExt;
+    use std::time::SystemTime;
 
     fn id(meta: &Metadata) -> (u64, u64) {
         (meta.dev(), meta.ino())
@@ -145,16 +146,18 @@ mod linux {
         (meta.uid() == unsafe { libc::geteuid() }).then_some(meta)
     }
 
-    fn private(dir: &Path) -> bool {
-        owned(dir).is_some_and(|m| m.is_dir() && m.mode() & 0o077 == 0)
+    fn private(dir: &Path) -> Option<Metadata> {
+        owned(dir).filter(|m| m.is_dir() && m.mode() & 0o077 == 0)
     }
 
-    fn source(dir: &Path) -> Option<PathBuf> {
+    fn source(dir: &Path) -> Option<(PathBuf, SystemTime)> {
+        let pinned = private(dir)?.modified().ok()?;
         let link = dir.join("source");
-        if !private(dir) || !owned(&link)?.is_symlink() {
+        if !owned(&link)?.is_symlink() {
             return None;
         }
-        fs::read_link(link).ok().filter(|p| p.is_absolute())
+        let path = fs::read_link(link).ok()?;
+        path.is_absolute().then_some((path, pinned))
     }
 
     // An old spelling can identify a previous compiler invocation. Only
@@ -175,10 +178,10 @@ mod linux {
         fn for_image(image: &'static Path, lease: (u64, u64)) -> Option<Images<'static>> {
             let dir = image.parent()?;
             let root = dir.parent()?;
-            let public = source(dir)?;
+            let (public, _) = source(dir)?;
             let installed = crate::roots::startup_jato_paths().first()?;
             let running = id(&fs::metadata("/proc/self/exe").ok()?);
-            if !private(root)
+            if private(root).is_none()
                 || (installed != image && installed != &public)
                 || id(&owned(image)?) != running
             {
@@ -192,7 +195,7 @@ mod linux {
             })
         }
 
-        fn check(&self, image: &Path) -> Option<Metadata> {
+        fn check(&self, image: &Path) -> Option<(Metadata, SystemTime)> {
             let dir = image.parent()?;
             let name = dir.file_name()?.to_str()?;
             let (dev, ino) = name.split_once('-')?;
@@ -202,8 +205,11 @@ mod linux {
                 || name != format!("{dev:x}-{ino:x}")
                 || dir.parent()? != self.root
                 || !image.ends_with("jato")
-                || source(dir)? != self.public
             {
+                return None;
+            }
+            let (public, pinned) = source(dir)?;
+            if public != self.public {
                 return None;
             }
             // A hard link proves its original identity. An EXDEV copy's
@@ -213,29 +219,45 @@ mod linux {
                 return None;
             }
             let lease = owned(&dir.join("lease"))?;
-            (lease.is_file() && lease.nlink() == 1 && id(&lease) != self.lease).then_some(lease)
+            (lease.is_file() && lease.nlink() == 1 && id(&lease) != self.lease)
+                .then_some((lease, pinned))
         }
 
         fn recent(&self) -> Vec<PathBuf> {
             let Ok(entries) = fs::read_dir(self.root) else {
                 return Vec::new();
             };
-            let mut found = Vec::new();
+            // An upgrade lookup can renew several old leases. That must
+            // not push the last installation out of the search. Pinning
+            // creates the directory entries, renewing only touches the
+            // lease file. Both times rank candidates, neither proves a hit.
+            let mut pinned = Vec::new();
+            let mut used = Vec::new();
             for entry in entries.take(4096).flatten() {
                 let image = entry.path().join("jato");
-                if let Some(time) = self.check(&image).and_then(|m| m.modified().ok())
-                    && !found.iter().any(|(_, p)| p == &image)
-                {
-                    found.push((time, image));
-                    found.sort_unstable_by(|a, b| b.cmp(a));
-                    found.truncate(8);
+                let Some((lease, installed)) = self.check(&image) else {
+                    continue;
+                };
+                for (list, time) in [
+                    (&mut pinned, installed),
+                    (&mut used, lease.modified().unwrap_or(installed)),
+                ] {
+                    list.push((time, image.clone()));
+                    list.sort_unstable_by(|a, b| b.cmp(a));
+                    list.truncate(8);
                 }
             }
-            found.into_iter().map(|(_, image)| image).collect()
+            let mut found = Vec::new();
+            for (_, image) in pinned.into_iter().chain(used) {
+                if !found.contains(&image) {
+                    found.push(image);
+                }
+            }
+            found
         }
 
         fn hold(&self, image: &Path) -> Option<File> {
-            let before = self.check(image)?;
+            let (before, _) = self.check(image)?;
             // Pin the name with O_PATH before opening a lock descriptor.
             // Even if a name was swapped, closing an O_PATH descriptor
             // cannot release the running process's POSIX lease.
@@ -256,7 +278,7 @@ mod linux {
             crate::ofd_lock::fcntl_ofd_type(&file, libc::F_OFD_SETLK, libc::F_RDLCK as _, 0)
                 .ok()?;
             let held = file.metadata().ok()?;
-            if id(&held) != id(&self.check(image)?) {
+            if id(&held) != id(&self.check(image)?.0) {
                 return None;
             }
             renew(&file, &held);
@@ -419,14 +441,17 @@ mod linux {
         let root = tmp.path().join("images");
         let public = tmp.path().join("installed");
         let mut paths = Vec::new();
-        for age in 0..11 {
+        for age in 0..21 {
             fs::write(&public, b"program").unwrap();
             fs::set_permissions(&public, Permissions::from_mode(0o700)).unwrap();
             let (path, lease) = pin(&root, &public, &public.metadata().unwrap()).unwrap();
             symlink(&public, path.with_file_name("source")).unwrap();
-            lease
-                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age))
+            let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(age);
+            File::open(path.parent().unwrap())
+                .unwrap()
+                .set_modified(when)
                 .unwrap();
+            lease.set_modified(when).unwrap();
             paths.push(path);
             fs::remove_file(&public).unwrap();
         }
@@ -440,6 +465,15 @@ mod linux {
         assert!(images.hold(&current).is_none());
         paths.reverse();
         assert_eq!(images.recent(), paths[..8]);
+        // Simulate another checkout reusing eight earlier images.
+        // The most recent install still has to be reachable as well.
+        for (i, path) in paths.iter().rev().take(8).enumerate() {
+            File::open(path.with_file_name("lease"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(50 + i as u64))
+                .unwrap();
+        }
+        assert_eq!(images.recent(), [&paths[..8], &paths[12..]].concat());
         let old = &paths[0];
         let held = images.hold(old).unwrap();
         let writer = File::options()

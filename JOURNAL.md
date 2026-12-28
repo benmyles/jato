@@ -1,5 +1,28 @@
 # Work journal
 
+## 2026-12-28 · Live tests and upgrade lookups
+
+Five private PTYs started forty shell and move commands and made 8,000
+file probes. On e4811af the workload took 0.30–0.59 s under Jato and
+0.044 s with Jato disabled. Cargo's children inherited the observer.
+`JATO_OBSERVE=compilers` on a live Cargo action keeps the compiler
+supervisor and leaves freshness to Cargo. A test and its subprocess
+retained the caller's seccomp and privilege settings. The live pass ran
+the doctest, reused a warm target and hit the compiler cache after the
+target was removed. A deliberate test failure still returned 101.
+An optimized two-package workspace ran both doctest suites without a
+package rebuild. A subsequent default command caught a backdated edit.
+
+Renewing eight older leases hid the latest build script record on
+e4811af. One unchanged script reported an archive change against an
+older record. Another reported different wrapper paths. Both hit
+after the lookup considered recent installations independently of
+lease renewals. Editing the archive and changing the job count still
+reran the script. The recipe keys and recorded input checks are unchanged.
+Parallel fixtures now share the Cargo tests' bounded retry for a copied
+executable that Linux still sees open for writing. Only a launch refused
+with `ETXTBSY` can retry.
+
 ## 2026-12-28 · External directory misses
 
 A private clang-sys 1.9.1 script listed both the directory named by
