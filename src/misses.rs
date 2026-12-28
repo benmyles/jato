@@ -43,6 +43,13 @@ const MAX_SHELL_BYTES: usize = 64 << 10;
 const MAX_SHELL_KEYS: usize = 512;
 type ShellValues = BTreeMap<String, u64>;
 
+// The old map left out Jato and Cargo controls. Use a distinct encoding
+// in the same file so their first appearance is never reported as a change.
+#[derive(Serialize, Deserialize)]
+struct ShellSnapshot<T> {
+    ambient: T,
+}
+
 struct Shell {
     path: PathBuf,
     quiet: bool,
@@ -94,11 +101,12 @@ impl Drop for Shell {
 }
 
 fn shell_change(path: &Path, now: &ShellValues, quiet: bool, hit: bool) -> Option<String> {
-    let before: Option<ShellValues> = read_history(path, MAX_SHELL_BYTES);
+    let before = read_history::<ShellSnapshot<ShellValues>>(path, MAX_SHELL_BYTES)
+        .map(|snapshot| snapshot.ambient);
     if before.as_ref() == Some(now) {
         return None;
     }
-    let _ = write_history(path, now, MAX_SHELL_BYTES);
+    let _ = write_history(path, &ShellSnapshot { ambient: now }, MAX_SHELL_BYTES);
     if quiet || !hit {
         return None;
     }
@@ -517,7 +525,7 @@ impl Inputs {
 struct History {
     // Earlier snapshots included every shell variable. A name omitted
     // by the new policy is not evidence that the user's shell changed.
-    #[serde(rename = "project_environment")]
+    #[serde(rename = "build_environment")]
     common: Variables,
     units: BTreeMap<u64, Inputs>,
     #[serde(skip)]
@@ -657,6 +665,8 @@ mod tests {
             ]
             .into(),
         );
+        let earlier = ShellValues::new();
+        write_history(&path, &earlier, MAX_SHELL_BYTES).unwrap();
         assert!(shell_change(&path, &first, false, true).is_none());
         let original = File::open(&path).unwrap();
         assert!(shell_change(&path, &first, false, true).is_none());

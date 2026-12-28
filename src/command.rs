@@ -1116,7 +1116,7 @@ pub struct Job {
     /// The former dev encoding of this same launch, before the observer
     /// added its constant JATO_OBSERVED=1. Read only, never for publishing.
     pub(crate) earlier_live: Option<Digest>,
-    earlier_env: std::sync::OnceLock<[Option<Digest>; 2]>,
+    earlier_env: std::sync::OnceLock<[Option<Digest>; 3]>,
     /// Whether the compiler is told to write the roots' aliases in place of
     /// their real locations.
     remap: bool,
@@ -2085,17 +2085,19 @@ impl Job {
         Some(self.exact_prefix(umask())?.literal(self))
     }
 
+    // The launch selector also probes temporary environments. Only cache
+    // these keys for the final request. A current hit needs none of them.
+    pub(crate) fn previous_env_recipes(&self) -> [Option<Digest>; 3] {
+        self.exact_prefix(umask())
+            .map(|p| p.earlier_units(self))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn earlier_recipes(&self) -> impl Iterator<Item = Digest> + '_ {
         self.earlier_live.into_iter().chain(
-            std::iter::once_with(|| {
-                *self.earlier_env.get_or_init(|| {
-                    self.exact_prefix(umask())
-                        .map(|prefix| prefix.earlier_units(self))
-                        .unwrap_or_default()
-                })
-            })
-            .flatten()
-            .flatten(),
+            std::iter::once_with(|| *self.earlier_env.get_or_init(|| self.previous_env_recipes()))
+                .flatten()
+                .flatten(),
         )
     }
 

@@ -112,7 +112,9 @@ fn replacing_jato_keeps_live_compiler_records_and_sessions() {
         (line, stderr)
     };
     let current = Path::new(env!("CARGO_BIN_EXE_jato"));
-    let earlier = std::env::var_os("JATO_TEST_DEV_EARLIER").map(PathBuf::from);
+    let earlier = std::env::var_os("JATO_TEST_DEV_EARLIER")
+        .or_else(|| std::env::var_os("JATO_TEST_CONTROLS_EARLIER"))
+        .map(PathBuf::from);
     replace(root, earlier.as_deref().unwrap_or(current));
     let (before, _) = test(false, "initial");
     replace(root, current);
@@ -170,8 +172,12 @@ fn replacing_jato_rechecks_the_whole_compile_only_test_build() {
         .env("CARGO_HOME", root.join("cargo"))
         .env("CARGO_TARGET_DIR", root.join("target"))
         .args(["generate-lockfile", "--offline"]));
-    let build = || {
-        run(installed(root).env("JATO_WHOLE_BUILDS", "1").args([
+    let build = |resized| {
+        let mut cmd = installed(root);
+        if resized {
+            cmd.env("JATO_MAX_SIZE", "200GiB");
+        }
+        run(cmd.env("JATO_WHOLE_BUILDS", "1").args([
             "test",
             "--locked",
             "--no-run",
@@ -181,22 +187,23 @@ fn replacing_jato_rechecks_the_whole_compile_only_test_build() {
         .1
     };
     replace(root, earlier.as_deref().unwrap_or(current));
-    let first = build();
+    let first = build(false);
     assert!(first.contains("[cargo] stored"), "{first}");
     replace(root, current);
-    let restored = build();
+    let restored = build(true);
     assert!(
         restored.contains("[cargo] hit") && !restored.contains("[rustc]"),
         "{restored}"
     );
+    assert!(!restored.contains("JATO_ASYNC_RECORD"), "{restored}");
 
     // The script read this file without naming it in a rerun directive.
     fs::write(&flag, "watch").unwrap();
-    let edit = build();
+    let edit = build(true);
     assert!(miss(&edit, "cargo").contains("flag"), "{edit}");
     assert!(edit.contains("[cargo] stored"), "{edit}");
     replace(root, current);
-    let watched = build();
+    let watched = build(true);
     assert!(
         miss(&watched, "cargo").contains("RUSTC_WRAPPER"),
         "{watched}"
@@ -496,6 +503,43 @@ fn test_history_setting_keeps_example_probes_and_compile_only_builds() {
     );
     let (_, repeat) = run(&mut tests("repeat"));
     assert!(repeat.contains("[cargo] hit"), "{repeat}");
+    let (_, resized) = run(tests("repeat")
+        .env("JATO_MAX_SIZE", "200GiB")
+        .env("JATO_MIN_FREE", "4GiB")
+        .env("JATO_STORAGE", "packed")
+        .env("JATO_JOBS", "2")
+        .env("CARGO_CACHE_RUSTC_INFO", "0")
+        .env("CARGO_TERM_PROGRESS_WIDTH", "79")
+        .env("CARGO_NET_RETRY", "2")
+        .env("RUSTUP_TOOLCHAIN_SOURCE", "override"));
+    assert!(resized.contains("[cargo] hit"), "{resized}");
+}
+
+#[test]
+fn a_project_can_depend_on_the_cache_budget() {
+    let temp = project(r#"pub const LIMIT: Option<&str> = option_env!("JATO_MAX_SIZE");"#);
+    let root = temp.path();
+    let check = |size: &str| {
+        let mut cmd = dev(root);
+        cmd.env("JATO_MAX_SIZE", size)
+            .env("JATO_LOG", "debug")
+            .arg("check");
+        cmd
+    };
+    run(&mut check("100GiB"));
+    let (_, changed) = run(&mut check("200GiB"));
+    assert!(
+        miss(&changed, "sample").contains("JATO_MAX_SIZE"),
+        "{changed}"
+    );
+    assert!(changed.contains("[rustc] hit"), "{changed}");
+
+    // Without a macro or a project declaration, resizing the store
+    // preserves the unit.
+    fs::write(root.join("project/src/lib.rs"), "pub fn f() {}").unwrap();
+    run(&mut check("200GiB"));
+    let (_, warm) = run(&mut check("100GiB"));
+    assert!(warm.contains("[sample] hit"), "{warm}");
 }
 
 #[cfg(target_env = "gnu")]
@@ -539,7 +583,8 @@ fn a_build_script_can_compile_differently_as_a_dependency() {
         trace
     };
     let earlier = std::env::var_os("JATO_TEST_DEV_EARLIER");
-    if let Some(path) = &earlier {
+    let controls = std::env::var_os("JATO_TEST_CONTROLS_EARLIER");
+    if let Some(path) = earlier.as_ref().or(controls.as_ref()) {
         replace(root, Path::new(path));
         check(true);
         check(false);
@@ -547,6 +592,15 @@ fn a_build_script_can_compile_differently_as_a_dependency() {
     replace(root, Path::new(env!("CARGO_BIN_EXE_jato")));
     for primary in [true, false] {
         let trace = check(primary);
+        if earlier.is_none() && controls.is_some() {
+            // The newer baseline already links the script observer. Both
+            // roles must upgrade without a relink or a script rerun.
+            for name in ["build_script_build", "script:leaf", "leaf", "sample"] {
+                assert!(trace.contains(&format!("[{name}] hit")), "{trace}");
+                assert!(!trace.contains(&format!("[{name}] miss:")), "{trace}");
+            }
+            continue;
+        }
         let reason = miss(&trace, "build_script_build");
         if earlier.is_some() {
             assert!(reason.contains("new build-script link input"), "{trace}");
@@ -599,10 +653,23 @@ fn main() {
     assert!(stdout.contains("ran live first"), "{stdout}");
     miss(&cold, "script:sample");
     miss(&cold, "cc probe.c");
-    let (_, repeat) = run(test("two", "first").env("JATO_LOG", "debug"));
-    assert!(repeat.contains("[script:sample] hit"), "{repeat}");
+    let (_, repeat) = run(test("two", "first")
+        .env("JATO_MAX_SIZE", "200GiB")
+        .env("JATO_MEMORY", "64MiB")
+        .env("JATO_WHOLE_BUILDS", "1")
+        .env("CARGO_HTTP_TIMEOUT", "15")
+        .env("RUST_RECURSION_COUNT", "1")
+        .env("JATO_LOG", "debug"));
+    for name in ["rustc", "build_script_build", "script:sample", "sample"] {
+        assert!(repeat.contains(&format!("[{name}] hit")), "{repeat}");
+        assert!(!repeat.contains(&format!("[{name}] miss:")), "{repeat}");
+    }
     assert!(!repeat.contains("[cc probe.c] miss:"), "{repeat}");
-    let (stdout, setting) = run(test("two", "second").env("JATO_LOG", "debug"));
+    // Rerun the script for a real project change. The new cache budget
+    // should still let it reuse the unchanged native compilation.
+    let (stdout, setting) = run(test("two", "second")
+        .env("JATO_MAX_SIZE", "150GiB")
+        .env("JATO_LOG", "debug"));
     assert!(stdout.contains("ran live second"), "{stdout}");
     assert!(
         miss(&setting, "script:sample").contains("PROJECT_SETTING"),

@@ -91,12 +91,15 @@ impl Prefix {
         self.with_environment(job, None, Policy::Project)
     }
 
-    pub(crate) fn earlier_units(self, job: &Job) -> [Option<Digest>; 2] {
+    pub(crate) fn earlier_units(self, job: &Job) -> [Option<Digest>; 3] {
         let budget = inherited_budget(&job.request.env).then(|| {
             self.clone()
                 .with_environment(job, None, Policy::WithBudgets)
         });
-        [budget, Some(self.literal(job))]
+        let controls = self
+            .clone()
+            .with_environment(job, None, Policy::WithControls);
+        [Some(controls), budget, Some(self.literal(job))]
     }
 
     pub(crate) fn literal(self, job: &Job) -> Digest {
@@ -148,6 +151,7 @@ impl Prefix {
                     .with_environment(job, Some(path.as_os_str()), policy)
             };
             earlier.push((path.clone(), key(Policy::Project)));
+            earlier.push((path.clone(), key(Policy::WithControls)));
             if budget {
                 earlier.push((path.clone(), key(Policy::WithBudgets)));
             }

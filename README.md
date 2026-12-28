@@ -288,11 +288,15 @@ current interface.
 
 Use a private cache on local storage. Its default location is
 `$XDG_CACHE_HOME/jato`, usually `~/.cache/jato`. Set `JATO_CACHE_DIR`
-to choose another directory and `JATO_MAX_SIZE` to set a cache budget.
-The default is 10% of the filesystem size, with a minimum of 10 GiB
-and a maximum of 100 GiB. This budget covers the shared object store.
-Use `JATO_MIN_FREE` to reserve free disk space. Changing either inherited
-setting preserves dev cache hits unless the project depends on it.
+to choose another directory. By default Jato lets the shared object
+store use up to 25% of the filesystem and aims to keep 25% available.
+The minimum budget is 10 GiB. Jato counts existing cache entries
+toward the budget and checks available space as it stores new results.
+
+Set `JATO_MAX_SIZE=200GiB`, for example, to choose a fixed size limit.
+Use the same setting for commands sharing a cache. Changing it preserves
+ordinary dev cache hits. See [cache limits](docs/managed.md#shared-cache-limits)
+for the free-space safeguard and how Jato counts cloned files.
 The checkout's incremental sessions have a separate limit. A capacity
 miss means a result for that command was evicted. Its inputs could
 also have changed since then.

@@ -1,5 +1,29 @@
 # Work journal
 
+## 2026-12-28 · Shared cache limits and dev inputs
+
+On 6fb362a, setting only `JATO_MAX_SIZE=200GiB` missed a warm build,
+rustc probes, a script and its C compilation. Dev had keyed operational
+controls by prefix. A private upgrade with the larger budget now hits
+that build. Changing to 150 GiB and back to the default kept previous
+test passes. A source edit reused the rustc session. A changed script
+input ran the script again and reused its native object. Explicit
+inputs through `option_env!`, `rerun-if-env-changed` and `JATO_KEY_ENV`
+still invalidated the corresponding results.
+
+The automatic object budget uses the indexed byte count and available
+filesystem space. It caps the store at a quarter of the filesystem
+and aims to leave a quarter available, with a 10 GiB minimum budget.
+Workers share the opening limit. Publication checks disk pressure
+again. Synthetic index rows exercised a 101 GiB cache under two levels
+of disk pressure without writing large objects.
+
+Both package roles hit across the upgrade from 6fb362a. A second
+upgrade from e72d6b5 kept the whole build, script and compiler hits.
+The first run with the new shell comparison establishes a baseline
+so newly ignored controls do not appear to have changed. Seed
+28193524 matched Cargo on 51 commands.
+
 ## 2026-12-28 · A terminal run followed by piped tests
 
 Cargo added only `--diagnostic-width=80` to the shared library's

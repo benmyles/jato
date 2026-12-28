@@ -71,9 +71,13 @@ remaining space. Look for `discarded test compiler session` with
 `JATO_LOG=debug`. If the checkout needs more than the default 2 GiB,
 export `JATO_TARGET_INCREMENTAL_MAX_BYTES` before starting Jato for
 each dev command in that checkout. Cargo's `[env]` cannot set this limit.
-Lowering it can remove sessions immediately. The shared cache uses
-`JATO_MAX_SIZE` and `JATO_MIN_FREE`. Changing these inherited limits
-preserves ordinary dev cache hits.
+Lowering it can remove sessions immediately.
+
+The shared object cache has a separate budget. By default Jato allows
+up to 25% of its filesystem and aims to keep 25% available, with a
+10 GiB minimum budget. Use consistent `JATO_MAX_SIZE` and `JATO_MIN_FREE`
+settings across agents when the user chooses a custom limit. Adjusting
+storage limits preserves ordinary dev cache hits.
 
 For a launcher that needs persistent programs, check that `jato --help`
 lists `--export-executables`. Use that option without `--message-format`.
@@ -133,8 +137,9 @@ Jato waits if that archive alone prevents a hit. A changed `.rmeta`
 can require a consumer rebuild even while the archive is still pending.
 
 **Dev ignores inherited shell variables in cache keys by default.**
-This includes scripts, compilers and cached test passes. Cargo-generated
-settings, toolchain settings, Cargo `[env]`, compiler environment
+This includes Jato's storage and reporting controls, Cargo progress
+settings and rustup launch metadata. Cargo-generated settings,
+toolchain settings, Cargo `[env]`, compiler environment
 dependencies and `cargo:rerun-if-env-changed` still count. For other
 inputs that affect builds, use `JATO_KEY_ENV=APP_MODE,REGION`
 consistently. Without a declaration a hit can reuse an old result despite

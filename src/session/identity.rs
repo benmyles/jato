@@ -205,7 +205,15 @@ fn choose_nested(
     current: &Path,
     directory: Option<&Path>,
 ) -> Option<Previous> {
-    let known = |job: &Job| store.candidates(&job.recipe()).is_ok_and(|c| !c.is_empty());
+    let known = |job: &Job| {
+        let present = |key| store.candidates(&key).is_ok_and(|c| !c.is_empty());
+        present(job.recipe())
+            || job
+                .previous_env_recipes()
+                .into_iter()
+                .flatten()
+                .any(present)
+    };
     if known(job) {
         return None;
     }
@@ -243,7 +251,13 @@ fn choose_nested(
 // No helper is launched by discovering another executable on disk.
 fn choose(job: &mut Job, store: &Store, can_supply: bool) -> Option<Previous> {
     let present = |key| store.candidates(&key).is_ok_and(|v| !v.is_empty());
-    if present(job.recipe()) || job.literal_recipe().is_some_and(present) {
+    if present(job.recipe())
+        || job
+            .previous_env_recipes()
+            .into_iter()
+            .flatten()
+            .any(present)
+    {
         return None;
     }
     let original = job.request.env.clone();
@@ -279,7 +293,11 @@ fn choose(job: &mut Job, store: &Store, can_supply: bool) -> Option<Previous> {
                     job.request.env.insert(SCRIPTS.into(), "0".into());
                 }
                 if (present(job.recipe())
-                    || job.literal_recipe().is_some_and(present)
+                    || job
+                        .previous_env_recipes()
+                        .into_iter()
+                        .flatten()
+                        .any(present)
                     || scripts_off && earlier(job).is_some_and(present))
                     && let Some(lease) = install_lock::hold_previous(path)
                 {

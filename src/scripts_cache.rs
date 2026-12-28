@@ -642,6 +642,7 @@ pub(crate) fn upgrade(
         let runner = crate::test_history::runner_name();
         for (policy, with_runner) in [
             (Policy::Project, false),
+            (Policy::WithControls, false),
             (Policy::WithBudgets, false),
             (Policy::Literal, false),
             (Policy::Literal, true),

@@ -13,6 +13,7 @@ records measurements and reproducible seeds.
 - [x] Keep dev results across shared cache budget changes and verify earlier records with the same limits on upgrade.
 - [x] Reuse dev compilations across terminal widths and pipes. Check compiler arguments with a macro and a custom driver.
 - [x] Preserve completed test compiler work across failing edits within the checkout limit. Exercise changing that limit on warm builds and test passes.
+- [x] Size the shared cache by filesystem capacity and available space. Preserve dev hits across changes to operational settings and check declared inputs.
 - [x] Exercise NASM includes, C headers, script replay and native hits across package selections and agent calls.
 - [x] Compare GCC and NASM objects after Cargo changes the output directory and encoded Rust flags. Keep environment-dependent NASM results exact.
 - [ ] Measure eligibility on more compiler installations and investigate Clang and additional object formats.

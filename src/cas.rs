@@ -191,7 +191,9 @@ impl SharedStamps {
 /// archives so they never collide with raw file digests in `stamps`.
 pub const RLIB_STAMP_BIT: u64 = 1 << 62;
 
-/// Floor below which filesystem headroom protection will not evict the cache.
+/// The automatic object budget always allows at least this much.
+const MIN_BUDGET: u64 = 10 << 30;
+/// Floor for the separate free-space safeguard on custom budgets.
 const HEADROOM_MIN_KEEP: u64 = 1 << 30;
 /// Default age grace (seconds) before inline stray-object cleanup unlinks an
 /// unreferenced file under `objects/`, protecting in-flight writers or upgrades.
@@ -1016,22 +1018,19 @@ fn headroom_deficit(configured: Option<u64>, space: impl FnOnce() -> Option<(u64
 
 /// Whether the configured free space is still available on this
 /// filesystem. Keep an unknown reading distinct from a zero deficit.
-#[allow(clippy::unnecessary_cast)]
 pub(crate) fn filesystem_deficit(dir: &Path) -> Option<u64> {
-    let configured = env::var("JATO_MIN_FREE")
-        .ok()
-        .and_then(|raw| parse_size(&raw).ok());
+    let configured = minimum_free();
     if configured == Some(0) {
         return Some(0);
     }
-    let info = filesystem(dir)?;
-    let block = info.f_bsize as u64;
-    Some(headroom_deficit(configured, || {
-        Some((
-            (info.f_blocks as u64).saturating_mul(block),
-            (info.f_bavail as u64).saturating_mul(block),
-        ))
-    }))
+    let space = filesystem_room(dir)?;
+    Some(headroom_deficit(configured, || Some(space)))
+}
+
+fn minimum_free() -> Option<u64> {
+    env::var("JATO_MIN_FREE")
+        .ok()
+        .and_then(|raw| parse_size(&raw).ok())
 }
 
 /// How long the attic's results of one command line are gone through: a
@@ -1071,14 +1070,17 @@ struct Source<'a> {
 }
 
 /// How much room a directory's filesystem has in all, and how much is free.
-#[allow(clippy::unnecessary_cast)]
 pub(crate) fn filesystem_room(dir: &Path) -> Option<(u64, u64)> {
-    let info = filesystem(dir)?;
+    filesystem(dir).map(space_bytes)
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn space_bytes(info: libc::statfs) -> (u64, u64) {
     let block = info.f_bsize as u64;
-    Some((
+    (
         (info.f_blocks as u64).saturating_mul(block),
         (info.f_bavail as u64).saturating_mul(block),
-    ))
+    )
 }
 
 fn stray_grace_secs() -> u64 {
@@ -1094,17 +1096,35 @@ fn filesystem(dir: &Path) -> Option<libc::statfs> {
     (unsafe { libc::statfs(name.as_ptr(), &raw mut info) } == 0).then_some(info)
 }
 
-/// A tenth of the filesystem, between 10 and 100 GiB. Clones share their
-/// data with the target directories they came from, so most of this is not
-/// extra disk space.
-fn default_budget(dir: &Path) -> u64 {
-    const GIB: u64 = 1 << 30;
-    // The field types differ between platforms.
-    #[allow(clippy::unnecessary_cast)]
-    let total = filesystem(dir).map_or(0, |info| {
-        (info.f_blocks as u64).saturating_mul(info.f_bsize as u64)
-    });
-    (total / 10).clamp(10 * GIB, 100 * GIB)
+/// Reuse the space already charged to the cache. Only its growth
+/// competes for the space above the reserve. A shortage lowers the
+/// budget by the deficit, never below the minimum.
+fn default_budget(total: u64, available: u64, used: u64) -> u64 {
+    let quarter = total / 4;
+    let room = if available >= quarter {
+        used.saturating_add(available - quarter)
+    } else {
+        used.saturating_sub(quarter - available)
+    };
+    room.min(quarter).max(MIN_BUDGET)
+}
+
+/// All workers in a build share one admission limit, including publishers
+/// that join the same transaction. Recheck free space when publishing.
+fn opening_budget(
+    space: Option<(u64, u64)>,
+    custom_reserve: bool,
+    used: impl FnOnce() -> Option<u64>,
+) -> u64 {
+    let Some((total, available)) = space else {
+        return MIN_BUDGET;
+    };
+    let ceiling = (total / 4).max(MIN_BUDGET);
+    if custom_reserve || ceiling == MIN_BUDGET || available >= 2 * (total / 4) {
+        return ceiling;
+    }
+    // A missing usage reading must not make a busy cache look empty.
+    used().map_or(ceiling, |bytes| default_budget(total, available, bytes))
 }
 
 #[derive(Serialize)]
@@ -1608,6 +1628,7 @@ pub struct Store {
     pub dir: PathBuf,
     objects: Arc<Directory>,
     env_limit: Option<u64>,
+    opening_budget: u64,
     env_memory: Option<u64>,
     /// Whether restored bytes are read back and compared with their digest.
     verify: bool,
@@ -2854,22 +2875,21 @@ impl Store {
             .filter(|s| !s.trim().is_empty())
             .map(|s| parse_size(&s))
             .transpose()?;
-        let mut store = match Self::at(dir.clone()) {
+        let mut store = match Self::with_limit(dir.clone(), env_limit) {
             Err(e) if damaged_index(&e) => {
                 // One process at a time, and only what is damaged still:
                 // the index another process started in its place is whole.
                 let _turn = crate::ofd_lock::OfdLock::lock(&dir, "aside", 0);
-                match Self::at(dir.clone()) {
+                match Self::with_limit(dir.clone(), env_limit) {
                     Err(e) if damaged_index(&e) => {
                         set_aside(&dir, &e);
-                        Self::at(dir)?
+                        Self::with_limit(dir, env_limit)?
                     }
                     other => other?,
                 }
             }
             other => other?,
         };
-        store.env_limit = env_limit;
         store.env_memory = env_memory;
         match env::var("JATO_STORAGE").as_deref() {
             Ok("packed") => store.force_packed = true,
@@ -2898,7 +2918,12 @@ impl Store {
         &self.tables
     }
 
+    #[cfg(test)]
     pub fn at(dir: PathBuf) -> Result<Self> {
+        Self::with_limit(dir, None)
+    }
+
+    fn with_limit(dir: PathBuf, env_limit: Option<u64>) -> Result<Self> {
         make_cache_dir(&dir)?;
         for sub in ["objects", "locks"] {
             fs::DirBuilder::new()
@@ -2917,8 +2942,21 @@ impl Store {
         // Btrfs checksums every block it returns. Elsewhere a damaged
         // object would go unnoticed unless its bytes are read back.
         const BTRFS: i64 = 0x9123_683e;
+        let filesystem = filesystem(&dir);
         #[allow(clippy::unnecessary_cast)]
-        let verify = filesystem(&dir).is_none_or(|info| info.f_type as i64 != BTRFS);
+        let verify = filesystem
+            .as_ref()
+            .is_none_or(|info| info.f_type as i64 != BTRFS);
+        let opening_budget = env_limit.unwrap_or_else(|| {
+            opening_budget(
+                filesystem.map(space_bytes),
+                minimum_free().is_some(),
+                || {
+                    let ro = env.begin_ro().ok()?;
+                    Some(index::get_counter_ro(&ro, &tables, b"bytes").ok()?.max(0) as u64)
+                },
+            )
+        });
         let mut store = Self {
             unit_reasons: None,
             env,
@@ -2926,7 +2964,8 @@ impl Store {
             stamps,
             dir,
             objects: Arc::new(objects),
-            env_limit: None,
+            env_limit,
+            opening_budget,
             env_memory: None,
             verify,
             force_packed: false,
@@ -2964,6 +3003,7 @@ impl Store {
             dir: self.dir.clone(),
             objects: self.objects.clone(),
             env_limit: self.env_limit,
+            opening_budget: self.opening_budget,
             env_memory: self.env_memory,
             verify: self.verify,
             force_packed: self.force_packed,
@@ -3860,7 +3900,7 @@ impl Store {
             &dir,
             limit,
             trim_target(limit),
-            true,
+            self.reserve(),
             time,
         )?;
         let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted.entries > 0);
@@ -3999,7 +4039,15 @@ impl Store {
     }
 
     pub fn budget(&self) -> u64 {
-        self.env_limit.unwrap_or_else(|| default_budget(&self.dir))
+        self.env_limit.unwrap_or(self.opening_budget)
+    }
+
+    fn reserve(&self) -> Reserve {
+        if self.env_limit.is_some() || minimum_free().is_some() {
+            Reserve::Configured
+        } else {
+            Reserve::Automatic(filesystem_room(&self.dir))
+        }
     }
 
     #[cfg(test)]
@@ -7694,7 +7742,7 @@ impl Store {
                 &self.dir,
                 limit,
                 trim_target(limit),
-                true,
+                self.reserve(),
                 now(),
             )?;
             *sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted.entries > 0);
@@ -8163,7 +8211,15 @@ impl Store {
         let evicted = if grouped {
             index::Removals::default()
         } else {
-            evict_with_headroom(wg, &self.tables, dir, limit, trim_target(limit), true, time)?
+            evict_with_headroom(
+                wg,
+                &self.tables,
+                dir,
+                limit,
+                trim_target(limit),
+                self.reserve(),
+                time,
+            )?
         };
         index::expire_old_ran(&mut wg.tx, &self.tables, time - index::RAN_MAX_AGE_US, 64)?;
         let sweep = if grouped || self.standalone_probe && evicted.entries == 0 {
@@ -8359,8 +8415,15 @@ impl Store {
             // object could look stray even though an abort still needs it.
             sweep_strays(&wg.tx, &self.tables, &dir)?;
             let time = now();
-            let evicted =
-                evict_with_headroom(&mut wg, &self.tables, &dir, limit, limit, false, time)?;
+            let evicted = evict_with_headroom(
+                &mut wg,
+                &self.tables,
+                &dir,
+                limit,
+                limit,
+                Reserve::Disabled,
+                time,
+            )?;
             index::expire_old_ran(
                 &mut wg.tx,
                 &self.tables,
@@ -8674,13 +8737,21 @@ pub(crate) fn trim_target(limit: u64) -> u64 {
     limit.saturating_sub(cushion)
 }
 
+#[derive(Clone, Copy)]
+enum Reserve {
+    Automatic(Option<(u64, u64)>),
+    Configured,
+    #[cfg(test)]
+    Disabled,
+}
+
 fn evict_with_headroom(
     wg: &mut WriteGuard<'_>,
     tables: &Tables,
     dir: &Path,
     limit: u64,
     target: u64,
-    enforce_headroom: bool,
+    reserve: Reserve,
     now_us: i64,
 ) -> Result<index::Removals> {
     let contended = wg.contended();
@@ -8689,16 +8760,28 @@ fn evict_with_headroom(
     let mut effective_limit = limit;
     let mut effective_target = target;
     let mut headroom = None;
-    if enforce_headroom && used > HEADROOM_MIN_KEEP {
-        let deficit = filesystem_deficit(dir);
-        headroom = Some(deficit == Some(0));
-        if let Some(deficit) = deficit.filter(|d| *d > 0) {
-            let headroom_limit = used.saturating_sub(deficit).max(HEADROOM_MIN_KEEP);
-            if headroom_limit < effective_limit {
-                effective_limit = headroom_limit;
-                effective_target = effective_target.min(trim_target(effective_limit));
+    match reserve {
+        Reserve::Automatic(space) => {
+            if let Some((total, available)) = space {
+                headroom = Some(available > total / 4);
+                effective_limit = limit.min(default_budget(total, available, used));
+                effective_target = trim_target(effective_limit).max(MIN_BUDGET);
+            } else {
+                headroom = Some(false);
             }
         }
+        Reserve::Configured if used > HEADROOM_MIN_KEEP => {
+            let deficit = filesystem_deficit(dir);
+            headroom = Some(deficit == Some(0));
+            if let Some(deficit) = deficit.filter(|d| *d > 0) {
+                let headroom_limit = used.saturating_sub(deficit).max(HEADROOM_MIN_KEEP);
+                if headroom_limit < effective_limit {
+                    effective_limit = headroom_limit;
+                    effective_target = effective_target.min(trim_target(effective_limit));
+                }
+            }
+        }
+        _ => (),
     }
     let mut evicted = index::evict_entries(
         rw,
@@ -12334,6 +12417,43 @@ mod tests {
     }
 
     #[test]
+    fn automatic_budget_caps_growth_and_keeps_a_quarter_free() {
+        const GIB: u64 = 1 << 30;
+        for (total, free, used, expected) in [
+            // A roomy large disk can pass the previous 100 GiB ceiling.
+            (2000, 1600, 0, 500),
+            (2000, 500, 160, 160),
+            (2000, 600, 60, 160),
+            (2000, 450, 210, 160),
+            (2000, 600, 480, 500),
+            (2000, 400, 50, 10),
+            (400, 150, 10, 60),
+            (80, 70, 0, 20),
+            (40, 10, 4, 10),
+            (30, 6, 0, 10),
+        ] {
+            let result =
+                opening_budget(Some((total * GIB, free * GIB)), false, || Some(used * GIB));
+            assert_eq!(
+                result,
+                expected * GIB,
+                "total={total} free={free} used={used}"
+            );
+            assert_eq!(result, default_budget(total * GIB, free * GIB, used * GIB));
+        }
+        assert_eq!(opening_budget(None, false, || unreachable!()), MIN_BUDGET);
+        assert_eq!(
+            opening_budget(Some((400 * GIB, 200 * GIB)), false, || unreachable!()),
+            100 * GIB
+        );
+        assert_eq!(
+            opening_budget(Some((400 * GIB, 20 * GIB)), true, || unreachable!()),
+            100 * GIB
+        );
+        assert_eq!(default_budget(u64::MAX, u64::MAX, u64::MAX), u64::MAX / 4);
+    }
+
+    #[test]
     fn headroom_uses_one_snapshot_or_skips_it_when_disabled() {
         const GIB: u64 = 1 << 30;
         assert_eq!(headroom_deficit(Some(0), || panic!("disabled")), 0);
@@ -13148,7 +13268,7 @@ mod tests {
                     &cache,
                     limit,
                     limit - limit / 10,
-                    false,
+                    Reserve::Disabled,
                     now(),
                 )
                 .unwrap();
@@ -14642,7 +14762,7 @@ mod tests {
                 &cache,
                 limit,
                 limit - limit / 10,
-                true,
+                Reserve::Configured,
                 now(),
             )
             .unwrap();
@@ -16326,6 +16446,28 @@ mod tests {
             wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
         }
         {
+            // The same index can simulate a change in filesystem pressure
+            // after opening. No large files, and roll back before the
+            // independent capacity trim below.
+            let mut wg = WriteGuard::begin(&store.env, &cache, "free-space-trim").unwrap();
+            let total = 800 * OBJ_BYTES;
+            for (free, low, high) in [(190, 88, 91), (0, 9, 10)] {
+                let batch = evict_with_headroom(
+                    &mut wg,
+                    tables,
+                    &cache,
+                    total / 4,
+                    trim_target(total / 4),
+                    Reserve::Automatic(Some((total, free * OBJ_BYTES))),
+                    base_time + 1_000_000_000,
+                )
+                .unwrap();
+                let after = index::usage_rw(&wg.tx, tables).unwrap();
+                assert_eq!(batch.headroom, Some(false));
+                assert!((low * OBJ_BYTES..=high * COST).contains(&after), "{after}");
+            }
+        }
+        {
             let mut wg = WriteGuard::begin(&store.env, &cache, "run-large-trim").unwrap();
             let batch = evict_with_headroom(
                 &mut wg,
@@ -16333,7 +16475,7 @@ mod tests {
                 &cache,
                 limit,
                 target,
-                false,
+                Reserve::Disabled,
                 base_time + 1_000_000_000,
             )
             .unwrap();
@@ -16544,7 +16686,8 @@ mod tests {
                     crate::remote::Backend::File(path) if path == &root.join("remote")
                 ));
             } else {
-                assert_eq!(store.budget(), default_budget(&store.dir));
+                assert!(store.env_limit.is_none());
+                assert!(store.budget() >= MIN_BUDGET);
                 assert_eq!(store.staging(true), Staging::Auto);
                 assert!(store.attic().is_none() && store.remote.is_none());
             }

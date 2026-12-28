@@ -15,24 +15,89 @@ fn budget(name: &[u8]) -> bool {
     BUDGETS.iter().any(|k| name == k.as_bytes())
 }
 
+// Classify the launcher's variables only. Cargo's own additions and
+// overrides stay visible through keyed(), including new Cargo settings.
 fn toolchain(name: &[u8]) -> bool {
-    if budget(name) {
-        return false;
+    if name.starts_with(b"JATO_") {
+        // Explicit inputs, command rewriting and build-script instrumentation.
+        // Storage, observation, scheduling and reporting are operational.
+        return matches!(
+            name,
+            b"JATO_KEY_ENV"
+                | b"JATO_REMAP"
+                | b"JATO_RELOCATE"
+                | b"JATO_CACHE_SCRIPTS"
+                | b"JATO_TOOLS"
+                | b"JATO_ACCELERATE"
+                | b"JATO_LINKER_THREADS"
+        );
     }
-    if matches!(
-        name,
-        // Storage, test history and reporting controls do not change
-        // which compilers and build scripts Cargo invokes.
-        b"JATO_TARGET_INCREMENTAL_MAX_BYTES"
-            | b"JATO_INCREMENTAL_MAX_AGE"
-            | b"JATO_SUBVOLUME"
-            | b"JATO_CACHE_TESTS"
-            | b"JATO_LOG"
-            | b"JATO_RECIPES"
-            | b"JATO_WHY_RUN"
-            | b"JATO_TEST_STATS"
-    ) {
-        return false;
+    if name.starts_with(b"CARGO_") {
+        // Keep resolution, profiles, generated package settings and output
+        // controls that affect recorded diagnostics. Progress, transport
+        // retries and Cargo's own cache management do not select a build.
+        return matches!(
+            name,
+            b"CARGO_HOME"
+                | b"CARGO_TARGET_DIR"
+                | b"CARGO_INCREMENTAL"
+                | b"CARGO_ENCODED_RUSTFLAGS"
+                | b"CARGO_ENCODED_RUSTDOCFLAGS"
+                | b"CARGO_MAKEFLAGS"
+                | b"CARGO_PRIMARY_PACKAGE"
+                | b"CARGO_CRATE_NAME"
+                | b"CARGO_BIN_NAME"
+                | b"CARGO_MANIFEST_DIR"
+                | b"CARGO_MANIFEST_PATH"
+                | b"CARGO_SBOM_PATH"
+                | b"CARGO_NET_OFFLINE"
+                | b"CARGO_LOG"
+                | b"CARGO_TERM_COLOR"
+                | b"CARGO_TERM_QUIET"
+                | b"CARGO_TERM_VERBOSE"
+                | b"CARGO_TERM_UNICODE"
+                | b"CARGO_TERM_HYPERLINKS"
+                | b"CARGO_FUTURE_INCOMPAT_REPORT_FREQUENCY"
+                | b"CARGO_REGISTRY_DEFAULT"
+                | b"CARGO_REGISTRY_INDEX"
+                | b"CARGO_PROFILE"
+                | b"CARGO_RUSTC_CURRENT_DIR"
+        ) || [
+            b"CARGO_BUILD_".as_slice(),
+            b"CARGO_TARGET_",
+            b"CARGO_CFG_",
+            b"CARGO_FEATURE_",
+            b"CARGO_PKG_",
+            b"CARGO_BIN_EXE_",
+            b"CARGO_PROFILE_",
+            b"CARGO_ALIAS_",
+            b"CARGO_UNSTABLE_",
+            b"CARGO_RESOLVER_",
+            b"CARGO_SOURCE_",
+            b"CARGO_PATCH_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+            || name.starts_with(b"CARGO_REGISTRIES_")
+                && (name.ends_with(b"_INDEX") || name.ends_with(b"_PROTOCOL"));
+    }
+    if name.starts_with(b"RUSTUP_") {
+        return matches!(
+            name,
+            b"RUSTUP_TOOLCHAIN" | b"RUSTUP_HOME" | b"RUSTUP_DIST_SERVER"
+        );
+    }
+    if name.starts_with(b"RUST_") {
+        return matches!(
+            name,
+            b"RUST_MIN_STACK"
+                | b"RUST_BACKTRACE"
+                | b"RUST_LIB_BACKTRACE"
+                | b"RUST_LOG"
+                | b"RUST_TARGET_PATH"
+                | b"RUST_PATH"
+                | b"RUST_THREADS"
+        ) || name.starts_with(b"RUST_TEST_");
     }
     if matches!(
         name,
@@ -44,11 +109,10 @@ fn toolchain(name: &[u8]) -> bool {
             | b"RUSTDOC"
             | b"RUSTC_WRAPPER"
             | b"RUSTC_WORKSPACE_WRAPPER"
-            | b"RUSTUP_HOME"
             | b"RUSTFLAGS"
             | b"RUSTDOCFLAGS"
             | b"LANGUAGE"
-    ) || [b"JATO_".as_slice(), b"CARGO_", b"LD_", b"DYLD_"]
+    ) || [b"LD_".as_slice(), b"DYLD_"]
         .iter()
         .any(|p| name.starts_with(p))
         || facts::keyed(name)
@@ -156,8 +220,29 @@ pub(crate) fn inherited_budget(env: &Env) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Policy {
     Project,
+    WithControls,
     WithBudgets,
     Literal,
+}
+
+// Before the controls were separated, these prefixes were keyed
+// even for inherited settings. Both policies are lookup-only.
+fn previously_keyed(name: &[u8]) -> bool {
+    if name.starts_with(b"JATO_") {
+        return !matches!(
+            name,
+            b"JATO_SESSION"
+                | b"JATO_TARGET_INCREMENTAL_MAX_BYTES"
+                | b"JATO_INCREMENTAL_MAX_AGE"
+                | b"JATO_SUBVOLUME"
+                | b"JATO_CACHE_TESTS"
+                | b"JATO_LOG"
+                | b"JATO_RECIPES"
+                | b"JATO_WHY_RUN"
+                | b"JATO_TEST_STATS"
+        );
+    }
+    name.starts_with(b"CARGO_") || name.starts_with(b"RUSTUP_") || name.starts_with(b"RUST_")
 }
 
 impl Policy {
@@ -165,7 +250,9 @@ impl Policy {
         env.iter().filter(move |(k, v)| {
             self == Self::Literal
                 || keyed(env, k, v)
-                || (self == Self::WithBudgets && budget(k.as_bytes()))
+                || (self != Self::Project
+                    && previously_keyed(k.as_bytes())
+                    && (self == Self::WithBudgets || !budget(k.as_bytes())))
         })
     }
 }
@@ -210,8 +297,8 @@ mod tests {
     fn shell_metadata_is_separate_from_cargo_and_toolchain_settings() {
         for name in [
             "INVOCATION_ID",
-            "CODEX_TOOL_CALL_ID",
             "ANTIGRAVITY_SOURCE_METADATA",
+            "CODEX_TOOL_CALL_ID",
             "SHLVL",
             "JATO_LOG",
             "JATO_RECIPES",
@@ -219,6 +306,24 @@ mod tests {
             "JATO_SUBVOLUME",
             "JATO_MAX_SIZE",
             "JATO_MIN_FREE",
+            "JATO_MEMORY",
+            "JATO_STAMPS_MB",
+            "JATO_STORAGE",
+            "JATO_CACHE_DIR",
+            "JATO_JOBS",
+            "JATO_WHOLE_BUILDS",
+            "JATO_OBSERVE",
+            "JATO_REMOTE_TOKEN",
+            "JATO_UNRELATED_SETTING",
+            "CARGO_CACHE_RUSTC_INFO",
+            "CARGO_NET_RETRY",
+            "CARGO_HTTP_TIMEOUT",
+            "CARGO_TERM_PROGRESS_WIDTH",
+            "CARGO_UNRELATED_SETTING",
+            "RUST_RECURSION_COUNT",
+            "RUSTUP_TOOLCHAIN_SOURCE",
+            "RUSTUP_LOG",
+            "RUST_UNRELATED_SETTING",
             "JATO_TARGET_INCREMENTAL_MAX_BYTES",
             "JATO_INCREMENTAL_MAX_AGE",
             "DYNAMIC_LABEL",
@@ -235,22 +340,36 @@ mod tests {
             "LD_LIBRARY_PATH",
             "RUSTUP_TOOLCHAIN",
             "CARGO_PROFILE_DEV_DEBUG",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "CARGO_PRIMARY_PACKAGE",
+            "CARGO_BUILD_TARGET",
+            "CARGO_NET_OFFLINE",
+            "CARGO_REGISTRIES_CRATES_IO_PROTOCOL",
+            "CARGO_FEATURE_BUILD",
             "CARGO_CFG_TARGET_OS",
             "CARGO_ENCODED_RUSTFLAGS",
             "NUM_JOBS",
             "JATO_KEY_ENV",
+            "JATO_CACHE_SCRIPTS",
+            "JATO_TOOLS",
+            "JATO_REMAP",
+            "JATO_LINKER_THREADS",
+            "RUST_MIN_STACK",
+            "RUST_TEST_THREADS",
+            "RUST_TARGET_PATH",
         ] {
             assert!(toolchain(name.as_bytes()), "{name}");
         }
         let mut shell: Env = [
             ("SETTING".into(), "same".into()),
             ("JATO_SUBVOLUME".into(), "1".into()),
+            ("JATO_MAX_SIZE".into(), "200GiB".into()),
             ("OTHER".into(), "unused".into()),
         ]
         .into();
         let mut literal = Literal::default();
         explicit(
-            "[env]\nSETTING='same'\nJATO_SUBVOLUME='1'\nLANG='C'\nPATH='/bin'",
+            "[env]\nSETTING='same'\nJATO_SUBVOLUME='1'\nJATO_MAX_SIZE='200GiB'\nLANG='C'\nPATH='/bin'",
             &mut shell,
             &mut literal,
         )

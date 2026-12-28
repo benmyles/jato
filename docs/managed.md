@@ -305,6 +305,12 @@ such as `RUSTFLAGS`, `PATH`, `CC` and `LD_PRELOAD`, and names declared
 in `JATO_KEY_ENV` remain inputs. If Jato cannot read the Cargo settings
 it keeps the full environment. Cargo mode retains its own input rules.
 
+Dev ignores inherited Jato storage, scheduling and reporting controls,
+Cargo progress settings and transport retries, and rustup launch metadata.
+It keeps settings that select build tools, dependencies, compiler and
+linker options, recorded diagnostics or test behavior. A prefix such as
+`JATO_` or `CARGO_` alone does not declare a project input.
+
 Jato checks rustc's recorded `env!` and `option_env!` dependencies and
 a script's `cargo:rerun-if-env-changed=NAME` declarations. Set
 `JATO_KEY_ENV=NAME,OTHER` for other project inputs, including values
@@ -475,11 +481,31 @@ state. Changing the inherited byte and age limits preserves ordinary
 dev build, compiler, script and test keys. Explicit project inputs such
 as `JATO_KEY_ENV` still apply.
 
-The object cache has its own size limit (`JATO_MAX_SIZE`) and free-space
-reserve (`JATO_MIN_FREE`). Changing either inherited setting also preserves
-dev keys. Eviction can still remove results. On upgrade, Jato can verify
-earlier build, script and compiler records with the current budget values.
-It still checks environment dependencies reported by rustc and scripts.
+## Shared cache limits
+
+The shared object store has its own budget. By default Jato allows up
+to a quarter of the cache filesystem and tries to keep a quarter free.
+The budget stays at least 10 GiB. On a 400 GiB filesystem with 130 GiB
+available and 50 GiB already in the cache, the reserve is 100 GiB.
+The cache can grow by 30 GiB to 80 GiB. If another program takes
+space, Jato can trim the cache as it publishes new results.
+
+Jato reads the filesystem and the cache's byte counter without scanning
+the directory. It reserves no blocks. The free-space target is approximate.
+Deleting a Btrfs clone can leave its blocks in use by another file.
+Private targets, the index and incremental sessions also use disk space
+outside the object budget.
+
+`JATO_MAX_SIZE` overrides the automatic size limit. A custom limit
+retains the existing low-space safeguard. `JATO_MIN_FREE` sets an
+explicit reserve in bytes, KiB, MiB, GiB or TiB. Set it to zero to
+disable the reserve. Use consistent settings for all commands sharing
+a cache. Lowering a limit can evict entries. Raising it preserves
+ordinary dev keys and cannot recover evicted results.
+
+On upgrade, Jato can verify earlier build, script and compiler records
+with the current budget values or the old defaults. It still checks
+environment dependencies reported by rustc and scripts.
 
 A new dev snapshot supersedes the previous one for the same checkout
 and Cargo arguments. A compiler keeps

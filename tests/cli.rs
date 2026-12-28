@@ -124,6 +124,8 @@ fn old_and_misspelled_commands_explain_migration_without_side_effects() {
         assert!(help.contains("JATO_CACHE_TESTS=0"));
         assert!(help.contains("ignore inherited shell variables"));
         assert!(help.contains("JATO_KEY_ENV=NAME,OTHER"));
+        assert!(help.contains("JATO_MAX_SIZE"));
+        assert!(help.contains("25%") && help.contains("10 GiB minimum"));
         assert!(help.contains("JATO_KEY_ENV=PATH,LANG,LC_ALL"));
         assert!(help.contains("dev test --no-run, --export-executables DIR"));
         assert!(help.contains("--test-env NAME=VALUE"));

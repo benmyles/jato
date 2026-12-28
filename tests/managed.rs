@@ -560,7 +560,8 @@ fn dev_keeps_build_script_inputs_and_cargo_supplied_compiler_variables() {
         root.join("build.rs"),
         r#"fn main() {
     println!("cargo:rerun-if-env-changed=CODEX_TOOL_CALL_ID");
-    println!("cargo:rustc-env=SHLVL=script-{}", std::env::var("CODEX_TOOL_CALL_ID").unwrap());
+    println!("cargo:rerun-if-env-changed=JATO_MAX_SIZE");
+    println!("cargo:rustc-env=SHLVL=script-{}-{}", std::env::var("CODEX_TOOL_CALL_ID").unwrap(), std::env::var("JATO_MAX_SIZE").unwrap());
 }"#,
     )
     .unwrap();
@@ -573,25 +574,29 @@ fn dev_keeps_build_script_inputs_and_cargo_supplied_compiler_variables() {
     )
     .unwrap();
     commit_project(&root);
-    let compile = |id: &str| {
+    let compile = |id: &str, limit: &str| {
         let out = success(
             jato(&root)
                 .env("CODEX_TOOL_CALL_ID", id)
+                .env("JATO_MAX_SIZE", limit)
                 .env("SHLVL", "2")
                 .env("JATO_LOG", "debug")
                 .args(["dev", "build", "--locked"]),
         );
         assert_eq!(
             success(&mut Command::new(dev(&root).join("app"))).stdout,
-            format!("script-{id} - -").as_bytes()
+            format!("script-{id}-{limit} - -").as_bytes()
         );
         String::from_utf8(out.stderr).unwrap()
     };
-    compile("first");
-    let changed = compile("second");
+    compile("first", "100GiB");
+    let changed = compile("second", "100GiB");
     assert!(changed.contains("[build_script_build] hit"), "{changed}");
     assert!(!changed.contains("[app] hit"), "{changed}");
-    let repeat = compile("second");
+    let resized = compile("second", "200GiB");
+    assert!(resized.contains("[build_script_build] hit"), "{resized}");
+    assert!(!resized.contains("[app] hit"), "{resized}");
+    let repeat = compile("second", "200GiB");
     assert!(repeat.contains("[cargo] hit"), "{repeat}");
 }
 
