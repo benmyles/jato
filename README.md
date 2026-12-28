@@ -114,6 +114,10 @@ With `JATO_LOG=debug`, a `[script:package] hit` means Jato restored the
 script's outputs and Cargo instructions. A script that runs again can
 still reuse individual NASM and C compilations.
 
+Cargo sets `CARGO_PRIMARY_PACKAGE` when a package is selected directly.
+Dev keeps separate compiler results for the same package used as a
+dependency. A build script can read that distinction at compile time.
+
 Every dev run cleans up replaced private builds and sessions. By default
 Jato retains up to 2 GiB of incremental state per checkout for up to
 12 hours. [Checkout isolation and cleanup](docs/managed.md) explains how
@@ -131,7 +135,8 @@ jato: skipped parser-abc123 (previously passed)
 
 The unit is one invocation of a test executable. Changing a unit test
 can rerun every test in that library's harness. A filtered pass covers
-only that filter. A compile-only run with `--no-run` records no passes.
+only that filter. A compile-only run with `--no-run` needs no test runner
+and records no passes. Leave `JATO_CACHE_TESTS` alone for these builds.
 A changed runtime fixture can force a rerun even if the binary was reused.
 Rustdoc runs doctests live, including merged examples in the 2024 edition.
 

@@ -490,7 +490,9 @@ pub(crate) fn development(
         if reuse != Reuse::Live {
             let executable = crate::install_lock::executable()?;
             cmd.env("RUSTC_WRAPPER", &executable);
-            if name == "test" {
+            // A compile-only test never invokes a runner. Adding our own
+            // here would make the build depend on the test history switch.
+            if name == "test" && !crate::builds_only(name, args) {
                 crate::test_history::offer(&mut cmd, args, &executable);
             }
         }

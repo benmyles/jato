@@ -108,6 +108,15 @@ through `PATH` can still hit if its own inputs match. These tools follow
 the same launch-variable policy as rustc. Set `JATO_TOOLS=0` to disable
 individual native tool caching. A script can still use a complete record.
 
+The first use of an older build-script compiler result can require a
+relink to include the startup routine. This happens once per distinct
+compiler request while the new record remains available. For example,
+Cargo sets `CARGO_PRIMARY_PACKAGE` for an explicitly selected package
+and leaves it unset for a dependency. A script can read the marker with
+`option_env!` at compile time. Switching roles can therefore require
+another relink. If both compilations produce identical executables, the
+script itself can still hit when its other inputs match.
+
 ## Environment inputs
 
 Dev leaves inherited shell variables out of cache keys by default,

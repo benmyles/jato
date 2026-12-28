@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-27 · Compile-only tests and package selection
+
+Changing `JATO_CACHE_TESTS` on `test --no-run` added or removed Jato's
+private runner from the build request. The compilers hit, but Cargo had
+to plan again. Jato now offers the runner only when tests can run.
+The same compile-only command hit the whole build on stable and 1.89.
+
+A two-package fixture compiled a build script first as a primary package
+and then as a dependency. Reading `CARGO_PRIMARY_PACKAGE` with `option_env!`
+produced different output. After upgrading from 365315b each compiler
+request needed one relink for native caching. Repeating either selection
+hit both the compiler and the script. A script with fixed output hit even
+on the second relink when its binary stayed identical.
+
 ## 2026-12-27 · Live library archives and build-script upgrades
 
 The live compiler wrapper sent metadata before Jato registered the

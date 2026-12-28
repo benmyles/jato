@@ -308,7 +308,7 @@ fn dev_reuses_compilers_across_shells_but_checks_env_macro_inputs() {
 }
 
 #[test]
-fn test_history_setting_keeps_the_probes_from_running_an_example() {
+fn test_history_setting_keeps_example_probes_and_compile_only_builds() {
     let temp = project("pub fn answer()->usize{42}");
     let root = temp.path();
     fs::create_dir(root.join("project/examples")).unwrap();
@@ -321,17 +321,85 @@ fn test_history_setting_keeps_the_probes_from_running_an_example() {
         .env("JATO_WHOLE_BUILDS", "1")
         .args(["run", "-q", "--example", "guide"]));
     assert_eq!(out, "42");
-    let (_, trace) = run(invocation(root, "tests")
-        .env("JATO_LOG", "debug")
-        .env("JATO_CACHE_TESTS", "0")
-        .env("JATO_WHOLE_BUILDS", "1")
-        .args(["test", "--locked", "--no-run", "--workspace", "--tests"]));
+    let tests = |id| {
+        let mut cmd = invocation(root, id);
+        cmd.env("JATO_LOG", "debug")
+            .env("JATO_WHOLE_BUILDS", "1")
+            .args(["test", "--locked", "--no-run", "--workspace", "--tests"]);
+        cmd
+    };
+    let (_, trace) = run(tests("tests").env("JATO_CACHE_TESTS", "0"));
     assert!(
         trace.contains("[rustc] hit")
             && !trace.contains("[rustc] miss:")
             && !trace.contains("[___] miss:"),
         "{trace}"
     );
+    let (_, repeat) = run(&mut tests("repeat"));
+    assert!(repeat.contains("[cargo] hit"), "{repeat}");
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn a_build_script_can_compile_differently_as_a_dependency() {
+    let temp = project(r#"#[test] fn role() { println!("observed {}",leaf::ROLE); }"#);
+    let root = temp.path();
+    let dir = root.join("project");
+    let manifest = dir.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("[workspace]\nmembers=['leaf']\n[dependencies]\nleaf={path='leaf'}\n");
+    fs::write(manifest, text).unwrap();
+    fs::create_dir_all(dir.join("leaf/src")).unwrap();
+    fs::write(
+        dir.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("leaf/build.rs"),
+        r#"fn main() {
+    let role = if option_env!("CARGO_PRIMARY_PACKAGE").is_some() {"primary"} else {"dependency"};
+    println!("cargo:rustc-env=ROLE={role}");
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("leaf/src/lib.rs"),
+        r#"pub const ROLE: &str = env!("ROLE");"#,
+    )
+    .unwrap();
+    let check = |primary: bool| {
+        let mut cmd = installed(root);
+        cmd.args(["test", "-p", "sample"]);
+        if primary {
+            cmd.args(["-p", "leaf"]);
+        }
+        let (out, trace) = run(cmd.args(["--lib", "--", "--nocapture"]));
+        let role = if primary { "primary" } else { "dependency" };
+        assert!(out.contains(&format!("observed {role}")), "{out}");
+        trace
+    };
+    let earlier = std::env::var_os("JATO_TEST_DEV_EARLIER");
+    if let Some(path) = &earlier {
+        replace(root, Path::new(path));
+        check(true);
+        check(false);
+    }
+    replace(root, Path::new(env!("CARGO_BIN_EXE_jato")));
+    for primary in [true, false] {
+        let trace = check(primary);
+        let reason = miss(&trace, "build_script_build");
+        if earlier.is_some() {
+            assert!(reason.contains("new build-script link input"), "{trace}");
+        } else if !primary {
+            assert!(reason.contains("CARGO_PRIMARY_PACKAGE"), "{trace}");
+        }
+    }
+    for primary in [false, true] {
+        let trace = check(primary);
+        assert!(trace.contains("[build_script_build] hit"), "{trace}");
+        assert!(trace.contains("[script:leaf] hit"), "{trace}");
+    }
 }
 
 #[cfg(target_env = "gnu")]

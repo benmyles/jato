@@ -76,7 +76,8 @@ can refer to a target replaced by the next dev command.
 executable invocations separately from compiled code. It can skip a match
 with the same binary, arguments, keyed environment and observed inputs. A
 filtered pass covers its filter only. A build with `--no-run` supplies no
-pass. Time, randomness and other external state can defeat this shortcut.
+pass and needs no change to `JATO_CACHE_TESTS`. Time, randomness and other
+external state can defeat this shortcut.
 
 For a fresh verdict, release checks, CI or suspected flaky tests, use
 `jato cargo test` with the required selection. Report skipped executables
@@ -115,6 +116,11 @@ variable before retrying. A cold or unknown miss means Jato has no
 verified explanation. Keep stdout for Cargo JSON, executable exports or
 program output. Use `-q` for quiet builds. Use `JATO_LOG=debug` to check
 hits and offers of saved rustc state.
+
+Cargo sets `CARGO_PRIMARY_PACKAGE` for a directly selected package.
+The same crate used as a dependency can need a separate compilation.
+After a native caching upgrade, each old build-script compiler request
+can need one relink. Check for a hit on the next use of that selection.
 
 A `[build_script_build] hit` reuses the compiled script. A
 `[script:PACKAGE] hit` restores its outputs and Cargo directives. A new
