@@ -69,9 +69,10 @@ jato dev test --no-run --export-executables "$PWD/suites" -p server
 ```
 
 On success, stdout contains a [JSON list of programs](docs/managed.md#export-executables)
-and their persistent absolute paths. Jato takes the list from Cargo and
-clones or copies each binary into a new directory under `programs` while
-it holds the checkout lock. The next build leaves those copies in place.
+and their persistent absolute paths. On a whole-build hit Jato can
+[export just the executables](docs/managed.md#export-executables) and
+leave the private target in place. Each export gets a fresh directory.
+The next build leaves those copies in place.
 Remove the returned directory when finished. Use this option on its own
 without `--message-format` to keep the usual shared checkout paths during
 compilation. The test command exports only test executables, with
@@ -80,12 +81,13 @@ integration tests. It runs no tests.
 
 ## What happens on an edit
 
-A matching whole build restores into a fresh target. When an input changes,
-Cargo plans again. Jato checks each compiler command Cargo issues. If the
-application depends on two libraries and you edit one, the unchanged library
-can come straight from the cache. The changed library and the application
-can compile again. A failed command leaves the previous successful private
-build available.
+For an ordinary whole-build hit, Jato restores a fresh target. On Btrfs
+it can [verify a snapshot](docs/managed.md#btrfs-snapshots) of the previous
+large restore. When an input changes, Cargo plans again. Jato checks each
+compiler command Cargo issues. If the application depends on two libraries
+and you edit one, the unchanged library can come straight from the cache.
+The changed library and the application can compile again. A failed command
+leaves the previous successful private build available.
 
 After an install, dev can still restore a whole build recorded with a
 previous [leased Jato executable](docs/managed.md#private-and-shared-evidence).

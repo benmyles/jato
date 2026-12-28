@@ -118,6 +118,8 @@ On dev build, --export-executables DIR saves selected programs in a fresh
 directory under DIR and prints a JSON list of their absolute paths.
 On dev test --no-run, --export-executables DIR saves only test executables
 and reports each target's name, kind and persistent absolute path.
+Whole hits can export just the executables. Large dev restores can use
+verified Btrfs snapshots. JATO_SUBVOLUME=0 disables new subvolumes.
 Use cargo for the project's own profiles, target and Cargo settings.
 Dev test skips previous passes with matching code, arguments and observed
 inputs. Set JATO_CACHE_TESTS=0 to run dev tests without using or saving passes.

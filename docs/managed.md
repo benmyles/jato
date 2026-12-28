@@ -50,6 +50,25 @@ of these directories. Build scripts, programs and tests have normal
 access to your machine. Changes outside the private target, including
 lockfile updates, are outside rollback.
 
+## Btrfs snapshots
+
+For whole builds with at least 1,024 outputs, Jato can restore the files
+from the object cache into a Btrfs subvolume. A repeat can then use a
+read-only snapshot of that target. Jato first checks the same command, build record and inputs
+as on any whole hit. It checks the snapshot's files, permissions and
+directory entries against the record before making the copy writable
+and installing it. If these checks fail, Jato restores from the cache.
+An edit that misses the whole record still starts Cargo in an empty target.
+
+The previous generation remains available for rollback until the new
+one commits. Jato retires the old subvolume at commit and removes an
+interrupted snapshot on recovery. If the mount denies subvolume deletion,
+Jato empties the directory first. No extra snapshot history accumulates.
+Set `JATO_SUBVOLUME=0` to turn off new subvolumes and snapshots or
+`JATO_SUBVOLUME=1` to try snapshots even on small restores. This
+storage setting can change between dev runs without invalidating builds
+unless explicitly declared as an input.
+
 ## Export executables
 
 For a launcher that needs programs from several packages, replace
@@ -73,6 +92,15 @@ to stderr. An example result follows.
   ]
 }
 ```
+
+On an exact whole-build hit, Jato checks the recorded inputs and Cargo's
+artifact list. It can publish only the selected executables, leaving the
+previous private target and rustc sessions in place. For each program it
+tries to clone matching bytes from the previous target, then looks in
+the object cache. A missing or changed program cannot authorize an
+export. If the list or files cannot be verified directly, the ordinary
+restore and build paths still apply. Look for `direct export` in
+`JATO_LOG=debug` to see how many files Jato avoided restoring.
 
 Read the returned paths directly. Each `name` is Cargo's target name.
 Only executables reported for this build appear. A library-only build

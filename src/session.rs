@@ -3744,7 +3744,7 @@ pub(crate) fn managed_script(
 
 pub(crate) fn managed(
     mut cmd: Command,
-    checkout: &crate::managed::Checkout,
+    checkout: &mut crate::managed::Checkout,
     reuse: crate::managed::Reuse,
     sessions: Arc<crate::managed::Sessions>,
 ) -> Result<i32> {
@@ -3818,6 +3818,12 @@ pub(crate) fn managed(
     // empty target as the first invocation. Never borrow parts of another
     // command or ask Cargo to trust a restored timestamp on an edit.
     let mut lookup = LookupCache::new(&job.roots);
+    let previous = checkout.root.join("previous/target");
+    if let Some(export) = &checkout.export {
+        lookup.export = Some((export.destination.clone(), previous));
+    } else {
+        lookup.previous = Some(previous);
+    }
     match command::reuse_cached(job, store, recipe, &mut lookup) {
         Ok(Some((outcome, manifest))) => {
             if let Some(display) = replay_display(job, &outcome.stderr) {
@@ -3831,6 +3837,7 @@ pub(crate) fn managed(
                     target.exported.as_ref(),
                 )?;
                 finish_hit(job, store, Some(target), begun, found);
+                checkout.direct = lookup.direct.take();
                 crate::misses::reused();
                 return Ok(launch.finish(outcome.code));
             }

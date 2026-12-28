@@ -12,9 +12,14 @@ static SHELL: OnceLock<Env> = OnceLock::new();
 fn toolchain(name: &[u8]) -> bool {
     if matches!(
         name,
-        // The test runner checks this switch before consulting its history.
-        // It never changes the compiler or the build-script invocation.
-        b"JATO_CACHE_TESTS" | b"JATO_LOG" | b"JATO_RECIPES" | b"JATO_WHY_RUN" | b"JATO_TEST_STATS"
+        // Storage, test history and reporting controls do not change
+        // which compilers and build scripts Cargo invokes.
+        b"JATO_SUBVOLUME"
+            | b"JATO_CACHE_TESTS"
+            | b"JATO_LOG"
+            | b"JATO_RECIPES"
+            | b"JATO_WHY_RUN"
+            | b"JATO_TEST_STATS"
     ) {
         return false;
     }
@@ -172,6 +177,7 @@ mod tests {
             "JATO_LOG",
             "JATO_RECIPES",
             "JATO_CACHE_TESTS",
+            "JATO_SUBVOLUME",
             "DYNAMIC_LABEL",
             "TERM",
         ] {
@@ -195,12 +201,13 @@ mod tests {
         }
         let mut shell: Env = [
             ("SETTING".into(), "same".into()),
+            ("JATO_SUBVOLUME".into(), "1".into()),
             ("OTHER".into(), "unused".into()),
         ]
         .into();
         let mut literal = Literal::default();
         explicit(
-            "[env]\nSETTING='same'\nLANG='C'\nPATH='/bin'",
+            "[env]\nSETTING='same'\nJATO_SUBVOLUME='1'\nLANG='C'\nPATH='/bin'",
             &mut shell,
             &mut literal,
         )

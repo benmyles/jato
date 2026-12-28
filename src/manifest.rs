@@ -1485,6 +1485,16 @@ impl Output {
         self.mode |= Self::SINGLE_LINK;
     }
 
+    /// Only large identical raw outputs in a restored target may share
+    /// an inode. A private metadata link has its own separate name.
+    pub(crate) fn can_share_inode(&self) -> bool {
+        self.root == crate::roots::TARGET
+            && !self.needs_single_link()
+            && !self.has_state_link()
+            && self.encoding == Encoding::Raw
+            && self.size >= 64 * 1024
+    }
+
     pub(crate) fn needs_single_link(&self) -> bool {
         self.mode & Self::SINGLE_LINK != 0
     }

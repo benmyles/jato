@@ -22,8 +22,9 @@ mod export;
 pub(crate) mod launch;
 #[cfg(target_os = "linux")]
 mod search_path;
+pub(crate) mod snapshot;
 mod state;
-pub(crate) use export::Export;
+pub(crate) use export::{Destination, Export, Ready};
 pub(crate) use state::Sessions;
 
 pub(crate) fn active() -> bool {
@@ -135,6 +136,7 @@ pub(crate) struct Checkout {
     lock: File,
     view: Option<PathBuf>,
     pub(crate) export: Option<Export>,
+    pub(crate) direct: Option<Ready>,
 }
 
 impl Checkout {
@@ -229,6 +231,7 @@ impl Checkout {
             lock,
             view: None,
             export: None,
+            direct: None,
         };
         this.recover()?;
         Ok(this)
@@ -321,7 +324,7 @@ impl Checkout {
             Err(e) => return Err(e.into()),
             Ok(meta) => {
                 ensure!(meta.is_dir(), "invalid managed backup");
-                remove(&self.current())?;
+                snapshot::remove_generation(&self.current())?;
                 fs::rename(previous, self.current())?;
                 self.lock.sync_all()?;
             }
@@ -329,7 +332,7 @@ impl Checkout {
         if interrupted {
             Sessions::open(&self.root).sweep();
         }
-        remove(&retired)?;
+        snapshot::remove_generation(&retired)?;
         Ok(())
     }
 
@@ -352,7 +355,7 @@ impl Checkout {
     pub(crate) fn reset(&self) -> Result<()> {
         // An interrupted CAS restore may have staged siblings of target.
         for entry in fs::read_dir(self.current())? {
-            remove(&entry?.path())?;
+            snapshot::remove_child(&entry?.path())?;
         }
         Ok(())
     }
@@ -363,7 +366,7 @@ impl Checkout {
         fs::rename(self.root.join("previous"), &retired)?;
         self.lock.sync_all()?;
         sessions.sweep();
-        if let Err(e) = remove(&retired) {
+        if let Err(e) = snapshot::remove_generation(&retired) {
             command::log("managed", format_args!("cleanup deferred: {e}"));
         }
         Ok(())
@@ -508,7 +511,16 @@ pub(crate) fn development(
                 crate::test_history::offer(&mut cmd, args, &executable, tests)?;
             }
         }
-        let status = crate::session::managed(cmd, &checkout, reuse, Arc::clone(&sessions))?;
+        let status = crate::session::managed(cmd, &mut checkout, reuse, Arc::clone(&sessions))?;
+        if status == 0
+            && let Some(ready) = checkout.direct.take()
+        {
+            // Nothing was put in the new generation. Keep the previous
+            // target and its incremental index together, under the lock.
+            checkout.recover()?;
+            ready.publish()?;
+            return Ok(status);
+        }
         if status == 0 {
             let ready = checkout
                 .export

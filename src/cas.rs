@@ -1695,10 +1695,27 @@ fn verified_table_clone(source: &Path, dest: &Path, output: &crate::manifest::Ou
     else {
         return false;
     };
-    if !source
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() == output.size)
-    {
+    verified_clone(&source, dest, output, None)
+}
+
+/// A packed cache object may already have been expanded in the previous
+/// generation. Reuse the clone only with proof of these particular bytes.
+/// A compiler table always needs the digest of the copy itself.
+pub(crate) fn verified_clone(
+    source: &File,
+    dest: &Path,
+    output: &crate::manifest::Output,
+    stamps: Option<&StampCache>,
+) -> bool {
+    let Ok(meta) = source.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != output.size {
+        return false;
+    }
+    let before = Stamp::of(&meta);
+    let known = stamps.and_then(|cache| cache.get(&before));
+    if known.is_some_and(|digest| digest != output.digest) {
         return false;
     }
     let Ok(mut copy) = OpenOptions::new()
@@ -1710,11 +1727,20 @@ fn verified_table_clone(source: &Path, dest: &Path, output: &crate::manifest::Ou
     else {
         return false;
     };
-    if clone_file(&source, &copy).is_ok()
+    if clone_file(source, &copy).is_ok()
         && copy.metadata().is_ok_and(|m| m.len() == output.size)
-        && crate::scan::digest_open(&mut copy, &[])
-            .is_ok_and(|(digest, n, _)| n == output.size && digest == output.digest)
+        && (known.is_some() && source.metadata().is_ok_and(|m| Stamp::of(&m) == before)
+            || crate::scan::digest_open(&mut copy, &[])
+                .is_ok_and(|(digest, n, _)| n == output.size && digest == output.digest))
+        && (stamps.is_none()
+            || copy
+                .set_permissions(fs::Permissions::from_mode(output.mode & 0o777))
+                .is_ok())
     {
+        drop(copy);
+        if output.mode & 0o111 != 0 {
+            until_nobody_writes(std::iter::once(dest));
+        }
         return true;
     }
     let _ = fs::remove_file(dest);
@@ -5167,6 +5193,23 @@ impl Store {
         })
     }
 
+    pub(crate) fn verified_detail(
+        &self,
+        candidate: &Candidate,
+        manifest: &Manifest,
+    ) -> Option<(Vec<u8>, u64)> {
+        self.detail(candidate)
+            .filter(|(bytes, _)| blake3::hash(bytes).as_bytes() == &manifest.detail)
+    }
+
+    pub(crate) fn touch_hit(&mut self, candidate: &Candidate) {
+        if !candidate.kept_here()
+            && (now() - candidate.used > LRU_TOUCH_INTERVAL_US || self.never_used(candidate))
+        {
+            self.used.push(candidate.key);
+        }
+    }
+
     fn indexed_detail(&self, key: &Digest) -> Result<Option<(Vec<u8>, u64)>> {
         let ro = self.env.begin_ro()?;
         Ok(
@@ -5906,12 +5949,7 @@ impl Store {
             let mut primary: HashMap<(Digest, u32), usize> = HashMap::new();
             let mut unique: Vec<Work<'_>> = Vec::with_capacity(sources.len());
             for work in sources {
-                if work.output.root == crate::roots::TARGET
-                    && !work.output.needs_single_link()
-                    && !work.output.has_state_link()
-                    && work.output.encoding == Encoding::Raw
-                    && work.output.size >= 64 * 1024
-                {
+                if work.output.can_share_inode() {
                     let key = (work.output.digest, work.output.mode & 0o777);
                     if let Some(&prim_at) = primary.get(&key) {
                         hardlinks.push((prim_at, work));
@@ -5947,8 +5985,11 @@ impl Store {
             name.push(format!(".jato-{}-{serial}", std::process::id()));
             let staging_dir = parent.join(name);
             let created = fs::create_dir_all(parent).and_then(|()| {
-                if crate::managed::active() {
-                    // Its checkout already has a tree for all generations.
+                if crate::managed::active()
+                    && (partial || !crate::managed::snapshot::eligible(manifest))
+                {
+                    // Live compiler sessions and small restores stay in
+                    // the same subvolume as the rest of the checkout.
                     fs::create_dir(&staging_dir)
                 } else {
                     crate::own_tree::create_dir(&staging_dir).map(|_| ())
@@ -6497,11 +6538,7 @@ impl Store {
         // Which results were used lately decides what is evicted. Five minutes
         // keeps hot shared dependencies fresh even under high churn while
         // keeping repeated reuses read-only.
-        if !candidate.kept_here()
-            && (now() - candidate.used > LRU_TOUCH_INTERVAL_US || self.never_used(candidate))
-        {
-            self.used.push(candidate.key);
-        }
+        self.touch_hit(candidate);
         let publish = begun.elapsed() - written;
         Ok(Some(Restored {
             preserved_programs,
@@ -8697,7 +8734,7 @@ fn temp_pid_dead(name: &str) -> bool {
         .is_some_and(|pid| !crate::sweep::pid_alive(pid))
 }
 
-const META_ALIASES: &str = ".jato.metadata";
+pub(crate) const META_ALIASES: &str = ".jato.metadata";
 
 /// A real compiler replaced a restored artifact. Release the old backing
 /// file only after it has lost the other name. No session is ever opened.

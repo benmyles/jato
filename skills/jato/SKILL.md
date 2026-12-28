@@ -70,7 +70,10 @@ lists `--export-executables`. Use that option without `--message-format`.
 After success read the single JSON object on stdout. Each entry in
 `executables` has a Cargo target `name` and an absolute `path`. Keep the
 returned `directory` until the programs are no longer needed. The caller
-owns it. A failed command supplies no usable list. Ordinary Cargo JSON
+owns it. A whole-build hit can export just the executables and leave
+the previous private target untouched. Use only the returned paths.
+Look for `direct export` in `JATO_LOG=debug` when checking reuse.
+A failed command supplies no usable list. Ordinary Cargo JSON
 can refer to a target replaced by the next dev command.
 
 For test suites use `dev test --no-run --export-executables DIR` without

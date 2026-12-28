@@ -111,7 +111,7 @@ impl Kept {
     }
 }
 
-fn name(key: &Digest) -> String {
+pub(crate) fn name(key: &Digest) -> String {
     format!("{PREFIX}{}", &blake3::Hash::from(*key).to_hex()[..32])
 }
 

@@ -72,6 +72,19 @@ pub(crate) fn settle(dir: &Path) -> bool {
     done
 }
 
+/// Create a snapshot under a new name. Leave retirement available even
+/// after the caller has disabled new subvolumes.
+pub(crate) fn snapshot(source: &Path, destination: &Path, readonly: bool) -> io::Result<()> {
+    if !wanted() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    sys::snapshot(source, destination, readonly)?;
+    crate::stamps::note_clock_at(destination);
+    Ok(())
+}
+
+pub(crate) use sys::{destroy_subvolume, is_subvolume, set_readonly};
+
 /// A name beside `path` that no other process uses.
 fn beside(path: &Path) -> Option<PathBuf> {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -315,6 +328,11 @@ mod sys {
 
     // From linux/btrfs.h and linux/fs.h.
     const SUBVOL_CREATE: u64 = 0x5000_940e;
+    const SNAP_DESTROY: u64 = 0x5000_940f;
+    const SNAP_CREATE_V2: u64 = 0x5000_9417;
+    const SUBVOL_GETFLAGS: u64 = 0x8008_9419;
+    const SUBVOL_SETFLAGS: u64 = 0x4008_941a;
+    const SUBVOL_RDONLY: u64 = 1 << 1;
     const FS_INFO: u64 = 0x8400_941f;
     const GETFLAGS: u64 = 0x8008_6601;
     const SETFLAGS: u64 = 0x4008_6602;
@@ -325,6 +343,15 @@ mod sys {
     struct VolArgs {
         fd: i64,
         name: [u8; 4088],
+    }
+
+    #[repr(C)]
+    struct VolArgsV2 {
+        fd: i64,
+        transid: u64,
+        flags: u64,
+        unused: [u64; 4],
+        name: [u8; 4040],
     }
 
     fn check(result: i32) -> io::Result<()> {
@@ -580,19 +607,107 @@ mod sys {
         directory(dir.parent().ok_or_else(refused)?)
     }
 
-    fn subvolume(parent: &File, path: &Path) -> io::Result<()> {
+    fn put_name(path: &Path, room: &mut [u8]) -> io::Result<()> {
         let name = path.file_name().ok_or_else(refused)?.as_bytes();
+        // Leave the final zero in place. An embedded zero would instead
+        // address a different entry in the same directory.
+        if name.len() >= room.len() || name.contains(&0) {
+            return Err(refused());
+        }
+        room[..name.len()].copy_from_slice(name);
+        Ok(())
+    }
+
+    fn volume_args(path: &Path) -> io::Result<Box<VolArgs>> {
         let mut args = Box::new(VolArgs {
             fd: 0,
             name: [0; 4088],
         });
-        // The kernel wants a zero after the name.
-        args.name
-            .get_mut(..name.len())
-            .filter(|room| room.len() < 4088)
-            .ok_or_else(refused)?
-            .copy_from_slice(name);
+        put_name(path, &mut args.name)?;
+        Ok(args)
+    }
+
+    fn subvolume(parent: &File, path: &Path) -> io::Result<()> {
+        let args = volume_args(path)?;
         check(unsafe { libc::ioctl(parent.as_raw_fd(), SUBVOL_CREATE as _, &raw const *args) })
+    }
+
+    fn owned_directory(path: &Path) -> io::Result<File> {
+        let dir = directory(path)?;
+        let meta = dir.metadata()?;
+        if meta.uid() != unsafe { libc::geteuid() }
+            || !is_btrfs(&dir)
+            || crate::target_cleanup::link_free_metadata(path)
+                .is_none_or(|named| super::directory_id(&named) != super::directory_id(&meta))
+        {
+            return Err(refused());
+        }
+        Ok(dir)
+    }
+
+    fn root(path: &Path) -> io::Result<File> {
+        let file = owned_directory(path)?;
+        if file.metadata()?.ino() != TOP {
+            return Err(refused());
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn is_subvolume(dir: &Path) -> bool {
+        root(dir).is_ok()
+    }
+
+    pub(super) fn snapshot(source: &Path, destination: &Path, readonly: bool) -> io::Result<()> {
+        let from = root(source)?;
+        let to = owned_directory(destination.parent().ok_or_else(refused)?)?;
+        // The kernel also requires the same filesystem on both sides.
+        if has_quotas(&to)? {
+            return Err(refused());
+        }
+        let mut args = Box::new(VolArgsV2 {
+            fd: i64::from(from.as_raw_fd()),
+            transid: 0,
+            flags: if readonly { SUBVOL_RDONLY } else { 0 },
+            unused: [0; 4],
+            name: [0; 4040],
+        });
+        put_name(destination, &mut args.name)?;
+        // Both descriptors stay open through the synchronous snapshot.
+        check(unsafe { libc::ioctl(to.as_raw_fd(), SNAP_CREATE_V2 as _, &raw const *args) })
+    }
+
+    pub(crate) fn set_readonly(dir: &Path, value: bool) -> io::Result<()> {
+        let root = root(dir)?;
+        let fd = root.as_raw_fd();
+        let mut flags = 0u64;
+        check(unsafe { libc::ioctl(fd, SUBVOL_GETFLAGS as _, &raw mut flags) })?;
+        if (flags & SUBVOL_RDONLY != 0) != value {
+            flags ^= SUBVOL_RDONLY;
+            check(unsafe { libc::ioctl(fd, SUBVOL_SETFLAGS as _, &raw const flags) })?;
+        }
+        Ok(())
+    }
+
+    /// The caller holds the checkout lock across this name-based operation.
+    /// An unprivileged caller may need to empty the tree and use rmdir.
+    pub(crate) fn destroy_subvolume(dir: &Path) -> io::Result<()> {
+        use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+        let parent = owned_directory(dir.parent().ok_or_else(refused)?)?;
+        let args = volume_args(dir)?;
+        // Inspect the direct child of this parent. A bind mount could
+        // otherwise hide the entry the delete ioctl would actually remove.
+        let child = File::from(openat2(
+            &parent,
+            dir.file_name().ok_or_else(refused)?,
+            OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )?);
+        let meta = child.metadata()?;
+        if meta.ino() != TOP || meta.uid() != unsafe { libc::geteuid() } {
+            return Err(refused());
+        }
+        check(unsafe { libc::ioctl(parent.as_raw_fd(), SNAP_DESTROY as _, &raw const *args) })
     }
 
     /// Make a subvolume at once. The kernel gives it what the umask leaves
@@ -755,6 +870,22 @@ mod sys {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
+    pub(super) fn snapshot(_: &Path, _: &Path, _: bool) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(crate) fn is_subvolume(_: &Path) -> bool {
+        false
+    }
+
+    pub(crate) fn set_readonly(_: &Path, _: bool) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(crate) fn destroy_subvolume(_: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     pub(super) fn replace(_: &Path) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
@@ -782,6 +913,57 @@ mod tests {
 
     fn top(dir: &Path) -> bool {
         fs::symlink_metadata(dir).unwrap().ino() == 256
+    }
+
+    #[test]
+    fn snapshots_isolate_writes_and_can_be_retired_without_delete_permission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let source = dir.join("build");
+        let interrupted = dir.join("current");
+        fs::create_dir(&interrupted).unwrap();
+        let saved = interrupted.join(".jato-snapshot");
+        let restored = dir.join("restored");
+        let link = dir.join("link");
+        assert!(!is_subvolume(&dir));
+        assert!(snapshot(&dir, &saved, true).is_err());
+        assert!(set_readonly(&dir, true).is_err());
+        assert!(destroy_subvolume(&dir).is_err());
+        if !create_dir(&source).unwrap() {
+            return;
+        }
+        assert!(is_subvolume(&source));
+        fs::write(source.join("file"), "built").unwrap();
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        assert!(!is_subvolume(&link));
+        assert!(snapshot(&link, &saved, true).is_err());
+        assert!(snapshot(&source, &link.join("child"), true).is_err());
+        assert!(set_readonly(&link, true).is_err());
+        assert!(destroy_subvolume(&link).is_err());
+
+        snapshot(&source, &saved, true).unwrap();
+        assert!(is_subvolume(&saved));
+        fs::write(source.join("file"), "edited").unwrap();
+        assert!(fs::write(saved.join("file"), "changed").is_err());
+        snapshot(&saved, &restored, false).unwrap();
+        assert_eq!(fs::read(restored.join("file")).unwrap(), b"built");
+        fs::write(restored.join("file"), "replaced").unwrap();
+        assert_eq!(fs::read(saved.join("file")).unwrap(), b"built");
+        assert_eq!(fs::read(source.join("file")).unwrap(), b"edited");
+        assert_eq!(
+            snapshot(&saved, &restored, false).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(restored.join("file")).unwrap(), b"replaced");
+        if let Err(error) = destroy_subvolume(&restored) {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            fs::remove_dir_all(&restored).unwrap();
+        }
+        assert!(!restored.exists());
+        // Simulate a killed supervisor after freezing, before verification.
+        crate::managed::snapshot::remove_generation(&interrupted).unwrap();
+        assert!(!interrupted.exists());
+        assert_eq!(fs::read(source.join("file")).unwrap(), b"edited");
     }
 
     /// The index and the stamps of a cache are opened once in a process. One

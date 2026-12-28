@@ -45,6 +45,7 @@ records measurements and reproducible seeds.
   - [ ] Check the ratio of reused bytes to evicted bytes across repeated builds.
   - [ ] Time each of the five possible restaging rounds after concurrent eviction. Measure how much work a short-lived hold on those objects would save.
   - [ ] Compare shared and private Btrfs subvolumes for target setup and cache publication under the same load.
+  - [ ] Compare whole-restore snapshot latency on busy Btrfs mounts with and without permission to delete nonempty subvolumes. Track wall time, CPU and writes against file restoration at several target sizes.
   - [ ] Measure verification cost under memory pressure and slow storage.
 
 ## Cargo targets

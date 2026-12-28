@@ -391,6 +391,102 @@ fn damage_to_a_restored_program_does_not_reach_the_record() {
 }
 
 #[test]
+fn a_whole_hit_verifies_the_entire_snapshot_and_rolls_back_on_failure() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let temp = project();
+    let root = temp.path().join("project");
+    // Force the snapshot path on a small target. This needs neither
+    // thousands of generated outputs nor a dependency graph.
+    commit_project(&root);
+    let build_once = |subvolume| {
+        let out = success(
+            build(&root, "good")
+                .env("JATO_LOG", "debug")
+                .env("JATO_SUBVOLUME", subvolume),
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    build_once("1");
+    let sessions = slots(&root);
+    let here = target(&root);
+    let profile = dev(&root);
+    let binary = profile.join("app");
+    let restored = build_once("1");
+    assert!(restored.contains("[cargo] hit:"), "{restored}");
+    let restored_as_subvol = here.metadata().unwrap().ino() == 256;
+    if private_root(&root).metadata().unwrap().ino() == 256 {
+        assert!(restored_as_subvol, "{restored}");
+    }
+    let next = build_once("1");
+    assert!(next.contains("[cargo] hit:"), "{next}");
+    if restored_as_subvol && !next.contains("Btrfs snapshot unavailable") {
+        assert!(next.contains("verified Btrfs snapshot"), "{next}");
+    }
+    check(&profile, "good");
+    assert_eq!(slots(&root), sessions);
+    let original = fs::read(&binary).unwrap();
+    let mode = binary.metadata().unwrap().mode() & 0o777;
+    let decline = || {
+        let log = build_once("1");
+        assert!(
+            log.contains("[cargo] hit:") && !log.contains("verified Btrfs snapshot"),
+            "{log}"
+        );
+        assert_eq!(fs::read(&binary).unwrap(), original);
+        assert_eq!(binary.metadata().unwrap().mode() & 0o777, mode);
+        let private = private_root(&root);
+        for name in ["previous", "retired", "current/.jato-snapshot"] {
+            assert!(!private.join(name).exists(), "{name}");
+        }
+    };
+    let file = File::options().write(true).open(&binary).unwrap();
+    let date = file.metadata().unwrap().modified().unwrap();
+    file.write_all_at(b"oops", 0).unwrap();
+    file.set_modified(date).unwrap();
+    drop(file);
+    decline();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o600)).unwrap();
+    decline();
+    fs::write(here.join("stray"), b"unexpected").unwrap();
+    decline();
+    assert!(!here.join("stray").exists());
+    if rustix::fs::setxattr(
+        &binary,
+        "user.changed",
+        b"x",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .is_ok()
+    {
+        decline();
+        assert!(rustix::fs::getxattr(&binary, "user.changed", &mut [0u8; 1]).is_err());
+    }
+    let outside = temp.path().join("outside");
+    fs::write(&outside, b"keep").unwrap();
+    fs::remove_file(&binary).unwrap();
+    symlink(&outside, &binary).unwrap();
+    decline();
+    assert_eq!(fs::read(outside).unwrap(), b"keep");
+    let again = build_once("1");
+    assert!(again.contains("[cargo] hit:"), "{again}");
+    fail_build(&root);
+    check(&profile, "good");
+    assert_eq!(slots(&root), sessions);
+    let automatic = build_once("");
+    assert!(
+        automatic.contains("[cargo] hit:") && !automatic.contains("verified Btrfs snapshot"),
+        "{automatic}"
+    );
+    assert_ne!(here.metadata().unwrap().ino(), 256);
+    let fallback = build_once("0");
+    assert!(
+        fallback.contains("[cargo] hit:") && !fallback.contains("verified Btrfs snapshot"),
+        "{fallback}"
+    );
+    check(&profile, "good");
+}
+
+#[test]
 fn dev_compilers_reuse_work_across_agent_calls_but_live_tests_see_the_caller() {
     let temp = project();
     let root = temp.path().join("project");
@@ -1754,6 +1850,44 @@ fn main() {
     assert!(!run("0", false).contains("[script:app]"));
 }
 
+type Executables = std::collections::BTreeMap<String, PathBuf>;
+
+// Another command has published a different target. Exporting from the
+// earlier record must leave that generation and its contents in place.
+fn direct_export(
+    root: &Path,
+    original: &Executables,
+    repeat: impl FnOnce() -> (String, Executables),
+) -> Executables {
+    use std::os::unix::fs::MetadataExt;
+    let current = target(root);
+    let held = File::open(&current).unwrap();
+    let marker = current.join("unrelated");
+    fs::write(&marker, "keep me").unwrap();
+    let (log, fresh) = repeat();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("jato [cargo] hit:") && line.contains("direct export")),
+        "{log}"
+    );
+    let before = held.metadata().unwrap();
+    let after = fs::metadata(current).unwrap();
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert_eq!(fs::read(marker).unwrap(), b"keep me");
+    let digest = |path: &Path| {
+        blake3::Hasher::new()
+            .update_reader(File::open(path).unwrap())
+            .unwrap()
+            .finalize()
+    };
+    assert_eq!(fresh.len(), original.len());
+    for (name, path) in original {
+        assert_ne!(&fresh[name], path);
+        assert_eq!(digest(&fresh[name]), digest(path), "{name}");
+    }
+    fresh
+}
+
 #[test]
 fn executable_exports_keep_the_shared_compiler_requests_and_survive_later_builds() {
     let temp = project();
@@ -1841,7 +1975,7 @@ fn executable_exports_keep_the_shared_compiler_requests_and_survive_later_builds
         let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         let directory = Path::new(report["directory"].as_str().unwrap());
         assert_eq!(directory.parent(), Some(parent.as_path()));
-        let mut programs = std::collections::BTreeMap::new();
+        let mut programs = Executables::new();
         for item in report["executables"].as_array().unwrap() {
             let path = PathBuf::from(item["path"].as_str().unwrap());
             assert!(path.is_absolute() && path.starts_with(directory));
@@ -1861,13 +1995,52 @@ fn executable_exports_keep_the_shared_compiler_requests_and_survive_later_builds
     let run = |p: &Path| success(&mut Command::new(p)).stdout;
     assert_eq!(run(&original["desk"]), b"desk 42");
     assert_eq!(run(&original["helper"]), b"helper 42");
-    let (log, cached) = export(&mut command(true), 2);
-    assert!(log.contains("[cargo] hit"), "{log}");
-    assert_ne!(original, cached);
+    let (_, narrow) = export(&mut command(false), 1);
+    assert_eq!(run(&narrow["desk"]), b"desk 42");
+    assert!(!dev(&root).join("helper").exists());
+    let cached = direct_export(&root, &original, || export(&mut command(true), 2));
+    assert!(!dev(&root).join("helper").exists());
     assert_eq!(run(&cached["desk"]), b"desk 42");
-    fs::write(root.join("desk/src/main.rs"), "fn main() {print!(\"new\")}").unwrap();
-    let (_, changed) = export(&mut command(false), 1);
-    assert_eq!(run(&changed["desk"]), b"new");
+
+    // The previous target can supply extents even for packed objects.
+    // A same-size edit with its mtime restored must fall back to the
+    // recorded executable, leaving the damaged target alone.
+    let previous = dev(&root).join("desk");
+    let (log, latest) = export(&mut command(false), 1);
+    assert!(
+        log.contains("direct export") && log.contains("1 cloned from the previous target"),
+        "{log}"
+    );
+    assert_eq!(run(&latest["desk"]), b"desk 42");
+    let file = File::options().write(true).open(&previous).unwrap();
+    let date = file.metadata().unwrap().modified().unwrap();
+    file.write_all_at(b"oops", 0).unwrap();
+    file.set_modified(date).unwrap();
+    drop(file);
+    let (log, recovered) = export(&mut command(false), 1);
+    assert!(
+        log.contains("direct export") && log.contains("0 cloned from the previous target"),
+        "{log}"
+    );
+    assert_eq!(run(&recovered["desk"]), b"desk 42");
+    assert_eq!(run(&latest["desk"]), b"desk 42");
+    let mut first = [0; 4];
+    File::open(&previous)
+        .unwrap()
+        .read_exact_at(&mut first, 0)
+        .unwrap();
+    assert_eq!(&first, b"oops");
+
+    // The narrow request now has a record too. Change only the source
+    // bytes, keeping the length and modification time of the original.
+    let source = root.join("desk/src/main.rs");
+    let time = fs::metadata(&source).unwrap().modified().unwrap();
+    let edited = fs::read_to_string(&source).unwrap().replace("desk", "next");
+    fs::write(&source, edited).unwrap();
+    File::open(&source).unwrap().set_modified(time).unwrap();
+    let (log, changed) = export(&mut command(false), 1);
+    assert!(!log.contains("[cargo] hit"), "{log}");
+    assert_eq!(run(&changed["desk"]), b"next 42");
     assert_eq!(run(&original["desk"]), b"desk 42");
     assert_eq!(run(&original["helper"]), b"helper 42");
     assert_eq!(fs::read(parent.join("unrelated")).unwrap(), b"mine");
@@ -1881,7 +2054,7 @@ fn executable_exports_keep_the_shared_compiler_requests_and_survive_later_builds
     assert!(!fail.status.success() && fail.stdout.is_empty(), "{fail:?}");
     assert!(String::from_utf8_lossy(&fail.stderr).contains("bad edit"));
     assert_eq!(fs::read_dir(&parent).unwrap().count(), before);
-    assert_eq!(run(&changed["desk"]), b"new");
+    assert_eq!(run(&changed["desk"]), b"next 42");
 }
 
 #[test]
@@ -1934,7 +2107,6 @@ fn exports_keep_normal_cargo_json_separate_and_handle_compiler_only_builds() {
 
 #[test]
 fn no_run_exports_only_cargos_test_executables_with_their_target_kinds() {
-    use std::collections::BTreeMap;
     let temp = project();
     let root = temp.path().join("project");
     fs::remove_file(root.join("build.rs")).unwrap();
@@ -1979,7 +2151,7 @@ fn no_run_exports_only_cargos_test_executables_with_their_target_kinds() {
         let result: serde_json::Value = serde_json::from_str(&text).unwrap();
         let dir = Path::new(result["directory"].as_str().unwrap());
         assert_eq!(dir.parent(), Some(base.as_path()));
-        let mut suites = BTreeMap::new();
+        let mut suites = Executables::new();
         for row in result["executables"].as_array().unwrap() {
             assert_eq!(row["name"], "app");
             assert_eq!(row["manifest_path"], "Cargo.toml");
@@ -2001,9 +2173,8 @@ fn no_run_exports_only_cargos_test_executables_with_their_target_kinds() {
             .any(|s| s.contains("] miss:") && !s.contains("[cargo]")),
         "{initial}"
     );
-    let (repeat, restored) = export(&[]);
-    assert!(repeat.contains("[cargo] hit"), "{repeat}");
-    assert_ne!(original, restored);
+    success(jato(&root).args(["dev", "check", "--locked", "--lib"]));
+    let restored = direct_export(&root, &original, || export(&[]));
     // A changed test that fails if run is legal in a compile-only export.
     fs::write(
         root.join("tests/app.rs"),

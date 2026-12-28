@@ -4375,6 +4375,9 @@ impl CachedManifest {
 /// build manifests are decoded once and unchanged inputs are stat'd once.
 #[derive(Default)]
 pub struct LookupCache {
+    pub(crate) previous: Option<PathBuf>,
+    pub(crate) export: Option<(crate::managed::Destination, PathBuf)>,
+    pub(crate) direct: Option<crate::managed::Ready>,
     dev_prefix: Option<Box<admission::Prefix>>,
     pub(crate) miss: Option<String>,
     candidates: Option<Vec<crate::cas::Candidate>>,
@@ -5148,10 +5151,7 @@ fn applied_build(
         verify_live_outputs(job, store, manifest, None)?;
         return Some(AppliedBuild::NeedsCargo);
     }
-    let (detail, cost) = store.detail(candidate)?;
-    if blake3::hash(&detail).as_bytes() != &manifest.detail {
-        return None;
-    }
+    let (detail, cost) = store.verified_detail(candidate, manifest)?;
     let replacement = verify_live_outputs(job, store, manifest, Some(&locks))?;
     log(
         job.name(),
@@ -5997,6 +5997,70 @@ fn search(
             }
             continue;
         }
+        // Both shortcuts place a complete managed result in a fresh
+        // directory. As in Store::restore, check unusual creation modes
+        // against the compiler parts of the record, never a script's chmod.
+        let shortcut = admission::exact_only()
+            && cache.as_ref().is_some_and(|c| {
+                c.export.is_some()
+                    || c.previous.as_ref().is_some_and(|path| {
+                        crate::managed::snapshot::eligible(&manifest)
+                            && crate::own_tree::is_subvolume(path)
+                            && parse_builds(&read_build_history(path, &job.roots))
+                                .last()
+                                .is_some_and(|(_, key)| key == &candidate.key)
+                    })
+            })
+            && manifest.verified_key == Some(candidate.key)
+            && manifest.removals_hold(&job.roots);
+        if shortcut && manifest.outputs.iter().any(|o| !o.fits_umask(own_mask)) {
+            if manifest.unparsed_build_tail
+                && tail
+                    .take()
+                    .is_none_or(|t| manifest.decode_tail(&t).is_err())
+            {
+                forget.push(candidate.rejected(Some(manifest.detail)));
+                continue;
+            }
+            if !manifest.made_under(own_mask) {
+                nearest.get_or_insert("output permissions require a different umask".into());
+                continue;
+            }
+        }
+        if shortcut
+            && let Some(cache) = cache.as_deref_mut()
+            && let Some((export, previous)) = &cache.export
+            && let Some(target) = job.roots.path(roots::TARGET)
+            && let Some((detail, cost)) = store.verified_detail(candidate, &manifest)
+            && let Some((0, stdout, stderr)) = decode_detail(&detail)
+            && let (Some(stdout), Some(stderr)) =
+                (job.roots.unmark(stdout), job.roots.unmark(stderr))
+            && let Ok((ready, cloned)) = export.cached(&stdout, target, previous, &manifest, store)
+        {
+            store.touch_hit(candidate);
+            store.count(job.counter("hit"), 1);
+            store.count("saved_ms", cost);
+            let line = format!(
+                "hit: {} inputs as they were, direct export of {} executable(s), {cloned} cloned from the previous target, skipped restoring {} target files, {} ms",
+                manifest.inputs.len(),
+                ready.count(),
+                manifest.outputs.len(),
+                lookup_start.elapsed().as_millis()
+            );
+            log(job.name(), &line);
+            job.explain(&line);
+            cache.direct = Some(ready);
+            // The export consumed the private artifact stream. Only
+            // replay diagnostics. There is no installed target to note.
+            return Ok(Some((
+                Outcome {
+                    code: 0,
+                    stdout: Vec::new(),
+                    stderr: stderr.into_owned(),
+                },
+                manifest,
+            )));
+        }
         let mut damaged = false;
         let how = crate::cas::Placing {
             build_tail: tail.as_deref(),
@@ -6006,6 +6070,14 @@ fn search(
         };
         let restored = if live.is_some() {
             live
+        } else if shortcut
+            && let Some(previous) = cache.as_ref().and_then(|c| c.previous.as_deref())
+            && let Some(before) = time
+            && let Some(snapshot) = crate::managed::snapshot::restore(
+                previous, &job.roots, store, candidate, &manifest, before,
+            )?
+        {
+            Some(snapshot)
         } else {
             store.restore(candidate, &mut manifest, &job.roots, how, &mut damaged)?
         };
@@ -16584,7 +16656,7 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// The name of the file in a target directory in which Jato notes the
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
-const BUILDS: &str = if cfg!(target_arch = "aarch64") {
+pub(crate) const BUILDS: &str = if cfg!(target_arch = "aarch64") {
     concat!(".jato-builds-", observation_epoch!(), "-arm64")
 } else {
     concat!(".jato-builds-", observation_epoch!())

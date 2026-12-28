@@ -1,5 +1,34 @@
 # Work journal
 
+## 2026-12-27 · Export and Btrfs restores
+
+On a whole hit, dev can now export just the executables named by Cargo.
+A previous target can lend extents even if the object cache packed the
+program. Changing the program in place and resetting its date caused the
+export to take the recorded bytes instead. A separate three-suite project
+exported and ran the library, binary and integration tests.
+
+For repeated full restores, Jato can check a read-only Btrfs snapshot
+before installing it. The previous generation still provides rollback.
+This mount denied deletion of nonempty subvolumes. The timings include
+emptying and removing those trees.
+
+Median of seven warm commands on a private 1,032-output build with one
+executable and 558 observed inputs, comparing 50a6589 with the optimized
+development build. Output blocks are the process accounting counts.
+
+| Command | Wall ms | CPU ms | Output blocks |
+| --- | ---: | ---: | ---: |
+| Earlier export | 261 | 124 | 45,304 |
+| Direct export | 94 | 39 | 1,184 |
+| Earlier full restore | 230 | 121 | 45,376 |
+| Snapshot restore | 157 | 68 | 13,040 |
+
+The 161-output fixture took 108 ms with file restoration and 138 ms with
+snapshots. Automatic snapshots start at 1,024 outputs. A storage toggle
+initially changed compiler keys. An inherited `JATO_SUBVOLUME` now keeps
+the hit, while declaring it with `JATO_KEY_ENV` still invalidates it.
+
 ## 2026-12-27 · Exporting test executables
 
 In a private Git checkout, switching from a warm test to public Cargo

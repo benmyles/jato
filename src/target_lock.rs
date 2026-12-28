@@ -57,7 +57,7 @@ pub(crate) fn profile(path: &Path) -> Option<&Path> {
 // leave some of the other checkout's units in place (different selection,
 // profile or features). A workspace stamp can only request extra checks.
 // It never supplies a record or proves a cache hit.
-const OWNER: &str = ".jato-workspace-v1";
+pub(crate) const OWNER: &str = ".jato-workspace-v1";
 const MIXED: &str = ".jato-mixed-v1";
 
 #[derive(PartialEq, Debug)]
@@ -301,6 +301,10 @@ impl Profiles {
             }
         }
         Self::named(profiles)
+    }
+
+    pub(crate) fn contains(&self, profile: &Path) -> bool {
+        self.names.contains(profile)
     }
 
     pub fn manifest(manifest: &Manifest) -> Self {
