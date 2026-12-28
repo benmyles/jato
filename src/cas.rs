@@ -8091,10 +8091,18 @@ impl Store {
         let variants = variants_for_record(record, entry_stored_bytes, charge, limit, scale);
         let variants = if producer == crate::incremental::PRODUCER {
             variants.min(crate::incremental::VARIANTS)
+        } else if crate::managed::active() {
+            // Keep one undo for a compiler edit. A dev build has a single
+            // current snapshot, including across changes of environment.
+            if matches!(secondary, RecordIndex::Build { .. }) {
+                1
+            } else {
+                2
+            }
         } else {
             variants
         };
-        let trimmed = links.remembering(time).trim_recipe_variants(
+        let mut trimmed = links.remembering(time).trim_recipe_variants(
             &mut wg.tx,
             &self.tables,
             dir,
@@ -8102,6 +8110,14 @@ impl Store {
             variants,
             replace_state,
         )?;
+        if let RecordIndex::Build {
+            kind: index::DEV_BUILD,
+            env_tag,
+            ..
+        } = secondary
+        {
+            trimmed.supersede_build(&mut wg.tx, &self.tables, dir, &env_tag, &key)?;
+        }
         let reasked_1h =
             index::take_evicted_key_within(&mut wg.tx, &self.tables, &key, time, 3_600_000_000)?;
         // Offered files belong to a group whose writer handles capacity

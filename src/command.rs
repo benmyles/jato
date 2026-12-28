@@ -345,7 +345,7 @@ pub(crate) fn declares_env(env: &Env) -> bool {
     declared_names(env).next().is_some()
 }
 
-fn declares_env_name(env: &Env, target: &[u8]) -> bool {
+pub(crate) fn declares_env_name(env: &Env, target: &[u8]) -> bool {
     declared_names(env).any(|name| name == target)
 }
 
@@ -24245,7 +24245,10 @@ fn record(
         // Keep a managed build out of the index used to seed ordinary
         // builds across Cargo selections and checkouts.
         let (env_tag, kind) = if managed {
-            (*recipe, 0)
+            (
+                crate::managed::build_history(job).unwrap_or(*recipe),
+                crate::index::DEV_BUILD,
+            )
         } else {
             build_profile_tag(job)
         };

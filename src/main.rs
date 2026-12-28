@@ -64,6 +64,7 @@ mod session {
         mut cmd: std::process::Command,
         checkout: &crate::managed::Checkout,
         _: crate::managed::Reuse,
+        _: std::sync::Arc<crate::managed::Sessions>,
     ) -> Result<i32> {
         checkout.attach(&mut cmd);
         Ok(crate::command::exit_code(cmd.status()?))

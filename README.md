@@ -70,10 +70,23 @@ can come straight from the cache. The changed library and the application
 can compile again. A failed command leaves the previous successful private
 build available.
 
-Dev builds start from an empty directory, so they can do more work than
-Cargo with a warm incremental target. Jato skips writing incremental state
-the next private build would discard. [How checkout isolation works](docs/managed.md)
-covers paths, directory ownership and recovery.
+The default dev profile enables incremental compilation for workspace
+crates. Each checkout keeps finished rustc sessions across edits and
+package changes. Cargo starts with an empty target. On a compiler miss,
+Jato can give rustc compatible state from a previous successful build.
+Rustc checks what it can reuse. Set `CARGO_INCREMENTAL=0` to turn it off.
+
+Cargo may print `Compiling` even on a compiler hit. Use `JATO_LOG=debug`
+and look for `jato [crate] hit`, `miss` or `gave rustc the previous dev session`.
+Dev omits inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
+`JATO_RECIPES` from compiler launches. List any of these needed at
+compile time in `JATO_KEY_ENV`, separated by commas. Cargo, build scripts
+and live tests keep their environment.
+
+Every dev run cleans up replaced private builds and sessions. By default
+Jato retains up to 2 GiB of incremental state per checkout for up to
+12 hours. [Checkout isolation and cleanup](docs/managed.md) explains how
+to tune the limits and how rollback works.
 
 ## What a skipped test means
 

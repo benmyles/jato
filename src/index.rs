@@ -44,6 +44,8 @@ pub const AUX_KIND_PROBE: u8 = 2;
 pub const AUX_KIND_STATE_ORIGIN: u8 = 4;
 pub const AUX_KIND_TEST_MARKERS: u8 = 5;
 pub const AUX_KIND_TEST_FILES: u8 = 6;
+// A checkout's latest managed snapshot, never a seed for ordinary Cargo.
+pub(crate) const DEV_BUILD: u8 = 4;
 
 #[derive(Clone, Copy)]
 pub struct Tables {
@@ -2263,6 +2265,39 @@ pub struct Removals {
 }
 
 impl Removals {
+    /// The preceding dev build can have a different recipe even for the
+    /// same selection (e.g. a different tool-call ID). Retire it only in
+    /// the transaction that publishes its successor, after adding the new
+    /// references to any shared files.
+    pub(crate) fn supersede_build(
+        &mut self,
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        dir: &Path,
+        tag: &Digest,
+        published: &Digest,
+    ) -> Result<()> {
+        let (key, recipe): (Digest, Digest) = {
+            let mut cur = rw.scan(tables.builds_by_tag)?;
+            let Some((k, v)) = cur.set_range(tag)? else {
+                return Ok(());
+            };
+            if k.len() != 72 || &k[..32] != tag || v.len() != 49 || v[40] != DEV_BUILD {
+                return Ok(());
+            }
+            (v[..32].try_into().unwrap(), k[40..].try_into().unwrap())
+        };
+        if &key != published
+            && rw
+                .get(tables.entries, &key)?
+                .and_then(EntryRow::decode)
+                .is_some_and(|row| row.recipe == recipe)
+        {
+            self.remove(rw, tables, dir, &key, |_| false)?;
+        }
+        Ok(())
+    }
+
     pub fn retire(rw: &mut RwTxn<'_>, tables: &Tables, dir: &Path, key: &Digest) -> Result<Self> {
         let started = Instant::now();
         let mut removed = Self::default();

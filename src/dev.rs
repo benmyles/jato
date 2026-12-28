@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::process::Command;
 
-const PROFILE: [&str; 10] = [
+const PROFILE: [&str; 11] = [
     "profile.jato-dev.inherits=\"dev\"",
     "profile.jato-dev.opt-level=0",
     "profile.jato-dev.package.\"*\".opt-level=0",
@@ -13,8 +13,8 @@ const PROFILE: [&str; 10] = [
     "profile.jato-dev.debug=\"line-tables-only\"",
     "profile.jato-dev.split-debuginfo=\"unpacked\"",
     "profile.jato-dev.package.\"*\".debug=\"none\"",
-    // Each dev build starts empty. No later invocation could use this state.
-    "profile.jato-dev.incremental=false",
+    "profile.jato-dev.incremental=true",
+    "profile.jato-dev.package.\"*\".incremental=false",
 ];
 
 fn explicit_profile(args: &[OsString]) -> bool {

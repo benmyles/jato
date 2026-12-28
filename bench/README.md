@@ -2,8 +2,23 @@
 
 Run the scripts from the repository root on Linux. Use a project with a
 `Cargo.lock` and a scratch directory with room for its copies. Each script
-prints JSON on stdout. Use `--jato /path/to/jato` to select a binary in
+except `dev_edits.py` prints JSON on stdout. Use `--jato /path/to/jato` to select a binary in
 `compare.py`, `concurrent.py` or `loop.py`.
+
+## Warm edits with live tests
+
+```bash
+python3 bench/dev_edits.py --before /path/to/old/jato --jato /path/to/new/jato
+```
+
+This comparison generates three isolated copies of a dependency-free
+crate. It runs the old and new dev profiles and Cargo with equivalent
+optimization, debug and incremental settings to the new profile. Each
+round changes one of 25 modules, assigns a fresh tool-call ID and checks
+the edited value in a live test. The table reports elapsed seconds, CPU
+seconds and Linux block output in MiB. The medians exclude the first run.
+Block output measures writes charged to the process tree. Compression
+and filesystem sharing affect the space the files eventually occupy.
 
 ## Compare builds and edits
 

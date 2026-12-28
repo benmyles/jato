@@ -39,6 +39,38 @@ const DECLINE: u8 = 2;
 const CONTINUE: u8 = 3;
 const SEED: u8 = 4;
 const RUN_OWN: u8 = 5;
+const UNSET: u8 = 6;
+
+// A new tool call, shell depth or diagnostic destination should not force
+// dev to recompile every dependency. Keep the original environment for
+// Cargo, build scripts and live programs. Only the supervisor can tell
+// which values Cargo passed through and which it supplied itself.
+const LAUNCH_VARS: [&str; 4] = ["CODEX_TOOL_CALL_ID", "SHLVL", "JATO_LOG", "JATO_RECIPES"];
+
+fn compiler_environment(env: &mut Env) -> u8 {
+    let mut unset = 0;
+    for (i, name) in LAUNCH_VARS.into_iter().enumerate() {
+        let key = OsStr::new(name);
+        if let Some(value) = env.get(key)
+            && std::env::var_os(key).as_ref() == Some(value)
+            && !command::declares_env_name(env, name.as_bytes())
+        {
+            env.remove(key);
+            unset |= 1 << i;
+        }
+    }
+    unset
+}
+
+// Only managed wrappers running this very executable receive this prefix.
+// Send it with the launch so hits need no extra work or round trip.
+fn compiler_launch(kind: u8, unset: u8) -> Writer {
+    if unset == 0 {
+        Writer(vec![kind])
+    } else {
+        Writer(vec![UNSET, unset, kind])
+    }
+}
 
 fn os(bytes: &[u8]) -> OsString {
     OsString::from_vec(bytes.to_vec())
@@ -82,7 +114,20 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
         return Ok(None);
     };
     let mut r = Reader(&reply);
-    match r.byte()? {
+    let mut kind = r.byte()?;
+    if kind == UNSET && !tool && crate::managed::active() {
+        let unset = r.byte()?;
+        kind = r.byte()?;
+        // A macro can read any variable. Remove exactly what the supervisor
+        // removed from the request, including on a retry of the compiler.
+        for (i, name) in LAUNCH_VARS.into_iter().enumerate() {
+            if unset & (1 << i) != 0 {
+                // SAFETY: the wrapper is still single-threaded here.
+                unsafe { std::env::remove_var(name) };
+            }
+        }
+    }
+    match kind {
         HIT => {
             let code = r.number()? as i32;
             io::stdout().write_all(r.bytes()?)?;
@@ -671,8 +716,13 @@ fn slot_kind(job: &command::Job) -> u8 {
     }
 }
 
-fn continue_compiler(mut stream: &UnixStream, job: &Job, argv: &[OsString]) -> io::Result<()> {
-    let mut w = Writer(vec![CONTINUE]);
+fn continue_compiler(
+    mut stream: &UnixStream,
+    job: &Job,
+    argv: &[OsString],
+    unset: u8,
+) -> io::Result<()> {
+    let mut w = compiler_launch(CONTINUE, unset);
     w.number(argv.len() as u64);
     for arg in argv {
         w.bytes(arg.as_bytes());
@@ -753,6 +803,7 @@ enum Mode {
 struct Server {
     mode: Mode,
     roots: Roots,
+    sessions: Option<Arc<crate::managed::Sessions>>,
     /// The process Cargo was started in.
     cargo: u32,
     clippy: bool,
@@ -1433,6 +1484,11 @@ impl Server {
         if crate::managed::active() && !cargo {
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         }
+        let unset = if crate::managed::active() {
+            compiler_environment(&mut env)
+        } else {
+            0
+        };
         let enclosing_script = match &self.mode {
             Mode::Watched { scopes, .. } if !cargo => scopes.enclosing_script(pid),
             _ => None,
@@ -1585,7 +1641,10 @@ impl Server {
         {
             job.disable_mount();
             self.return_store(store);
-            return continue_compiler(stream, &job, &job.argv()).map_err(Into::into);
+            return continue_compiler(stream, &job, &job.argv(), unset).map_err(Into::into);
+        }
+        if let Some(sessions) = &self.sessions {
+            sessions.give(&job, &recipe);
         }
         // Cargo may overwrite a metadata file as soon as its compiler
         // exits. Keep the wrapper alive until observation and staging
@@ -1610,6 +1669,11 @@ impl Server {
                 command::Recording::Unit(lock)
             };
             let recorded = command::finish(&job, store, &recipe, ran, report, recording);
+            if recorded.is_ok()
+                && let Some(sessions) = &self.sessions
+            {
+                sessions.keep(&job, &recipe, &report.state);
+            }
             (recorded, sent)
         };
         match &self.mode {
@@ -1621,7 +1685,7 @@ impl Server {
                 // Inside a build that is recorded whole, every compilation is.
                 command::choose(&job, &mut store, &recipe, true, *in_place_edit);
                 let argv = job.argv();
-                let mut w = Writer(vec![RUN]);
+                let mut w = compiler_launch(RUN, unset);
                 w.number(argv.len() as u64);
                 for arg in &argv {
                     w.bytes(arg.as_bytes());
@@ -2017,7 +2081,7 @@ impl Server {
                         log(job.name(), "left to rustc, unwatched and unrecorded");
                         store.count("continued", 1);
                         drop(lock);
-                        let _ = continue_compiler(stream, &job, &argv);
+                        let _ = continue_compiler(stream, &job, &argv, unset);
                     }
                     Run::Seeding | Run::Continued => {
                         if run == Run::Continued {
@@ -2032,7 +2096,7 @@ impl Server {
                         store.count("continued", 1);
                         let since = std::time::SystemTime::now();
                         let run_started = std::time::Instant::now();
-                        let mut w = Writer(vec![SEED]);
+                        let mut w = compiler_launch(SEED, unset);
                         w.number(argv.len() as u64);
                         for arg in &argv {
                             w.bytes(arg.as_bytes());
@@ -2088,7 +2152,7 @@ impl Server {
                         store.count(job.counter("miss"), 1);
                         let async_ok = async_cargo && job.facts.emits_link;
                         let obs = job.observer(&store);
-                        let mut w = Writer(vec![RUN_OWN]);
+                        let mut w = compiler_launch(RUN_OWN, unset);
                         w.number(argv.len() as u64);
                         for arg in &argv {
                             w.bytes(arg.as_bytes());
@@ -3085,6 +3149,7 @@ struct LockedTarget {
     unmarked: bool,
     owner: Option<[u8; 32]>,
     counting: std::cell::Cell<Option<crate::sweep::Counting>>,
+    sessions: Option<Arc<crate::managed::Sessions>>,
 }
 
 impl Drop for LockedTarget {
@@ -3249,6 +3314,7 @@ fn lock_target_as(
         unmarked,
         owner,
         counting: Default::default(),
+        sessions: None,
     }))
 }
 
@@ -3364,6 +3430,7 @@ pub(crate) fn managed(
     mut cmd: Command,
     checkout: &crate::managed::Checkout,
     reuse: crate::managed::Reuse,
+    sessions: Arc<crate::managed::Sessions>,
 ) -> Result<i32> {
     use crate::managed::Reuse;
     checkout.attach(&mut cmd);
@@ -3374,19 +3441,20 @@ pub(crate) fn managed(
     let Some(mut prepared) = prepare_session(&cmd, "cargo", false)? else {
         return live_cargo(cmd);
     };
-    let lock = lock_target_as(
+    let mut lock = lock_target_as(
         &mut prepared,
         "cargo",
         begun,
         Some(&checkout.physical_target()),
     )?;
-    let Some(target) = lock.as_ref().filter(|t| !t.unmarked) else {
+    let Some(target) = lock.as_mut().filter(|t| !t.unmarked) else {
         return live_cargo(cmd);
     };
     anyhow::ensure!(
         target.canonical == checkout.target(),
         "Cargo resolved a different managed target"
     );
+    target.sessions = Some(sessions);
     if reuse == Reuse::Compilers {
         // Cargo owns test and program execution. Its compiler invocations
         // can still be answered by their complete individual manifests.
@@ -3729,9 +3797,12 @@ fn supervise_unwatched(
         crate::scripts_cache::offer(&mut cmd, &store.dir, target);
     }
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
+    // The checkout already has its own tree. A second subvolume here
+    // would prevent moving a completed session out of this generation.
     let new_target = job
         .roots
         .path(crate::roots::TARGET)
+        .filter(|_| !crate::managed::active())
         .and_then(NewTarget::make);
     let cargo_started = Instant::now();
     // A live invocation has exactly one chance to verify a warm target.
@@ -3802,6 +3873,7 @@ fn supervise_unwatched(
     let shared = Arc::new(SharedStamps::for_cargo());
     store.set_shared_stamps(shared.clone());
     let server = Arc::new(Server {
+        sessions: target_lock.and_then(|t| t.sessions.clone()),
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
         mode: match &observation {
             None => Mode::Unwatched { cargo_exe },
@@ -4213,6 +4285,7 @@ fn supervise_once(
     store.set_shared_stamps(shared.clone());
     let in_place_edit = start.as_ref().is_some_and(|s| s.in_place);
     let server = Arc::new(Server {
+        sessions: target_lock.and_then(|t| t.sessions.clone()),
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
         mode: Mode::Watched {
             scopes: session.scopes(),

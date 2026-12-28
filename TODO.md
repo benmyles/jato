@@ -6,7 +6,10 @@ records measurements and reproducible seeds.
 
 ## Development feedback
 
+- [x] Reproduce per-call compiler misses with isolated live tests. Check reuse after an edit and a change of package selection.
+- [x] Verify incremental object reuse, rollback, session limits and routine retirement of superseded dev builds.
 - [ ] Measure an entire large workspace across consecutive edits and worktrees.
+  - [ ] Repeat the warm edit comparison in `bench/dev_edits.py` on a real application. Separate rustc's state writes from unpacking cached programs.
   - [ ] Separate compilation CPU, test execution, input verification and cache I/O.
   - [ ] Measure repeated work in build scripts that start a nested Cargo.
   - [ ] Compare first builds, edits, undo and test selection against ordinary Cargo.

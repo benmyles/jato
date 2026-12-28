@@ -391,6 +391,108 @@ fn damage_to_a_restored_program_does_not_reach_the_record() {
 }
 
 #[test]
+fn dev_compilers_reuse_work_across_agent_calls_but_live_tests_see_the_caller() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() {}
+#[test] fn first() { report() }
+#[test] fn second() { report() }
+fn report() {
+    println!("compiled {} {} {} {} {}",
+        env!("REVISION"), option_env!("CODEX_TOOL_CALL_ID").unwrap_or("-"),
+        option_env!("SHLVL").unwrap_or("-"), option_env!("JATO_LOG").unwrap_or("-"),
+        option_env!("JATO_RECIPES").unwrap_or("-"));
+    println!("live {} {}", std::env::var("CODEX_TOOL_CALL_ID").unwrap(),
+        std::env::var("SHLVL").unwrap());
+}"#,
+    )
+    .unwrap();
+    commit_project(&root);
+    let run = |id: &str, level: &str, revision: &str, declared: bool| {
+        let mut cmd = jato(&root);
+        cmd.env("REVISION", revision)
+            .env("CODEX_TOOL_CALL_ID", id)
+            .env("SHLVL", level)
+            .args(["dev", "test", "--locked", "--", "--nocapture"]);
+        if declared {
+            cmd.env("JATO_KEY_ENV", "OTHER,CODEX_TOOL_CALL_ID");
+        }
+        if id == "one" {
+            cmd.arg("first");
+        } else {
+            cmd.env("JATO_LOG", "debug")
+                .env("JATO_RECIPES", temp.path().join("recipes"))
+                .arg("second");
+        }
+        let out = success(&mut cmd);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains(&format!("live {id} {level}")), "{stdout}");
+        let call = if declared { id } else { "-" };
+        assert!(
+            stdout.contains(&format!("compiled {revision} {call} - - -")),
+            "{stdout}"
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    run("one", "1", "old", false);
+    let repeat = run("two", "3", "old", false);
+    assert!(repeat.contains("[app] hit"), "{repeat}");
+    for log in [
+        run("three", "3", "new", false),
+        run("four", "3", "new", true),
+        run("five", "3", "new", true),
+    ] {
+        assert!(!log.contains("[app] hit"), "{log}");
+    }
+}
+
+#[test]
+fn dev_keeps_build_script_inputs_and_cargo_supplied_compiler_variables() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::write(
+        root.join("build.rs"),
+        r#"fn main() {
+    println!("cargo:rerun-if-env-changed=CODEX_TOOL_CALL_ID");
+    println!("cargo:rustc-env=SHLVL=script-{}", std::env::var("CODEX_TOOL_CALL_ID").unwrap());
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() {
+    print!("{} {} {}", env!("SHLVL"), option_env!("CODEX_TOOL_CALL_ID").unwrap_or("-"),
+        option_env!("JATO_LOG").unwrap_or("-"));
+}"#,
+    )
+    .unwrap();
+    commit_project(&root);
+    let compile = |id: &str| {
+        let out = success(
+            jato(&root)
+                .env("CODEX_TOOL_CALL_ID", id)
+                .env("SHLVL", "2")
+                .env("JATO_LOG", "debug")
+                .args(["dev", "build", "--locked"]),
+        );
+        assert_eq!(
+            success(&mut Command::new(dev(&root).join("app"))).stdout,
+            format!("script-{id} - -").as_bytes()
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    compile("first");
+    let changed = compile("second");
+    assert!(changed.contains("[build_script_build] hit"), "{changed}");
+    assert!(!changed.contains("[app] hit"), "{changed}");
+    let repeat = compile("second");
+    assert!(repeat.contains("[cargo] hit"), "{repeat}");
+}
+
+#[test]
 fn managed_dev_uses_one_profile_for_cold_builds_repeats_and_edits() {
     let temp = project();
     let root = temp.path().join("project");
@@ -803,4 +905,344 @@ fn main() {
     );
     fs::write(root.join("probe.rs"), "invalid syntax").unwrap();
     assert!(!run().status.success());
+}
+
+fn private_root(root: &Path) -> PathBuf {
+    target(root).parent().unwrap().parent().unwrap().into()
+}
+
+fn slots(root: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let dir = private_root(root).join("incremental");
+    if !dir.exists() {
+        return Default::default();
+    }
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect()
+}
+
+#[test]
+fn dev_keeps_unselected_packages_and_rustc_reuses_unchanged_objects() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::remove_file(root.join("src/main.rs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[workspace]\nmembers=['other']\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("other/src")).unwrap();
+    fs::write(
+        root.join("other/Cargo.toml"),
+        "[package]\nname='other'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(root.join("other/src/lib.rs"), "pub fn value() -> u32 { 7 }").unwrap();
+    fs::write(root.join("src/lib.rs"), "pub mod edit; pub mod kept;").unwrap();
+    fs::write(
+        root.join("src/kept.rs"),
+        "pub fn kept() -> String { String::from(\"fixed\") }",
+    )
+    .unwrap();
+    let edit = |n| {
+        fs::write(
+            root.join("src/edit.rs"),
+            format!("pub fn edited() -> u32 {{ {n} }}"),
+        )
+        .unwrap()
+    };
+    edit(41);
+    commit_project(&root);
+
+    let nightly = std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from);
+    let slow = temp.path().join("rustc");
+    if let Some(rustc) = &nightly {
+        // Separate the cloned work products from the ones rustc writes.
+        // No assertion depends on how quickly the compiler runs.
+        fs::write(
+            &slow,
+            format!("#!/bin/sh\nsleep 0.25\nexec '{}' \"$@\"\n", rustc.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let compile = |pkg: &str, call: &str| {
+        let mut cmd = jato(&root);
+        cmd.args(["dev", "build", "-p", pkg, "--locked"])
+            .env("CODEX_TOOL_CALL_ID", call)
+            .env("JATO_LOG", "debug");
+        if let Some(rustc) = &nightly {
+            cmd.env("RUSTC", &slow)
+                .env("CARGO", rustc.with_file_name("cargo"))
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env("RUSTFLAGS", "-Zincremental-info -Zincremental-verify-ich");
+        }
+        String::from_utf8(success(&mut cmd).stderr).unwrap()
+    };
+    let first = compile("app", "one");
+    assert!(first.contains("[app] kept dev session"), "{first}");
+    let old = slots(&root);
+    assert_eq!(old.len(), 1);
+    compile("other", "two");
+    let both = slots(&root);
+    assert!(old.is_subset(&both));
+    assert_eq!(both.len(), 2);
+    let original_time = root
+        .join("src/edit.rs")
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap();
+    edit(42);
+    File::open(root.join("src/edit.rs"))
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+    let changed = compile("app", "three");
+    assert!(
+        changed.contains("[app] gave rustc the previous dev session"),
+        "{changed}"
+    );
+    assert!(
+        !changed.contains("[app] hit") && !changed.contains("ignoring cache"),
+        "{changed}"
+    );
+    let new = slots(&root);
+    assert_eq!(new.len(), 2);
+    assert!(old.is_disjoint(&new));
+    assert_eq!(both.intersection(&new).count(), 1);
+    if nightly.is_some() {
+        assert!(changed.contains("[incremental]"), "{changed}");
+        let fresh = new.difference(&both).next().unwrap();
+        let mut objects: Vec<_> = ignore::WalkBuilder::new(fresh)
+            .standard_filters(false)
+            .build()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "o"))
+            .map(|entry| entry.metadata().unwrap().modified().unwrap())
+            .collect();
+        objects.sort_unstable();
+        assert!(
+            objects
+                .windows(2)
+                .any(|w| w[1].duration_since(w[0]).unwrap() > Duration::from_millis(150)),
+            "expected both a reused and a newly compiled object: {objects:?}"
+        );
+    }
+    let repeat = compile("app", "four");
+    assert!(repeat.contains("[app] hit"), "{repeat}");
+    assert_eq!(new, slots(&root));
+}
+
+#[test]
+fn dev_session_cleanup_runs_on_hits_and_rejects_damaged_state() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    let src = root.join("src/main.rs");
+    fs::write(&src, "fn main() {}").unwrap();
+    commit_project(&root);
+    let run = |limit: &str| {
+        let out = success(
+            jato(&root)
+                .env("JATO_LOG", "debug")
+                .env("JATO_TARGET_INCREMENTAL_MAX_BYTES", limit)
+                .args(["dev", "build", "--locked"]),
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let first = run("1GiB");
+    let old = slots(&root);
+    assert_eq!(old.len(), 1, "{first}");
+    let graph = ignore::WalkBuilder::new(old.first().unwrap())
+        .standard_filters(false)
+        .build()
+        .flatten()
+        .find(|p| p.file_name() == "dep-graph.bin")
+        .unwrap();
+    fs::write(graph.path(), b"changed").unwrap();
+    fs::write(src, "fn main() {print!(\"new\")}").unwrap();
+    let log = run("1GiB");
+    assert!(log.contains("session changed"), "{log}");
+    assert_eq!(
+        success(&mut Command::new(dev(&root).join("app"))).stdout,
+        b"new"
+    );
+    let current = slots(&root);
+    assert_eq!(current.len(), 1);
+    assert!(old.is_disjoint(&current));
+    let orphan = private_root(&root).join("incremental/s-1234567890abcdef");
+    fs::create_dir(&orphan).unwrap();
+    let repeat = run("1GiB");
+    assert!(repeat.contains("[cargo] hit"), "{repeat}");
+    assert_eq!(slots(&root), current);
+    assert!(!orphan.exists());
+    // Simulate an idle checkout without a wall-clock wait. Even a whole
+    // hit must discard the expired session with no capacity pressure.
+    let index = private_root(&root).join("current/sessions.json");
+    let mut entries: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    for entry in entries.as_object_mut().unwrap().values_mut() {
+        entry["saved"] = 0.into();
+    }
+    fs::write(&index, serde_json::to_vec(&entries).unwrap()).unwrap();
+    let repeat = run("1GiB");
+    assert!(repeat.contains("[cargo] hit"), "{repeat}");
+    assert!(slots(&root).is_empty());
+    fs::write(root.join("src/main.rs"), "fn main() {print!(\"last\")}").unwrap();
+    run("1GiB");
+    assert_eq!(slots(&root).len(), 1);
+    run("1");
+    assert!(slots(&root).is_empty());
+    assert!(!private_root(&root).join("retired").exists());
+    assert!(!private_root(&root).join("previous").exists());
+}
+
+#[test]
+fn dev_respects_cargo_incremental_and_separates_compiler_options() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { print!("{}", cfg!(other)); }"#,
+    )
+    .unwrap();
+    commit_project(&root);
+    let compile = |flags: &str, enabled: &str, expected: &[u8]| {
+        let out = success(
+            jato(&root)
+                .env("RUSTFLAGS", flags)
+                .env("CARGO_INCREMENTAL", enabled)
+                .env("JATO_LOG", "debug")
+                .args(["dev", "build", "--locked"]),
+        );
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !log.contains("gave rustc the previous dev session"),
+            "{log}"
+        );
+        assert_eq!(
+            success(&mut Command::new(dev(&root).join("app"))).stdout,
+            expected
+        );
+    };
+    compile("", "0", b"false");
+    assert!(slots(&root).is_empty());
+    compile("", "1", b"false");
+    assert_eq!(slots(&root).len(), 1);
+    compile("--cfg other", "1", b"true");
+}
+
+#[test]
+fn failed_and_interrupted_commands_leave_only_the_last_good_dev_session() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    let write = |n| {
+        let main = r#"fn main() {
+    print!("VERSION");
+    match std::env::var("CODEX_TOOL_CALL_ID").as_deref() {
+        Ok("fail") => std::process::exit(17),
+        Ok("pause") => {
+            std::fs::write("ready", "").unwrap();
+            loop { std::thread::park(); }
+        }
+        _ => (),
+    }
+}"#;
+        fs::write(root.join("src/main.rs"), main.replace("VERSION", n)).unwrap();
+    };
+    write("one");
+    commit_project(&root);
+    let run = |call: &str| {
+        let mut cmd = jato(&root);
+        cmd.env("CODEX_TOOL_CALL_ID", call)
+            .env("JATO_LOG", "debug")
+            .args(["dev", "run", "--locked", "-q"]);
+        cmd
+    };
+    assert_eq!(success(&mut run("pass")).stdout, b"one");
+    let good = slots(&root);
+    assert_eq!(good.len(), 1);
+    let failed = || {
+        let out = run("fail").output().unwrap();
+        assert_eq!(out.status.code(), Some(17), "{out:?}");
+        assert_eq!(slots(&root), good);
+        assert_eq!(
+            success(Command::new(dev(&root).join("app")).env_remove("CODEX_TOOL_CALL_ID")).stdout,
+            b"one"
+        );
+    };
+    write("two");
+    failed();
+    write("three");
+    let mut child = run("pause")
+        .process_group(0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&mut child, "the new program", |_| {
+        root.join("ready").exists()
+    });
+    let staged = slots(&root);
+    kill_group(&mut child);
+    assert_eq!(staged.len(), 2);
+    write("four");
+    failed();
+    write("five");
+    let out = success(&mut run("pass"));
+    assert_eq!(out.stdout, b"five");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        log.contains("[app] gave rustc the previous dev session"),
+        "{log}"
+    );
+    assert_eq!(slots(&root).len(), 1);
+    assert!(good.is_disjoint(&slots(&root)));
+}
+
+#[test]
+fn dev_retires_superseded_snapshots_and_compilations_on_each_edit() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    let source = root.join("src/main.rs");
+    fs::write(&source, "fn main() {}").unwrap();
+    commit_project(&root);
+    let build = |call: usize| {
+        let out = success(
+            jato(&root)
+                .args(["dev", "build", "--locked"])
+                .env("JATO_TEST_STATS", "1")
+                .env("JATO_LOG", "debug")
+                .env("CODEX_TOOL_CALL_ID", format!("call-{call}")),
+        );
+        let stats: serde_json::Value =
+            serde_json::from_slice(&fs::read(temp.path().join("cache/test-stats.json")).unwrap())
+                .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        (stats["entries"].as_u64().unwrap(), log)
+    };
+    let (initial, log) = build(0);
+    assert!(log.contains("[cargo] stored"), "{log}");
+    for i in 1..=4 {
+        fs::write(&source, format!("fn main() {{print!(\"{i}\")}}")).unwrap();
+        let (entries, log) = build(i);
+        assert!(log.contains("[cargo] stored"), "{log}");
+        assert!(entries <= initial + 1, "{entries} versus {initial}: {log}");
+        assert_eq!(slots(&root).len(), 1);
+        assert_eq!(
+            success(&mut Command::new(dev(&root).join("app"))).stdout,
+            i.to_string().as_bytes()
+        );
+    }
+    let (_, repeat) = build(4);
+    assert!(repeat.contains("[cargo] hit"), "{repeat}");
+    let (_, next) = build(5);
+    assert!(next.contains("[app] hit"), "{next}");
 }

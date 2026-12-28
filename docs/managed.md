@@ -63,6 +63,33 @@ of these directories. Build scripts, programs and tests have normal
 access to your machine. Changes outside the private target, including
 lockfile updates, are outside rollback.
 
+## Incremental compilation and cleanup
+
+The dev profile lets rustc save incremental state for workspace crates.
+Cargo controls incremental compilation for explicit profiles. Setting
+`CARGO_INCREMENTAL=0` disables it. An exact compiler hit needs no state.
+On a miss, Jato clones a finished session into Cargo's incremental
+directory only for a matching compiler command in the same checkout.
+Rustc checks the original session against the current sources. Changes
+to the compiler, flags or compiler environment require a new session.
+
+The checkout lock covers a small index of private sessions. A successful
+generation publishes its index with the target. The index carries forward
+sessions for packages Cargo skipped or the command left out. A failed
+test or build rolls back both. After an interruption the next command
+recovers the last successful generation and removes abandoned work.
+
+Every dev run removes superseded sessions and the retired target, even
+on a whole-build hit. The default checkout limits are 2 GiB
+(`JATO_TARGET_INCREMENTAL_MAX_BYTES`), 12 hours since a session was saved
+(`JATO_INCREMENTAL_MAX_AGE` in seconds) and 4,096 sessions. A zero value
+disables the corresponding byte or age limit. These limits apply to
+retained state. Allow temporary space for the new build and rollback.
+The object cache has its own budget. A new dev snapshot supersedes the
+previous one for the same checkout and Cargo arguments. A compiler keeps
+up to two results per command so an undo can still hit. Files shared with
+other results stay in the cache.
+
 ## Reuse across worktrees
 
 On supported Linux hosts Jato can give an entire Git checkout and its
@@ -84,8 +111,15 @@ target directories and explicit output overrides.
 A dev recipe includes the actual command, working directory, executable
 identity, environment and creation mask. Jato removes the shell's
 previous directory from the shared build's environment and sets `PWD`
-to the directory Cargo sees. A session-specific environment value can
-still cost a cache hit. Reuse requires matching observations, including
+to the directory Cargo sees. For managed compilations it removes
+`CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and `JATO_RECIPES` when their
+values match the caller's. Cargo and build scripts can supply different
+values. To pass an inherited value through to the compiler, name it in
+`JATO_KEY_ENV`, for example `JATO_KEY_ENV=SHLVL,CODEX_TOOL_CALL_ID`.
+The complete compiler environment still counts, even for a macro that
+reads a variable without telling rustc. Cargo, build scripts, programs
+and tests retain the original values. A changed value can still invalidate
+a whole build or test pass. Reuse requires matching observations, including
 missing names, directory listings and file contents. A network connection,
 an incomplete observation or an output outside the private target rules
 out recording the build.

@@ -1,5 +1,34 @@
 # Work journal
 
+## 2026-12-27 · Dev edits from separate agent calls
+
+Changing only `CODEX_TOOL_CALL_ID` caused 14 compiler misses in a
+two-package reproduction. The sole hit was a repeated rustc probe. With
+inherited launch metadata removed from dev compilers, all 15 requests
+hit on a repeat. Editing one library left 12 hits. Changing a dependency
+to give the wrong answer failed the live test. Cargo and build scripts
+still saw the caller's values.
+
+The checkout now commits a list of finished rustc sessions with the
+target and reclaims discarded sessions each run. Nightly verified reuse
+of an unchanged object across a package switch and a backdated edit.
+Seed 9271241 matched fresh Cargo for 51 commands. A failed program and a
+killed program both left the preceding session available.
+
+Five warm edits with `bench/dev_edits.py` on nightly-2026-11-14 gave
+these medians on the shared host. Block output is Linux process accounting.
+
+| Live library test | Wall seconds | CPU seconds | Output MiB |
+| --- | ---: | ---: | ---: |
+| Previous dev | 2.11 | 1.06 | 14.1 |
+| Incremental dev | 1.09 | 0.50 | 22.5 |
+| Warm Cargo | 0.67 | 0.36 | 19.6 |
+
+With `quote`, `proc_macro2`, `libc` and an integration test, five warm
+edits fell from 3.75 to 1.48 seconds and from 3.04 to 0.57 CPU seconds.
+Block output fell from 19.7 to 15.5 MiB. Disabling large-file compression
+cut writes further at the cost of more reads and larger cached files.
+
 ## 2026-12-27 · Local checks
 
 The standalone umask test put Jato ahead of Fedora's ccache links.

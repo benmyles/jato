@@ -392,7 +392,7 @@ fn changed_since(found: &[&Note], roots: &Roots, store: &Store) -> Vec<usize> {
 
 /// Hold a session so that neither rustc nor Jato removes it meanwhile.
 /// rustc holds the session it starts from the same way.
-fn hold_session(session: &Path) -> Option<File> {
+pub(crate) fn hold_session(session: &Path) -> Option<File> {
     let name = session.file_name()?.to_str()?;
     let (stem, _) = name.rsplit_once('-')?;
     let path = session.with_file_name(format!("{stem}.lock"));
@@ -413,7 +413,7 @@ fn hold_session(session: &Path) -> Option<File> {
 
 /// Clone each file into the private session. A failure discards the
 /// entire staging directory before anything can reach the compiler.
-fn take(source: &Path, dest: &Path) -> io::Result<()> {
+pub(crate) fn take(source: &Path, dest: &Path) -> io::Result<()> {
     let from = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -612,19 +612,38 @@ fn place(
     mark: &[u8; 8],
     own: Option<&Path>,
 ) -> anyhow::Result<()> {
-    use anyhow::{Context, bail, ensure};
+    use anyhow::{Context, ensure};
     let _held = hold_session(&one.session).context("its session is in use")?;
     let (header, theirs) = beginning(&one.session).context("it has no beginning")?;
     ensure!(
         header == one.note.header && theirs == one.note.mark,
         "it was saved by another command since"
     );
+    place_session(
+        job,
+        directory,
+        &one.session,
+        (theirs != *mark).then_some((header.len() as u64, mark)),
+        own,
+    )
+}
+
+/// Clone the complete, locked session into the compiler's directory.
+/// A managed checkout always uses the original command and option bytes.
+pub(crate) fn place_session(
+    job: &Job,
+    directory: &Path,
+    source: &Path,
+    adjust: Option<(u64, &[u8; 8])>,
+    own: Option<&Path>,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, bail, ensure};
     let staging =
         crate::incremental::staging_directory(directory).context("no place to put it together")?;
     let uid = unsafe { libc::geteuid() };
     let mut debug = Vec::new();
     let mut count = 0;
-    for entry in fs::read_dir(&one.session)? {
+    for entry in fs::read_dir(source)? {
         let entry = entry?;
         let meta = entry.metadata()?;
         count += 1;
@@ -639,14 +658,12 @@ fn place(
             debug.push(dest);
         }
     }
-    let graph = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(staging.path().join("dep-graph.bin"))?;
-    if theirs != *mark {
-        graph.write_all_at(mark, header.len() as u64)?;
+    if let Some((offset, mark)) = adjust {
+        OpenOptions::new()
+            .write(true)
+            .open(staging.path().join("dep-graph.bin"))?
+            .write_all_at(mark, offset)?;
     }
-    drop(graph);
     // An object the compiler takes from the state names the file its
     // debugging information was written to first.
     let mut companions = Vec::new();
@@ -662,10 +679,14 @@ fn place(
             }
         }
     }
-    let crate_dir = directory.join(&one.note.crate_dir);
+    let crate_dir = directory.join(
+        source
+            .parent()
+            .and_then(Path::file_name)
+            .context("no crate")?,
+    );
     fs::create_dir_all(&crate_dir)?;
-    let name = one
-        .session
+    let name = source
         .file_name()
         .and_then(OsStr::to_str)
         .context("no name")?;

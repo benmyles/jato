@@ -58,6 +58,11 @@ Use `--cargo-profile` on a dev action to use Cargo's normal profile, or
 `--profile NAME` for a specific profile. Use `jato cargo` for the project's
 usual target layout and settings.
 
+Dev keeps rustc incremental state for workspace crates across edits
+and package switches in one checkout. Use `CARGO_INCREMENTAL=0` to
+disable it. Jato cleans up superseded builds and state on each run.
+Leave the private target and cache in place between edits.
+
 **A dev skip means previously passed.** Jato records successful test
 executable invocations separately from compiled code. It can skip a match
 with the same binary, arguments, environment and observed inputs. A
@@ -77,5 +82,13 @@ Unoptimized code can use more stack per call. For a stack overflow,
 repeat the same selection live with and without `--cargo-profile`.
 Keep the source, toolchain and thread count fixed for the comparison.
 
-For an unexpected build, rerun with `JATO_LOG=debug` to see cache decisions.
-Use a separate `JATO_CACHE_DIR` and an isolated target for clean comparisons.
+Cargo can print `Compiling` even when Jato supplies the result. Use
+`JATO_LOG=debug` and check `jato [crate] hit` or `miss` for each compiler
+request. On a miss, `gave rustc the previous dev session` means rustc
+can check its saved work. Keep the same build environment. Use a separate
+`JATO_CACHE_DIR` and an isolated target for clean comparisons.
+
+Dev leaves inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
+`JATO_RECIPES` out of managed compiler launches. Cargo, build scripts
+and live tests keep them. If code needs one during compilation, include
+its name in the comma-separated `JATO_KEY_ENV` list.

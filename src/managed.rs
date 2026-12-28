@@ -14,9 +14,30 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+
+mod state;
+pub(crate) use state::Sessions;
 
 pub(crate) fn active() -> bool {
     env::var_os("JATO_MANAGED").is_some_and(|v| v == "1")
+}
+
+/// Group successive snapshots for cleanup only. The exact recipe still
+/// decides hits, including every variable seen by Cargo and build scripts.
+/// A bind mount preserves the checkout's identity even when two worktrees
+/// see the same path. Keep different Cargo selections independent.
+pub(crate) fn build_history(job: &command::Job) -> Option<crate::scan::Digest> {
+    let mut hash = blake3::Hasher::new_derive_key("jato dev build history v1");
+    let cwd = &job.request.cwd;
+    let meta = fs::metadata(cwd).ok()?;
+    hash.update(&meta.dev().to_le_bytes());
+    hash.update(&meta.ino().to_le_bytes());
+    command::field(&mut hash, cwd.as_os_str().as_bytes());
+    for arg in &job.request.args {
+        command::field(&mut hash, arg.as_bytes());
+    }
+    Some(*hash.finalize().as_bytes())
 }
 
 /// Cargo always owns the plan on a miss. A command that executes user
@@ -284,6 +305,8 @@ impl Checkout {
     // was killed, 'previous' says to discard the interrupted generation.
     fn recover(&self) -> Result<()> {
         let previous = self.root.join("previous");
+        let retired = self.root.join("retired");
+        let interrupted = previous.try_exists()? || retired.try_exists()?;
         match fs::symlink_metadata(&previous) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
@@ -294,7 +317,10 @@ impl Checkout {
                 self.lock.sync_all()?;
             }
         }
-        remove(&self.root.join("retired"))?;
+        if interrupted {
+            Sessions::open(&self.root).sweep();
+        }
+        remove(&retired)?;
         Ok(())
     }
 
@@ -322,10 +348,12 @@ impl Checkout {
         Ok(())
     }
 
-    fn commit(&self) -> Result<()> {
+    fn commit(&self, sessions: &Sessions) -> Result<()> {
+        sessions.publish(&self.current())?;
         let retired = self.root.join("retired");
         fs::rename(self.root.join("previous"), &retired)?;
         self.lock.sync_all()?;
+        sessions.sweep();
         if let Err(e) = remove(&retired) {
             command::log("managed", format_args!("cleanup deferred: {e}"));
         }
@@ -406,6 +434,7 @@ pub(crate) fn development(args: &[OsString], options: CargoOptions, share: bool)
     );
     let work = workspace(args)?;
     let mut checkout = Checkout::acquire(&work)?;
+    let sessions = Arc::new(Sessions::open(&checkout.root));
     let name = args[0].to_str().context("expected a Cargo action")?;
     crate::why::begin(name);
     let result = (|| {
@@ -442,11 +471,13 @@ pub(crate) fn development(args: &[OsString], options: CargoOptions, share: bool)
                 crate::test_history::offer(&mut cmd, args, &executable);
             }
         }
-        crate::session::managed(cmd, &checkout, reuse)
+        let status = crate::session::managed(cmd, &checkout, reuse, Arc::clone(&sessions))?;
+        if status == 0 {
+            checkout.commit(&sessions)?;
+        }
+        Ok(status)
     })();
-    if matches!(result, Ok(0)) {
-        checkout.commit()?;
-    } else {
+    if !matches!(result, Ok(0)) {
         checkout
             .recover()
             .context("restoring the previous managed build")?;
