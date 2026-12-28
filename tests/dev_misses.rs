@@ -621,6 +621,49 @@ fn a_build_script_can_compile_differently_as_a_dependency() {
 
 #[cfg(target_env = "gnu")]
 #[test]
+fn external_directory_changes_refresh_script_results_without_printing_private_names() {
+    let temp = project(r#"#[test] fn check() { println!("count {}", env!("COUNT")); }"#);
+    let root = temp.path();
+    let lib = root.join("private-sdk/private-lib");
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(
+        root.join("project/build.rs"),
+        r#"fn main() {
+    let lib = std::path::PathBuf::from(std::env::var_os("LIBCLANG_PATH").unwrap());
+    let count = std::fs::read_dir(&lib).unwrap().count()
+        + std::fs::read_dir(lib.parent().unwrap()).unwrap().count();
+    println!("cargo:rustc-env=COUNT={count}");
+}"#,
+    )
+    .unwrap();
+    let check = |count| {
+        let (out, log) = run(dev(root)
+            .env("LIBCLANG_PATH", &lib)
+            .env("JATO_LOG", "debug")
+            .args(["test", "--lib", "--", "--nocapture"]));
+        assert!(out.contains(&format!("count {count}")), "{out}");
+        log
+    };
+    check(1);
+    assert!(check(1).contains("[script:sample] hit"));
+    for (count, dir, location) in [
+        (2, lib.as_path(), "LIBCLANG_PATH"),
+        (3, lib.parent().unwrap(), "parent of LIBCLANG_PATH"),
+    ] {
+        fs::write(dir.join("private-name"), "").unwrap();
+        let log = check(count);
+        assert_eq!(
+            miss(&log, "script:sample"),
+            format!("external input directory entries changed ({location})")
+        );
+    }
+    // Contents and timestamps alone don't change the observed listing.
+    fs::write(lib.join("private-name"), "changed").unwrap();
+    assert!(check(3).contains("[script:sample] hit"));
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
 fn live_test_reports_script_and_native_misses_on_stderr() {
     let temp =
         project(r#"#[test] fn live() { println!("ran live {}", env!("COMPILED_SETTING")); }"#);

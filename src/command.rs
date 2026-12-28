@@ -5750,7 +5750,7 @@ fn search(
             if nearest.is_none() {
                 if admission::exact_only() {
                     brief = detail
-                        .and_then(|change| change.brief(&manifest, &job.roots))
+                        .and_then(|change| change.brief(&manifest, &here))
                         .or_else(|| manifest.environment_change(&why));
                 }
                 nearest = Some(why);

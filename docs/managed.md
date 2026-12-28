@@ -407,6 +407,16 @@ the variable and omits its value. A cold or unknown miss means Jato
 has no more specific evidence. A Cargo miss can still lead to compiler
 hits. Use `-q` for quiet output and `JATO_LOG=debug` for the hit trace.
 
+A directory listing records entry names and types. A file's timestamp
+alone cannot change the listing. A script or helper can filter those
+names in memory, so Jato checks the entire listing even if the tool
+ultimately selects the same library. A miss can identify a known
+public directory such as `/usr/lib64`, a directory category, or a
+location such as `parent of LIBCLANG_PATH` or `PATH entry 2`. Positions
+start at one in the command's search path, excluding Jato's tool
+wrappers. The label describes the directory the command listed.
+It cannot identify which entry changed or why the command listed it.
+
 On a miss, Jato can compare the request with a bounded history kept
 under the checkout lock. It records fingerprints of arguments and
 values, with variable names for comparison. Up to 4,096 descriptions

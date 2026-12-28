@@ -874,7 +874,8 @@ impl InputMismatch {
 
     /// A human-facing path comes from the verified input, never from the
     /// free-form error message (which can include values and private paths).
-    pub(crate) fn brief(&self, manifest: &Manifest, roots: &Roots) -> Option<String> {
+    pub(crate) fn brief(&self, manifest: &Manifest, here: &Here<'_>) -> Option<String> {
+        let roots = here.roots;
         let input = self.input(manifest)?;
         let path = roots.join(input.root, &input.path)?;
         let changed = match self.change {
@@ -885,6 +886,13 @@ impl InputMismatch {
             Changed::Links => "link count changed",
             Changed::Entries => "directory entries changed",
             _ => "changed",
+        };
+        let external = || {
+            let mut reason = format!("external input {changed}");
+            if self.change == Changed::Entries {
+                reason.push_str(&format!(" ({})", here.directory_label(&path)));
+            }
+            reason
         };
         if let Some(target) = roots.path(crate::roots::TARGET)
             && let Ok(rel) = path.strip_prefix(target)
@@ -903,7 +911,7 @@ impl InputMismatch {
                     .ok()
                     .filter(|actual| *actual == crate::roots::lexical(&path));
                 let Some(rel) = resolved.as_deref().and_then(|p| p.strip_prefix(work).ok()) else {
-                    return Some(format!("external input {changed}"));
+                    return Some(external());
                 };
                 rel
             } else {
@@ -916,7 +924,7 @@ impl InputMismatch {
             };
             return Some(format!("{} {changed}", name.display()));
         }
-        Some(format!("external input {changed}"))
+        Some(external())
     }
 
     pub(crate) fn missing_target_rlib<'a>(
@@ -2580,6 +2588,117 @@ impl Seen {
 }
 
 impl<'a> Here<'a> {
+    // A diagnostic can name a public location, never an arbitrary component
+    // of the observed path. Match the command's own search paths in memory.
+    // These labels say where a listing changed, not what was searched for.
+    fn directory_label(&self, path: &Path) -> String {
+        if !path.is_absolute() || crate::mount::has_parent(path) {
+            return "unresolved path".into();
+        }
+        const PUBLIC: &[&str] = &[
+            "/",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/usr",
+            "/usr/bin",
+            "/usr/sbin",
+            "/usr/lib",
+            "/usr/lib64",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/include",
+            "/usr/share",
+            "/usr/local",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+            "/usr/local/lib",
+            "/usr/local/lib64",
+            "/usr/local/include",
+            "/opt",
+            "/etc",
+            "/etc/ld.so.conf.d",
+            "/tmp",
+            "/var",
+            "/var/tmp",
+            "/run",
+            "/proc",
+            "/sys",
+            "/dev",
+        ];
+        if let Some(public) = PUBLIC.iter().find(|p| path == Path::new(p)) {
+            return (*public).into();
+        }
+        let absolute = |key: &str| {
+            self.env
+                .get(OsStr::new(key))
+                .map(Path::new)
+                .filter(|p| p.is_absolute())
+        };
+        for key in ["LIBCLANG_PATH", "CLANG_PATH", "LLVM_CONFIG_PATH"] {
+            if let Some(value) = absolute(key) {
+                if value == path {
+                    return key.into();
+                }
+                if value.parent() == Some(path) {
+                    return format!("parent of {key}");
+                }
+            }
+        }
+        if let Some(at) = self.path.iter().position(|dir| dir == path) {
+            return format!("PATH entry {}", at + 1);
+        }
+        for key in [
+            "LD_LIBRARY_PATH",
+            "LIBRARY_PATH",
+            "CPATH",
+            "C_INCLUDE_PATH",
+            "CPLUS_INCLUDE_PATH",
+            "PKG_CONFIG_PATH",
+            "PKG_CONFIG_LIBDIR",
+        ] {
+            if let Some(value) = self.env.get(OsStr::new(key))
+                && let Some(at) = std::env::split_paths(value).position(|dir| dir == path)
+            {
+                return format!("{key} entry {}", at + 1);
+            }
+        }
+        if self
+            .roots
+            .path(WORK)
+            .is_some_and(|work| work.starts_with(path))
+        {
+            return "workspace ancestor".into();
+        }
+        for key in [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "JATO_CACHE_DIR",
+            "XDG_CACHE_HOME",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "HOME",
+        ] {
+            if let Some(dir) = absolute(key).filter(|p| path.starts_with(p)) {
+                return if path == dir {
+                    key.into()
+                } else {
+                    format!("under {key}")
+                };
+            }
+        }
+        if let Some(parent) = PUBLIC
+            .iter()
+            .filter(|p| **p != "/" && path.starts_with(p))
+            .max_by_key(|p| p.len())
+        {
+            return format!("under {parent}");
+        }
+        "outside known search paths".into()
+    }
+
     pub fn new(
         roots: &'a Roots,
         env: &'a Env,
@@ -5943,6 +6062,57 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_directory_misses_name_only_public_paths_and_search_locations() {
+        let roots = Roots {
+            work: Some(crate::roots::Root::at("/projects/private".into())),
+            target: None,
+        };
+        let env = Env::from([
+            ("HOME".into(), "/private/home".into()),
+            ("LIBCLANG_PATH".into(), "/private/sdk/lib".into()),
+            ("RUSTUP_HOME".into(), "/private/home/toolchains".into()),
+            (
+                "LD_LIBRARY_PATH".into(),
+                "/private/lib:/private/other".into(),
+            ),
+            ("PATH".into(), "/usr/bin:/private/tools".into()),
+        ]);
+        let path = path_dirs(Path::new("/"), &env);
+        let here = Here::new(&roots, &env, &path, None, false);
+        for (name, label) in [
+            ("/usr/lib64", "/usr/lib64"),
+            ("/usr/bin", "/usr/bin"),
+            ("/usr/local/lib/private", "under /usr/local/lib"),
+            ("/usr/lib64/../private", "unresolved path"),
+            ("/private/tools", "PATH entry 2"),
+            ("/private/other", "LD_LIBRARY_PATH entry 2"),
+            ("/private/sdk/lib", "LIBCLANG_PATH"),
+            ("/private/sdk", "parent of LIBCLANG_PATH"),
+            ("/private/home/toolchains/private", "under RUSTUP_HOME"),
+            ("/private/home/private", "under HOME"),
+            ("/projects", "workspace ancestor"),
+            ("/var/tmp/secret\nmessage", "under /var/tmp"),
+            ("/private/unknown", "outside known search paths"),
+        ] {
+            let input = Input {
+                root: crate::roots::ABSOLUTE,
+                path: name.into(),
+                state: State::directory(Some([1; 32]), 0o755),
+                link: None,
+            };
+            let mismatch = InputMismatch::new(&input, Changed::Entries, 0);
+            let manifest = Manifest {
+                inputs: vec![input],
+                ..Default::default()
+            };
+            assert_eq!(
+                mismatch.brief(&manifest, &here).unwrap(),
+                format!("external input directory entries changed ({label})")
+            );
+        }
+    }
 
     #[test]
     fn the_names_in_a_directory_are_known_by_its_stamp() {
@@ -10198,7 +10368,7 @@ mod tests {
             .missing_in_flight_rlibs(&mut here, &mut store, &rlib_rel, pending)
             .unwrap_err();
         assert_eq!(
-            change.unwrap().brief(&manifest, &roots).as_deref(),
+            change.unwrap().brief(&manifest, &here).as_deref(),
             Some("build input libmid-2222.rmeta changed")
         );
 
@@ -10209,7 +10379,7 @@ mod tests {
             .missing_in_flight_rlibs(&mut here, &mut store, &rlib_rel, pending)
             .unwrap_err();
         assert_eq!(
-            change.unwrap().brief(&manifest, &roots).as_deref(),
+            change.unwrap().brief(&manifest, &here).as_deref(),
             Some("src/lib.rs changed")
         );
 

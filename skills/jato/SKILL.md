@@ -136,6 +136,11 @@ Cargo can start a consumer while an upstream archive is being written.
 Jato waits if that archive alone prevents a hit. A changed `.rmeta`
 can require a consumer rebuild even while the archive is still pending.
 
+For `external input directory entries changed`, check the reported
+system directory or search location. An added, removed or renamed
+entry can change tool discovery. A timestamp change alone is insufficient.
+An unchanged repeat should hit once the script stores its new result.
+
 **Dev ignores inherited shell variables in cache keys by default.**
 This includes Jato's storage and reporting controls, Cargo progress
 settings and rustup launch metadata. Cargo-generated settings,

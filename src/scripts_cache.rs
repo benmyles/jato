@@ -742,7 +742,7 @@ pub fn lookup(
                 if let Err((reason, mismatch)) = manifest.holds_detailed(&mut here, store) {
                     if cause.is_none() && crate::misses::active() {
                         *cause = mismatch
-                            .and_then(|m| m.brief(&manifest, roots))
+                            .and_then(|m| m.brief(&manifest, &here))
                             .or_else(|| manifest.environment_change(&reason));
                     }
                     continue;

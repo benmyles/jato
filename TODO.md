@@ -24,6 +24,7 @@ records measurements and reproducible seeds.
 - [x] Separate inherited shell changes from project inputs, including tests, script helpers and a change of test capture mode across an upgrade.
 - [x] Recheck earlier script results across installation and delay live compiler misses for unfinished upstream archives.
 - [x] Report changed metadata ahead of a pending library archive and retry when the archive arrives during verification.
+- [x] Identify changed external listings by public directory or search location while protecting private path components.
 - [x] Check build-script results in both package roles and keep test history settings out of compile-only builds.
 - [x] Reuse a verified older compiler result after a launcher change or an intervening build with a different dependency.
 - [x] Try complete dev builds across installs and respect project inputs that watch the wrapper.

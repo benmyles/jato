@@ -1,5 +1,14 @@
 # Work journal
 
+## 2026-12-28 · External directory misses
+
+A private clang-sys 1.9.1 script listed both the directory named by
+`LIBCLANG_PATH` and its parent. Adding a file in either caused a refresh.
+An extra versioned library name changed the selection. The script hit
+on unchanged repeats. Jato now identifies the listing on a miss using
+the environment and paths of that lookup. It keeps the same checks on
+all entry names and types.
+
 ## 2026-12-28 · Shared cache limits and dev inputs
 
 On 6fb362a, setting only `JATO_MAX_SIZE=200GiB` missed a warm build,
