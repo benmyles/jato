@@ -649,3 +649,132 @@ fn main() {
     );
     assert!(!log.contains("[script:sample] hit"), "{log}");
 }
+
+#[test]
+fn readable_embedded_files_survive_a_checkout_mask_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = project(
+        r#"
+pub const DATA:&[u8]=include_bytes!("../assets/bytes");
+pub const NOTE:&str=include_str!("../assets/name with spaces");
+"#,
+    );
+    let dir = temp.path();
+    let project = dir.join("project");
+    let assets = project.join("assets");
+    fs::create_dir(&assets).unwrap();
+    let paths = [assets.join("bytes"), assets.join("name with spaces")];
+    let mode =
+        |path: &Path, bits| fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+    for file in &paths {
+        fs::write(file, "first").unwrap();
+        mode(file, 0o600);
+    }
+    run(Command::new(env!("CARGO"))
+        .current_dir(&project)
+        .env("CARGO_HOME", dir.join("cargo"))
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .args(["generate-lockfile", "--offline"]));
+    let current = Path::new(env!("CARGO_BIN_EXE_jato"));
+    let earlier = std::env::var_os("JATO_TEST_MODE_EARLIER").map(PathBuf::from);
+    replace(dir, earlier.as_deref().unwrap_or(current));
+    let build = || {
+        run(installed(dir)
+            .env("JATO_WHOLE_BUILDS", "1")
+            .args(["build", "--lib", "--locked"]))
+        .1
+    };
+    let first = build();
+    assert!(first.contains("[sample] stored"), "{first}");
+    if earlier.is_some() {
+        replace(dir, current);
+    }
+    for file in &paths {
+        mode(file, 0o644);
+    }
+    let changed = build();
+    assert!(
+        changed.contains("[sample] hit") && changed.contains("[cargo] stored"),
+        "{changed}"
+    );
+    // The enclosing build must take the new permissions from the hit.
+    let whole = build();
+    assert!(whole.contains("[cargo] hit"), "{whole}");
+    mode(&paths[0], 0o600);
+    let time = fs::metadata(&paths[0]).unwrap().modified().unwrap();
+    fs::write(&paths[0], "other").unwrap();
+    fs::File::open(&paths[0])
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let bytes = build();
+    assert!(
+        miss(&bytes, "sample").contains("assets/bytes changed"),
+        "{bytes}"
+    );
+    mode(&paths[0], 0o400);
+    let owner = build();
+    assert!(
+        miss(&owner, "sample").contains("assets/bytes permissions changed"),
+        "{owner}"
+    );
+}
+
+#[test]
+fn a_macro_can_examine_the_permissions_of_an_embedded_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = project(
+        r#"
+pub const INCLUDED: &[u8] = include_bytes!("../file");
+pub const MODE: u32 = examine::mode!();
+"#,
+    );
+    let dir = temp.path();
+    let root = dir.join("project");
+    let dep = root.join("examine");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname='examine'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.rs"),
+        r##"
+use std::os::unix::fs::PermissionsExt;
+#[proc_macro]
+pub fn mode(_:proc_macro::TokenStream)->proc_macro::TokenStream {
+    let mode=std::fs::metadata("src/../file").unwrap().permissions().mode();
+    if mode & 4 != 0 { return r#"compile_error!("unexpected public file")"#.parse().unwrap() }
+    mode.to_string().parse().unwrap()
+}
+"##,
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[dependencies]\nexamine={path='examine'}\n");
+    fs::write(manifest, text).unwrap();
+    let file = root.join("file");
+    fs::write(&file, "data").unwrap();
+    let build = |mode| {
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        dev(dir)
+            .env("JATO_LOG", "debug")
+            .args(["build", "--lib"])
+            .output()
+            .unwrap()
+    };
+    let private = build(0o600);
+    assert!(private.status.success(), "{private:?}");
+    let public = build(0o644);
+    let log = String::from_utf8_lossy(&public.stderr);
+    assert!(
+        !public.status.success() && log.contains("unexpected public file"),
+        "{log}"
+    );
+    assert!(
+        miss(&log, "sample").contains("permissions changed"),
+        "{log}"
+    );
+}

@@ -122,6 +122,11 @@ the build needs those exact strings. A worktree has its own miss history
 even when it shares compiler results. A first cold report there can also
 mean the package changed between primary and dependency.
 
+On a permissions miss after switching checkouts, check the compiler
+line separately. A whole build can miss while a library embedding
+unchanged, readable data hits. A procedural macro can read permissions,
+so a compilation using one still checks the exact mode.
+
 Dev leaves inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
 `JATO_RECIPES` out of managed compiler launches. Cargo, build scripts
 and live tests keep them. If code needs one during compilation, include

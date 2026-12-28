@@ -101,6 +101,11 @@ Use `-q` to suppress these lines. Use `JATO_LOG=debug` to see hits and
 `gave rustc the previous dev session`. See [miss explanations](docs/managed.md#miss-explanations)
 for how Jato compares requests and protects environment values.
 
+A whole build can miss on permissions while a Rust library still hits.
+For example, dev can reuse unchanged files embedded with `include_bytes!`
+or `include_str!` after a checkout changes their modes from `0600` to
+`0644`. See [embedded files](docs/managed.md#embedded-files) for the checks.
+
 **Dev cache keys ignore inherited shell variables by default.** This
 applies to whole builds, compilers, native tools, build scripts and
 test passes. Cargo-generated settings, toolchain settings and explicit

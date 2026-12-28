@@ -124,6 +124,7 @@ macro_rules! observation_epoch {
 
 const NATIVE_OBJECT: &[u8] = observation_epoch!(native_object);
 mod native;
+mod read_modes;
 const EPOCH: &str = observation_epoch!("whole build");
 const TEST_BUILD_EPOCH: &str = observation_epoch!("whole test build");
 const UNIT_EPOCH: &str = observation_epoch!("command");
@@ -5593,9 +5594,20 @@ fn search(
             None
         };
         let asked = Instant::now();
-        let initial = first
+        let mut initial = first
             .is_none()
             .then(|| manifest.holds_detailed(&mut here, store));
+        if let Some(Err((_, Some(change)))) = &initial
+            && admission::exact_only()
+            && !tree
+            && change.permission_file(&manifest)
+            && read_modes::restate(job, &mut manifest, store)
+        {
+            // The verified record still owns the original modes. Check
+            // every input again with the modes of this invocation, and
+            // pass only that description on to the enclosing build.
+            initial = Some(manifest.holds_detailed(&mut here, store));
+        }
         let mut held = asked.elapsed();
         let mut live = None;
         let mut defer = false;

@@ -863,6 +863,15 @@ fn rlib_in_target<'a>(input: &'a Input, roots: &Roots) -> Option<&'a Path> {
 }
 
 impl InputMismatch {
+    pub(crate) fn permission_file(&self, manifest: &Manifest) -> bool {
+        self.change == Changed::Permissions
+            && self.input(manifest).is_some_and(|file| {
+                file.link.is_none()
+                    && matches!(file.root, WORK | crate::roots::ORIGINAL)
+                    && matches!(file.state, State::File(_, _, 1))
+            })
+    }
+
     /// A human-facing path comes from the verified input, never from the
     /// free-form error message (which can include values and private paths).
     pub(crate) fn brief(&self, manifest: &Manifest, roots: &Roots) -> Option<String> {
@@ -885,8 +894,21 @@ impl InputMismatch {
         }
         if let Some(work) = roots.path(WORK)
             && let Ok(rel) = path.strip_prefix(work)
-            && !crate::mount::has_parent(rel)
         {
+            // An include beside src/ often has a parent component.
+            // Never print a lexical guess through a symlink.
+            let resolved;
+            let rel = if crate::mount::has_parent(rel) {
+                resolved = fs::canonicalize(&path)
+                    .ok()
+                    .filter(|actual| *actual == crate::roots::lexical(&path));
+                let Some(rel) = resolved.as_deref().and_then(|p| p.strip_prefix(work).ok()) else {
+                    return Some(format!("external input {changed}"));
+                };
+                rel
+            } else {
+                rel
+            };
             let name = if rel.as_os_str().is_empty() {
                 Path::new(".")
             } else {

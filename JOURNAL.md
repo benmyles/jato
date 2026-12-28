@@ -1,5 +1,23 @@
 # Work journal
 
+## 2026-12-27 · Permissions of embedded files
+
+A five-file library built on 0513b4b missed after a checkout changed
+the mode of its embedded data from 0600 to 0644. A path through
+`src/..` could also be reported as external while still inside the
+repository.
+
+The dev compiler lookup now rechecks eligible observed reads on a
+permission mismatch. A private copy with changed permissions hit the
+library. The whole build recorded the new modes and hit on the repeat.
+A backdated edit rebuilt the library. A macro reading the same file's
+permissions ran again and rejected a newly public file.
+
+The restored object code and metadata matched two fresh compilations.
+The incremental archive differed only in rustc's session suffix, which
+also changed between the two fresh runs. With incremental compilation
+off the entire archive matched.
+
 ## 2026-12-27 · Dev across shell launches
 
 A private test moved from a checkout with a Git file to a copy with

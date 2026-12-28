@@ -248,6 +248,27 @@ values, with variable names for comparison. Up to 4,096 descriptions
 fit in a file capped at 8 MiB. A separate small snapshot compares shell settings once per command.
 Neither file can authorize reuse.
 
+### Embedded files
+
+Dev first checks all permission bits. On a mismatch, a plain rustc
+compilation can still hit when the only mode differences on included
+workspace files are group and other read permission. For example,
+a checkout can change a file from `0600` to `0644` without changing
+what `include_bytes!` or `include_str!` produces.
+
+This requires an observed read and a matching entry in the verified
+dependency file. Jato opens the file again, checks that the caller owns
+it, checks its bytes and verifies the rest of the command's inputs. The
+file must resolve inside the workspace and be a regular file with one
+link. Changes to owner permissions or executable bits stay significant.
+So do modes for the primary source, build scripts, tests, link steps and
+compilations that loaded procedural macros or ran other tools.
+
+Whole builds still check exact permissions. Cargo can plan again and
+get a compiler hit. The new build records the permissions in the current
+checkout. A path such as `src/../assets/icon` can appear as `assets/icon`
+in the miss report when its resolved path agrees.
+
 ## Incremental compilation and cleanup
 
 The dev profile lets rustc save incremental state for workspace crates.
