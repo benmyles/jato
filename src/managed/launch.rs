@@ -228,10 +228,12 @@ impl Plan {
         if !literal.path
             && let Some(raw) = get(env, "PATH")
             && let Some(layout) = search_path::Layout::parse(raw)
-            && let Some(prior) = self.prior(store, layout.key(), &layout.order)
-            && let Some(path) = layout.restore(&prior)
         {
-            live.path = Some((raw.clone(), path));
+            let chosen = self
+                .prior(store, layout.key(), &layout.order)
+                .and_then(|prior| layout.restore(&prior));
+            search_path::remember(raw, chosen.as_deref());
+            live.path = chosen.map(|path| (raw.clone(), path));
         }
         if !literal.locale
             && let Some(raw) = Locale::current(env)

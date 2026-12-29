@@ -434,6 +434,8 @@ struct Inputs {
     program: u64,
     shared: bool,
     cargo_json: bool,
+    #[serde(default)]
+    searched_path: bool,
     vars: Option<Variables>,
 }
 
@@ -459,6 +461,7 @@ impl Inputs {
             program: fingerprint(program),
             shared: false,
             cargo_json: false,
+            searched_path: crate::managed::environment::searches(env),
             vars,
         }
     }
@@ -488,7 +491,12 @@ impl Inputs {
             return Some("working directory changed".into());
         }
         if let (Some(vars), Some(before)) = (&self.vars, &old.vars) {
-            let names = changed_names(vars, before);
+            let mut names = changed_names(vars, before);
+            if self.searched_path {
+                // A literal PATH in older history is not evidence of a
+                // different tool. An observed lookup has its own reason.
+                names.retain(|name| *name != "PATH");
+            }
             if names.contains(&"NUM_JOBS") {
                 return Some("NUM_JOBS changed — match the Cargo jobs setting (-j)".into());
             }
@@ -726,6 +734,19 @@ mod tests {
                 &environment,
             ),
         }
+    }
+
+    #[test]
+    fn upgrading_to_observed_searches_does_not_blame_path_for_another_change() {
+        let mut history = History::default();
+        let old = event(1, &[("PATH", "/old"), ("RESULT", "one")]);
+        history.explain(old, false);
+        let mut new = event(2, &[("RESULT", "two")]);
+        new.inputs.searched_path = true;
+        assert_eq!(
+            history.explain(new, false).unwrap(),
+            "environment changed (RESULT)"
+        );
     }
 
     #[test]

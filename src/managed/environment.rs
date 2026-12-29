@@ -196,7 +196,20 @@ pub(crate) fn start(cwd: &Path, args: &[OsString]) -> (&'static Env, Option<Lite
     (SHELL.get_or_init(|| shell), literal)
 }
 
+pub(crate) fn searches(env: &Env) -> bool {
+    #[cfg(target_os = "linux")]
+    return super::search_path::inherited(env) && !command::declares_env_name(env, b"PATH");
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = env;
+        false
+    }
+}
+
 pub(crate) fn keyed(env: &Env, name: &OsStr, value: &OsStr) -> bool {
+    if name == "PATH" {
+        return !searches(env);
+    }
     // The socket is transport, including when a live script has a
     // separate supervisor. A caller can explicitly ask to key it too.
     (name != "JATO_SESSION"
@@ -220,6 +233,7 @@ pub(crate) fn inherited_budget(env: &Env) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Policy {
     Project,
+    WithPath,
     WithControls,
     WithBudgets,
     Literal,
@@ -246,11 +260,20 @@ fn previously_keyed(name: &[u8]) -> bool {
 }
 
 impl Policy {
+    pub(crate) fn epoch(self, env: &Env) -> &'static [u8] {
+        if self == Self::Project && searches(env) {
+            command::SEARCH_EPOCH
+        } else {
+            command::DEV_EPOCH
+        }
+    }
+
     pub(crate) fn inputs(self, env: &Env) -> impl Iterator<Item = (&OsString, &OsString)> {
         env.iter().filter(move |(k, v)| {
             self == Self::Literal
+                || (self != Self::Project && *k == "PATH")
                 || keyed(env, k, v)
-                || (self != Self::Project
+                || (matches!(self, Self::WithControls | Self::WithBudgets)
                     && previously_keyed(k.as_bytes())
                     && (self == Self::WithBudgets || !budget(k.as_bytes())))
         })
@@ -266,6 +289,7 @@ pub(crate) fn inputs(env: &Env) -> impl Iterator<Item = (&OsString, &OsString)> 
 // An override in either child stays a real input.
 #[cfg(target_os = "linux")]
 pub(crate) fn send(w: &mut crate::wire::Writer) {
+    super::search_path::send(w);
     let shell = SHELL.get();
     w.number(shell.map_or(0, Env::len) as u64);
     for (name, value) in shell.into_iter().flatten() {
@@ -276,6 +300,7 @@ pub(crate) fn send(w: &mut crate::wire::Writer) {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn receive(r: &mut crate::wire::Reader<'_>, env: &Env) -> anyhow::Result<()> {
+    super::search_path::receive(r, env)?;
     let mut shell = Env::new();
     for _ in 0..r.count()? {
         let name = OsStr::from_bytes(r.bytes()?);

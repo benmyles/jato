@@ -173,7 +173,10 @@ impl Invocation {
         } else {
             "jato dev test selection with runtime settings v1"
         });
-        field(&mut h, command::DEV_EPOCH);
+        field(
+            &mut h,
+            crate::managed::environment::Policy::Project.epoch(&environment),
+        );
         h.update(&bytes);
         h.update(&meta.mode().to_le_bytes());
         h.update(&command::umask().to_le_bytes());
@@ -264,6 +267,8 @@ impl Invocation {
             .collect();
         let roots = Roots::default();
         let mut pass = Manifest::default();
+        let dirs = path_dirs(&self.cwd, &self.environment);
+        pass.record_searches(&roots, &dirs, &report, []);
         for (path, access) in report.paths {
             if path.ancestors().skip(1).any(|dir| {
                 transient.get(dir).is_some_and(|&made| made < access.first)

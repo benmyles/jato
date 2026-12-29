@@ -2389,6 +2389,37 @@ pub fn which(name: &OsStr, dirs: &[PathBuf]) -> Option<PathBuf> {
         .find(|path| path.is_file() && executable(path))
 }
 
+impl Manifest {
+    /// A program earlier on a different PATH can shadow a recorded tool
+    /// even if every file and failed probe from the first launch still
+    /// matches. Keep failed searches as well as successful ones.
+    pub(crate) fn record_searches(
+        &mut self,
+        roots: &Roots,
+        dirs: &[PathBuf],
+        report: &crate::observe::Report,
+        children: impl IntoIterator<Item = Vec<u8>>,
+    ) {
+        let path_set: HashSet<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        let mut names = std::collections::BTreeSet::new();
+        for path in report.paths.keys() {
+            if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
+                && path_set.contains(dir)
+            {
+                names.insert(name.as_bytes().to_vec());
+            }
+        }
+        names.extend(children);
+        for name in names {
+            let found = which(OsStr::from_bytes(&name), dirs).map(|path| {
+                let (root, rel) = roots.split(&path);
+                (root, rel.to_owned())
+            });
+            self.which.push((name, found));
+        }
+    }
+}
+
 /// A command's environment.
 pub type Env = std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>;
 
@@ -5046,6 +5077,20 @@ impl Manifest {
     /// Only disclose a checked name from the manifest, never free-form
     /// error text or the variable's old or current value.
     pub(crate) fn environment_change(&self, reason: &str) -> Option<String> {
+        // The detailed reason includes both absolute paths. Show only
+        // a simple command name that came from the checked record.
+        if let Some(rest) = reason.strip_prefix("PATH now finds a different ") {
+            if let Some((name, _)) = rest.split_once(": at ")
+                && (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.+-".contains(&c))
+                && self.which.iter().any(|(n, _)| n == name.as_bytes())
+            {
+                return Some(format!("PATH lookup changed ({name})"));
+            }
+            return Some("PATH lookup changed".into());
+        }
         let name = reason
             .strip_prefix("the environment variable ")?
             .strip_suffix(" changed")?;

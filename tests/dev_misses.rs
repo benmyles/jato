@@ -734,6 +734,10 @@ fn main() {
     let header = root.join("value.h");
     let test = |id: &str, setting: &str| {
         let mut cmd = invocation(temp.path(), id);
+        let path = std::env::var_os("PATH").unwrap();
+        let dirs = std::iter::once(temp.path().join(id))
+            .chain(std::env::split_paths(&path).filter(|p| p.is_absolute()));
+        cmd.env("PATH", std::env::join_paths(dirs).unwrap());
         cmd.env("PROJECT_SETTING", setting)
             .args(["test", "--lib", "--", "--nocapture"]);
         cmd
@@ -1025,5 +1029,124 @@ pub fn mode(_:proc_macro::TokenStream)->proc_macro::TokenStream {
     assert!(
         miss(&log, "sample").contains("permissions changed"),
         "{log}"
+    );
+}
+
+/// A newly prepended directory was never examined by the old launch.
+/// Verifying only the files that were opened would miss both shadows.
+#[cfg(target_env = "gnu")]
+#[test]
+fn dev_rechecks_tools_instead_of_the_inherited_search_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = project(
+        r#"
+#[test] fn run() {
+    let answer = std::process::Command::new("fixture-runtime").output().unwrap();
+    assert!(answer.status.success());
+    println!("{} {}", env!("GENERATED"), String::from_utf8(answer.stdout).unwrap());
+}"#,
+    );
+    let root = temp.path();
+    fs::write(root.join("project/build.rs"), r#"
+use std::process::Command;
+fn main() {
+    let answer=Command::new("fixture-generate").output().unwrap();
+    assert!(answer.status.success());
+    let optional=Command::new("fixture-optional").output().is_ok();
+    println!("cargo:rustc-env=GENERATED={}-{}", String::from_utf8(answer.stdout).unwrap(), optional);
+}"#).unwrap();
+    let tool = |dir: &str, name: &str, content: &str| {
+        let path = root.join(dir).join(name);
+        fs::write(&path, format!("#!/bin/sh\nprintf {content}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    for dir in ["base", "first", "restart", "runtime", "shadow", "added"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    tool("base", "fixture-generate", "one");
+    tool("base", "fixture-runtime", "original");
+    tool("restart", "unrelated", "other");
+    tool("shadow", "fixture-generate", "two");
+    tool("added", "fixture-optional", "available");
+    tool("runtime", "fixture-runtime", "other");
+    let test = |dir: &str, extra: &[&str]| {
+        let path = std::env::var_os("PATH").unwrap();
+        let dirs = [root.join(dir), root.join("base")]
+            .into_iter()
+            .chain(std::env::split_paths(&path).filter(|p| p.is_absolute()));
+        run(dev(root)
+            .env("JATO_LOG", "debug")
+            .env("JATO_WHOLE_BUILDS", "1")
+            .env("PATH", std::env::join_paths(dirs).unwrap())
+            .args(["test", "--lib"])
+            .args(extra))
+    };
+    // Let Cargo create its home and lock file before recording a build.
+    let (out, _) = test("first", &["--", "--nocapture"]);
+    assert!(out.contains("one-false original"), "{out}");
+    let (_, first) = test("first", &["--no-run"]);
+    assert!(first.contains("[cargo] stored"), "{first}");
+    let (_, same) = test("restart", &["--no-run"]);
+    assert!(same.contains("[cargo] hit"), "{same}");
+    let (_, repeat) = test("restart", &["--", "--nocapture"]);
+    assert!(
+        repeat.contains("[script:sample] hit")
+            && repeat.contains("[sample] hit")
+            && !repeat.contains("] miss:"),
+        "{repeat}"
+    );
+    let (_, build) = test("shadow", &["--no-run"]);
+    assert!(!build.contains("[cargo] hit"), "{build}");
+    let (out, _) = test("shadow", &["--", "--nocapture"]);
+    assert!(out.contains("two-false original"), "{out}");
+    let (out, changed) = test("added", &["--", "--nocapture"]);
+    assert!(out.contains("one-true original"), "{out} {changed}");
+    assert!(
+        miss(&changed, "script:sample").contains("PATH lookup changed"),
+        "{changed}"
+    );
+    test("first", &[]);
+    let (_, skipped) = test("restart", &[]);
+    assert!(skipped.contains("previously passed"), "{skipped}");
+    let (_, live) = test("runtime", &[]);
+    assert!(
+        !live.contains("previously passed") && live.contains("[sample] hit"),
+        "{live}"
+    );
+    let (out, _) = test("runtime", &["--", "--nocapture"]);
+    assert!(out.contains("one-false other"), "{out}");
+}
+
+#[test]
+fn path_text_dependencies_and_explicit_settings_still_invalidate() {
+    let tmp =
+        project(r#"#[test] fn value(){ println!("raw {}",env!("PATH").contains("/changed:")); }"#);
+    let root = tmp.path();
+    let test = |name: &str, literal: bool| {
+        let path = std::env::var_os("PATH").unwrap();
+        let dirs = std::iter::once(root.join(name))
+            .chain(std::env::split_paths(&path).filter(|p| p.is_absolute()));
+        let mut cmd = dev(root);
+        if literal {
+            cmd.env("JATO_KEY_ENV", "PATH");
+        }
+        run(cmd
+            .env("JATO_LOG", "debug")
+            .env("PATH", std::env::join_paths(dirs).unwrap())
+            .args(["test", "--lib", "--", "--nocapture"]))
+    };
+    assert!(test("first", false).0.contains("raw false"));
+    let (out, trace) = test("changed", false);
+    assert!(
+        out.contains("raw true")
+            && trace.contains("[rustc] hit")
+            && miss(&trace, "sample").contains("PATH"),
+        "{trace}"
+    );
+    test("first", true);
+    let (out, trace) = test("changed", true);
+    assert!(
+        out.contains("raw true") && miss(&trace, "rustc").contains("PATH"),
+        "{trace}"
     );
 }

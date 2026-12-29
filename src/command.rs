@@ -101,6 +101,9 @@ macro_rules! observation_epoch {
     (native_object) => {
         b"jato managed native object v1"
     };
+    (dev_search) => {
+        b"jato dev observed tool searches v1"
+    };
     (dev) => {
         b"jato dev project environment v2"
     };
@@ -129,6 +132,7 @@ const EPOCH: &str = observation_epoch!("whole build");
 const TEST_BUILD_EPOCH: &str = observation_epoch!("whole test build");
 const UNIT_EPOCH: &str = observation_epoch!("command");
 pub(crate) const SCRIPT_EPOCH: &str = observation_epoch!("build script");
+pub(crate) const SEARCH_EPOCH: &[u8] = observation_epoch!(dev_search);
 pub(crate) const DEV_EPOCH: &[u8] = observation_epoch!(dev);
 
 /// Side tables whose keys do not already contain a recipe or a build key.
@@ -1116,7 +1120,7 @@ pub struct Job {
     /// The former dev encoding of this same launch, before the observer
     /// added its constant JATO_OBSERVED=1. Read only, never for publishing.
     pub(crate) earlier_live: Option<Digest>,
-    earlier_env: std::sync::OnceLock<[Option<Digest>; 3]>,
+    earlier_env: std::sync::OnceLock<[Option<Digest>; 4]>,
     /// Whether the compiler is told to write the roots' aliases in place of
     /// their real locations.
     remap: bool,
@@ -2093,7 +2097,7 @@ impl Job {
 
     // The launch selector also probes temporary environments. Only cache
     // these keys for the final request. A current hit needs none of them.
-    pub(crate) fn previous_env_recipes(&self) -> [Option<Digest>; 3] {
+    pub(crate) fn previous_env_recipes(&self) -> [Option<Digest>; 4] {
         self.exact_prefix(umask())
             .map(|p| p.earlier_units(&self.request.env))
             .unwrap_or_default()
@@ -21549,24 +21553,7 @@ fn record(
             state: State::directory_link(&dir),
         });
     }
-    // A name looked up on PATH can be found somewhere else under another
-    // PATH, even while everything recorded above stays as it is.
-    let path_set: HashSet<&Path> = job.path.iter().map(PathBuf::as_path).collect();
-    let mut names = BTreeSet::new();
-    for path in report.paths.keys() {
-        if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
-            && path_set.contains(dir)
-        {
-            names.insert(name.to_owned());
-        }
-    }
-    for name in names {
-        let found = which(&name, &job.path).map(|p| {
-            let (root, rel) = roots.split(&p);
-            (root, rel.to_owned())
-        });
-        manifest.which.push((name.as_bytes().to_vec(), found));
-    }
+    manifest.record_searches(roots, &job.path, report, []);
     if let Some(missing) = artifacts
         .iter()
         .find(|artifact| !outputs.iter().any(|(_, _, path)| path == *artifact))

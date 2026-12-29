@@ -301,7 +301,7 @@ including for cached tests. The same rule applies to a whole build,
 a compiler, a build script and the tools it starts. Jato compares the
 environment at launch with the one the child received. Cargo-generated
 settings, changes made by scripts, Cargo `[env]` names, toolchain inputs
-such as `RUSTFLAGS`, `PATH`, `CC` and `LD_PRELOAD`, and names declared
+such as `RUSTFLAGS`, `CC` and `LD_PRELOAD`, and names declared
 in `JATO_KEY_ENV` remain inputs. If Jato cannot read the Cargo settings
 it keeps the full environment. Cargo mode retains its own input rules.
 
@@ -329,6 +329,33 @@ suppresses the warning. A hit does not establish that the project is
 independent of every variable.
 
 ### Launcher settings
+
+For an inherited `PATH` made up of absolute directories, dev checks
+the command's observed searches. A shell can add, drop or reorder
+directories without changing the keys of unrelated units. The record
+keeps the names the command examined in its search directories and
+where each name resolved. On a hit the current search must find the
+same executable or still find nothing. The normal checks on the files
+the command examined also apply. A helper that appears earlier in the
+search can cause `PATH lookup changed (helper)` even when the original
+executable still exists.
+
+This applies to whole builds, individual compilers, native tools, build
+scripts and recorded test passes. A test that starts a different helper
+runs again. Cargo mode keeps its usual rules.
+
+Set `JATO_KEY_ENV=PATH` for code that reads the path string directly or
+derives other settings from it. Jato cannot observe an arbitrary call to
+`getenv`. Rust's recorded `env!("PATH")` dependencies and a build script's
+`cargo:rerun-if-env-changed=PATH` are checked against the value the build
+tool received. A Cargo `[env]` entry for `PATH`, a project override, a
+relative or empty path component, an unknown configuration or a path
+longer than 32 KiB or 256 components keeps the literal setting.
+
+After an upgrade, use the same launcher for the first command when
+possible. Earlier compiler and script records can be checked under
+their old keys. A previous test pass without recorded tool searches
+can require one live run.
 
 Dev remembers how a successful command expressed the inherited tool
 search path and locale. The hint is local to the cache and contains

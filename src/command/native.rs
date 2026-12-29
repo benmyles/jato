@@ -238,7 +238,10 @@ impl Object {
         let mut hash = prefix.clone();
         hash.update(&u64::MAX.to_le_bytes());
         super::field(&mut hash, super::NATIVE_OBJECT);
-        super::field(&mut hash, super::DEV_EPOCH);
+        super::field(
+            &mut hash,
+            crate::managed::environment::Policy::Project.epoch(env),
+        );
         super::field(&mut hash, parent.as_os_str().as_bytes());
         super::field(&mut hash, package.as_bytes());
         hash.update(&(args.len() as u64).to_le_bytes());

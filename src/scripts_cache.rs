@@ -18,9 +18,7 @@ use crate::command::{
     own_environment, umask,
 };
 use crate::managed::environment::{Policy, inherited_budget};
-use crate::manifest::{
-    Encoding, Env, Here, Input, Manifest, Output, Place, State, path_dirs, which,
-};
+use crate::manifest::{Encoding, Env, Here, Input, Manifest, Output, Place, State, path_dirs};
 use crate::observe::{self, Kind, Report, Stamp};
 use crate::roots::{self, Roots, Surroundings};
 use crate::scan::Digest;
@@ -463,7 +461,7 @@ fn managed_recipe(
         if policy == Policy::Literal {
             b"managed script v1"
         } else {
-            command::DEV_EPOCH
+            policy.epoch(&req.env)
         },
     );
     hash.update(binary_digest);
@@ -642,6 +640,7 @@ pub(crate) fn upgrade(
         let runner = crate::test_history::runner_name();
         for (policy, with_runner) in [
             (Policy::Project, false),
+            (Policy::WithPath, false),
             (Policy::WithControls, false),
             (Policy::WithBudgets, false),
             (Policy::Literal, false),
@@ -1604,26 +1603,8 @@ pub fn record(
         }
     }
 
-    // Record PATH lookups (both direct and from nested tools).
     let path_list = path_dirs(&req.cwd, &req.env);
-    let mut names = BTreeSet::new();
-    for path in report.paths.keys() {
-        if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
-            && path_list.iter().any(|d| d == dir)
-        {
-            names.insert(name.to_owned());
-        }
-    }
-    for name in child_which {
-        names.insert(os(&name));
-    }
-    for name in names {
-        let found: Option<Place> = which(&name, &path_list).map(|p| {
-            let (root, rel) = roots.split(&p);
-            (root, rel.to_owned())
-        });
-        manifest.which.push((name.as_bytes().to_vec(), found));
-    }
+    manifest.record_searches(roots, &path_list, report, child_which);
 
     // Cargo exposes the search list to scripts too. A script that
     // declares it needs the string, even when the same libraries load.

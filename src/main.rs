@@ -115,8 +115,9 @@ progress settings and launcher metadata normally leave cache keys alone.
 Use JATO_KEY_ENV=NAME,OTHER for variables your build or tests depend on.
 The shared cache defaults to 25% of its filesystem, aiming to keep 25%
 free with a 10 GiB minimum budget. JATO_MAX_SIZE sets a custom limit.
-Dev can give build tools a stable PATH and locale across equivalent shell
-launches. Use JATO_KEY_ENV=PATH,LANG,LC_ALL to keep their literal settings.
+Dev checks which tools an inherited absolute PATH finds. Unrelated directory
+changes can still hit. Use JATO_KEY_ENV=PATH if the PATH text itself matters,
+or JATO_KEY_ENV=PATH,LANG,LC_ALL to keep all three settings literal.
 On dev build, --export-executables DIR saves selected programs in a fresh
 directory under DIR and prints a JSON list of their absolute paths.
 On dev test --no-run, --export-executables DIR saves only test executables

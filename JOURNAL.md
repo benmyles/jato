@@ -1,5 +1,22 @@
 # Work journal
 
+## 2026-12-28 · Tool searches across launcher changes
+
+With 7a749b6, swapping two empty directories on the inherited PATH
+missed both distinct probes, a script compiler, its script and the
+test compiler. Dev now verifies observed program searches, including
+unsuccessful ones. Recorded test passes keep these checks too. The new
+dev key has a separate observation epoch. Older compiler and script
+records can still be verified with their original path.
+
+In a private project, removing one launcher directory and inserting
+another kept all six requests warm. A newly shadowed generator and a
+newly installed optional helper both reran the script. A different
+runtime helper reran the test. A changed script input reused its C
+object, then an earlier cc rebuilt it with a different result. Literal
+PATH inputs through Rust, Cargo settings, a script declaration and
+JATO_KEY_ENV all invalidated as expected.
+
 ## 2026-12-28 · Compiler hits after a partial upgrade
 
 In a private checkout warmed by 365315b, twelve later image slots left

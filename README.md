@@ -137,10 +137,14 @@ time if those variables affect a build or test. Without a declaration,
 changing a shell variable can reuse a stale result. A warning lists
 changed names when Jato gets a hit. See [environment inputs](docs/managed.md#environment-inputs).
 
-Shells can repeat tool directories or express the same locale in
-different ways. Dev can give compilers and scripts a consistent
-environment across these launches. If a build needs the literal strings,
-use `JATO_KEY_ENV=PATH,LANG,LC_ALL`. See [launcher settings](docs/managed.md#launcher-settings).
+**Changing an unrelated directory on `PATH` can keep dev hits.** For an
+inherited absolute search path, Jato checks which executables the command
+looked for, including ones it couldn't find. A new `cc` earlier on the
+path can rerun a build script. A new directory containing unrelated
+programs can leave that script, the compiler and the test pass warm.
+Use `JATO_KEY_ENV=PATH` if code reads the text of the path itself.
+See [launcher settings](docs/managed.md#launcher-settings) for exceptions
+and locale handling. `jato cargo` keeps its existing rules.
 
 Dev omits inherited `CODEX_TOOL_CALL_ID`, `SHLVL`, `JATO_LOG` and
 `JATO_RECIPES` from compiler launches. List any of these needed at

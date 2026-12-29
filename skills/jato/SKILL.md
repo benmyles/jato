@@ -158,11 +158,13 @@ inputs that affect builds, use `JATO_KEY_ENV=APP_MODE,REGION`
 consistently. Without a declaration a hit can reuse an old result despite
 a changed value. A warning names changed shell keys once per command.
 
-Keep using the usual launcher for the first successful dev command
-after an upgrade. Dev can reuse its build settings across shells with
-duplicate search directories, reordered directories with disjoint names,
-or the same effective locale. Use `JATO_KEY_ENV=PATH,LANG,LC_ALL` if
-the build needs those exact strings. A worktree has its own miss history
+Keep the usual launcher for the first dev command after an upgrade
+so Jato can find earlier keys. A new shell can add or remove unrelated
+absolute directories on `PATH`. Dev checks which tools the command looked
+for and whether an absent tool appeared. For `PATH lookup changed (cc)`,
+check which `cc` each launcher selects. If a script or test reads the
+path string itself, use `JATO_KEY_ENV=PATH` consistently. Add `LANG,LC_ALL`
+if those exact strings also matter. A worktree has its own miss history
 even when it shares compiler results. A first cold report there can also
 mean the package changed between primary and dependency.
 

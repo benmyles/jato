@@ -1,5 +1,5 @@
-//! Keep one spelling of an inherited tool search path for dev builds.
-//! PATH remains a literal input. Change it before lookup *and* execution.
+//! Keep equivalent launch spellings for tools that read PATH directly.
+//! Otherwise verify observed lookups, including programs that were absent.
 //! The hint contains directory numbers, never a path to add to a launch.
 use crate::manifest::Env;
 use crate::observe::Stamp;
@@ -9,6 +9,77 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
+use std::sync::OnceLock;
+
+// The original inherited search path and, where available, its equivalent
+// spelling chosen for the build. Never treat a PATH supplied by a script
+// as the launcher's merely because it is absolute.
+static INHERITED: OnceLock<Vec<OsString>> = OnceLock::new();
+
+pub(super) fn remember(raw: &OsStr, chosen: Option<&OsStr>) {
+    let _ = INHERITED.set(
+        std::iter::once(raw)
+            .chain(chosen)
+            .map(OsStr::to_owned)
+            .collect(),
+    );
+}
+
+fn without_tools(env: &Env) -> Option<&OsStr> {
+    let path = env.get(OsStr::new("PATH"))?;
+    if let Some(dir) = env.get(OsStr::new(crate::tools::DIRECTORY))
+        && let Some(rest) = path.as_bytes().strip_prefix(dir.as_bytes())
+        && let Some(rest) = rest.strip_prefix(b":")
+    {
+        return Some(OsStr::from_bytes(rest));
+    }
+    Some(path)
+}
+
+// Cargo or rustup can put the user's Cargo bin directory first.
+fn inherited_suffix<'a>(env: &Env, path: &'a OsStr) -> Option<&'a OsStr> {
+    let home = env.get(OsStr::new("CARGO_HOME"))?;
+    let rest = path
+        .as_bytes()
+        .strip_prefix(Path::new(home).join("bin").as_os_str().as_bytes())?;
+    Some(OsStr::from_bytes(rest.strip_prefix(b":")?))
+}
+
+pub(super) fn inherited(env: &Env) -> bool {
+    let Some(paths) = INHERITED.get() else {
+        return false;
+    };
+    let Some(path) = without_tools(env) else {
+        return false;
+    };
+    let known = |name: &OsStr| paths.iter().any(|raw| name == raw);
+    known(path) || inherited_suffix(env, path).is_some_and(known)
+}
+
+// Pass only hashes to the test runner and live script supervisor. A
+// project can even set PATH through cargo:rustc-env. Such a replacement
+// has to remain in the key for the process that receives it.
+pub(super) fn send(w: &mut crate::wire::Writer) {
+    let paths = INHERITED.get().map_or(&[][..], Vec::as_slice);
+    w.number(paths.len() as u64);
+    for path in paths {
+        w.0.extend_from_slice(blake3::hash(path.as_bytes()).as_bytes());
+    }
+}
+
+pub(super) fn receive(r: &mut crate::wire::Reader<'_>, env: &Env) -> anyhow::Result<()> {
+    let path = without_tools(env);
+    for _ in 0..r.count()? {
+        let digest = r.digest()?;
+        let matches = |value: &OsStr| *blake3::hash(value.as_bytes()).as_bytes() == digest;
+        if let Some(path) = path
+            && (matches(path) || inherited_suffix(env, path).is_some_and(matches))
+        {
+            remember(path, None);
+        }
+    }
+    Ok(())
+}
 
 const LIMIT: usize = 256;
 const MAX_BYTES: usize = 32 << 10;

@@ -95,7 +95,9 @@ impl Prefix {
         self.with_environment(env, None, Policy::Project)
     }
 
-    pub(crate) fn earlier_units(self, env: &manifest::Env) -> [Option<Digest>; 3] {
+    pub(crate) fn earlier_units(self, env: &manifest::Env) -> [Option<Digest>; 4] {
+        let path = crate::managed::environment::searches(env)
+            .then(|| self.clone().with_environment(env, None, Policy::WithPath));
         let budget = inherited_budget(env).then(|| {
             self.clone()
                 .with_environment(env, None, Policy::WithBudgets)
@@ -103,7 +105,7 @@ impl Prefix {
         let controls = self
             .clone()
             .with_environment(env, None, Policy::WithControls);
-        [Some(controls), budget, Some(self.literal(env))]
+        [path, Some(controls), budget, Some(self.literal(env))]
     }
 
     pub(crate) fn literal(self, env: &manifest::Env) -> Digest {
@@ -120,7 +122,7 @@ impl Prefix {
         if policy == Policy::Literal {
             hash.update(&(env.len() as u64).to_le_bytes());
         } else {
-            field(&mut hash, command::DEV_EPOCH);
+            field(&mut hash, policy.epoch(env));
         }
         for (name, value) in policy.inputs(env) {
             field(&mut hash, name.as_bytes());
@@ -160,6 +162,9 @@ impl Prefix {
                     .with_environment(env, Some(path.as_os_str()), policy)
             };
             earlier.push((path.clone(), key(Policy::Project)));
+            if crate::managed::environment::searches(env) {
+                earlier.push((path.clone(), key(Policy::WithPath)));
+            }
             earlier.push((path.clone(), key(Policy::WithControls)));
             if budget {
                 earlier.push((path.clone(), key(Policy::WithBudgets)));
