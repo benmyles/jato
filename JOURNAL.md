@@ -1,5 +1,20 @@
 # Work journal
 
+## 2026-12-28 · Interrupted rustup installation
+
+Rustup 1.29.3 installed nine tiny local components in a private home.
+Leaving the first rust-src file without its component record reproduced
+the same conflict with plain Cargo and Jato. Reinstalling the affected
+nightly from the project's toolchain file after uninstalling it restored
+all nine components.
+
+With a configured target directory, 036ef1a tried recovery twice. The
+hidden metadata query ran the first attempt. Only the visible command
+now requests installation. An offline installation had also left a
+whole-build record of 26 files that Jato restored after an uninstall.
+Jato now refuses those destinations before placement and declines new
+records of installation writes. The next ordinary build still hit.
+
 ## 2026-12-28 · Tool searches across launcher changes
 
 With 7a749b6, swapping two empty directories on the inherited PATH

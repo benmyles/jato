@@ -5614,6 +5614,12 @@ impl Store {
         let mut dests = Vec::with_capacity(manifest.outputs.len());
         for output in &manifest.outputs {
             match roots.join(output.root, &output.path) {
+                // Older builds could record rustup's own installation.
+                // Reject the entire placement before writing the first file.
+                Some(dest) if crate::toolchain::installation_path(&dest) => {
+                    crate::command::log("restore", "leaving toolchain installation to rustup");
+                    return decline("rustup_installation", None);
+                }
                 Some(dest) => dests.push(dest),
                 None => return decline("output_root", None),
             }

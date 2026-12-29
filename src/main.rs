@@ -702,7 +702,10 @@ fn cargo_metadata(
             _ => (),
         }
     }
-    cmd.args(["metadata", "--format-version", "1", "--no-deps"]);
+    // A missing toolchain must be installed by the visible command.
+    // A failed metadata probe already falls back to that command.
+    cmd.env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["metadata", "--format-version", "1", "--no-deps"]);
     for manifest in manifests {
         cmd.arg("--manifest-path").arg(manifest);
     }

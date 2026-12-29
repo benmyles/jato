@@ -58,6 +58,7 @@ records measurements and reproducible seeds.
 
 ## Cargo targets
 
+- [x] Keep automatic Rust installation out of hidden Cargo queries and prevent whole builds from restoring rustup installation files.
 - [x] Recheck tool resolution across inherited dev PATH changes, including missing helpers, native compilation, whole builds and test passes.
 - [x] Compare live tests under the default observer, compiler-only observation and Cargo with a private multi-process terminal fixture.
 - [x] Keep recently installed images eligible for build, compiler and script lookups after older leases are renewed.

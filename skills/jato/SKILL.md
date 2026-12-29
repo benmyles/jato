@@ -52,6 +52,12 @@ Run the needed command directly. A warm-up build adds work. Skip
 unnecessary workspace-wide checks during editing. Keep the full scope
 and exact flags for required checks.
 
+If rustup reports a partial installation or a component conflict, wait
+for active installers to finish. Check the pinned toolchain from the
+project directory with `rustup toolchain install --no-self-update`.
+Keep the Jato cache and build target intact. Removing a damaged toolchain
+also removes separately installed components and targets for that version.
+
 ## Profiles and tests
 
 Dev builds request optimization level zero for workspace code, dependencies

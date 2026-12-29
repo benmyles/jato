@@ -321,6 +321,22 @@ miss means a result for that command was evicted. Its inputs could
 also have changed since then.
 For a trace of a build, set `JATO_LOG=debug`.
 
+### First build with a pinned Rust toolchain
+
+Rustup can install the [project's toolchain](https://rust-lang.github.io/rustup/overrides.html)
+when you first run Cargo. Jato disables rustup auto-install for its
+internal Cargo version and metadata queries. The visible command keeps
+your setting. Jato leaves installation and recovery to rustup, including
+when the components come from a local mirror.
+
+If rustup reports a partial installation, wait for other installers to
+finish. From the project directory, try `rustup toolchain install --no-self-update`.
+If the same component still conflicts, check the affected toolchain
+name and make sure no builds are using it. Remove only that toolchain
+with `rustup toolchain uninstall NAME`, then repeat the install command
+from the project directory. Reinstall any extra components and targets
+you had added separately. Leave the project, target and Jato cache intact.
+
 ## Agent setup
 
 Run either command from any directory. The [skill](skills/jato/SKILL.md)

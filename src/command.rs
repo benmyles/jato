@@ -20301,6 +20301,13 @@ fn record(
     };
     timing.input_phase("classify");
     for (idx, (path, (access, root, rel))) in paths.into_iter().enumerate() {
+        if (access.written || access.removed) && crate::toolchain::installation_path(path) {
+            return Err(format!(
+                "{} changed a rustup installation at {}",
+                named(access.writer.as_deref()),
+                path.display()
+            ));
+        }
         // Cargo asks git which files a package has, in order to compare
         // their times with what it built. That is all it takes from a
         // repository, whose own files differ from one checkout to the next

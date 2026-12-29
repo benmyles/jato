@@ -9,6 +9,34 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
 
+/// Rustup can install the requested toolchain before its Cargo proxy
+/// becomes Cargo. Local distributions can do this with no network access.
+/// A subsequent build cannot stand in for an installation or roll one back.
+pub(crate) fn installation_path(path: &Path) -> bool {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static HOMES: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    let homes = HOMES.get_or_init(|| {
+        let home = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|dir| dir.join(".rustup")));
+        let Some(home) = home.and_then(|dir| std::path::absolute(dir).ok()) else {
+            return Vec::new();
+        };
+        let real = crate::roots::canonical_target(&home);
+        if real == home {
+            vec![home]
+        } else {
+            vec![home, real]
+        }
+    });
+    homes.iter().any(|home| {
+        path.strip_prefix(home)
+            .is_ok_and(|rest| rest.starts_with("toolchains") || rest.starts_with("update-hashes"))
+    })
+}
+
 fn configured(env: &Env, args: &[OsString], cwd: &Path) -> bool {
     if !cfg!(target_os = "linux") {
         return false;

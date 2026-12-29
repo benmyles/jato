@@ -12,7 +12,11 @@ fn project() -> tempfile::TempDir {
 }
 
 fn jato(base: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_jato"));
+    jato_with(base, Path::new(env!("CARGO_BIN_EXE_jato")))
+}
+
+fn jato_with(base: &Path, executable: &Path) -> Command {
+    let mut command = Command::new(executable);
     for (key, _) in std::env::vars_os() {
         let k = key.to_string_lossy();
         if k.starts_with("CARGO_")
@@ -33,6 +37,110 @@ fn jato(base: &Path) -> Command {
         .env("JATO_CACHE_DIR", base.join("cache"))
         .env("JATO_STAMPS_MB", "4");
     command
+}
+
+#[cfg(target_os = "linux")]
+fn cargo_proxy(base: &Path, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(
+        base.join("work/Cargo.toml"),
+        "[package]\nname='cold'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    let proxy = base.join("cargo");
+    fs::write(&proxy, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+    fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+    proxy
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_visible_command_can_ask_rustup_to_install() {
+    let temp = project();
+    let base = temp.path();
+    let config = base.join("work/.cargo");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "include=['layout.toml']\n").unwrap();
+    fs::write(config.join("layout.toml"), "[build]\ntarget-dir='out'\n").unwrap();
+    let proxy = cargo_proxy(
+        base,
+        r#"
+echo "$1 ${RUSTUP_AUTO_INSTALL-unset}" >> "$CALLS"
+case "$1" in
+  -V) echo 'cargo 1.100.0' ;;
+  metadata) exit 1 ;;
+  build) echo 'installer error' >&2; exit 19 ;;
+esac"#,
+    );
+    for setting in ["unset", "1", "0"] {
+        let log = base.join(setting);
+        let mut cmd = jato(base);
+        cmd.env_remove("RUSTUP_AUTO_INSTALL");
+        if setting != "unset" {
+            cmd.env("RUSTUP_AUTO_INSTALL", setting);
+        }
+        let out = cmd
+            .env("CARGO", &proxy)
+            .env("CALLS", &log)
+            .args(["cargo", "build"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(19), "{out:?}");
+        assert_eq!(out.stderr, b"installer error\n");
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            format!("-V 0\nmetadata 0\nbuild {setting}\n")
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rustup_installations_are_neither_recorded_nor_restored() {
+    let temp = project();
+    let base = temp.path();
+    let home = base.join("rustup-home");
+    let file = home.join("toolchains/pinned/component");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let proxy = cargo_proxy(
+        base,
+        r#"
+part="$RUSTUP_HOME/toolchains/pinned/component"
+if ! test -f "$part"; then
+  echo installed > "$part"
+fi
+cat "$part""#,
+    );
+    let run = |exe: &Path| {
+        let out = jato_with(base, exe)
+            .env("CARGO", &proxy)
+            .env("RUSTUP_HOME", &home)
+            .args(["cargo", "build"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"installed\n");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    if let Some(old) = std::env::var_os("JATO_TEST_RUSTUP_EARLIER") {
+        let first = run(Path::new(&old));
+        assert!(first.contains("[cargo] stored:"), "{first}");
+        fs::remove_file(&file).unwrap();
+    }
+    let current = Path::new(env!("CARGO_BIN_EXE_jato"));
+    for _ in 0..2 {
+        let install = run(current);
+        assert!(
+            install.contains("changed a rustup installation") && !install.contains("[cargo] hit:"),
+            "{install}"
+        );
+        fs::remove_file(&file).unwrap();
+    }
+    fs::write(&file, b"installed\n").unwrap();
+    let build = run(current);
+    assert!(build.contains("[cargo] stored:"), "{build}");
+    let repeat = run(current);
+    assert!(repeat.contains("[cargo] hit:"), "{repeat}");
 }
 
 #[test]

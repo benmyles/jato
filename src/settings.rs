@@ -445,6 +445,8 @@ fn cargo_says(toolchain: Option<&OsStr>, asked: &str) -> Option<String> {
     }
     let out = cmd
         .arg(asked)
+        // A silent version query must never start toolchain installation.
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
