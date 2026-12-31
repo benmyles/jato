@@ -8780,6 +8780,50 @@ fn named(program: Option<&str>) -> String {
     }
 }
 
+/// A path in the source rustc quotes must still read as it was written
+/// when the diagnostic is shown again. Only the span text, including
+/// children and macro expansions, tells us this about a path in the
+/// rendered diagnostic. The name of the source file itself can move.
+fn pin_quoted_source(stderr: &[u8], roots: &Roots, manifest: &mut Manifest) {
+    use serde_json::Value;
+
+    fn quotes(value: &Value, roots: &Roots, id: u8) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(|item| quotes(item, roots, id)),
+            Value::Object(fields) => fields.iter().any(|(name, field)| {
+                if name == "text"
+                    && let Some(source) = field.as_str()
+                {
+                    roots::marks_root(&roots.mark(source.as_bytes()), id)
+                } else {
+                    quotes(field, roots, id)
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    for line in stderr.split(|b| *b == b'\n') {
+        if memchr::memmem::find(line, b"\"rendered\":").is_none() {
+            continue;
+        }
+        let std::borrow::Cow::Owned(marked) = roots.mark(line) else {
+            continue;
+        };
+        // When we cannot read the spans, any marked name may be quoted.
+        let diagnostic = serde_json::from_slice::<Value>(line).ok();
+        for id in [roots::WORK, roots::TARGET] {
+            if roots::marks_root(&marked, id)
+                && !manifest.pins.iter().any(|(known, _)| *known == id)
+                && diagnostic.as_ref().is_none_or(|d| quotes(d, roots, id))
+                && let Some(path) = roots.path(id)
+            {
+                manifest.pins.push((id, path.to_owned()));
+            }
+        }
+    }
+}
+
 /// Paths the compiler reported writing, from its JSON messages.
 fn reported_artifacts(
     stderr: &[u8],
@@ -21697,6 +21741,9 @@ fn record(
         // when the crate was compiled, in a window of any width.
         if rendered {
             manifest.ansi = Some(job.facts.ansi);
+            if job.facts.json {
+                pin_quoted_source(stderr, roots, &mut manifest);
+            }
         }
     }
     let mut explicit_primary = false;

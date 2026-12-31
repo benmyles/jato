@@ -1357,6 +1357,31 @@ fn diagnostics_are_replayed_and_failures_are_never_reused() {
 }
 
 #[test]
+fn a_diagnostic_quotes_the_source_even_in_another_target_directory() {
+    for p in [Project::whole(), Project::new()] {
+        let target = p.root.join("target");
+        let other = p.temp.path().join("elsewhere");
+        let source = format!("fn main() {{ let path = {:?}; }}", target.join("debug/app"));
+        write(p.root.join("src/main.rs"), &source);
+        for dir in [&target, &other, &other] {
+            let out = success(
+                p.command()
+                    .env("CARGO_TARGET_DIR", dir)
+                    .args(["check", "--message-format=json"]),
+            );
+            let warning = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|m| m["reason"] == "compiler-message")
+                .unwrap();
+            let message = &warning["message"];
+            assert_eq!(message["spans"][0]["text"][0]["text"], source);
+            assert!(message["rendered"].as_str().unwrap().contains(&source));
+        }
+    }
+}
+
+#[test]
 fn another_target_directory_and_another_checkout_share_results() {
     if !observes() {
         return;
