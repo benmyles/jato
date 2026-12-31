@@ -358,7 +358,9 @@ impl Invocation {
                 "wrote {}",
                 path.display()
             );
-            if path == self.executable {
+            // The invocation covers execution alone. An explicit probe or
+            // open can also see that this generation has a new file.
+            if path == self.executable && !access.probed && !access.opened_for_read {
                 continue;
             }
             let (root, rel) = roots.split(&path);

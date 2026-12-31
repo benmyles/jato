@@ -973,6 +973,35 @@ fn test_pass_tracks_descriptor_and_symlink_metadata() {
 }
 
 #[test]
+fn test_pass_tracks_metadata_of_its_own_executable() {
+    let temp = workspace();
+    let base = temp.path();
+    fs::write(
+        base.join("work/north/src/lib.rs"),
+        r#"#[test] fn by_name() {
+    let path = std::env::args_os().next().unwrap();
+    assert!(std::fs::metadata(path).unwrap().is_file());
+}
+#[test] fn by_descriptor() {
+    let path = std::env::args_os().next().unwrap();
+    let file = std::fs::File::open(path).unwrap();
+    assert!(file.metadata().unwrap().is_file());
+}"#,
+    )
+    .unwrap();
+    // The new generation replaces the executable even when its bytes match.
+    for name in ["by_name", "by_descriptor"] {
+        for _ in 0..2 {
+            check(
+                test(base, "dev").args(["-p", "north", "--lib", "--", "--exact", name]),
+                &[name],
+                &[],
+            );
+        }
+    }
+}
+
+#[test]
 fn explicit_metadata_probe_of_dev_library_directory_is_not_skipped() {
     let temp = workspace();
     let base = temp.path();
