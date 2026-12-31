@@ -806,6 +806,9 @@ pub struct Difference {
     pub(crate) contents: Option<Digest>,
     /// It is still a directory, with other entries.
     pub entries: bool,
+    // Cargo must still replan a comment-only edit. It need not rerun
+    // every script for a change that leaves the parsed manifest intact.
+    same_manifest: bool,
 }
 
 impl Difference {
@@ -817,6 +820,7 @@ impl Difference {
                 _ => None,
             },
             entries: change == Changed::Entries,
+            same_manifest: false,
         }
     }
 }
@@ -3419,6 +3423,46 @@ impl Manifest {
         Ok(())
     }
 
+    // A script can depend on Cargo-generated package settings without
+    // opening Cargo.toml. Remember only a digest of the parsed file, bound
+    // to the bytes observed by Cargo. A missing note leaves scripts to run.
+    fn parsed_manifest(
+        roots: &Roots,
+        input: &Input,
+        expected: &Digest,
+        old: &Digest,
+    ) -> Option<Digest> {
+        let path = roots.join(input.root, &input.path)?;
+        let bytes = crate::command::read_limited(&path, 1 << 20).ok()?;
+        if blake3::hash(&bytes).as_bytes() != expected {
+            return None;
+        }
+        let table = std::str::from_utf8(&bytes)
+            .ok()?
+            .parse::<toml::Table>()
+            .ok()?;
+        Some(*blake3::keyed_hash(old, table.to_string().as_bytes()).as_bytes())
+    }
+
+    pub(crate) fn remember_manifests(&self, roots: &Roots, store: &Store) {
+        for input in self
+            .inputs
+            .iter()
+            .filter(|input| input.root == WORK && input.path.ends_with("Cargo.toml"))
+            .take(128)
+        {
+            if let State::File(digest, _, _) = &input.state {
+                let key = blake3::derive_key("jato parsed Cargo manifest v1", digest);
+                let kind = crate::index::AUX_KIND_PROBE;
+                if store.get_aux(kind, &key).is_none()
+                    && let Some(note) = Self::parsed_manifest(roots, input, digest, digest)
+                {
+                    store.put_aux(kind, &key, &note);
+                }
+            }
+        }
+    }
+
     /// Every input that is not as it was recorded, where everything else
     /// the manifest records holds, but for where it was made. An error
     /// says what else does not, or that more than `most` inputs differ.
@@ -3434,19 +3478,38 @@ impl Manifest {
         save_seen: bool,
     ) -> Result<Vec<Difference>, CheckFailure<String>> {
         self.settled_anywhere(here)?;
-        if self.inputs.len() >= 512 {
-            return self.differences_parallel(here, store, most, save_seen);
-        }
-        let mut found = Vec::new();
-        for (at, input) in self.inputs.iter().enumerate() {
-            if let Err((why, changed)) = self.as_recorded(input, here, store) {
-                if found.len() == most {
-                    return Err(CheckFailure::new(
-                        "difference_limit",
-                        format!("{why}, and more than {most} other files"),
-                    ));
+        let mut found = if self.inputs.len() >= 512 {
+            self.differences_parallel(here, store, most, save_seen)?
+        } else {
+            let mut found = Vec::new();
+            for (at, input) in self.inputs.iter().enumerate() {
+                if let Err((why, changed)) = self.as_recorded(input, here, store) {
+                    if found.len() == most {
+                        return Err(CheckFailure::new(
+                            "difference_limit",
+                            format!("{why}, and more than {most} other files"),
+                        ));
+                    }
+                    found.push(Difference::new(at as u32, changed));
                 }
-                found.push(Difference::new(at as u32, changed));
+            }
+            found
+        };
+        if !self.scripts.is_empty() {
+            for change in &mut found {
+                let input = &self.inputs[change.input as usize];
+                if input.root == WORK
+                    && input.path.ends_with("Cargo.toml")
+                    && let (State::File(old, _, _), Some(new)) = (&input.state, &change.contents)
+                {
+                    let key = blake3::derive_key("jato parsed Cargo manifest v1", old);
+                    change.same_manifest = store
+                        .get_aux(crate::index::AUX_KIND_PROBE, &key)
+                        .is_some_and(|(_, prior)| {
+                            Self::parsed_manifest(here.roots, input, new, old)
+                                .is_some_and(|current| current.as_slice() == prior)
+                        });
+                }
             }
         }
         Ok(found)
@@ -4415,14 +4478,15 @@ impl Manifest {
         // even when none opened the manifest. A workspace can supply it
         // to any member, and Cargo's freshness check can miss the edit.
         if !self.scripts.is_empty()
-            && let Some(&at) = stale.replanned.iter().find(|&&at| {
-                self.inputs[at as usize]
-                    .path
-                    .file_name()
-                    .is_some_and(|name| name == "Cargo.toml")
+            && let Some(change) = differences.iter().find(|change| {
+                !change.same_manifest
+                    && self.inputs[change.input as usize]
+                        .path
+                        .ends_with("Cargo.toml")
+                    && stale.replanned.contains(&change.input)
             })
         {
-            stale.causes.first_script_input.get_or_insert(at);
+            stale.causes.first_script_input.get_or_insert(change.input);
             for again in &mut stale.scripts {
                 stale.causes.scripts += usize::from(!*again);
                 *again = true;
@@ -4765,6 +4829,7 @@ impl Manifest {
                     input: at,
                     contents: None,
                     entries: false,
+                    same_manifest: false,
                 });
             }
         }
@@ -8459,11 +8524,13 @@ mod tests {
             input,
             contents: Some([1; 32]),
             entries: false,
+            same_manifest: false,
         };
         let gone = |input: u32| Difference {
             input,
             contents: None,
             entries: false,
+            same_manifest: false,
         };
         let again = |differences: &[Difference]| {
             m.stale_parts(differences, false)
@@ -8531,6 +8598,7 @@ mod tests {
             input,
             contents: None,
             entries: true,
+            same_manifest: false,
         };
         assert_eq!(
             planned.stale_parts(&[other(0), other(2)], false),
@@ -8798,6 +8866,7 @@ mod tests {
             input,
             contents: Some([1; 32]),
             entries: false,
+            same_manifest: false,
         };
         let stale = |differences: &[Difference], elsewhere: bool, live: bool| {
             let stale = m

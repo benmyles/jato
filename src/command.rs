@@ -7669,7 +7669,7 @@ fn asks_for_more(text: &[u8], asked: &[&[u8]], real: impl Fn(&Path) -> PathBuf) 
     Knows::Nothing
 }
 
-fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = fs::File::options()
         .read(true)
@@ -24640,6 +24640,7 @@ fn record(
     }
     if !manifest.scripts.is_empty() {
         record_created_directories(&mut manifest, report);
+        manifest.remember_manifests(roots, store);
     }
     // A child can use a target of its own. Check its outputs again
     // after mapping them into the enclosing build's roots.
