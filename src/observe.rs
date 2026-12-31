@@ -1130,6 +1130,8 @@ pub struct Report {
     /// A test can ask about a symlink itself, even one with no referent.
     /// Like the test observer, these stamps stay local to the runner.
     pub(crate) test_links: HashMap<PathBuf, (Stamp, u64, u16)>,
+    /// Private library directories that only the dynamic loader has probed.
+    pub(crate) test_loader_dirs: HashSet<PathBuf>,
     /// The stamp cache retains only the latest digest for an inode. Keep
     /// the earlier digest here until the whole build is recorded. Only
     /// the supervisor captures these, never a wrapper sending a report.
@@ -2421,6 +2423,7 @@ mod imp {
     struct Tracker {
         report: Report,
         testing: bool,
+        test_loader_call: Option<(u32, u64)>,
         config: Config,
         link_modes: Option<HashMap<PathBuf, LinkMode>>,
         buffer: Vec<u8>,
@@ -2456,6 +2459,47 @@ mod imp {
         /// was found out about such a search.
         sought: HashMap<PathBuf, u8>,
         searched: HashMap<PathBuf, bool>,
+    }
+
+    // Read only a bounded maps file and accept executable mappings of a
+    // system dynamic linker. Anything uncertain remains an ordinary input.
+    fn system_loader(tid: u32, ip: u64) -> bool {
+        use std::io::Read;
+        let Ok(file) = fs::File::open(format!("/proc/{tid}/maps")) else {
+            return false;
+        };
+        let mut bytes = Vec::new();
+        if file.take((1 << 20) + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 1 << 20 {
+            return false;
+        }
+        let Ok(maps) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        maps.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            let Some((start, end)) = fields.next().and_then(|range| range.split_once('-')) else {
+                return false;
+            };
+            let (Ok(start), Ok(end)) =
+                (u64::from_str_radix(start, 16), u64::from_str_radix(end, 16))
+            else {
+                return false;
+            };
+            let Some(perms) = fields.next() else {
+                return false;
+            };
+            let path = fields.nth(3).unwrap_or("");
+            let name = path.rsplit('/').next().unwrap_or("");
+            start <= ip
+                && ip < end
+                && perms.as_bytes().get(2) == Some(&b'x')
+                && ["/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/"]
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix))
+                && (name.starts_with("ld-linux")
+                    || name == "ld.so"
+                    || (name.starts_with("ld-2.") && name.ends_with(".so")))
+        })
     }
 
     /// The command line of the program a thread belongs to, for telling
@@ -3198,6 +3242,18 @@ mod imp {
                     {
                         *self.sought.entry(rest.to_owned()).or_default() |= from;
                     }
+                }
+            }
+            // A test and every tool it starts can each load libraries from
+            // the same fresh profile directory. One probe by the test
+            // itself makes the directory metadata part of its pass.
+            if self.testing && self.report.test_loader_dirs.contains(path) {
+                let loader = matches!(how, Use::Probe)
+                    && self
+                        .test_loader_call
+                        .is_some_and(|(tid, ip)| system_loader(tid, ip));
+                if !loader {
+                    self.report.test_loader_dirs.remove(path);
                 }
             }
             if self.ignored(path) {
@@ -4754,6 +4810,7 @@ mod imp {
                 whole: Tracker {
                     report: Report::for_config(&config),
                     testing: false,
+                    test_loader_call: None,
                     link_modes: None,
                     config,
                     buffer: Vec::new(),
@@ -4884,6 +4941,12 @@ mod imp {
                 None => &mut self.whole,
             };
             tracker.now = now;
+            tracker.test_loader_call = (tracker.testing
+                && matches!(
+                    data.nr as u32,
+                    nr::STAT | nr::LSTAT | nr::NEWFSTATAT | nr::STATX
+                ))
+            .then_some((tid, data.ip));
             tracker.others = others;
             tracker.script_cargo = script_cargo;
             tracker.unwrapped = unwrapped;
@@ -5496,6 +5559,7 @@ mod imp {
                     Tracker {
                         report: Report::for_config(&config),
                         testing: false,
+                        test_loader_call: None,
                         link_modes: (scope == crate::cas::OutputScope::Compiler).then(HashMap::new),
                         config,
                         buffer: Vec::new(),
@@ -5533,6 +5597,7 @@ mod imp {
                     Tracker {
                         report: Report::for_config(&config),
                         testing: false,
+                        test_loader_call: None,
                         link_modes: None,
                         config,
                         buffer: Vec::new(),
@@ -6105,6 +6170,19 @@ fcntl.fcntl(fd, fcntl.F_GETFD)
         // before the spawn returns.
         let mut state = State::new(config, supervisor, reading);
         state.whole.testing = testing;
+        if testing
+            && let (Some(target), Some(library_path)) = (
+                std::env::var_os("CARGO_TARGET_DIR"),
+                std::env::var_os("LD_LIBRARY_PATH"),
+            )
+        {
+            let target = Path::new(&target);
+            state
+                .whole
+                .report
+                .test_loader_dirs
+                .extend(std::env::split_paths(&library_path).filter(|dir| dir.starts_with(target)));
+        }
         if let Some(cargo) = script_caller {
             state.whole.report.nested_runs = Some(Box::default());
             state.script_caller = Some(cargo);

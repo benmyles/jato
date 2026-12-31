@@ -722,3 +722,29 @@ fn test_pass_tracks_descriptor_and_symlink_metadata() {
         assert!(!String::from_utf8_lossy(&out.stderr).contains("previously passed"));
     }
 }
+
+#[test]
+fn explicit_metadata_probe_of_dev_library_directory_is_not_skipped() {
+    let temp = workspace();
+    let base = temp.path();
+    fs::write(
+        base.join("work/north/src/lib.rs"),
+        r#"#[test] fn profile_metadata() {
+    let target = std::path::PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap());
+    let path = target.join("jato-dev");
+    assert!(std::env::split_paths(&std::env::var_os("LD_LIBRARY_PATH").unwrap())
+        .any(|dir| dir == path));
+    assert!(std::fs::metadata(path).unwrap().is_dir());
+}"#,
+    )
+    .unwrap();
+    let run = || {
+        let mut cmd = test(base, "dev");
+        cmd.args(["-p", "north", "--lib"]);
+        cmd
+    };
+    check(&mut run(), &["profile_metadata"], &[]);
+    // Jato recreates its private generation, including the profile directory.
+    // The test's own metadata query must prevent reuse of its earlier pass.
+    check(&mut run(), &["profile_metadata"], &[]);
+}

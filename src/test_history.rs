@@ -288,10 +288,9 @@ impl Invocation {
                     continue;
                 };
                 if pass.outputs.is_empty()
-                    && store.detail(&candidate).is_some_and(|(bytes, _)| {
-                        pass.detail == *blake3::hash(&bytes).as_bytes()
-                            && metadata_holds(&roots, &pass, &bytes)
-                    })
+                    && store
+                        .verified_detail(&candidate, &pass)
+                        .is_some_and(|(bytes, _)| metadata_holds(&roots, &pass, &bytes))
                     && pass.holds(&mut here, store).is_ok()
                     && self.unchanged()
                 {
@@ -332,6 +331,7 @@ impl Invocation {
         let dirs = path_dirs(&self.cwd, &self.environment);
         pass.record_searches(&roots, &dirs, &report, []);
         let links = report.test_links;
+        let loader_dirs = report.test_loader_dirs;
         for (path, access) in report.paths {
             if path.ancestors().skip(1).any(|dir| {
                 transient.get(dir).is_some_and(|&made| made < access.first)
@@ -355,7 +355,11 @@ impl Invocation {
             let (root, rel) = roots.split(&path);
             // Once a file is open the test can query its descriptor
             // without making another observation by name.
-            if access.read || (access.probed && !access.link_only) {
+            let loader_only = access.kind == Kind::Dir
+                && access.listing.is_none()
+                && !access.read
+                && loader_dirs.contains(&path);
+            if access.read || (access.probed && !access.link_only && !loader_only) {
                 let referent = if matches!(access.kind, Kind::File | Kind::Dir) {
                     Some((
                         access.stamp.context("missing test metadata")?,
