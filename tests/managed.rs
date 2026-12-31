@@ -2877,45 +2877,50 @@ fn export_replays_verbose_build_script_output_without_confusing_it_with_artifact
 
 #[test]
 fn timed_builds_ask_cargo_for_a_new_report() {
-    let temp = project();
-    let root = temp.path().join("project");
-    for mode in ["dev", "cargo"] {
-        for args in [
-            &["build", "--timings"][..],
-            &["check", "--timings"][..],
-            &["test", "--no-run", "--timings"][..],
-        ] {
-            let run = || {
-                let out = success(
-                    jato(&root)
-                        .env("REVISION", "timed")
-                        .env("CARGO_TARGET_DIR", temp.path().join("cargo-target"))
-                        .arg(mode)
-                        .args(args)
-                        .arg("-j1"),
-                );
-                let stderr = String::from_utf8(out.stderr).unwrap();
-                let path = stderr
-                    .lines()
-                    .find_map(|line| {
-                        line.split_once("Timing report saved to ")
-                            .map(|(_, path)| path)
-                    })
-                    .unwrap_or_else(|| panic!("missing timing report: {stderr}"));
-                let path = PathBuf::from(path);
-                assert!(path.is_file(), "missing {}", path.display());
-                assert!(
-                    String::from_utf8(fs::read(&path).unwrap())
-                        .unwrap()
-                        .contains("<html>")
-                );
-                path
-            };
-            let first = run();
-            // Cargo uses at least millisecond precision in report filenames.
-            std::thread::sleep(Duration::from_millis(5));
-            let second = run();
-            assert_ne!(first, second, "{mode} {args:?} reused a timing report");
+    for git_checkout in [false, true] {
+        let temp = project();
+        let root = temp.path().join("project");
+        if git_checkout {
+            commit_project(&root);
+        }
+        for mode in ["dev", "cargo"] {
+            for args in [
+                &["build", "--timings"][..],
+                &["check", "--timings"][..],
+                &["test", "--no-run", "--timings"][..],
+            ] {
+                let run = || {
+                    let out = success(
+                        jato(&root)
+                            .env("REVISION", "timed")
+                            .env("CARGO_TARGET_DIR", temp.path().join("cargo-target"))
+                            .arg(mode)
+                            .args(args)
+                            .arg("-j1"),
+                    );
+                    let stderr = String::from_utf8(out.stderr).unwrap();
+                    let path = stderr
+                        .lines()
+                        .find_map(|line| {
+                            line.split_once("Timing report saved to ")
+                                .map(|(_, path)| path)
+                        })
+                        .unwrap_or_else(|| panic!("missing timing report: {stderr}"));
+                    let path = PathBuf::from(path);
+                    assert!(path.is_file(), "missing {}", path.display());
+                    assert!(
+                        String::from_utf8(fs::read(&path).unwrap())
+                            .unwrap()
+                            .contains("<html>")
+                    );
+                    path
+                };
+                let first = run();
+                // Cargo uses at least millisecond precision in report filenames.
+                std::thread::sleep(Duration::from_millis(5));
+                let second = run();
+                assert_ne!(first, second, "{mode} {args:?} reused a timing report");
+            }
         }
     }
 }

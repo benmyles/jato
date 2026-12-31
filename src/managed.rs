@@ -421,11 +421,11 @@ fn shared_checkout(work: &Path, args: &[OsString]) -> Option<PathBuf> {
         || env::var_os("JATO_CACHE_DIR")
             .is_some_and(|s| !s.is_empty() && Path::new(&s).is_relative())
         || args.iter().take_while(|a| *a != "--").any(|a| {
-            // Machine-readable paths and explicitly selected manifests
-            // must remain usable after the command exits.
+            // Reported paths and explicitly selected manifests must remain
+            // usable after the command exits.
             matches!(
                 crate::cargo_option(a).0,
-                b"--message-format" | b"--manifest-path"
+                b"--message-format" | b"--manifest-path" | b"--timings"
             )
         })
     {
