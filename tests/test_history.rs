@@ -541,6 +541,65 @@ runner = ["sh", "-c", "echo rejected-by-runner >&2; exit 42"]
 }
 
 #[test]
+fn cargo_configured_runner_environment_reaches_repeated_tests() {
+    let temp = workspace();
+    let base = temp.path();
+    let name = format!(
+        "CARGO_TARGET_{}_RUNNER",
+        env!("JATO_BUILD_TARGET")
+            .replace(['-', '.'], "_")
+            .to_ascii_uppercase()
+    );
+    let config = base.join("work/.cargo");
+    fs::create_dir(&config).unwrap();
+    let source = base.join("work/north/src/lib.rs");
+    for (setting, expected) in [
+        ("'hello'", "hello".to_owned()),
+        ("{ value = 'hello', force = true }", "hello".to_owned()),
+        (
+            "{ value = 'hello', relative = true }",
+            base.join("work/hello").to_str().unwrap().to_owned(),
+        ),
+    ] {
+        fs::write(
+            config.join("config.toml"),
+            format!("[env]\n{name} = {setting}\n"),
+        )
+        .unwrap();
+        fs::write(
+            &source,
+            format!(
+                "#[test] fn configured() {{ assert_eq!(std::env::var({name:?}).unwrap(), {expected:?}); }}"
+            ),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            check(
+                test(base, "dev").args(["-p", "north", "--lib"]),
+                &["configured"],
+                &[],
+            );
+        }
+        let guarded = test(base, "dev")
+            .args([
+                "-p",
+                "north",
+                "--lib",
+                "--test-env",
+                "SAMPLE_WORD=private-value",
+            ])
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&guarded.stderr);
+        assert!(
+            !guarded.status.success() && message.contains("--test-env"),
+            "{message}"
+        );
+        assert!(!message.contains("private-value"));
+    }
+}
+
+#[test]
 fn removed_scratch_tree_keeps_its_absence_condition() {
     let temp = workspace();
     let base = temp.path();

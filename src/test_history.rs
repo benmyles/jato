@@ -146,7 +146,11 @@ fn native_runner(args: &[OsString]) -> bool {
                 let Ok(table) = text.parse::<toml::Table>() else {
                     return false;
                 };
-                if table.contains_key("include")
+                if table
+                    .get("env")
+                    .and_then(|v| v.as_table())
+                    .is_some_and(|vars| vars.contains_key(&runner_name()))
+                    || table.contains_key("include")
                     || table
                         .get("build")
                         .is_some_and(|t| t.get("target").is_some() || t.get("rustdoc").is_some())
