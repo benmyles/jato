@@ -6,6 +6,12 @@ records measurements and reproducible seeds.
 
 ## Development feedback
 
+- [x] Alternate plain Cargo and Jato on a warm incremental library across checkouts and feature changes.
+- [x] Keep merged doctests isolated, track executable metadata and roll back completed harnesses on later compiler failures.
+- [x] Exercise package staging, workspace scripts, custom C drivers, literal build paths and freshly selected example artifacts.
+- [x] Keep paths in quoted source intact and restore terminal styling for short warnings and executable lists.
+- [x] Apply changed Cargo package metadata to build scripts and keep absolute includes usable when running outside the workspace.
+- [x] Install through a shared skills link on the first run, and retain the name of a compiler reached through a resolved link.
 - [x] Apply test-only settings when the cache parent needs escaping.
 - [x] Run explicit test reports, benchmarks and unseeded shuffles live. Preserve reuse for a fixed shuffle seed and ordinary invocations.
 - [x] Open the reported timing files from the caller after Git and non-Git builds, checks and compile-only tests.

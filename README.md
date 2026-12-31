@@ -22,6 +22,8 @@ target need filesystems that support it. Jato checks by cloning a temporary
 file. If it cannot verify support, it warns once and runs plain Cargo.
 Both modes then use Cargo's profile, target and live tests. A package
 excluded from a parent workspace has its own default Cargo target.
+For a standalone Cargo script, Jato checks the script's directory even
+when you invoke it from another project.
 If Cargo stores intermediate files outside the target, Jato checks that
 directory too. Cargo manages freshness there, and Jato can still reuse
 individual compilations.
@@ -136,6 +138,11 @@ library archive. Jato waits when the missing archive is the only
 obstacle to a hit. If the dependency's metadata has changed, the miss
 names the changed input and compilation can proceed.
 
+When switching between ordinary Cargo and `jato cargo`, rustc can
+restore older library metadata from incremental state. If it conflicts
+with a cached result, Jato leaves the compilation to rustc. Both the
+cache entry and the compiler's saved state remain available.
+
 A whole build can miss on permissions while a Rust library still hits.
 For example, dev can reuse unchanged files embedded with `include_bytes!`
 or `include_str!` after a checkout changes their modes from `0600` to
@@ -144,7 +151,10 @@ or `include_str!` after a checkout changes their modes from `0600` to
 **Dev cache keys ignore inherited shell variables by default.** This
 applies to whole builds, compilers, native tools, build scripts and
 test passes. Cargo-generated settings, toolchain settings and explicit
-project inputs still count. Use `JATO_KEY_ENV=APP_MODE,REGION` every
+project inputs still count. A custom C or C++ driver can also depend on
+inherited settings declared by its build script. See the
+[native tool checks](docs/managed.md#build-scripts-and-native-tools).
+Use `JATO_KEY_ENV=APP_MODE,REGION` every
 time if those variables affect a build or test. Without a declaration,
 changing a shell variable can reuse a stale result. A warning lists
 changed names when Jato gets a hit. See [environment inputs](docs/managed.md#environment-inputs).
@@ -228,7 +238,10 @@ and records no passes. Leave `JATO_CACHE_TESTS` alone for these builds.
 A changed runtime fixture can force a rerun even if the binary was reused.
 Jato checks file identity and timestamps as well as contents because
 tests can inspect metadata through a path or an open file.
-Rustdoc runs doctests live, including merged examples in the 2024 edition.
+When a test checks its own executable's metadata, replacing that file
+can require a fresh run even if the bytes match. Rustdoc runs doctests
+live. Merged Rust 2024 examples run in separate processes, so an early
+successful exit in one cannot hide a failure in the next.
 
 An explicit test format, a timing request, a benchmark or an unseeded
 shuffle needs a fresh run. For example, `jato dev test -- --format terse`
@@ -388,6 +401,7 @@ skill files, including local edits. Repeating it leaves identical copies
 untouched. Both commands remove duplicate copies identified as Jato in
 `~/.codex/skills/jato/` and `~/.pi/agent/skills/jato/`. Other files,
 project instructions, agent settings and build caches stay in place.
-Skill roots may be shared by symlink. Jato refuses links at the individual
+Skill roots may be shared by symlink, even on first install when Jato
+needs to create the shared root. Jato refuses links at the individual
 `jato` directory or `SKILL.md` file. Restart or reload a running agent
 to pick up the changes.

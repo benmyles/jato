@@ -186,9 +186,19 @@ Unexpected effects or incomplete observation leave the command to run.
 The compiler of a script, the script itself and the native tools it
 starts have separate records. A change of `CODEX_TOOL_CALL_ID` alone
 can reuse all three. A NASM, C or C++ command found
-through `PATH` can still hit if its own inputs match. These tools follow
-the same launch-variable policy as rustc. Set `JATO_TOOLS=0` to disable
-individual native tool caching. A script can still use a complete record.
+through `PATH` can still hit if its own inputs match. Dev treats
+launcher settings for installed compilers the same way it does for rustc.
+A script can resolve the compiler link before invoking it. Jato keeps
+the tool's name with the leased executable.
+
+A custom C or C++ driver may read an inherited variable that the script
+declares only after the driver has finished. For a separate driver hit,
+dev also compares a digest of inherited settings outside the ordinary
+key, excluding launcher and build controls. A change can make just that
+driver run again. Declare project inputs with `JATO_KEY_ENV` or
+`cargo:rerun-if-env-changed` so the script itself sees the change.
+Set `JATO_TOOLS=0` to disable individual native tool caching. A script
+can still use a complete record.
 
 In `jato cargo`, the native compiler wrappers on `PATH` are for commands
 that only build, including `test --no-run` and `bench --no-run`.
@@ -433,11 +443,12 @@ Use a toolchain that supports the requested harness options.
 
 Use the native target without a configured runner,
 `--target`, `--config`, a custom rustdoc or `--no-run`. Jato declines
-conflicts before starting the build. On a plain Cargo fallback, Cargo
-uses `/usr/bin/env` as its runner and all tests run live. The same
-applies when the private target path needs escaping, for example when
-the parent of `JATO_CACHE_DIR` contains spaces. Use UTF-8 values in
-these cases. Keep secrets out of command lines.
+conflicts before starting the build. On a plain Cargo fallback, a short
+`/bin/sh` runner supplies rustdoc's merged test path when needed, then
+passes the assignments as arguments to `/usr/bin/env`. All tests run
+live. The same applies when the private target path needs escaping,
+for example when the parent of `JATO_CACHE_DIR` contains spaces.
+Use UTF-8 values in these cases. Keep secrets out of command lines.
 
 If Cargo's `[env]` sets the host's `CARGO_TARGET_<TRIPLE>_RUNNER`
 variable, Jato leaves it for the tests to read. They run live and
@@ -530,7 +541,8 @@ A test can fail after rustc successfully built its harness. When that
 harness has no committed session, Jato can keep the completed compiler
 state separately for the next edit. It uses only the space left after
 retaining committed sessions. The test still failed and must run again.
-A failed compilation or interrupted command supplies no new state.
+A failed compilation or interrupted command supplies no new state,
+even if an earlier harness in the same command finished compiling.
 With `JATO_LOG=debug`, look for `retained completed test compiler session`
 or `discarded test compiler session` and the limit that prevented reuse.
 
