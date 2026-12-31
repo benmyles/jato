@@ -58,6 +58,10 @@ An explicit `--release` or `--debug` also selects Cargo's profile on
 versions of Cargo that support the flag.
 Use `jato cargo` for the project's usual output paths and test behavior.
 
+Use `--timings` to measure the current invocation. In both modes Cargo
+writes a fresh timing report. Individual compilers can still get hits.
+Copy a dev report before the next command replaces the private target.
+
 Both modes accept Cargo's short options, including `run -qp parser` and
 `run -m path/to/Cargo.toml` on toolchains that support `-m`. Use `--` before
 program flags. Cargo also accepts a positional argument such as `-` first,
@@ -81,7 +85,8 @@ leave the private target in place. Each export gets a fresh directory.
 The next build leaves those copies in place.
 Remove the returned directory when finished. Use this option on its own
 without `--message-format` to keep the usual shared checkout paths during
-compilation. The test command exports only test executables, with
+compilation. With `-vv`, build-script output goes to stderr so stdout
+remains a single JSON object. The test command exports only test executables, with
 `kind` and `name` to distinguish library tests, binary tests and
 integration tests. It runs no tests.
 

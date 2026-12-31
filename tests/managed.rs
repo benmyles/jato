@@ -2795,3 +2795,127 @@ fn no_run_exports_only_cargos_test_executables_with_their_target_kinds() {
     assert!(String::from_utf8_lossy(&failure.stderr).contains("bad suite"));
     assert_eq!(fs::read_dir(&base).unwrap().count(), before);
 }
+
+#[test]
+fn export_tests_resolves_workspace_from_relative_member_manifest() {
+    let temp = project();
+    let root = temp.path().join("project");
+    let member = root.join("member");
+    fs::create_dir_all(member.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['member']\nresolver='2'\n",
+    )
+    .unwrap();
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname='member'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(member.join("src/lib.rs"), "#[test] fn member_test() {}\n").unwrap();
+    let output = temp.path().join("exports");
+    symlink(&root, temp.path().join("alias")).unwrap();
+    for manifest in ["project/member/Cargo.toml", "alias/member/Cargo.toml"] {
+        let out = success(
+            jato(&root)
+                .current_dir(temp.path())
+                .args([
+                    "dev",
+                    "test",
+                    "-j1",
+                    "--manifest-path",
+                    manifest,
+                    "--no-run",
+                    "--export-executables",
+                ])
+                .arg(&output),
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let items = report["executables"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["manifest_path"], "member/Cargo.toml");
+    }
+}
+
+#[test]
+fn export_replays_verbose_build_script_output_without_confusing_it_with_artifacts() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r##"fn main() {
+        println!("ordinary script output");
+        println!(r#"{{"reason":"build-finished","success":true}}"#);
+    }"##,
+    )
+    .unwrap();
+    let output = temp.path().join("exports");
+    for _ in 0..2 {
+        let out = success(
+            jato(&root)
+                .args([
+                    "dev",
+                    "build",
+                    "-vv",
+                    "--color",
+                    "always",
+                    "-j1",
+                    "--export-executables",
+                ])
+                .arg(&output),
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["executables"].as_array().unwrap().len(), 1);
+        assert!(report["executables"][0].get("manifest_path").is_none());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("ordinary script output"), "{stderr}");
+        assert!(stderr.contains("build-finished"), "{stderr}");
+    }
+}
+
+#[test]
+fn timed_builds_ask_cargo_for_a_new_report() {
+    let temp = project();
+    let root = temp.path().join("project");
+    for mode in ["dev", "cargo"] {
+        for args in [
+            &["build", "--timings"][..],
+            &["check", "--timings"][..],
+            &["test", "--no-run", "--timings"][..],
+        ] {
+            let run = || {
+                let out = success(
+                    jato(&root)
+                        .env("REVISION", "timed")
+                        .env("CARGO_TARGET_DIR", temp.path().join("cargo-target"))
+                        .arg(mode)
+                        .args(args)
+                        .arg("-j1"),
+                );
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                let path = stderr
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once("Timing report saved to ")
+                            .map(|(_, path)| path)
+                    })
+                    .unwrap_or_else(|| panic!("missing timing report: {stderr}"));
+                let path = PathBuf::from(path);
+                assert!(path.is_file(), "missing {}", path.display());
+                assert!(
+                    String::from_utf8(fs::read(&path).unwrap())
+                        .unwrap()
+                        .contains("<html>")
+                );
+                path
+            };
+            let first = run();
+            // Cargo uses at least millisecond precision in report filenames.
+            std::thread::sleep(Duration::from_millis(5));
+            let second = run();
+            assert_ne!(first, second, "{mode} {args:?} reused a timing report");
+        }
+    }
+}

@@ -639,7 +639,7 @@ fn native_cargo(args: &[OsString], options: CargoOptions) -> Result<Command> {
     Ok(cmd)
 }
 
-fn cargo_command(args: &[OsString], options: CargoOptions) -> Result<Command> {
+fn cargo_command(args: &[OsString], options: CargoOptions, build_only: bool) -> Result<Command> {
     let mut cmd = native_cargo(args, options)?;
     cmd.env("RUSTC_WRAPPER", install_lock::executable()?);
     why::pass(&mut cmd);
@@ -656,8 +656,9 @@ fn cargo_command(args: &[OsString], options: CargoOptions) -> Result<Command> {
         }
         // The C compilers and assemblers that build scripts start ask for
         // their results too, by way of a directory at the head of PATH in
-        // which their names lead back here.
-        if let Ok(cache) = cache_dir() {
+        // which their names lead back here. Live programs inherit Cargo's
+        // PATH, so offer them only when Cargo will not execute a target.
+        if build_only && let Ok(cache) = cache_dir() {
             tools::offer(&mut cmd, &cache);
         }
         toolchain::prepare(&mut cmd, args, &cwd);
@@ -1028,7 +1029,10 @@ fn run() -> Result<i32> {
             settings.plain(&mut words)?;
         }
         if let Some(export) = export {
-            return managed::Export::open(export, name)?.plain(&mut words);
+            let workspace = (name == "test")
+                .then(|| managed::workspace(&words, false).ok())
+                .flatten();
+            return managed::Export::open(export, name, workspace)?.plain(&mut words);
         }
         return command::passthrough(native_cargo(&words, CargoOptions::default())?);
     }
@@ -1053,14 +1057,21 @@ fn run() -> Result<i32> {
         return command::passthrough(native_cargo(words, options)?);
     }
     why::begin(name);
-    let cmd = cargo_command(words, options)?;
+    let build_only = builds_only(name, words);
+    let cmd = cargo_command(words, options, build_only)?;
     // A command that might execute user code always goes through Cargo.
     // Jato never guesses a test selection or constructs a second command.
-    reported(if builds_only(name, words) {
+    reported(if build_only {
         session::build(cmd, "cargo")
     } else {
         session::cargo_execution(cmd)
     })
+}
+
+fn cargo_timings(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> bool {
+    args.into_iter()
+        .take_while(|arg| arg.as_ref() != "--")
+        .any(|arg| cargo_option(arg.as_ref()).0 == b"--timings")
 }
 
 fn builds_only(name: &str, args: &[OsString]) -> bool {
@@ -1077,6 +1088,14 @@ fn builds_only(name: &str, args: &[OsString]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timings_only_counts_cargo_arguments() {
+        assert!(cargo_timings(["build", "--timings"]));
+        assert!(cargo_timings(["check", "--timings=html"]));
+        assert!(!cargo_timings(["test", "--", "--timings"]));
+        assert!(!cargo_timings(["build", "--timings-extra"]));
+    }
 
     #[test]
     fn run_stops_at_the_first_program_argument() {

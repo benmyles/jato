@@ -6,6 +6,8 @@ records measurements and reproducible seeds.
 
 ## Development feedback
 
+- [x] Keep verbose build-script output out of export JSON and resolve test manifest paths from outside a workspace and through a symlink.
+- [x] Leave Cargo's configured runner variable visible to tests and keep native compiler wrappers off live programs' search paths.
 - [x] Share a checkout lock and target with members that name their workspace outside the package tree.
 - [x] Check runtime metadata through paths, links and open files before skipping a test. Honor live output requests from Cargo and test-only settings.
 - [x] Reproduce per-call compiler misses with isolated live tests. Check reuse after an edit and a change of package selection.
@@ -63,6 +65,7 @@ records measurements and reproducible seeds.
 
 ## Cargo targets
 
+- [x] Request a fresh timing report in both modes and skip build-directory checks for settings the selected Cargo ignores.
 - [x] Compare concurrent compilation failures with Cargo when one crate has a denied warning and another contains an error.
 - [x] Check the intermediate directory selected by Cargo after template expansion and command-line overrides. Exercise a separate directory populated by plain Cargo.
 - [x] Check the host search paths Cargo passes to a leaf and the newer build-script timestamp under the unit's fingerprint directory.

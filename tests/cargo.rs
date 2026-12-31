@@ -23469,14 +23469,14 @@ fn native_compilers_with_different_edits_to_one_header_use_separate_queues() {
         write(&header, &format!("#define ANSWER {value}\n"));
         make_old(&header);
         let log = p.temp.path().join(format!("{name}.log"));
-        let program = success(
+        let program = built_app(
             p.command_in(&dir)
                 .env("CARGO_INCREMENTAL", "0")
                 .env("CARGO_PROFILE_DEV_DEBUG", "0")
                 .env("JATO_CACHE_SCRIPTS", "0")
                 .env("JATO_COALESCE", "1")
                 .env("JATO_LOG", &log)
-                .args(["run", "-q"]),
+                .args(["build", "-q"]),
         );
         assert_eq!(program.stdout, format!("{value}\n").as_bytes());
         fs::read_to_string(log).unwrap()

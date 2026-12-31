@@ -143,6 +143,30 @@ def exercise(jato, mode, layout, mount, scratch):
     print(f"{layout} on non-cloning storage, jato {mode} matched Cargo", flush=True)
 
 
+def ignored_build_directory(jato, mount, scratch):
+    work = scratch / "workspace"
+    (work / "src").mkdir(parents=True)
+    (work / "Cargo.toml").write_text(
+        '[package]\nname = "ignored-build-dir"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    (work / "src/main.rs").write_text("fn main() {}\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO", "RUSTC", "JATO_"))}
+    env.update(CARGO_HOME=str(scratch / "home"), CARGO_NET_OFFLINE="true",
+               CARGO_TARGET_DIR=str(scratch / "target"), CARGO_BUILD_BUILD_DIR=str(mount / "build"),
+               JATO_CACHE_DIR=str(scratch / "cache"), TMPDIR=str(scratch))
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version=1"], cwd=work, env=env
+    ))
+    if "build_directory" in metadata:
+        return
+    out = subprocess.run([jato, "cargo", "build", "-q"], cwd=work, env=env,
+                         text=True, capture_output=True, timeout=90)
+    assert out.returncode == 0 and "file cloning" not in out.stderr, out
+    assert (scratch / "target/debug/ignored-build-dir").is_file()
+    assert not (mount / "build").exists()
+    print("ignored build directory does not cause fallback", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jato", type=Path, required=True)
@@ -151,6 +175,8 @@ def main():
     jato = args.jato.resolve(strict=True)
     if clones(args.root):
         parser.error("--root must be on a filesystem without file cloning")
+    with tempfile.TemporaryDirectory(dir=args.root.resolve()) as mount, tempfile.TemporaryDirectory() as tmp:
+        ignored_build_directory(jato, Path(mount), Path(tmp))
     shared = ("all", "cache", "workspace")
     cargo_only = ("target", "build", "build-template", "build-override", "excluded", "explicit")
     for layout in (*shared, *cargo_only):

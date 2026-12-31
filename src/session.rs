@@ -2742,11 +2742,10 @@ fn locate(request: &Request, private_target: bool) -> Result<(CargoDirs, Vec<usi
         request.env.get(OsStr::new("CARGO_BUILD_BUILD_DIR"))
     };
     // Even with both paths set, --config can override the build directory.
-    // Only Cargo knows how to expand its templates, including the workspace hash.
+    // Let Cargo expand templates and tell us if it supports build-dir at all.
     let cli_only = target_known && build_env.is_some();
-    let configured = !managed
-        && (may_configure_output(request, target_known, cli_only)?
-            || build_env.is_some_and(|p| p.as_bytes().contains(&b'{')));
+    let configured =
+        !managed && (may_configure_output(request, target_known, cli_only)? || build_env.is_some());
     let (work, target, build) = if changes_cwd || configured {
         let mut cmd = Command::new(&request.program);
         cmd.current_dir(&request.cwd).env_clear().envs(&request.env);
@@ -3994,8 +3993,9 @@ pub(crate) fn managed(
 /// Run a Cargo command that only builds, or fill in what it would build.
 pub fn build(cmd: Command, name: &str) -> Result<i32> {
     let begun = Instant::now();
-    let disabled = std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
-    let (units_only, only_verify) = if disabled {
+    let timed = crate::cargo_timings(cmd.get_args());
+    let disabled = timed || std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
+    let (units_only, only_verify) = if disabled && !timed {
         let args: Vec<_> = cmd.get_args().map(OsStr::to_owned).collect();
         match crate::subcommand(&args).map(|(_, sub)| sub) {
             Some("build" | "b") => (true, false),
@@ -4644,7 +4644,9 @@ fn supervise_once(
     } = prepared;
     let terminal_out = io::stderr().is_terminal();
     let escaped = target_lock.is_some_and(|t| t.unmarked);
-    let record_build = !escaped && !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
+    let timed = crate::cargo_timings(&job.request.args);
+    let record_build =
+        !escaped && !timed && !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
     if record_build {
         store.count(job.counter("miss"), 1);
     }
@@ -4701,7 +4703,7 @@ fn supervise_once(
             .filter_map(std::env::var_os)
             .filter_map(|said| crate::jobs::named_pipe(&said)),
     );
-    let verify_units = escaped || record_build || job.verify_target_units();
+    let verify_units = escaped || record_build || timed || job.verify_target_units();
     let verified_build = if job.test_build() {
         "test build"
     } else {

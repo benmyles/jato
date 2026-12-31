@@ -15,6 +15,7 @@ The private target, profile changes and test history below then stay idle.
 For `jato cargo`, Cargo resolves build directory templates such as
 `{workspace-root}/obj` and command-line overrides of
 `CARGO_BUILD_BUILD_DIR`. Jato checks the resolved directory for cloning.
+On Cargo versions that ignore this setting, it leaves that path alone.
 When it sits outside the target, the target lock cannot protect Cargo's
 freshness records. Cargo decides what to rebuild there and Jato leaves
 whole-build reuse off for the command.
@@ -148,8 +149,9 @@ test of one package can all have the same target name.
 ```
 
 `kind` is Cargo's first target kind. When Cargo reports a package manifest
-inside the current workspace, `manifest_path` is its workspace-relative
-path. Use the returned absolute `path`
+inside the selected workspace, `manifest_path` is its workspace-relative
+path. This also works with `--manifest-path` from another directory.
+Use the returned absolute `path`
 directly. The order and numbered subdirectories can change.
 
 Ordinary binaries built for integration tests are excluded. Cargo can
@@ -187,6 +189,11 @@ can reuse all three. A NASM, C or C++ command found
 through `PATH` can still hit if its own inputs match. These tools follow
 the same launch-variable policy as rustc. Set `JATO_TOOLS=0` to disable
 individual native tool caching. A script can still use a complete record.
+
+In `jato cargo`, the native compiler wrappers on `PATH` are for commands
+that only build, including `test --no-run` and `bench --no-run`.
+For live runs, tests and benchmarks, Cargo passes its own search path
+to both build scripts and programs. Rust compiler caching stays active.
 
 The first use of an older build-script compiler result can require a
 relink to include the startup routine. This happens once per distinct
@@ -423,6 +430,10 @@ Use the native target without a configured runner,
 conflicts before starting the build. On a plain Cargo fallback, Cargo
 uses `/usr/bin/env` as its runner and all tests run live. Use UTF-8
 values for that path. Keep secrets out of command lines.
+
+If Cargo's `[env]` sets the host's `CARGO_TARGET_<TRIPLE>_RUNNER`
+variable, Jato leaves it for the tests to read. They run live and
+`--test-env` is unavailable for that configuration.
 
 For a successful test that keeps running, look for
 `[dev test] running again next time` with `JATO_LOG=debug`. Each test

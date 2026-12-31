@@ -354,3 +354,44 @@ fn main() {
         }
     }
 }
+
+#[test]
+fn cargo_keeps_the_live_programs_path() {
+    let p = Project::new("cargo", "");
+    let root = p.dir.path().join("project");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='live'\nversion='0.1.0'\nedition='2021'\n\
+         [[test]]\nname='path'\npath='path.rs'\nharness=false\n\
+         [[bench]]\nname='path'\npath='path.rs'\nharness=false\n",
+    )
+    .unwrap();
+    let source = r#"fn main() { println!("{}", std::env::var("PATH").unwrap()); }"#;
+    fs::write(root.join("src/main.rs"), source).unwrap();
+    fs::write(root.join("path.rs"), source).unwrap();
+
+    for args in [
+        &["run", "-q"][..],
+        &["test", "-q", "--test", "path"][..],
+        &["bench", "-q", "--bench", "path"][..],
+    ] {
+        let mut jato = p.command();
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.current_dir(&root);
+        for (key, value) in jato.get_envs() {
+            match value {
+                Some(value) => {
+                    cargo.env(key, value);
+                }
+                None => {
+                    cargo.env_remove(key);
+                }
+            }
+        }
+        let expected = cargo.args(args).output().unwrap();
+        assert!(expected.status.success(), "plain Cargo: {expected:?}");
+        let actual = jato.args(args).output().unwrap();
+        assert!(actual.status.success(), "Jato: {actual:?}");
+        assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+    }
+}

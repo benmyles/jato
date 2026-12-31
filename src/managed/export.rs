@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,7 @@ pub(crate) struct Export {
 pub(crate) struct Destination {
     base: PathBuf,
     tests: bool,
+    workspace: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -102,7 +103,7 @@ impl Export {
         Ok(Some(base))
     }
 
-    pub(crate) fn open(base: PathBuf, action: &str) -> Result<Self> {
+    pub(crate) fn open(base: PathBuf, action: &str, workspace: Option<PathBuf>) -> Result<Self> {
         fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
         let base = base.canonicalize()?;
         ensure!(
@@ -120,6 +121,7 @@ impl Export {
             messages: tempfile::tempfile_in(&base)?,
             destination: Destination {
                 tests: action == "test",
+                workspace: if action == "test" { workspace } else { None },
                 base,
             },
         })
@@ -136,8 +138,16 @@ impl Export {
             .status()?;
         if status.success() {
             self.stage(None)?.publish()?;
+        } else {
+            let _ = self.relay_verbose();
         }
         Ok(command::exit_code(status))
+    }
+
+    pub(super) fn relay_verbose(&self) -> Result<()> {
+        let mut input = &self.messages;
+        input.rewind()?;
+        cargo_lines(BufReader::new(input), |_| Ok(()))
     }
 
     pub(super) fn stage(&self, target: Option<&Path>) -> Result<Ready> {
@@ -147,39 +157,38 @@ impl Export {
         let held = target
             .map(crate::target_cleanup::Target::open)
             .transpose()?;
-        self.destination
-            .stage(BufReader::new(input), |source, path| {
-                // Never follow a symlink in a managed generation. Keep argv[0]'s
-                // basename even if two selected examples have the same name.
-                #[cfg(target_os = "linux")]
-                let mut from = match &held {
-                    Some(held) => held.open_predecessor(source)?,
-                    None => open(source)?,
-                };
-                #[cfg(not(target_os = "linux"))]
-                let mut from = open(source)?;
-                let meta = from.metadata()?;
-                let mode = meta.permissions().mode() & 0o777;
-                ensure!(
-                    meta.is_file() && mode & 0o111 != 0,
-                    "invalid exported executable"
-                );
-                let mut to = File::create_new(path)?;
-                if crate::cas::clone_file(&from, &to).is_err() {
-                    to.set_len(0)?;
-                    to.rewind()?;
-                    from.rewind()?;
-                    io::copy(&mut from, &mut to)?;
-                }
-                ensure!(
-                    to.metadata()?.len() == meta.len()
-                        && Stamp::of(&from.metadata()?) == Stamp::of(&meta)
-                        && Stamp::of(&fs::symlink_metadata(source)?) == Stamp::of(&meta),
-                    "executable changed during export"
-                );
-                to.set_permissions(fs::Permissions::from_mode(mode))?;
-                Ok(())
-            })
+        self.destination.stage(input, |source, path| {
+            // Never follow a symlink in a managed generation. Keep argv[0]'s
+            // basename even if two selected examples have the same name.
+            #[cfg(target_os = "linux")]
+            let mut from = match &held {
+                Some(held) => held.open_predecessor(source)?,
+                None => open(source)?,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let mut from = open(source)?;
+            let meta = from.metadata()?;
+            let mode = meta.permissions().mode() & 0o777;
+            ensure!(
+                meta.is_file() && mode & 0o111 != 0,
+                "invalid exported executable"
+            );
+            let mut to = File::create_new(path)?;
+            if crate::cas::clone_file(&from, &to).is_err() {
+                to.set_len(0)?;
+                to.rewind()?;
+                from.rewind()?;
+                io::copy(&mut from, &mut to)?;
+            }
+            ensure!(
+                to.metadata()?.len() == meta.len()
+                    && Stamp::of(&from.metadata()?) == Stamp::of(&meta)
+                    && Stamp::of(&fs::symlink_metadata(source)?) == Stamp::of(&meta),
+                "executable changed during export"
+            );
+            to.set_permissions(fs::Permissions::from_mode(mode))?;
+            Ok(())
+        })
     }
 }
 
@@ -241,17 +250,11 @@ impl Destination {
         input: impl Read,
         mut put: impl FnMut(&Path, &Path) -> Result<()>,
     ) -> Result<Ready> {
-        // Use the workspace as Cargo saw it. A raw package ID for a path
-        // dependency can contain a private mount name.
-        let workspace = if self.tests {
-            crate::roots::workspace_above(&std::env::current_dir()?)
-        } else {
-            None
-        };
         let mut finished = false;
         let mut files = BTreeMap::new();
-        for record in serde_json::Deserializer::from_reader(input).into_iter::<Artifact>() {
-            let record = record.context("reading Cargo's executable list")?;
+        cargo_lines(BufReader::new(input), |line| {
+            let record: Artifact =
+                serde_json::from_slice(line).context("reading Cargo's executable list")?;
             ensure!(!finished, "unexpected message after Cargo finished");
             if record.reason == "build-finished" {
                 finished = record.success == Some(true);
@@ -263,7 +266,7 @@ impl Destination {
                 // also build its ordinary executable for integration tests.
                 // Only profile.test identifies this particular artifact.
                 if self.tests && !record.profile.context("missing Cargo test profile")?.test {
-                    continue;
+                    return Ok(());
                 }
                 ensure!(path.is_absolute(), "Cargo reported a relative executable");
                 let kind = if self.tests {
@@ -276,7 +279,7 @@ impl Destination {
                 } else {
                     None
                 };
-                let manifest_path = workspace.as_ref().and_then(|root| {
+                let manifest_path = self.workspace.as_ref().and_then(|root| {
                     let rel = record.manifest_path.as_ref()?.strip_prefix(root).ok()?;
                     rel.components()
                         .all(|c| matches!(c, std::path::Component::Normal(_)))
@@ -284,7 +287,8 @@ impl Destination {
                 });
                 files.insert(path, (item.name, kind, manifest_path));
             }
-        }
+            Ok(())
+        })?;
         ensure!(finished, "Cargo did not report a successful build");
         let directory = tempfile::Builder::new()
             .prefix("jato-")
@@ -308,6 +312,33 @@ impl Destination {
             executables,
         })
     }
+}
+
+// Cargo -vv interleaves prefixed build-script output with its JSON messages.
+// Read one bounded line at a time: script text may itself contain JSON, but
+// Cargo's prefix distinguishes it from a message emitted by Cargo.
+fn cargo_lines(
+    mut input: impl BufRead,
+    mut message: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    const MAX_LINE: u64 = 64 * 1024 * 1024;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = Read::by_ref(&mut input)
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(n as u64 <= MAX_LINE, "Cargo output line too long");
+        if line.starts_with(b"[") && line.windows(2).any(|pair| pair == b"] ") {
+            io::stderr().lock().write_all(&line)?;
+        } else {
+            message(&line)?;
+        }
+    }
+    Ok(())
 }
 
 fn open(path: &Path) -> io::Result<File> {

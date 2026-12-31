@@ -1,5 +1,24 @@
 # Work journal
 
+## 2026-12-30 · Live Cargo output and executable reports
+
+At d0f56e8, repeated `--timings` builds printed the same report name
+and contents. Cargo now runs for each timing request. Rust compiler
+hits still count toward the measured time. Cargo 1.89 also ignored a
+build directory that Jato tried to check on tmpfs. The selected Cargo
+now decides whether that setting applies.
+
+An export launched outside the workspace lost the member manifest in
+its report. The report now uses the workspace spelling Cargo saw, even
+through a symlink. At `-vv`, Cargo interleaves build-script lines with
+artifact messages. Jato sends those lines to stderr.
+
+Live Cargo programs could see Jato's native compiler wrappers on
+`PATH`. Only build-only commands now receive those wrappers in Cargo
+mode. Dev tests also retain the host runner variable when Cargo sets
+it through `[env]`. These changes leave observation epoch v66 and the
+stored records intact.
+
 ## 2026-12-30 · Explicit workspaces and dev test passes
 
 At f1758e4 a sibling member with `workspace = "../ws"` used a second

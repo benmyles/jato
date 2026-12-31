@@ -64,6 +64,7 @@ impl Reuse {
         {
             Ok(Self::Live)
         } else if crate::builds_only(name, args)
+            && !crate::cargo_timings(args)
             && env::var_os("JATO_WHOLE_BUILDS").is_none_or(|v| v != "0")
         {
             Ok(Self::BuildAndCompilers)
@@ -73,25 +74,38 @@ impl Reuse {
     }
 }
 
-fn workspace(args: &[OsString]) -> Result<PathBuf> {
-    let cwd = env::current_dir()?;
-    let mut start = cwd.clone();
+// Keep Cargo's spelling for manifest paths in the export report. Only the
+// checkout lock and private storage need the canonical workspace location.
+pub(crate) fn workspace(args: &[OsString], managed: bool) -> Result<PathBuf> {
+    let mut cwd = env::current_dir()?;
+    let mut manifest = None;
     let mut words = args.iter().take_while(|a| *a != "--");
     while let Some(word) = words.next() {
         let (option, value) = crate::cargo_option(word);
         match option {
-            b"--target-dir" | b"--artifact-dir" | b"--out-dir" | b"-C" => {
+            b"--target-dir" | b"--artifact-dir" | b"--out-dir" | b"-C" if managed => {
                 bail!(
                     "jato dev owns its output directory. Omit {} or use jato cargo",
                     word.to_string_lossy()
                 );
             }
             b"--manifest-path" => {
+                manifest = Some(PathBuf::from(
+                    value
+                        .or_else(|| words.next().map(OsString::as_os_str))
+                        .context("--manifest-path needs a file")?,
+                ));
+            }
+            b"-C" => {
                 let path = value
                     .or_else(|| words.next().map(OsString::as_os_str))
-                    .context("--manifest-path needs a file")?;
-                start = cwd.join(path);
-                start.pop();
+                    .context("-C needs a directory")?;
+                cwd = cwd.join(path);
+            }
+            b"--target-dir" | b"--artifact-dir" | b"--out-dir" | b"--config" if !managed => {
+                if value.is_none() {
+                    words.next();
+                }
             }
             b"--config" => {
                 let entry = value
@@ -114,9 +128,10 @@ fn workspace(args: &[OsString]) -> Result<PathBuf> {
             _ => {}
         }
     }
-    Ok(crate::roots::workspace_above(&start)
-        .unwrap_or(start)
-        .canonicalize()?)
+    let start = manifest.map_or(cwd.clone(), |path| {
+        cwd.join(path).parent().unwrap_or(&cwd).to_owned()
+    });
+    Ok(crate::roots::workspace_above(&start).unwrap_or(start))
 }
 
 fn remove(dir: &Path) -> io::Result<()> {
@@ -454,13 +469,16 @@ pub(crate) fn development(
         env::var_os("JATO_SESSION").is_none(),
         "cannot start a managed build inside another build"
     );
-    let work = workspace(args)?;
+    let report_workspace = workspace(args, true)?;
+    let work = report_workspace.canonicalize()?;
     let mut checkout = Checkout::acquire(&work)?;
     // Open the spool after the lock Cargo inherits. Moving the lock to a
     // different descriptor renumbers Cargo's jobserver in every compiler's
     // environment, even for crates unaffected by this build selection.
     let name = args[0].to_str().context("expected a Cargo action")?;
-    checkout.export = export.map(|dir| Export::open(dir, name)).transpose()?;
+    checkout.export = export
+        .map(|dir| Export::open(dir, name, Some(report_workspace)))
+        .transpose()?;
     let sessions = Arc::new(Sessions::open(&checkout.root));
     crate::why::begin(name);
     let result = (|| {
@@ -520,6 +538,11 @@ pub(crate) fn development(
             checkout.recover()?;
             ready.publish()?;
             return Ok(status);
+        }
+        if status != 0
+            && let Some(export) = &checkout.export
+        {
+            let _ = export.relay_verbose();
         }
         if status == 0 {
             let ready = checkout
