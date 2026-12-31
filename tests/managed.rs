@@ -2839,6 +2839,38 @@ fn export_tests_resolves_workspace_from_relative_member_manifest() {
 }
 
 #[test]
+fn exported_suites_in_a_staged_package_use_its_own_manifest() {
+    let temp = project();
+    let root = temp.path().join("project");
+    let package = root.join("target/package/member");
+    fs::create_dir_all(package.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['target/package/member']\nresolver='2'\n",
+    )
+    .unwrap();
+    fs::write(package.join("src/lib.rs"), "#[test] fn staged() {}\n").unwrap();
+    for (setting, expected) in [
+        ("", "Cargo.toml"),
+        ("workspace='../../..'", "target/package/member/Cargo.toml"),
+    ] {
+        fs::write(
+            package.join("Cargo.toml"),
+            format!("[package]\nname='member'\nversion='0.1.0'\nedition='2021'\n{setting}\n"),
+        )
+        .unwrap();
+        let out = success(
+            jato(&root)
+                .current_dir(&package)
+                .args(["dev", "test", "-j1", "--no-run", "--export-executables"])
+                .arg(temp.path().join("exports")),
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["executables"][0]["manifest_path"], expected);
+    }
+}
+
+#[test]
 fn export_replays_verbose_build_script_output_without_confusing_it_with_artifacts() {
     let temp = project();
     let root = temp.path().join("project");

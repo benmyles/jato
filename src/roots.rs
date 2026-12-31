@@ -290,6 +290,11 @@ pub fn workspace_above(from: &Path) -> Option<PathBuf> {
     let from = normalized.as_deref().unwrap_or(from);
     let mut nearest = None;
     for dir in from.ancestors() {
+        // Cargo stops looking for an enclosing workspace where it unpacks
+        // crates for verification, even with a custom target directory.
+        if nearest.is_some() && dir.ends_with("target/package") {
+            break;
+        }
         let manifest = dir.join("Cargo.toml");
         let Ok(text) = std::fs::read_to_string(&manifest) else {
             continue;
