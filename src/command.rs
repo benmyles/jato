@@ -19641,14 +19641,15 @@ fn record(
             && dropped.contains(&true);
         let mut unused = HashSet::new();
         let mut unused_copies = HashSet::new();
-        if fresh_selection || narrowing {
+        let seeded = start.prune_unused && !start.in_place;
+        if fresh_selection || seeded || narrowing {
             // The workspace may also have published a dependency at
             // the top of its profile. Exclude the second name only if
             // this command never used it. A dependency can supply the
             // original to this build without needing that public copy.
             let mut products = HashMap::new();
             for (i, part) in base.parts.iter().enumerate() {
-                if !fresh_selection && base.theirs.binary_search(&(i as u32)).is_err() {
+                if narrowing && base.theirs.binary_search(&(i as u32)).is_err() {
                     continue;
                 }
                 let intact = narrowing

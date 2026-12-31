@@ -18572,6 +18572,47 @@ fn a_smaller_selection_can_keep_every_compiler_without_every_copy() {
     assert_eq!(fs::read(depfile).unwrap(), rule);
 }
 
+#[test]
+fn an_example_seeded_from_a_library_build_keeps_only_the_dependency_copies() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='toy'\nversion='0.1.0'\nedition='2021'\n\
+         [lib]\ncrate-type=['rlib','cdylib']\n",
+    );
+    write(p.root.join("src/lib.rs"), "pub fn value() -> u32 { 42 }");
+    write(
+        p.root.join("examples/show.rs"),
+        "fn main() { println!(\"{}\", toy::value()); }",
+    );
+    let profile = p.root.join("target/debug");
+    success(p.command().args(["build", "--lib"]));
+    assert!(profile.join("libtoy.so").is_file());
+    assert!(profile.join("libtoy.d").is_file());
+    for expected in ["seeding empty target", "[cargo] hit:"] {
+        p.clean();
+        let result = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .args(["build", "--example", "show"]),
+        );
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(trace.contains(expected), "{trace}");
+        for name in ["libtoy.rlib", "libtoy.so", "libtoy.d"] {
+            assert!(!profile.join(name).exists(), "{name}\n{trace}");
+        }
+        assert!(profile.join("deps/libtoy.so").is_file(), "{trace}");
+        assert!(profile.join("examples/show.d").is_file(), "{trace}");
+        assert_eq!(
+            success(&mut Command::new(profile.join("examples/show"))).stdout,
+            b"42\n"
+        );
+    }
+}
+
 /// The consumer can read a generated file through the target itself,
 /// without listing it as a Cargo dependency or rerun-if-changed input.
 #[test]
