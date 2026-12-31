@@ -14962,9 +14962,31 @@ fn a_live_test_checks_the_link_count_even_when_the_bytes_match() {
 
 #[test]
 fn a_warm_incremental_library_can_go_back_to_plain_cargo_after_a_hit() {
+    warm_incremental_library_keeps_plain_cargo_working(None);
+}
+
+#[test]
+fn a_warm_incremental_library_can_go_back_to_plain_cargo_on_nightly() {
+    if let Some(rustc) = std::env::var_os("JATO_TEST_NIGHTLY") {
+        warm_incremental_library_keeps_plain_cargo_working(Some(Path::new(&rustc)));
+    }
+}
+
+fn warm_incremental_library_keeps_plain_cargo_working(rustc: Option<&Path>) {
     if !observes() {
         return;
     }
+    let cargo = rustc
+        .map(|rustc| rustc.with_file_name("cargo"))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO")));
+    let incremental = |cmd: &mut Command| {
+        cmd.env("CARGO_INCREMENTAL", "1");
+        if let Some(rustc) = rustc {
+            cmd.env("RUSTC", rustc)
+                .env("CARGO", &cargo)
+                .env_remove("RUSTUP_TOOLCHAIN");
+        }
+    };
     for (whole, edit) in [(false, true), (true, true), (true, false)] {
         let p = Project::new();
         let next = p.temp.path().join("another-checkout");
@@ -14993,19 +15015,17 @@ fn a_warm_incremental_library_can_go_back_to_plain_cargo_after_a_hit() {
             write(root.join("base/src/lib.rs"), "pub fn n()->u32{1}");
         }
         let build = |root: &Path| {
+            let mut cmd = p.command_in(root);
+            incremental(&mut cmd);
             success(
-                p.command_in(root)
-                    .env("CARGO_INCREMENTAL", "1")
-                    .env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
+                cmd.env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
                     .args(["build", "--workspace"]),
             );
         };
         let cargo = |args: &[&str]| {
-            success(
-                p.plain_cargo(&next)
-                    .env("CARGO_INCREMENTAL", "1")
-                    .args(args),
-            )
+            let mut cmd = p.command_with(&cargo, &next);
+            incremental(&mut cmd);
+            success(cmd.args(args))
         };
         build(&p.root);
         cargo(&["build", "-p", "app"]);

@@ -5542,34 +5542,31 @@ impl Store {
     }
 
     // On its next run rustc can link metadata.rmeta from a previous
-    // incremental session back into deps, with its old modification time.
+    // incremental session back into Cargo's outputs, with its old time.
     // If we put different metadata there now, Cargo can leave a consumer
     // of those bytes fresh after rustc has put the old bytes back.
     fn conflicts_with_incremental_metadata(
         &mut self,
         manifest: &Manifest,
-        dests: &[PathBuf],
+        target: &Path,
         todo: &[usize],
     ) -> bool {
         let mut profiles: HashMap<&Path, HashMap<&str, Vec<_>>> = HashMap::new();
         for &i in todo {
             let output = &manifest.outputs[i];
-            if output.root != crate::roots::TARGET || output.size == 0 {
+            if output.size == 0 {
                 continue;
             }
-            let Some(name) = dests[i]
-                .file_name()
+            let Some(profile) = output.metadata_profile() else {
+                continue;
+            };
+            let Some(name) = output
+                .path
+                .file_stem()
                 .and_then(std::ffi::OsStr::to_str)
-                .and_then(|file| file.strip_suffix(".rmeta"))
                 .and_then(|stem| stem.strip_prefix("lib"))
                 .and_then(crate::sweep::split_crate_hash)
             else {
-                continue;
-            };
-            let Some(deps) = dests[i].parent().filter(|p| p.ends_with("deps")) else {
-                continue;
-            };
-            let Some(profile) = deps.parent() else {
                 continue;
             };
             profiles
@@ -5580,7 +5577,7 @@ impl Store {
                 .push(output);
         }
         for (profile, crates) in profiles {
-            let Ok(entries) = fs::read_dir(profile.join("incremental")) else {
+            let Ok(entries) = fs::read_dir(target.join(profile).join("incremental")) else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -5853,7 +5850,8 @@ impl Store {
         let left = |i: usize| leave.as_ref().is_some_and(|omit| omit[i]);
         if !target_missing
             && !crate::managed::active()
-            && self.conflicts_with_incremental_metadata(manifest, &dests, &todo)
+            && let Some(target) = target_root
+            && self.conflicts_with_incremental_metadata(manifest, target, &todo)
         {
             return decline("incremental_metadata", None);
         }
