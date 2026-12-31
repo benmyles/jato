@@ -12,12 +12,22 @@ on opened files, directories and symlinks. Observation epoch v66 retires
 earlier records. A test that asks for uncaptured output through
 `RUST_TEST_NOCAPTURE` runs live on every invocation.
 
+The dynamic loader probes the private profile directory each time a
+test or one of its helpers starts. The directory has a new inode on
+every run. Jato checks where those calls came from and keeps the
+directory's stamp if the test also asked about it.
+
 Cargo expanded `{workspace-root}/obj` onto tmpfs while Jato checked a
 literal directory name. A command-line override of the build directory
 could cause the same mistake. Jato now asks Cargo which directory it
 will use. When the directory is outside the locked target, Cargo owns
 freshness there. This also fixes the error on an unchanged project that
 plain Cargo had built first.
+
+In randomized history 1798698034, Cargo stopped at a denied warning
+before a broken nested crate could report its error. Three steps
+reproduced the same result with plain Cargo. The comparison now
+accepts either expected failure when they compete.
 
 ## 2026-12-30 · Cargo profiles, workspace exclusions and native tools
 

@@ -462,11 +462,11 @@ class Bench:
         shown = set(re.findall(r"\bunused_\w+(?=`)", text))
         places = set()
         denies = step.get("deny") and message_format(step) in self.deny_formats
-        if clippy and not bad:
+        if clippy:
             # Clippy shows the line in the function and names the file.
             places = re.findall(r"unneeded `return` statement\n\s*--> (\w+)/", text)
             places = {f"lint_{name}" for name in places}
-            if places - linted or (linted - places and not denies):
+            if places - linted or (linted - places and not denies and not bad):
                 return f"lints shown for {sorted(places)} and wanted for {sorted(linted)}"
         denied = denies and (warned or linted)
         fails = bool(bad) or bool(denied)
@@ -477,7 +477,14 @@ class Bench:
         if bad:
             if "bad_inner" in bad and "the inner build failed" in text:
                 return None
-            return None if any(b in text for b in bad) else f"says nothing of {bad}"
+            if any(b in text for b in bad):
+                return None
+            # A denied warning in another crate can stop Cargo before it
+            # reaches the broken source. Require evidence of both the
+            # expected warning and Cargo's reason for failing.
+            if denied and (shown or places) and "warnings are denied by `build.warnings` configuration" in text:
+                return None
+            return f"says nothing of {bad}"
         if denied:
             # Cargo stops at the first crate with something to say.
             return None if shown or places else "says nothing of a warning"

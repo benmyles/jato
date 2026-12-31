@@ -45,6 +45,29 @@ class Histories(unittest.TestCase):
         self.assertIsNone(self.bench.judge(0, step, 101, "", warning))
         self.assertIsNotNone(self.bench.judge(0, step, 101, "", "error: unrelated"))
 
+    def test_denied_warning_can_finish_before_a_broken_crate(self):
+        self.bench.states[0]["inner"]["bad"] = 1
+        self.bench.states[0]["plain"]["warn"] = 1
+        warning = "warning: function `unused_plain` is never used"
+        denial = "error: warnings are denied by `build.warnings` configuration"
+        step = {"command": "check --workspace", "deny": True, "how": "plain"}
+        self.assertIsNone(self.bench.judge(0, step, 101, "", "error: bad_inner"))
+        self.assertIsNone(self.bench.judge(0, step, 101, "", warning + "\n" + denial))
+        for code, text in [(0, warning + denial), (101, warning), (101, denial),
+                           (101, "error: unrelated"), (101, "warning: `unused_user`\n" + denial)]:
+            self.assertIsNotNone(self.bench.judge(0, step, code, "", text))
+
+    def test_denied_clippy_lint_can_finish_before_a_broken_crate(self):
+        self.bench.states[0]["inner"]["bad"] = 1
+        self.bench.states[0]["plain"]["lint"] = 1
+        step = {"command": "clippy --workspace", "deny": True, "how": "dev"}
+        lint = "warning: unneeded `return` statement\n  --> plain/src/lib.rs:2:1"
+        denial = "error: warnings are denied by `build.warnings` configuration"
+        self.assertIsNone(self.bench.judge(0, step, 101, "", "error: bad_inner"))
+        self.assertIsNone(self.bench.judge(0, step, 101, "", lint + "\n" + denial))
+        for text in (lint, denial, "error: unrelated", lint.replace("plain/", "user/") + "\n" + denial):
+            self.assertIsNotNone(self.bench.judge(0, step, 101, "", text))
+
     def test_json_build_checks_both_the_warning_and_cargos_format_specific_verdict(self):
         step = {"command": "build -p app", "how": "dev", "implicit": True, "deny": True}
         self.bench.states[0]["plain"]["warn"] = 1

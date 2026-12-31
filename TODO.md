@@ -63,6 +63,7 @@ records measurements and reproducible seeds.
 
 ## Cargo targets
 
+- [x] Compare concurrent compilation failures with Cargo when one crate has a denied warning and another contains an error.
 - [x] Check the intermediate directory selected by Cargo after template expansion and command-line overrides. Exercise a separate directory populated by plain Cargo.
 - [x] Check the host search paths Cargo passes to a leaf and the newer build-script timestamp under the unit's fingerprint directory.
 - [x] Verify rustc's literal and escaped Make rule outputs against the files in the requested target directory.
