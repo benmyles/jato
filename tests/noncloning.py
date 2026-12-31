@@ -143,6 +143,38 @@ def exercise(jato, mode, layout, mount, scratch):
     print(f"{layout} on non-cloning storage, jato {mode} matched Cargo", flush=True)
 
 
+def script_workspace(jato, mount, scratch):
+    work = scratch / "workspace"
+    project(work)
+    (work / "scripts").symlink_to(mount, target_is_directory=True)
+    (mount / "hello.rs").write_text('fn main() { println!("hello"); }\n')
+    cache = scratch / "cache"
+    cache.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO", "RUSTC", "JATO_"))}
+    env.update(CARGO_HOME=str(scratch / "home"), CARGO_NET_OFFLINE="true",
+               CARGO_TARGET_DIR=str(scratch / "target"), JATO_CACHE_DIR=str(cache), TMPDIR=str(scratch))
+    nightly = os.environ.get("JATO_TEST_NIGHTLY")
+    if nightly:
+        env.update(CARGO=str(Path(nightly).with_name("cargo")), RUSTC=nightly)
+    cargo = env.get("CARGO", "cargo")
+    args = ["-Zscript", "--manifest-path", "scripts/hello.rs"]
+    probe = subprocess.run([cargo, "metadata", "--no-deps", "--format-version=1", *args],
+                           cwd=work, env=env, text=True, capture_output=True, timeout=90)
+    if probe.returncode and not nightly:
+        print("Cargo script manifests unavailable")
+        return
+    assert probe.returncode == 0, probe
+    assert Path(json.loads(probe.stdout)["workspace_root"]).samefile(mount)
+    for mode in ("cargo", "dev"):
+        out = subprocess.run([jato, mode, "run", "-j1", *args], cwd=work, env=env,
+                             text=True, capture_output=True, timeout=90)
+        assert out.returncode == 0 and out.stdout == "hello\n", out
+        warnings = [line for line in out.stderr.splitlines() if "file cloning" in line]
+        assert len(warnings) == 1 and "plain Cargo" in warnings[0], out
+        assert not any(cache.iterdir()) and not list(scratch.glob(".jato-*")), mode
+    print("script workspace on non-cloning storage matched Cargo", flush=True)
+
+
 def ignored_build_directory(jato, mount, scratch):
     work = scratch / "workspace"
     (work / "src").mkdir(parents=True)
@@ -177,6 +209,8 @@ def main():
         parser.error("--root must be on a filesystem without file cloning")
     with tempfile.TemporaryDirectory(dir=args.root.resolve()) as mount, tempfile.TemporaryDirectory() as tmp:
         ignored_build_directory(jato, Path(mount), Path(tmp))
+    with tempfile.TemporaryDirectory(dir=args.root.resolve()) as mount, tempfile.TemporaryDirectory() as tmp:
+        script_workspace(jato, Path(mount), Path(tmp))
     shared = ("all", "cache", "workspace")
     cargo_only = ("target", "build", "build-template", "build-override", "excluded", "explicit")
     for layout in (*shared, *cargo_only):

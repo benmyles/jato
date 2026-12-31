@@ -128,9 +128,16 @@ pub(crate) fn workspace(args: &[OsString], managed: bool) -> Result<PathBuf> {
             _ => {}
         }
     }
-    let start = manifest.map_or(cwd.clone(), |path| {
-        cwd.join(path).parent().unwrap_or(&cwd).to_owned()
-    });
+    let start = if let Some(path) = manifest {
+        let parent = cwd.join(&path).parent().unwrap_or(&cwd).to_owned();
+        // Cargo scripts never belong to an enclosing workspace.
+        if path.extension().is_some_and(|ext| ext == "rs") {
+            return Ok(parent);
+        }
+        parent
+    } else {
+        cwd
+    };
     Ok(crate::roots::workspace_above(&start).unwrap_or(start))
 }
 

@@ -2758,7 +2758,12 @@ fn locate(request: &Request, private_target: bool) -> Result<(CargoDirs, Vec<usi
     let cli_only = target_known && build_env.is_some();
     let configured =
         !managed && (may_configure_output(request, target_known, cli_only)? || build_env.is_some());
-    let (work, target, build) = if changes_cwd || configured {
+    // An embedded manifest is its own workspace. Cargo also chooses a
+    // separate default target for it, even inside an ordinary package.
+    let script = manifest
+        .as_ref()
+        .is_some_and(|(path, _)| path.extension().is_some_and(|ext| ext == "rs"));
+    let (work, target, build) = if changes_cwd || configured || script {
         let mut cmd = Command::new(&request.program);
         cmd.current_dir(&request.cwd).env_clear().envs(&request.env);
         // Metadata has no --target-dir. Cargo gives its short environment
