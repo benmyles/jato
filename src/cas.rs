@@ -5541,6 +5541,31 @@ impl Store {
         Ok(Some(locks))
     }
 
+    fn metadata_timestamp(out: &crate::manifest::Output) -> Option<PathBuf> {
+        out.metadata_profile()?;
+        let directory = out.path.parent()?;
+        if directory.file_name()? != "out" {
+            return None;
+        }
+        let stem = out.path.file_stem()?.to_str()?.strip_prefix("lib")?;
+        let (name, hash) = stem.rsplit_once('-')?;
+        if directory.parent()?.file_name()? != hash {
+            return None;
+        }
+        let marker = directory
+            .with_file_name("fingerprint")
+            .join(format!("lib-{name}.timestamp"));
+        crate::command::cargo_unit(&marker)?;
+        Some(marker)
+    }
+
+    fn metadata_timestamp_index(manifest: &Manifest, path: &Path) -> Option<usize> {
+        manifest
+            .outputs
+            .binary_search_by(|o| (o.root, o.path.as_path()).cmp(&(crate::roots::TARGET, path)))
+            .ok()
+    }
+
     // On its next run rustc can link metadata.rmeta from a previous
     // incremental session back into Cargo's outputs, with its old time.
     // If we put different metadata there now, Cargo can leave a consumer
@@ -5550,6 +5575,8 @@ impl Store {
         manifest: &Manifest,
         target: &Path,
         todo: &[usize],
+        tree: bool,
+        left: impl Fn(usize) -> bool,
     ) -> bool {
         #[derive(Default)]
         struct Metadata {
@@ -5565,6 +5592,20 @@ impl Store {
             let Some(profile) = output.metadata_profile() else {
                 continue;
             };
+            // Newer Cargo keeps the time it ran a unit in its own
+            // fingerprint. Its freshness check no longer goes by the
+            // old modification time rustc can link back into the output.
+            if Self::metadata_timestamp(output).is_some_and(|path| {
+                if tree {
+                    Self::metadata_timestamp_index(manifest, &path).is_some_and(|at| {
+                        !left(at) && manifest.ours.binary_search(&(at as u32)).is_ok()
+                    })
+                } else {
+                    fs::symlink_metadata(target.join(path)).is_ok_and(|meta| meta.is_file())
+                }
+            }) {
+                continue;
+            }
             let Some(name) = output
                 .path
                 .file_stem()
@@ -5864,9 +5905,26 @@ impl Store {
         if !target_missing
             && !crate::managed::active()
             && let Some(target) = target_root
-            && self.conflicts_with_incremental_metadata(manifest, target, &todo)
         {
-            return decline("incremental_metadata", None);
+            if tree
+                && manifest.unparsed_build_tail
+                && todo.iter().any(|&i| {
+                    Self::metadata_timestamp(&manifest.outputs[i]).is_some_and(|stamp| {
+                        Self::metadata_timestamp_index(manifest, &stamp).is_some()
+                    })
+                })
+            {
+                let Some(tail) = build_tail else {
+                    return decline("missing_tail", None);
+                };
+                if manifest.decode_tail(tail).is_err() {
+                    *damaged = true;
+                    return decline("invalid_tail", None);
+                }
+            }
+            if self.conflicts_with_incremental_metadata(manifest, target, &todo, tree, left) {
+                return decline("incremental_metadata", None);
+            }
         }
         // A build can rest on what another command made in its target
         // directory under another umask. There those files are as Cargo
