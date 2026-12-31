@@ -167,6 +167,45 @@ fn unit(out: &Path) -> Option<(&Path, &OsStr)> {
     Some((parent, OsStr::from_bytes(&id[..id.len() - suffix.len()])))
 }
 
+// Cargo with an explicit target adds the host profile and its deps to the
+// loader search path. These names remain at the same target-relative paths
+// when the build script's output slot moves, and must still be revalidated.
+fn host_loader_probe(out: &Path, input: &crate::manifest::Input) -> bool {
+    if input.root != roots::TARGET || input.link.is_some() {
+        return false;
+    }
+    // Both callers have already checked the unit layout.
+    let mut output = out.components();
+    if !matches!(output.next(), Some(Component::Normal(target)) if target != "jato-dev")
+        || output.next() != Some(Component::Normal(OsStr::new("jato-dev")))
+        || output.next() != Some(Component::Normal(OsStr::new("build")))
+    {
+        return false;
+    }
+    let Ok(rest) = input.path.strip_prefix("jato-dev") else {
+        return false;
+    };
+    let mut parts = rest.components().peekable();
+    if parts.peek() == Some(&Component::Normal(OsStr::new("deps"))) {
+        parts.next();
+    }
+    if parts.peek() == Some(&Component::Normal(OsStr::new("glibc-hwcaps"))) {
+        parts.next();
+        if !matches!(parts.next(), Some(Component::Normal(level))
+            if matches!(level.to_str(), Some("x86-64-v2" | "x86-64-v3" | "x86-64-v4")))
+        {
+            return false;
+        }
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => matches!(input.state, State::Dir(None, _) | State::Absent),
+        (Some(Component::Normal(name)), None) => {
+            matches!(input.state, State::Absent) && shared_library(Path::new(name))
+        }
+        _ => false,
+    }
+}
+
 impl Object {
     fn new(job: &Job) -> Option<Self> {
         let prefix = job.native_prefix.as_ref()?.get()?;
@@ -353,6 +392,9 @@ impl Object {
             }
             if input.link.is_some() {
                 return None;
+            }
+            if host_loader_probe(old, input) {
+                continue;
             }
             if input.path == old_slot {
                 if !matches!(input.state, State::Dir(None, _)) {
@@ -593,6 +635,7 @@ fn assembly_inputs(job: &Job, manifest: &Manifest, out: &Path) -> Option<()> {
     }
     for i in &manifest.inputs {
         if i.root == roots::TARGET
+            && !host_loader_probe(out, i)
             && matches!(i.state, State::File(..) | State::Absent)
             && !allowed.contains(i.path.strip_prefix(out).ok()?)
         {
@@ -660,6 +703,69 @@ pub(super) fn record_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_loader_probes_allow_only_fixed_unlisted_directories_and_missing_libraries() {
+        use crate::manifest::Input;
+        let probe = |path: &str, state| Input {
+            root: roots::TARGET,
+            path: path.into(),
+            link: None,
+            state,
+        };
+        for out in [
+            "x86_64-unknown-linux-gnu/jato-dev/build/app-1234567890abcdef/out",
+            "x86_64-unknown-linux-gnu/jato-dev/build/app/1234567890abcdef/out",
+        ] {
+            let out = Path::new(out);
+            for path in [
+                "jato-dev",
+                "jato-dev/deps",
+                "jato-dev/glibc-hwcaps/x86-64-v3",
+            ] {
+                assert!(host_loader_probe(
+                    out,
+                    &probe(path, State::directory(None, 0o755))
+                ));
+                assert!(!host_loader_probe(
+                    out,
+                    &probe(path, State::directory(Some([0; 32]), 0o755))
+                ));
+            }
+            for path in [
+                "jato-dev/libc.so.6",
+                "jato-dev/deps/libc.so.6",
+                "jato-dev/deps/glibc-hwcaps/x86-64-v3/libc.so.6",
+            ] {
+                assert!(
+                    host_loader_probe(out, &probe(path, State::Absent)),
+                    "{path}"
+                );
+                assert!(!host_loader_probe(
+                    out,
+                    &probe(path, State::File([0; 32], 0o644, 1))
+                ));
+            }
+            for path in [
+                "jato-dev/deps/other",
+                "jato-dev/deps/libc.so.6/other",
+                "jato-dev/build/app-1234567890abcdef/out/libc.so.6",
+                "jato-dev/deps/glibc-hwcaps/other/libc.so.6",
+            ] {
+                assert!(
+                    !host_loader_probe(out, &probe(path, State::Absent)),
+                    "{path}"
+                );
+            }
+            let mut linked = probe("jato-dev/deps/libc.so.6", State::Absent);
+            linked.link = Some(b"other".to_vec());
+            assert!(!host_loader_probe(out, &linked));
+        }
+        assert!(!host_loader_probe(
+            Path::new("jato-dev/build/app-1234567890abcdef/out"),
+            &probe("jato-dev/deps/libc.so.6", State::Absent)
+        ));
+    }
 
     #[test]
     fn only_the_unit_identifier_and_an_ordinary_destination_can_move() {

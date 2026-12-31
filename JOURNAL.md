@@ -37,6 +37,15 @@ loader errors. In those directories Jato leaves both preload libraries
 out and uses kernel observation. The object linked into dev build
 scripts still works independently of the loader's search syntax.
 
+## 2026-12-30 · Native object reuse on Rust 1.89
+
+With an explicit target, Cargo 1.89 put the host profile and its
+`deps` directory on the loader's search path. Changing a Rust linker
+flag moved the script's output directory and caused both GCC and NASM
+to miss. The loader queries stay at the same paths and are checked
+again there. The objects can move if those checks pass. Backdating a
+header edit and changing a generated include still forced recompilation.
+
 ## 2026-12-28 · Interrupted rustup installation
 
 Rustup 1.29.3 installed nine tiny local components in a private home.

@@ -18,6 +18,7 @@ records measurements and reproducible seeds.
 - [x] Size the shared cache by filesystem capacity and available space. Preserve dev hits across changes to operational settings and check declared inputs.
 - [x] Exercise NASM includes, C headers, script replay and native hits across package selections and agent calls.
 - [x] Compare GCC and NASM objects after Cargo changes the output directory and encoded Rust flags. Keep environment-dependent NASM results exact.
+- [x] Preserve host library lookups when reusing objects across Rust linker flag changes with Cargo 1.89.
 - [ ] Measure eligibility on more compiler installations and investigate Clang and additional object formats.
 - [x] Export the programs Cargo selected without changing the shared workspace or the compiler jobserver descriptors.
 - [x] Export only test executables for dev test --no-run and distinguish same-named suites across a whole hit, an edit and a later build.

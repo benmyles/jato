@@ -287,6 +287,10 @@ in the new directory must still match. Uses of NASM environment or path
 expansion, custom compiler wrappers, split debug output, additional
 products, diagnostics and ambiguous path uses keep exact keys.
 
+With an explicit target, the loader can look for host libraries in
+`jato-dev` and `jato-dev/deps`. Jato rechecks those directories and
+missing libraries at their original locations when the unit moves.
+
 The current implementation recognizes the system GCC driver and assembler
 and system or Linuxbrew NASM on Linux. Use `JATO_KEY_ENV=OUT_DIR` or
 `JATO_KEY_ENV=CARGO_ENCODED_RUSTFLAGS` to require exact matching of
