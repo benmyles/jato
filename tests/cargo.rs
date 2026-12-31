@@ -21706,6 +21706,29 @@ fn diagnostics_keep_cargos_color_choice_on_hits_and_edits() {
 }
 
 #[test]
+fn cargo_colours_short_warnings_and_test_executables_after_a_piped_build() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    for (source, args, label) in [
+        (
+            "fn main(){let unused = 1;}",
+            &["check", "-q", "--message-format=short"][..],
+            "warning",
+        ),
+        ("fn main(){}", &["test", "--no-run"], "  Executable"),
+    ] {
+        write(p.root.join("src/main.rs"), source);
+        let pipe = p.run(args);
+        assert!(String::from_utf8_lossy(&pipe.stderr).contains(label));
+        let (ok, bytes) = on_terminal(p.command().args(args), 100);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(ok && text.contains(&format!("m{label}\x1b[")), "{text:?}");
+    }
+}
+
+#[test]
 fn a_terminal_cannot_restore_color_when_disabled_by_the_user() {
     if !observes() {
         return;

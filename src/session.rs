@@ -3070,20 +3070,34 @@ fn rewrite_executable_line(
     Some(out)
 }
 
+/// Cargo styles these labels on a terminal. A short rustc warning starts
+/// with its location, even when Cargo read it from an earlier compilation
+/// that used a different message format.
+fn plain_label(line: &[u8]) -> bool {
+    if line.starts_with(b"warning:")
+        || (line.starts_with(b"  Executable ") && line.ends_with(b")"))
+    {
+        return true;
+    }
+    let Some(at) = memchr::memmem::find(line, b": warning: ") else {
+        return false;
+    };
+    let mut location = line[..at].rsplitn(3, |b| *b == b':');
+    let number = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
+    location.next().is_some_and(number)
+        && location.next().is_some_and(number)
+        && location.next().is_some_and(|name| !name.is_empty())
+}
+
 /// Cargo omits build script warnings, warning summaries and executable
 /// lists in quiet mode. They are separate from the compiler diagnostics
 /// that even a quiet build must print. Keep the files on a hit, but ask
 /// Cargo to supply the transcript if it cannot be replayed in this mode.
 fn replay_display(job: &Job, stderr: &[u8]) -> Option<CargoDisplay> {
     let display = cargo_display(job)?;
-    // A pipe may have received a plain warning which the next terminal
-    // expects in colour. The spans cannot be styled from the printed
-    // text alone. Reuse the files and let Cargo show the diagnostic.
-    if display.colour
-        && stderr
-            .split(|b| *b == b'\n')
-            .any(|line| line.starts_with(b"warning:"))
-    {
+    // A pipe may have received plain text which the next terminal expects
+    // in colour. Reuse the files and let Cargo supply the missing styling.
+    if display.colour && stderr.split(|b| *b == b'\n').any(plain_label) {
         return None;
     }
     // The completion line distinguishes a regular successful Cargo
