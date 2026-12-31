@@ -1948,7 +1948,9 @@ impl Server {
                       lock: &mut _,
                       ran: &Ran,
                       report: &Report| {
-            if !ran.success && let Some(sessions) = compilation {
+            if !ran.success
+                && let Some(sessions) = compilation
+            {
                 sessions.compiler_failed();
             }
             let mut sent = None;
@@ -2411,7 +2413,9 @@ impl Server {
                         if let Ok(msg) = &done
                             && let Some(status @ (0 | 1)) = msg.first().copied()
                         {
-                            if status == 0 && let Some(sessions) = compilation {
+                            if status == 0
+                                && let Some(sessions) = compilation
+                            {
                                 sessions.compiler_failed();
                             }
                             job.finish_dep_outputs(watch.as_mut(), status == 1);
@@ -3079,8 +3083,7 @@ fn rewrite_executable_line(
 /// with its location, even when Cargo read it from an earlier compilation
 /// that used a different message format.
 fn plain_label(line: &[u8]) -> bool {
-    if line.starts_with(b"warning:")
-        || (line.starts_with(b"  Executable ") && line.ends_with(b")"))
+    if line.starts_with(b"warning:") || (line.starts_with(b"  Executable ") && line.ends_with(b")"))
     {
         return true;
     }
@@ -4355,7 +4358,8 @@ fn supervise_unwatched(
     // invoked. There /proc/self/cwd in an absolute include's file!() would
     // name a different file. Select the real-path profile for warm Cargo
     // fingerprints too, without setting anything in the child's environment.
-    let run_elsewhere = matches!(crate::subcommand(&job.request.args), Some((_, "run" | "r")))
+    let run_elsewhere = !crate::managed::active()
+        && matches!(crate::subcommand(&job.request.args), Some((_, "run" | "r")))
         && job
             .roots
             .path(crate::roots::WORK)

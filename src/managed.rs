@@ -280,7 +280,10 @@ impl Checkout {
         // Cargo expands braces in build-dir before resolving a relative
         // path from the config file's grandparent. Keep the literal prefix
         // in the filename, leaving only Jato's own names in the setting.
-        let parent = self.root.parent().context("managed target needs a parent")?;
+        let parent = self
+            .root
+            .parent()
+            .context("managed target needs a parent")?;
         let relative = Path::new(path).strip_prefix(parent)?;
         let config = self.root.join("build-dir.toml");
         let setting = format!("build.build-dir='{}'\n", relative.display());

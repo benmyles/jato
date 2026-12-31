@@ -18642,22 +18642,33 @@ fn an_example_seeded_from_a_library_build_keeps_only_the_dependency_copies() {
         "fn main() { println!(\"{}\", toy::value()); }",
     );
     let profile = p.root.join("target/debug");
+    let libraries = || {
+        files_of(&profile)
+            .into_iter()
+            .filter(|path| path.ends_with("libtoy.so") || path.ends_with("libtoy.rlib"))
+            .collect::<Vec<_>>()
+    };
+    success(p.plain_cargo(&p.root).args(["build", "--example", "show"]));
+    let expected_libraries = libraries();
+    assert_eq!(expected_libraries.len(), 2);
+    p.clean();
     success(p.command().args(["build", "--lib"]));
     assert!(profile.join("libtoy.so").is_file());
     assert!(profile.join("libtoy.d").is_file());
     for expected in ["seeding empty target", "[cargo] hit:"] {
         p.clean();
-        let result = success(
-            p.command()
-                .env("JATO_LOG", "debug")
-                .args(["build", "--example", "show"]),
-        );
+        let result =
+            success(
+                p.command()
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "--example", "show"]),
+            );
         let trace = String::from_utf8(result.stderr).unwrap();
         assert!(trace.contains(expected), "{trace}");
         for name in ["libtoy.rlib", "libtoy.so", "libtoy.d"] {
             assert!(!profile.join(name).exists(), "{name}\n{trace}");
         }
-        assert!(profile.join("deps/libtoy.so").is_file(), "{trace}");
+        assert_eq!(libraries(), expected_libraries, "{trace}");
         assert!(profile.join("examples/show.d").is_file(), "{trace}");
         assert_eq!(
             success(&mut Command::new(profile.join("examples/show"))).stdout,
@@ -21176,7 +21187,10 @@ fn a_replanned_build_gives_its_script_the_current_package_description() {
     let manifest = p.root.join("Cargo.toml");
     let describe = |description: &str| {
         let package = "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n";
-        write(&manifest, &format!("{package}description='{description}'\n"));
+        write(
+            &manifest,
+            &format!("{package}description='{description}'\n"),
+        );
         make_old(&manifest);
     };
     describe("first");
