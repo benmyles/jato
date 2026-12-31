@@ -6,6 +6,9 @@ records measurements and reproducible seeds.
 
 ## Development feedback
 
+- [x] Apply test-only settings when the cache parent needs escaping.
+- [x] Run explicit test reports, benchmarks and unseeded shuffles live. Preserve reuse for a fixed shuffle seed and ordinary invocations.
+- [x] Open the reported timing files from the caller after Git and non-Git builds, checks and compile-only tests.
 - [x] Keep verbose build-script output out of export JSON and resolve test manifest paths from outside a workspace and through a symlink.
 - [x] Leave Cargo's configured runner variable visible to tests and keep native compiler wrappers off live programs' search paths.
 - [x] Share a checkout lock and target with members that name their workspace outside the package tree.

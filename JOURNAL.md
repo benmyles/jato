@@ -1,5 +1,22 @@
 # Work journal
 
+## 2026-12-31 · Test reports and timing paths
+
+At 0e81209, a second request for JSON or JUnit results returned empty
+stdout. A benchmark lost its measurement and a shuffle ran just once.
+Dev now runs libtest when it needs to print an explicit report, check
+timings, measure a benchmark or choose a new shuffle seed. A fixed
+seed can still reuse its own pass.
+
+Cargo printed a timing report path inside the private Git mount.
+The file was unreachable after Jato exited. A command with `--timings`
+now uses the checkout's own paths.
+
+A private target under a directory with spaces left `--test-env`
+without a supervisor. Cargo now passes the test settings to the live
+runner in that case. Existing records keep their keys and observation
+epoch v66.
+
 ## 2026-12-30 · Live Cargo output and executable reports
 
 At d0f56e8, repeated `--timings` builds printed the same report name

@@ -60,6 +60,7 @@ Use `jato cargo` for the project's usual output paths and test behavior.
 
 Use `--timings` to measure the current invocation. In both modes Cargo
 writes a fresh timing report. Individual compilers can still get hits.
+In a Git checkout Jato keeps the reported path accessible after it exits.
 Copy a dev report before the next command replaces the private target.
 
 Both modes accept Cargo's short options, including `run -qp parser` and
@@ -228,6 +229,11 @@ A changed runtime fixture can force a rerun even if the binary was reused.
 Jato checks file identity and timestamps as well as contents because
 tests can inspect metadata through a path or an open file.
 Rustdoc runs doctests live, including merged examples in the 2024 edition.
+
+An explicit test format, a timing request, a benchmark or an unseeded
+shuffle needs a fresh run. For example, `jato dev test -- --format terse`
+prints the result every time. A fixed shuffle seed can reuse a matching
+pass.
 
 Failed runs, incomplete observations, persistent writes, network activity
 and advisory locks prevent recording. A temporary directory created by a

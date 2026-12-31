@@ -425,11 +425,19 @@ and run live. So does a test with `RUST_TEST_NOCAPTURE` set to any
 value except `0`. The value from `--test-env` takes precedence over the
 environment that Cargo supplies.
 
+Jato also runs the harness for `--format`, `--report-time`,
+`--ensure-time` and `--bench` after Cargo's `--`. A shuffle requested
+with `--shuffle` or `RUST_TEST_SHUFFLE` gets a new order on each run
+unless `--shuffle-seed` or `RUST_TEST_SHUFFLE_SEED` fixes the order.
+Use a toolchain that supports the requested harness options.
+
 Use the native target without a configured runner,
 `--target`, `--config`, a custom rustdoc or `--no-run`. Jato declines
 conflicts before starting the build. On a plain Cargo fallback, Cargo
-uses `/usr/bin/env` as its runner and all tests run live. Use UTF-8
-values for that path. Keep secrets out of command lines.
+uses `/usr/bin/env` as its runner and all tests run live. The same
+applies when the private target path needs escaping, for example when
+the parent of `JATO_CACHE_DIR` contains spaces. Use UTF-8 values in
+these cases. Keep secrets out of command lines.
 
 If Cargo's `[env]` sets the host's `CARGO_TARGET_<TRIPLE>_RUNNER`
 variable, Jato leaves it for the tests to read. They run live and
@@ -586,8 +594,9 @@ private target consistent names in a user and mount namespace. Cargo,
 the compiler, scripts and the observer all see those names. The files
 are still private to each checkout. Without namespace support the build
 can use its own physical paths, which can reduce sharing. Jato also keeps
-physical paths for explicit manifests, machine-readable artifact messages
-and inherited Cargo settings that would change in the shared view.
+physical paths for timing reports, explicit manifests, machine-readable
+artifact messages and inherited Cargo settings that would change in the
+shared view.
 
 Names embedded by `env!("CARGO_MANIFEST_DIR")`, `OUT_DIR` and debug info
 can refer to that view. Use `jato dev run` to run a program there. For
