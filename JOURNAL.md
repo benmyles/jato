@@ -19,6 +19,12 @@ mode. Dev tests also retain the host runner variable when Cargo sets
 it through `[env]`. These changes leave observation epoch v66 and the
 stored records intact.
 
+With `JATO_NOTES=0`, a build script reading a Git pack sometimes
+prevented the build from being stored. Git could touch the pack
+between Jato checking its metadata and reading its bytes. Recording
+now retries a failed read when the timestamp changes on the same
+pack. Each attempt still verifies the bytes it read.
+
 ## 2026-12-30 · Explicit workspaces and dev test passes
 
 At f1758e4 a sibling member with `workspace = "../ws"` used a second

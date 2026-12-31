@@ -20165,13 +20165,14 @@ fn record(
         let each = paths.len().div_ceil(threads);
         type PrepLane = (Vec<Option<PathPrep>>, u64, input_time::Reader);
         let lanes: Vec<PrepLane> = std::thread::scope(|scope| {
-            let handles: Vec<_> = paths
-                .chunks(each)
-                .map(|chunk| {
-                    let prelim_made = &prelim_made;
-                    let repositories = &repositories;
-                    let homes = &homes;
-                    scope.spawn(move || {
+            let handles: Vec<_> =
+                paths
+                    .chunks(each)
+                    .map(|chunk| {
+                        let prelim_made = &prelim_made;
+                        let repositories = &repositories;
+                        let homes = &homes;
+                        scope.spawn(move || {
                         let mut out = Vec::with_capacity(chunk.len());
                         let start = Instant::now();
                         let mut reader = input_time::Reader::start();
@@ -20253,14 +20254,19 @@ fn record(
                                                 ))
                                             } else {
                                                 let checking = Instant::now();
-                                                let result = crate::cas::timed_digest_for_check(
+                                                let result = access.retry_git_pack(
                                                     path,
                                                     stamp,
                                                     root == roots::TARGET,
-                                                    roots,
-                                                    stamps,
-                                                    shared_stamps,
-                                                    Some(&reader.times),
+                                                    |stamp| crate::cas::timed_digest_for_check(
+                                                        path,
+                                                        stamp,
+                                                        root == roots::TARGET,
+                                                        roots,
+                                                        stamps,
+                                                        shared_stamps,
+                                                        Some(&reader.times),
+                                                    ),
                                                 );
                                                 reader.check_time += checking.elapsed();
                                                 match result {
@@ -20287,8 +20293,8 @@ fn record(
                         }
                         (out, hashed, reader.finish(start))
                     })
-                })
-                .collect();
+                    })
+                    .collect();
             crate::parallel::join_all(handles)
         })
         .ok_or("an input recording worker failed")?;
@@ -21437,7 +21443,10 @@ fn record(
                             }))
                         }
                     } else {
-                        State::observed_file(store, path, stamp, roots, root, access)
+                        access
+                            .retry_git_pack(path, stamp, root == roots::TARGET, |stamp| {
+                                State::observed_file(store, path, stamp, roots, root, access)
+                            })
                             .map_err(|e| format!("{}: {e}", path.display()))?
                     }
                 }

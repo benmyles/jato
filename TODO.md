@@ -65,6 +65,7 @@ records measurements and reproducible seeds.
 
 ## Cargo targets
 
+- [x] Retry a checked read when Git touches a pack during whole-build recording. Keep the ordinary checks for changed or replaced files.
 - [x] Request a fresh timing report in both modes and skip build-directory checks for settings the selected Cargo ignores.
 - [x] Compare concurrent compilation failures with Cargo when one crate has a denied warning and another contains an error.
 - [x] Check the intermediate directory selected by Cargo after template expansion and command-line overrides. Exercise a separate directory populated by plain Cargo.

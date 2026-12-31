@@ -611,6 +611,38 @@ impl Access {
         (renamed || touched_by_git(path, first, stamp)) && file_mode(now) == self.mode
     }
 
+    /// Retry a checked read only when Git may have touched the same pack.
+    /// Each attempt still checks its own starting stamp against the read.
+    pub(crate) fn retry_git_pack<T>(
+        &self,
+        path: &Path,
+        stamp: Stamp,
+        in_target: bool,
+        mut read: impl FnMut(Stamp) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut last = stamp;
+        let mut result = read(last);
+        for _ in 0..3 {
+            if result.is_ok() {
+                break;
+            }
+            let Ok(meta) = fs::metadata(path) else {
+                break;
+            };
+            let now = Stamp::of(&meta);
+            if now == last
+                || file_mode(&meta) != self.mode
+                || !touched_by_git(path, stamp, now)
+                || !self.still_holds(path, &meta, in_target)
+            {
+                break;
+            }
+            last = now;
+            result = read(last);
+        }
+        result
+    }
+
     /// A name that the Cargo of one build script took from the file that
     /// had it and gave to another file as its second, after it alone had
     /// asked about the old file or opened it: Cargo opens a name it is
@@ -6871,6 +6903,63 @@ mod tests {
             },
         ] {
             assert!(!used.linked_anew_by_nested_cargo(&two), "{used:?}");
+        }
+    }
+
+    #[test]
+    fn checked_pack_digest_retries_a_touch_but_not_an_ordinary_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("objects/pack");
+        fs::create_dir_all(&dir).unwrap();
+        let sum = [0xabu8; 20];
+        let name: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+        let pack = dir.join(format!("pack-{name}.pack"));
+        let ordinary = temp.path().join("ordinary");
+        for path in [&pack, &ordinary] {
+            fs::write(path, [b"contents".as_slice(), &sum].concat()).unwrap();
+            let meta = fs::metadata(path).unwrap();
+            let initial = Stamp::of(&meta);
+            let access = Access {
+                links: 1,
+                mode: file_mode(&meta),
+                stamp: Some(initial),
+                ..seen(1, true)
+            };
+            let mut attempts = 0;
+            let result = access.retry_git_pack(path, initial, false, |stamp| {
+                attempts += 1;
+                if attempts == 1 {
+                    fs::File::open(path)
+                        .unwrap()
+                        .set_modified(
+                            std::time::SystemTime::now() + std::time::Duration::from_secs(10),
+                        )
+                        .unwrap();
+                }
+                let (digest, read, _) = crate::scan::digest_file(path, &[])?;
+                if !stamp.same_contents(&read) {
+                    return Err(io::Error::other("file changed while it was read"));
+                }
+                Ok(digest)
+            });
+            if path == &pack {
+                assert!(result.is_ok());
+                assert_eq!(attempts, 2);
+                let now = Stamp::of(&fs::metadata(path).unwrap());
+                let mut failed = 0;
+                let result: io::Result<()> = access.retry_git_pack(path, now, false, |_| {
+                    failed += 1;
+                    Err(io::Error::other("read failed"))
+                });
+                assert_eq!(result.unwrap_err().to_string(), "read failed");
+                assert_eq!(failed, 1);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "file changed while it was read"
+                );
+                assert_eq!(attempts, 1);
+            }
         }
     }
 
