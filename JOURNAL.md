@@ -14,6 +14,23 @@ working-directory-dependent entry. Only known installed C and C++
 compilers can omit the probe of a single object they replace. Observation
 epoch v65 retires results that could contain either mistake.
 
+## 2026-12-30 · Cargo nightly and preload paths
+
+Cargo 1.103 nightly omitted the host library search on a leaf crate and
+moved a script's start time into its fingerprint directory. The test now
+compares the search with Cargo's compiler invocation. Jato recognizes
+the new timestamp alongside the two older locations.
+
+On the same nightly, rustc added `-main` after the crate hash in its
+incremental directory names. The sweeper left both old sessions behind
+with a one-byte budget. It and the dev session store now accept the new
+spelling when the hash has all 13 lowercase base36 digits.
+
+A quiet build with a space or colon in the cache directory printed 48
+loader errors. In those directories Jato leaves both preload libraries
+out and uses kernel observation. The object linked into dev build
+scripts still works independently of the loader's search syntax.
+
 ## 2026-12-28 · Interrupted rustup installation
 
 Rustup 1.29.3 installed nine tiny local components in a private home.

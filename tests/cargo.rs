@@ -16145,7 +16145,11 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("carried");
     let mut file = fs::File::create(&out).unwrap();
     file.write_all(fs::read_to_string("asked").unwrap().as_bytes()).unwrap();
-    let dated = ["../run/invoked.timestamp", "../invoked.timestamp"]
+    let dated = [
+        "../run/invoked.timestamp",
+        "../invoked.timestamp",
+        "../fingerprint/run-build-script-build-script-build.timestamp",
+    ]
         .iter()
         .find_map(|name| out.with_file_name(name).metadata().ok())
         .expect("Cargo's note is there");
@@ -19035,8 +19039,8 @@ fn host_machine() -> String {
         .to_owned()
 }
 
-/// With --target Cargo gives even a leaf the host profile to search.
-/// The script can have made the upper directory before starting Cargo.
+/// Cargo may give a leaf the host profile to search with --target. The
+/// script can have made the upper directory before starting Cargo.
 #[test]
 fn a_leaf_can_search_the_host_profile_beside_another_targets_directory() {
     if !observes() {
@@ -19064,7 +19068,7 @@ fn a_leaf_can_search_the_host_profile_beside_another_targets_directory() {
                 .env("CARGO_INCREMENTAL", "0")
                 .env("JATO_LOG", "debug")
                 .env("JATO_RECIPES", &recipes)
-                .args(["build", "--target", &machine, "--target-dir"])
+                .args(["build", "-v", "--target", &machine, "--target-dir"])
                 .arg(&target),
         );
         let log = String::from_utf8_lossy(&out.stderr);
@@ -19074,7 +19078,16 @@ fn a_leaf_can_search_the_host_profile_beside_another_targets_directory() {
             .find(|f| f.file_name().as_encoded_bytes().starts_with(b"leaf."))
             .unwrap();
         let text = fs::read_to_string(recipe.path()).unwrap();
-        assert!(text.contains("dependency=|jato:host|/debug/"), "{text}");
+        let leaf = log
+            .lines()
+            .find(|line| line.contains("Running `") && line.contains("--crate-name leaf "))
+            .unwrap_or_else(|| panic!("Cargo must show the leaf compiler invocation\n{log}"));
+        let host_search = format!("dependency={}/debug/", target.display());
+        assert_eq!(
+            text.contains("dependency=|jato:host|/debug/"),
+            leaf.contains(&host_search),
+            "leaf invocation: {leaf}\nrecipe: {text}"
+        );
         assert_eq!(log.contains("[leaf] hit"), n != 0, "{log}");
         let app = target.join(&machine).join("debug/app");
         assert_eq!(success(&mut Command::new(app)).stdout, b"one:none\n");

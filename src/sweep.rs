@@ -149,10 +149,18 @@ pub fn sweep_interval() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Parse a rustc incremental crate directory name `<crate>-<hash>` and return
-/// the `<crate>` prefix. Rustc appends a base36 disambiguator hash (typically
-/// 13 ASCII alphanumeric characters).
+/// Parse a rustc incremental crate directory name and return its crate prefix.
+/// Newer rustc also uses `<crate>-<13 lowercase base36 characters>-main`.
 pub fn split_crate_hash(name: &str) -> Option<&str> {
+    if let Some(base) = name.strip_suffix("-main") {
+        let (crate_name, hash) = base.rsplit_once('-')?;
+        return (!crate_name.is_empty()
+            && hash.len() == 13
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()))
+        .then_some(crate_name);
+    }
     let (crate_name, hash) = name.rsplit_once('-')?;
     if crate_name.is_empty() || hash.len() < 8 || !hash.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
@@ -1323,6 +1331,17 @@ mod tests {
             Some("shiftup_loops")
         );
         assert_eq!(split_crate_hash("my-crate-1234abcd"), Some("my-crate"));
+        assert_eq!(split_crate_hash("leaf-0krreagrrriel-main"), Some("leaf"));
+        assert_eq!(
+            split_crate_hash("my-crate-0krreagrrriel-main"),
+            Some("my-crate")
+        );
+        assert_eq!(split_crate_hash("crate-0krreagrrrie-main"), None);
+        assert_eq!(split_crate_hash("crate-0krreagrrriell-main"), None);
+        assert_eq!(split_crate_hash("crate-0krreagrrrieL-main"), None);
+        assert_eq!(split_crate_hash("crate-0krreagrrrie_-main"), None);
+        assert_eq!(split_crate_hash("crate-0krreagrrriel-other"), None);
+        assert_eq!(split_crate_hash("-0krreagrrriel-main"), None);
         assert_eq!(split_crate_hash("plain"), None);
         assert_eq!(split_crate_hash("-12345678"), None);
         assert_eq!(split_crate_hash("crate-short"), None);

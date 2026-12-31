@@ -11834,7 +11834,11 @@ fn shared_cargo_files(roots: &Roots, report: &Report, parts: &Parts) -> HashSet<
         };
         let real = path.canonicalize().unwrap_or(path);
         let (root, rel) = roots.split(&real);
-        if root == roots::TARGET && cargo_unit(rel).is_some() {
+        // Newer Cargo puts the script's fixed-content timestamp here.
+        if root == roots::TARGET
+            && cargo_unit(rel).is_some()
+            && !rel.ends_with("fingerprint/run-build-script-build-script-build.timestamp")
+        {
             shared.insert(rel.to_owned());
         }
     };
@@ -28453,6 +28457,34 @@ mod tests {
             assert_eq!(shared(&parts), HashSet::from([rel.clone()]), "{name}");
             parts.inputs.clear();
         }
+    }
+
+    #[test]
+    fn shared_cargo_files_excludes_only_the_script_fingerprint_timestamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().canonicalize().unwrap();
+        let target = work.join("target");
+        let roots = Roots {
+            work: Some(roots::Root::at(work)),
+            target: Some(roots::Root::at(target.clone())),
+        };
+        let mut report = Report::default();
+        let paths = [
+            "debug/build/pkg/0123456789abcdef/fingerprint/run-build-script-build-script-build.timestamp",
+            "debug/build/pkg/0123456789abcdef/fingerprint/other.timestamp",
+            "debug/.fingerprint/pkg-0123456789abcdef/run-build-script-build-script-build.timestamp",
+        ];
+        for path in paths {
+            let mut access = observe::test_access(1, true);
+            access.own_wrote = true;
+            access.others = true;
+            report.paths.insert(target.join(path), access);
+        }
+        let shared = shared_cargo_files(&roots, &report, &Parts::default());
+        assert_eq!(
+            shared,
+            HashSet::from([PathBuf::from(paths[1]), PathBuf::from(paths[2])])
+        );
     }
 
     #[test]

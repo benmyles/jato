@@ -132,7 +132,7 @@ pub fn library(cache: &Path) -> Option<PathBuf> {
             &blake3::hash(SCRIPT_SHIM).to_hex().as_str()[..16]
         )
     });
-    observe::cached_library(cache, name, SCRIPT_SHIM)
+    observe::cached_preload_library(cache, name, SCRIPT_SHIM)
 }
 
 /// Attach `libjato_script.so` and its environment markers to a supervised

@@ -10,6 +10,7 @@ records measurements and reproducible seeds.
 - [x] Reproduce launcher changes across checkouts, check compiler and script values, and keep tool conflicts and actual locale differences distinct.
 - [x] Check compiler reuse across checkout read-permission changes on embedded files and keep mode-sensitive procedural macros exact.
 - [x] Verify incremental object reuse, rollback, session limits and routine retirement of superseded dev builds.
+- [x] Recognize rustc's new incremental directories ending in `-main` during dev session retention and cleanup.
 - [x] Keep dev results across shared cache budget changes and verify earlier records with the same limits on upgrade.
 - [x] Reuse dev compilations across terminal widths and pipes. Check compiler arguments with a macro and a custom driver.
 - [x] Preserve completed test compiler work across failing edits within the checkout limit. Exercise changing that limit on warm builds and test passes.
@@ -58,6 +59,8 @@ records measurements and reproducible seeds.
 
 ## Cargo targets
 
+- [x] Check the host search paths Cargo passes to a leaf and the newer build-script timestamp under the unit's fingerprint directory.
+- [x] Keep quiet builds free of loader errors with spaces or colons in the cache path.
 - [x] Check explicit debug profiles and the default target of an excluded workspace package on a non-cloning filesystem.
 - [x] Preserve compiler selection across relative and empty PATH entries and recheck output probes made by custom C drivers.
 - [x] Keep automatic Rust installation out of hidden Cargo queries and prevent whole builds from restoring rustup installation files.

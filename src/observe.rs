@@ -1625,12 +1625,26 @@ pub fn fast_library(cache: &Path) -> Option<PathBuf> {
             &blake3::hash(SHIM).to_hex().as_str()[..16]
         )
     });
-    cached_library(cache, name, SHIM)
+    cached_preload_library(cache, name, SHIM)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn fast_library(_: &Path) -> Option<PathBuf> {
     None
+}
+
+/// The loader treats spaces and colons as preload entry separators.
+#[cfg(target_os = "linux")]
+pub(crate) fn cached_preload_library(cache: &Path, name: &str, bytes: &[u8]) -> Option<PathBuf> {
+    if cache
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .any(|b| *b == b' ' || *b == b':')
+    {
+        return None;
+    }
+    cached_library(cache, name, bytes)
 }
 
 /// A damaged file can still have the expected length. Compare

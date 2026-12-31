@@ -40,6 +40,51 @@ fn jato_with(base: &Path, executable: &Path) -> Command {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn cache_paths_with_preload_separators_do_not_reach_the_loader() {
+    let temp = project();
+    let base = temp.path();
+    let work = base.join("work");
+    fs::write(
+        work.join("Cargo.toml"),
+        "[package]\nname='preload_paths'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("build.rs"),
+        "fn main() { println!(\"cargo:rustc-env=FROM_SCRIPT=works\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("src/main.rs"),
+        "fn main() { println!(\"{}\", env!(\"FROM_SCRIPT\")); }\n",
+    )
+    .unwrap();
+    for (cache, target) in [
+        ("cache space", "target-space"),
+        ("cache:colon", "target-colon"),
+    ] {
+        for _ in 0..2 {
+            let out = jato(base)
+                .env_remove("JATO_LOG")
+                .env("JATO_CACHE_DIR", base.join(cache))
+                .env("CARGO_TARGET_DIR", base.join(target))
+                .args(["cargo", "build", "-q"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert!(out.stderr.is_empty(), "{out:?}");
+            let program = Command::new(base.join(target).join("debug/preload_paths"))
+                .output()
+                .unwrap();
+            assert!(program.status.success(), "{program:?}");
+            assert_eq!(program.stdout, b"works\n");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn cargo_proxy(base: &Path, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     fs::write(

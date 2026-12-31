@@ -319,6 +319,10 @@ store use up to 25% of the filesystem and aims to keep 25% available.
 The minimum budget is 10 GiB. Jato counts existing cache entries
 toward the budget and checks available space as it stores new results.
 
+If the cache path contains a space or colon, Jato uses kernel observation
+without preloading its helper libraries. The Linux loader treats those
+characters as separators between library names.
+
 Set `JATO_MAX_SIZE=200GiB`, for example, to choose a fixed size limit.
 Use the same setting for commands sharing a cache. Changing it preserves
 ordinary dev cache hits. See [cache limits](docs/managed.md#shared-cache-limits)
