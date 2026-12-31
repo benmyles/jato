@@ -13,6 +13,7 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -48,6 +49,7 @@ type Index = BTreeMap<String, Slot>;
 pub(crate) struct Sessions {
     directory: PathBuf,
     index: OnceLock<Mutex<Index>>,
+    compiler_failed: AtomicBool,
 }
 
 fn now() -> u64 {
@@ -299,6 +301,7 @@ impl Sessions {
         Self {
             directory,
             index: OnceLock::new(),
+            compiler_failed: AtomicBool::new(false),
         }
     }
     fn index(&self) -> &Mutex<Index> {
@@ -392,6 +395,7 @@ impl Sessions {
         Self {
             directory: root.join("incremental"),
             index: OnceLock::from(Mutex::new(index)),
+            compiler_failed: AtomicBool::new(false),
         }
     }
 
@@ -401,11 +405,18 @@ impl Sessions {
         publish_indexes(&index, current)
     }
 
-    // Cargo can report a failing test after rustc finished successfully.
+    pub(crate) fn compiler_failed(&self) {
+        self.compiler_failed.store(true, Ordering::Relaxed);
+    }
+
+    // Cargo also exits 101 if a later compilation failed before any test ran.
     // Preserve only verified test compiler work with no last-good match.
     // Write the separate index atomically before rollback, from a temporary
     // file in the generation that is about to be discarded.
     pub(crate) fn save_test_compilers(&self) -> Result<()> {
+        if self.compiler_failed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let staged = self.index().lock().unwrap();
         let mut tests = staged
             .iter()

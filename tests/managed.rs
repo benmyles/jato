@@ -1916,6 +1916,47 @@ fn test_compiler_state_is_not_published_on_interruption_or_a_rustc_failure() {
 }
 
 #[test]
+fn a_later_compilation_failure_discards_the_completed_test_compiler() {
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::remove_file(root.join("build.rs")).unwrap();
+    fs::remove_file(root.join("src/main.rs")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"pub fn num() -> u8 { 2 }
+#[cfg(test)] compile_error!("broken unit test");"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    fs::write(
+        root.join("tests/ok.rs"),
+        "#[test] fn check() { assert_eq!(app::num(), 2); }",
+    )
+    .unwrap();
+    commit_project(&root);
+    let failed = jato(&root)
+        .env("JATO_LOG", "debug")
+        .args(["dev", "test", "--locked", "--tests", "-j1"])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+    let log = String::from_utf8_lossy(&failed.stderr);
+    // With one job, check the integration harness actually finished
+    // before Cargo compiled the library a second time for its unit tests.
+    assert!(
+        log.split_once("[ok] kept dev session")
+            .is_some_and(|(_, rest)| rest.contains("broken unit test")),
+        "{log}"
+    );
+    assert!(slots(&root).is_empty(), "{log}");
+    assert!(
+        !private_root(&root)
+            .join("current/test-compilers.json")
+            .exists()
+    );
+}
+
+#[test]
 fn dev_respects_cargo_incremental_and_separates_compiler_options() {
     let temp = project();
     let root = temp.path().join("project");

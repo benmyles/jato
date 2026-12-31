@@ -1929,6 +1929,12 @@ impl Server {
         if let Some(sessions) = &self.sessions {
             sessions.give(&job, &recipe);
         }
+        // Only the outer Cargo's compilations decide whether it could
+        // start its tests. A script can use a failed probe as an answer.
+        let compilation = self
+            .sessions
+            .as_deref()
+            .filter(|_| selected && !tool && job.facts.compiles());
         // Cargo may overwrite a metadata file as soon as its compiler
         // exits. Keep the wrapper alive until observation and staging
         // finish. Only a direct compilation can get this early reply.
@@ -1937,6 +1943,9 @@ impl Server {
                       lock: &mut _,
                       ran: &Ran,
                       report: &Report| {
+            if !ran.success && let Some(sessions) = compilation {
+                sessions.compiler_failed();
+            }
             let mut sent = None;
             let mut reply = || {
                 if let Some(slot) = StagedUnit::take(&self.recorders.staged) {
@@ -2362,7 +2371,7 @@ impl Server {
                 let mount_real = mounted.map(|(real, _)| real.as_os_str().as_bytes());
                 let mount_mp = mounted.map(|(_, mp)| mp.as_os_str().as_bytes());
                 match run {
-                    Run::Continued if watch.is_none() => {
+                    Run::Continued if watch.is_none() && compilation.is_none() => {
                         log(job.name(), "left to rustc, unwatched and unrecorded");
                         store.count("continued", 1);
                         drop(lock);
@@ -2397,6 +2406,9 @@ impl Server {
                         if let Ok(msg) = &done
                             && let Some(status @ (0 | 1)) = msg.first().copied()
                         {
+                            if status == 0 && let Some(sessions) = compilation {
+                                sessions.compiler_failed();
+                            }
                             job.finish_dep_outputs(watch.as_mut(), status == 1);
                         }
                         let _ = stream.shutdown(std::net::Shutdown::Both);
