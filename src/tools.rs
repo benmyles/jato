@@ -281,9 +281,8 @@ pub(crate) fn image_alias(path: &Path, image: &Path) -> bool {
         && invoked_as(path.as_os_str()).is_some()
         && fs::symlink_metadata(path).is_ok_and(|alias| {
             alias.is_file()
-                && fs::symlink_metadata(image).is_ok_and(|own| {
-                    (alias.dev(), alias.ino()) == (own.dev(), own.ino())
-                })
+                && fs::symlink_metadata(image)
+                    .is_ok_and(|own| (alias.dev(), alias.ino()) == (own.dev(), own.ino()))
         })
 }
 
@@ -375,9 +374,12 @@ pub fn directory(cache: &Path, path: &OsStr) -> Option<PathBuf> {
     let dir = stand_ins_dir(&all, &own, &found);
     // Some build scripts resolve the compiler before running it. Keep the
     // tool's basename even then, for as long as this installation is leased.
+    let image = crate::install_lock::image();
+    #[cfg(target_os = "linux")]
+    let image = image.or_else(crate::install_lock::script_image);
     let mut tools = Vec::new();
     for name in &found {
-        let target = if let Some(image) = crate::install_lock::image() {
+        let target = if let Some(image) = image {
             let alias = image.with_file_name(name);
             if !image_alias(&alias, image)
                 && let Err(e) = fs::hard_link(image, &alias)

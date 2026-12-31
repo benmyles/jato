@@ -2127,6 +2127,43 @@ fn dev_retires_superseded_snapshots_and_compilations_on_each_edit() {
 
 #[cfg(target_env = "gnu")]
 #[test]
+fn dev_build_scripts_can_resolve_the_c_compiler_before_running_it() {
+    if !Path::new("/usr/bin/cc").is_file() {
+        return;
+    }
+    let temp = project();
+    let root = temp.path().join("project");
+    fs::write(root.join("answer.c"), "int answer(void) { return 42; }\n").unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"use std::{env, path::PathBuf, process::Command};
+fn main() {
+    let path = env::var_os("PATH").unwrap();
+    let cc = env::split_paths(&path).map(|dir| dir.join("cc"))
+        .find(|p| p.is_file()).unwrap().canonicalize().unwrap();
+    let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("answer.o");
+    assert!(Command::new(cc).args(["-c", "answer.c", "-o"]).arg(&obj).status().unwrap().success());
+    println!("cargo:rustc-link-arg={}", obj.display());
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"extern "C" { fn answer() -> i32; }
+fn main() { print!("{}", unsafe { answer() }); }"#,
+    )
+    .unwrap();
+    commit_project(&root);
+    let out = success(
+        jato(&root)
+            .env("JATO_TOOLS", "1")
+            .args(["dev", "run", "--locked", "-j1"]),
+    );
+    assert_eq!(out.stdout, b"42");
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
 fn dev_rechecks_a_custom_c_driver_when_its_script_watches_an_inherited_setting() {
     use std::os::unix::fs::PermissionsExt;
     if !Path::new("/usr/bin/cc").is_file() {
@@ -2137,7 +2174,11 @@ fn dev_rechecks_a_custom_c_driver_when_its_script_watches_an_inherited_setting()
     let tools = root.join("tools");
     fs::create_dir(&tools).unwrap();
     let driver = tools.join("cc");
-    fs::write(&driver, "#!/bin/sh\nexec /usr/bin/cc -DSIGN=\"$SIGN\" \"$@\"\n").unwrap();
+    fs::write(
+        &driver,
+        "#!/bin/sh\nexec /usr/bin/cc -DSIGN=\"$SIGN\" \"$@\"\n",
+    )
+    .unwrap();
     fs::set_permissions(driver, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(root.join("sign.c"), "int sign(void) { return SIGN; }\n").unwrap();
     fs::write(
@@ -2159,8 +2200,8 @@ fn main() { print!("{}", unsafe { sign() }); }"#,
     .unwrap();
     commit_project(&root);
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let search = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path)))
-        .unwrap();
+    let search =
+        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path))).unwrap();
     for sign in ["2", "3", "2"] {
         let out = success(
             jato(&root)

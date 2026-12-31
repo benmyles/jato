@@ -87,7 +87,9 @@ fn shared(file: &File, path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{compiler_images, hold_previous, previous_for_script, previous_images};
+pub(crate) use linux::{
+    compiler_images, hold_previous, previous_for_script, previous_images, script_image,
+};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -292,15 +294,23 @@ mod linux {
     // A live script supervisor runs through the image leased by the
     // outer supervisor. It has no install lock of its own. Verify that
     // image and its lease before considering any other name.
-    pub(crate) fn previous_for_script(
-        mut matches: impl FnMut(&Path) -> bool,
-    ) -> Option<(PathBuf, File)> {
+    fn script_installation() -> Option<(&'static Path, Images<'static>)> {
         let image = crate::roots::startup_jato_paths().first()?;
         let held = owned(&image.with_file_name("lease"))?;
         if !image.ends_with("jato") || !held.is_file() || held.nlink() != 1 {
             return None;
         }
-        let images = Images::for_image(image, id(&held))?;
+        Some((image, Images::for_image(image, id(&held))?))
+    }
+
+    pub(crate) fn script_image() -> Option<&'static Path> {
+        script_installation().map(|(image, _)| image)
+    }
+
+    pub(crate) fn previous_for_script(
+        mut matches: impl FnMut(&Path) -> bool,
+    ) -> Option<(PathBuf, File)> {
+        let (_, images) = script_installation()?;
         for prior in images.recent() {
             if matches(&prior)
                 && let Some(lease) = images.hold(&prior)
