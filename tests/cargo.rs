@@ -21103,6 +21103,40 @@ fn whole_builds_restore_into_cargos_configured_target_directory() {
     }
 }
 
+#[test]
+fn a_replanned_build_gives_its_script_the_current_package_description() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=Cargo.toml");
+            println!("cargo:rustc-env=ABOUT={}", std::env::var("CARGO_PKG_DESCRIPTION").unwrap());
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("{}", env!("ABOUT")); }"#,
+    );
+    let manifest = p.root.join("Cargo.toml");
+    let describe = |description: &str| {
+        let package = "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n";
+        write(&manifest, &format!("{package}description='{description}'\n"));
+        make_old(&manifest);
+    };
+    describe("first");
+    assert_eq!(built_app(p.command().arg("build")).stdout, b"first\n");
+    describe("second");
+    for _ in 0..2 {
+        fs::remove_dir_all(p.root.join("target")).unwrap();
+        assert_eq!(built_app(p.command().arg("build")).stdout, b"second\n");
+    }
+    assert_eq!(p.count("build_replanned"), 1, "{}", p.stats());
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+}
+
 /// Cargo reads its manifests and lock file whenever it runs and plans the
 /// build by them. A build whose manifests differ from a recorded one's
 /// starts from that one, and Cargo is left to see what follows: which

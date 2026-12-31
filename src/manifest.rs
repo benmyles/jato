@@ -4411,6 +4411,23 @@ impl Manifest {
                 ));
             }
         }
+        // Cargo gives build scripts package metadata through CARGO_PKG_*
+        // even when none opened the manifest. A workspace can supply it
+        // to any member, and Cargo's freshness check can miss the edit.
+        if !self.scripts.is_empty()
+            && let Some(&at) = stale.replanned.iter().find(|&&at| {
+                self.inputs[at as usize]
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name == "Cargo.toml")
+            })
+        {
+            stale.causes.first_script_input.get_or_insert(at);
+            for again in &mut stale.scripts {
+                stale.causes.scripts += usize::from(!*again);
+                *again = true;
+            }
+        }
         // A build script runs again when Cargo finds its program made
         // again: by the compiler that wrote it, or wrote a file of the
         // same bytes that Cargo then copied to where it runs it.
