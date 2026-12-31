@@ -825,6 +825,7 @@ struct Server {
     /// The process Cargo was started in.
     cargo: u32,
     clippy: bool,
+    run_elsewhere: bool,
     stores: Mutex<Vec<Store>>,
     shared: Arc<SharedStamps>,
     template: Store,
@@ -1742,7 +1743,11 @@ impl Server {
         let mut job = if tool {
             Job::tool(request, self.roots.path(crate::roots::TARGET))
         } else {
-            Job::unit(request, self.roots.path(crate::roots::TARGET))
+            Job::compiler(
+                request,
+                self.roots.path(crate::roots::TARGET),
+                self.run_elsewhere,
+            )
         };
         // Only consider the settings Cargo handed to this script. An
         // override by the script or its helpers is always a literal input.
@@ -3827,6 +3832,7 @@ pub(crate) fn managed_script(
         script_root: Some(child.id()),
         sessions,
         clippy: false,
+        run_elsewhere: false,
         mode: Mode::Watched {
             scopes: session.scopes(),
             parts: Box::new(Mutex::new(Parts::starting_from(None))),
@@ -4296,7 +4302,7 @@ pub(crate) fn cargo_execution(cmd: Command) -> Result<i32> {
 /// to share file digests and record compilations on a bounded worker pool.
 fn supervise_unwatched(
     mut cmd: Command,
-    job: Job,
+    mut job: Job,
     mut store: Store,
     target_lock: Option<&LockedTarget>,
     live_target: Option<&Path>,
@@ -4345,6 +4351,19 @@ fn supervise_unwatched(
         .filter(|_| !crate::managed::active())
         .and_then(NewTarget::make);
     let cargo_started = Instant::now();
+    // Cargo compiles from the workspace but runs the program where it was
+    // invoked. There /proc/self/cwd in an absolute include's file!() would
+    // name a different file. Select the real-path profile for warm Cargo
+    // fingerprints too, without setting anything in the child's environment.
+    let run_elsewhere = matches!(crate::subcommand(&job.request.args), Some((_, "run" | "r")))
+        && job
+            .roots
+            .path(crate::roots::WORK)
+            .is_some_and(|work| work != job.request.cwd)
+        && !job.request.env.contains_key(OsStr::new("JATO_REMAP"));
+    if run_elsewhere {
+        job.request.env.insert("JATO_REMAP".into(), "0".into());
+    }
     // A live invocation has exactly one chance to verify a warm target.
     // Asking Cargo to reconsider its fingerprints *before* it starts a
     // program keeps a backdated edit or a replaced compiler from silently
@@ -4416,6 +4435,7 @@ fn supervise_unwatched(
         script_root: None,
         sessions: target_lock.and_then(|t| t.sessions.clone()),
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
+        run_elsewhere,
         mode: match &observation {
             None => Mode::Unwatched { cargo_exe },
             Some(observer) => Mode::Watched {
@@ -4848,6 +4868,7 @@ fn supervise_once(
         script_root: None,
         sessions: target_lock.and_then(|t| t.sessions.clone()),
         clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
+        run_elsewhere: false,
         mode: Mode::Watched {
             scopes: session.scopes(),
             parts: Box::new(Mutex::new(Parts::starting_from(start))),

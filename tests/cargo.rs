@@ -12994,6 +12994,34 @@ exec "$@"
 }
 
 #[test]
+fn run_from_outside_the_workspace_keeps_absolute_source_names() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("src/main.rs"),
+        r#"include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/program.rs"));"#,
+    );
+    write(
+        p.root.join("src/program.rs"),
+        r#"fn main() {
+            assert!(std::env::var_os("JATO_REMAP").is_none());
+            assert!(std::path::Path::new(file!()).is_file(), "{}", file!());
+        }"#,
+    );
+    success(p.command().env_remove("JATO_REMAP").arg("build"));
+    for _ in 0..2 {
+        success(
+            p.command_in(p.temp.path())
+                .env_remove("JATO_REMAP")
+                .env("CARGO_TARGET_DIR", p.root.join("target"))
+                .args(["run", "--manifest-path", "project/Cargo.toml"]),
+        );
+    }
+}
+
+#[test]
 fn a_workspace_driver_keeps_backdated_edits_visible_to_run() {
     use std::os::unix::fs::PermissionsExt;
     if !observes() {

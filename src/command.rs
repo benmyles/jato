@@ -1372,6 +1372,10 @@ impl Job {
     /// directory when whoever started the build knows it; otherwise it is
     /// found from the directory the command writes to.
     pub fn unit(request: Request, target: Option<&Path>) -> Self {
+        Self::compiler(request, target, false)
+    }
+
+    pub(crate) fn compiler(request: Request, target: Option<&Path>, run_elsewhere: bool) -> Self {
         let mut facts = Facts::parse(&request.args, &request.cwd);
         if facts.name == "rustc"
             && let Some(name) = request.env.get(OsStr::new("CARGO_CRATE_NAME"))
@@ -1410,6 +1414,7 @@ impl Job {
             use_managed_target(&mut roots, target);
         }
         let aliases = !admission::exact_only()
+            && !run_elsewhere
             && facts.compiles()
             && !facts.keeps_real_paths
             && cfg!(target_os = "linux")
