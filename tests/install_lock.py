@@ -68,8 +68,15 @@ fn main() {
     pause("build");
     let wrapper = std::path::PathBuf::from(std::env::var_os("RUSTC_WRAPPER").unwrap());
     let stand_ins = std::path::PathBuf::from(std::env::var_os("JATO_STAND_INS").unwrap());
-    assert_eq!(std::fs::read_link(stand_ins.join("cc")).unwrap(), wrapper);
-    let cc = std::process::Command::new("cc").arg("--version").output().unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let driver = stand_ins.join("cc").canonicalize().unwrap();
+    assert_eq!(driver.file_name().unwrap(), "cc");
+    let same = |path: &std::path::Path| {
+        let meta = path.metadata().unwrap();
+        (meta.dev(), meta.ino())
+    };
+    assert_eq!(same(&driver), same(&wrapper));
+    let cc = std::process::Command::new(driver).arg("--version").output().unwrap();
     assert!(cc.status.success());
     let rustc = std::process::Command::new(wrapper)
         .arg(std::env::var_os("RUSTC").unwrap()).arg("-vV").output().unwrap();
@@ -143,6 +150,7 @@ try:
     images = lock_path.parent / "images"
     image, = images.glob("*/jato")
     assert image.samefile(old)
+    assert image.with_name("cc").samefile(image) and not image.with_name("cc").is_symlink()
     lease = image.with_name("lease")
     assert_held(lease)
     os.utime(lease, (1, 1))
@@ -219,8 +227,15 @@ try:
     young.mkdir()
     (young / "lease").touch()
     (young / "jato").touch()
+    unrelated = images / "3-4"
+    unrelated.mkdir()
+    (unrelated / "jato").touch()
+    (unrelated / "cc").write_text("different program")
+    (unrelated / "lease").touch()
+    os.utime(unrelated / "lease", (1, 1))
     finish(start("again", [installer], replacement, CARGO_TARGET_DIR=None, **recorded), "again")
     assert not image.parent.exists() and (young / "jato").exists()
+    assert (unrelated / "cc").read_text() == "different program"
 
     # Archive timestamps can be much older than an unrelated build already
     # in a shared CARGO_TARGET_DIR. A failed build must never publish it.

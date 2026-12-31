@@ -62,7 +62,15 @@ def prune(images):
                 meta = os.fstat(fd)
                 if meta.st_mtime >= cutoff or not os.path.samestat(meta, lease.lstat()):
                     continue
-                (directory / "jato").unlink(missing_ok=True)
+                image = directory / "jato"
+                if image.exists() and stat.S_ISREG((program := image.lstat()).st_mode):
+                    for alias in directory.iterdir():
+                        if re.fullmatch(
+                                r"nasm|yasm|as|protoc|(?:[a-zA-Z0-9._+-]*-)?"
+                                r"(?:cc|c\+\+|gcc|g\+\+|clang|clang\+\+)(?:-[0-9.]+)?",
+                                alias.name) and os.path.samestat(program, alias.lstat()):
+                            alias.unlink()
+                image.unlink(missing_ok=True)
                 (directory / "source").unlink(missing_ok=True)
                 lease.unlink()
                 directory.rmdir()

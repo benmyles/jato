@@ -93,6 +93,9 @@ pub fn is_own_jato_path(path: &Path) -> bool {
     if own.iter().any(|p| p == path) {
         return true;
     }
+    if crate::install_lock::image().is_some_and(|image| crate::tools::image_alias(path, image)) {
+        return true;
+    }
     if path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))

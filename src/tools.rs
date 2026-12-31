@@ -8,7 +8,7 @@
 //! its result, as it does for rustc.
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
@@ -274,6 +274,19 @@ fn stand_ins_dir(all: &Path, own: &Path, names: &[&str]) -> PathBuf {
     all.join(&hash.finalize().to_hex().as_str()[..16])
 }
 
+/// A tool name beside the leased executable must be a hard link to
+/// that image. A symlink would lose the name again on canonicalization.
+pub(crate) fn image_alias(path: &Path, image: &Path) -> bool {
+    path.parent() == image.parent()
+        && invoked_as(path.as_os_str()).is_some()
+        && fs::symlink_metadata(path).is_ok_and(|alias| {
+            alias.is_file()
+                && fs::symlink_metadata(image).is_ok_and(|own| {
+                    (alias.dev(), alias.ino()) == (own.dev(), own.ino())
+                })
+        })
+}
+
 /// A previous leased wrapper used a different PATH prefix. Accept it
 /// only if both private directories represent exactly the same tools.
 #[cfg(target_os = "linux")]
@@ -286,10 +299,15 @@ pub(crate) fn earlier_directory(dir: &Path, current: &Path, previous: &Path) -> 
         let mut result = Vec::new();
         for entry in fs::read_dir(path).ok()? {
             let entry = entry.ok()?;
-            if result.len() >= 128 || fs::read_link(entry.path()).ok()? != image {
+            let name = entry.file_name().into_string().ok()?;
+            let to = fs::read_link(entry.path()).ok()?;
+            // Earlier stand-ins pointed directly to the leased executable.
+            if result.len() >= 128
+                || (to != image && (to != image.with_file_name(&name) || !image_alias(&to, image)))
+            {
                 return None;
             }
-            result.push(entry.file_name().into_string().ok()?);
+            result.push(name);
         }
         result.sort_unstable();
         Some(result)
@@ -355,10 +373,28 @@ pub fn directory(cache: &Path, path: &OsStr) -> Option<PathBuf> {
     }
     let all = cache.join("stand-ins");
     let dir = stand_ins_dir(&all, &own, &found);
+    // Some build scripts resolve the compiler before running it. Keep the
+    // tool's basename even then, for as long as this installation is leased.
+    let mut tools = Vec::new();
+    for name in &found {
+        let target = if let Some(image) = crate::install_lock::image() {
+            let alias = image.with_file_name(name);
+            if !image_alias(&alias, image)
+                && let Err(e) = fs::hard_link(image, &alias)
+                && (e.kind() != std::io::ErrorKind::AlreadyExists || !image_alias(&alias, image))
+            {
+                return None;
+            }
+            alias
+        } else {
+            own.clone()
+        };
+        tools.push((name, target));
+    }
     let complete = |dir: &Path| {
-        found
+        tools
             .iter()
-            .all(|name| fs::read_link(dir.join(name)).is_ok_and(|to| to == own))
+            .all(|(name, target)| fs::read_link(dir.join(name)).is_ok_and(|to| to == *target))
     };
     if complete(&dir) {
         return Some(dir);
@@ -368,8 +404,8 @@ pub fn directory(cache: &Path, path: &OsStr) -> Option<PathBuf> {
     let making = all.join(format!("making-{}", std::process::id()));
     let _ = fs::remove_dir_all(&making);
     fs::create_dir_all(&making).ok()?;
-    for name in &found {
-        std::os::unix::fs::symlink(&own, making.join(name)).ok()?;
+    for (name, target) in &tools {
+        std::os::unix::fs::symlink(target, making.join(name)).ok()?;
     }
     if fs::rename(&making, &dir).is_err() {
         let _ = fs::remove_dir_all(&making);
