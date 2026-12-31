@@ -133,6 +133,21 @@ class GlobalSkillInstall(unittest.TestCase):
         for path in self.legacy:
             self.assertEqual(path.read_bytes(), other)
 
+    def test_first_install_with_a_link_to_a_missing_shared_root(self):
+        alias = self.claude.parent.parent
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to("../.agents/skills", target_is_directory=True)
+        self.install()
+        self.assertTrue(self.claude.samefile(self.agents))
+        self.assertEqual(self.agents.read_bytes(), SOURCE.read_bytes())
+        self.assertEqual(self.agy.read_bytes(), SOURCE.read_bytes())
+        inode = self.agents.stat().st_ino
+        self.install()
+        self.assertEqual(self.claude.stat().st_ino, inode)
+        self.install("--uninstall")
+        self.assertFalse(self.agents.parent.exists())
+        self.assertTrue(alias.is_symlink())
+
     def test_aliases_of_the_active_skills_root_are_not_retired(self):
         write(self.agents, OLD)
         root = self.agents.parent.parent

@@ -33,6 +33,13 @@ struct Destination {
     action: Action,
 }
 
+fn create_directory(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
 /// A skills root may be shared by symlink. Pin the individual Jato
 /// directory and refuse links at that directory and its skill file.
 fn contents(directory: &Directory) -> Result<Option<Vec<u8>>> {
@@ -81,10 +88,7 @@ impl Destination {
         let directory = match self.directory {
             Some(dir) => dir,
             None => {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&self.path)?;
+                create_directory(&self.path)?;
                 Directory::open(&self.path)?
             }
         };
@@ -143,13 +147,21 @@ pub fn run(uninstall: bool) -> Result<i32> {
     ];
     // Validate every destination before creating directories or modifying files.
     let mut plan = Vec::new();
+    let mut missing_roots = Vec::new();
     for (root, active) in roots {
         let path = root.join("jato");
         if let Some(dest) = Destination::inspect(&path, active, uninstall)
             .with_context(|| format!("checking {}", path.display()))?
         {
+            if dest.directory.is_none() && !root.is_symlink() {
+                missing_roots.push(root);
+            }
             plan.push(dest);
         }
+    }
+    // On first install a skills link can point to a root later in the plan.
+    for root in missing_roots {
+        create_directory(&root).with_context(|| format!("creating {}", root.display()))?;
     }
     let mut report = String::new();
     let mut seen = Vec::new();
