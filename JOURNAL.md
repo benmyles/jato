@@ -1,5 +1,24 @@
 # Work journal
 
+## 2026-12-30 · Explicit workspaces and dev test passes
+
+At f1758e4 a sibling member with `workspace = "../ws"` used a second
+checkout lock. Jato now resolves the workspace relative to the member
+manifest as Cargo does. The workspace and member share a dev target.
+
+Changing just a fixture's modification time left a dev test marked as
+passing. Running it live returned 101. Test passes now check metadata
+on opened files, directories and symlinks. Observation epoch v66 retires
+earlier records. A test that asks for uncaptured output through
+`RUST_TEST_NOCAPTURE` runs live on every invocation.
+
+Cargo expanded `{workspace-root}/obj` onto tmpfs while Jato checked a
+literal directory name. A command-line override of the build directory
+could cause the same mistake. Jato now asks Cargo which directory it
+will use. When the directory is outside the locked target, Cargo owns
+freshness there. This also fixes the error on an unchanged project that
+plain Cargo had built first.
+
 ## 2026-12-30 · Cargo profiles, workspace exclusions and native tools
 
 At 56851e8, Cargo accepted `build --debug` on nightly but Jato added a

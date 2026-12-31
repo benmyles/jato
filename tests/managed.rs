@@ -100,6 +100,36 @@ fn success(cmd: &mut Command) -> Output {
     out
 }
 
+#[test]
+fn an_explicit_workspace_member_shares_the_managed_target() {
+    let temp = project();
+    let root = temp.path().join("project");
+    let member = temp.path().join("member");
+    fs::create_dir_all(member.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['../member']\nresolver='2'\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname='member'\nversion='0.1.0'\nedition='2021'\nworkspace='../project'\n",
+    )
+    .unwrap();
+    fs::write(member.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let executable = |cwd: &Path| {
+        let out = success(jato(cwd).args(["dev", "build", "-j1", "--message-format=json"]));
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|message| message.get("executable")?.as_str().map(str::to_owned))
+            .unwrap()
+    };
+    assert_eq!(executable(&root), executable(&member));
+}
+
 fn git(root: &Path, args: &[&str]) {
     success(
         command(root, "git")

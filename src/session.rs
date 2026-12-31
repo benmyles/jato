@@ -2607,7 +2607,7 @@ impl Server {
 
 /// Fast path for the usual workspace target. Cargo resolves settings that
 /// might move it, including config includes, quoted keys and CLI overrides.
-fn may_configure_output(request: &Request, target_known: bool) -> Result<bool> {
+fn may_configure_output(request: &Request, target_known: bool, cli_only: bool) -> Result<bool> {
     let moves_output = |s: &str| {
         s.contains("build-dir")
             || (!target_known && s.contains("target-dir"))
@@ -2636,8 +2636,8 @@ fn may_configure_output(request: &Request, target_known: bool) -> Result<bool> {
             metadata |= value.to_str().is_none_or(moves_output);
         }
     }
-    if metadata {
-        return Ok(true);
+    if metadata || cli_only {
+        return Ok(metadata);
     }
     let home = request
         .env
@@ -2693,7 +2693,7 @@ pub(crate) fn check_storage(args: &[OsString], dev: bool) -> Result<bool> {
             .env
             .insert("CARGO_BUILD_BUILD_DIR".into(), parent.into());
     }
-    let Ok((dirs, _)) = locate(&request) else {
+    let Ok((dirs, _)) = locate(&request, dev) else {
         // Only a failed filesystem check warrants a cloning warning.
         // Let Cargo report configuration and manifest errors itself.
         crate::cas::require_clones([cache.as_path(), &request.cwd])?;
@@ -2710,7 +2710,7 @@ pub(crate) fn check_storage(args: &[OsString], dev: bool) -> Result<bool> {
 }
 
 /// Resolve the target before checking its cache or acquiring its build lock.
-fn locate(request: &Request) -> Result<(CargoDirs, Vec<usize>)> {
+fn locate(request: &Request, private_target: bool) -> Result<(CargoDirs, Vec<usize>)> {
     let args = &request.args;
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let mut target = None;
@@ -2735,14 +2735,19 @@ fn locate(request: &Request) -> Result<(CargoDirs, Vec<usize>)> {
     let target_known = target.is_some() || short_env.is_some();
     // A managed command pins both directories to the same known path.
     // Its command-line build.build-dir needs no metadata subprocess.
-    let build_env = if crate::managed::active() {
+    let managed = private_target || crate::managed::active();
+    let build_env = if managed {
         short_env
     } else {
         request.env.get(OsStr::new("CARGO_BUILD_BUILD_DIR"))
     };
-    let (work, target, build) = if changes_cwd
-        || ((!target_known || build_env.is_none()) && may_configure_output(request, target_known)?)
-    {
+    // Even with both paths set, --config can override the build directory.
+    // Only Cargo knows how to expand its templates, including the workspace hash.
+    let cli_only = target_known && build_env.is_some();
+    let configured = !managed
+        && (may_configure_output(request, target_known, cli_only)?
+            || build_env.is_some_and(|p| p.as_bytes().contains(&b'{')));
+    let (work, target, build) = if changes_cwd || configured {
         let mut cmd = Command::new(&request.program);
         cmd.current_dir(&request.cwd).env_clear().envs(&request.env);
         // Metadata has no --target-dir. Cargo gives its short environment
@@ -2766,7 +2771,11 @@ fn locate(request: &Request) -> Result<(CargoDirs, Vec<usize>)> {
         (
             Some(location.workspace_root),
             Some(location.target_directory),
-            location.build_directory,
+            if managed {
+                build_env.map(|p| request.cwd.join(p))
+            } else {
+                location.build_directory
+            },
         )
     } else {
         let start = match &manifest {
@@ -3359,13 +3368,26 @@ fn prepare_session(
         env,
         spare: false,
     };
-    let (dirs, skipped) = match locate(&request) {
+    let (dirs, skipped) = match locate(&request, false) {
         Ok(location) => location,
         Err(e) => {
             log(name, format_args!("leaving the target to Cargo: {e:#}"));
             return Ok(None);
         }
     };
+    // We can only verify or replace Cargo's freshness markers under the
+    // target lock. The compiler wrapper still handles individual requests.
+    if let (Some(target), Some(build)) = (&dirs.target, &dirs.build)
+        && target != build
+        && (!build.starts_with(target)
+            || !canonical_target(build).starts_with(canonical_target(target)))
+    {
+        log(
+            name,
+            "leaving freshness in a separate build directory to Cargo",
+        );
+        return Ok(None);
+    }
     let roots = dirs.roots();
     // Without whole builds Cargo can normally run without observation.
     // A shared target still needs freshness checks. Register the first
@@ -5201,33 +5223,37 @@ mod tests {
                 .collect(),
             spare: false,
         };
-        let (dirs, skipped) = locate(&request(&["build"], &[])).unwrap();
+        let (dirs, skipped) = locate(&request(&["build"], &[]), false).unwrap();
         assert_eq!(dirs.work.as_deref(), Some(root.as_path()));
         assert_eq!(dirs.target.as_deref(), Some(root.join("target").as_path()));
         assert!(skipped.is_empty());
-        let (dirs, _) = locate(&request(
-            &["build"],
-            &[("CARGO_TARGET_DIR", "/elsewhere/t")],
-        ))
+        let (dirs, _) = locate(
+            &request(&["build"], &[("CARGO_TARGET_DIR", "/elsewhere/t")]),
+            false,
+        )
         .unwrap();
         assert_eq!(dirs.target.as_deref(), Some(Path::new("/elsewhere/t")));
-        let (dirs, skipped) = locate(&request(
-            &["build", "--target-dir", "out", "--", "--target-dir", "x"],
-            &[("CARGO_TARGET_DIR", "/elsewhere/t")],
-        ))
+        let (dirs, skipped) = locate(
+            &request(
+                &["build", "--target-dir", "out", "--", "--target-dir", "x"],
+                &[("CARGO_TARGET_DIR", "/elsewhere/t")],
+            ),
+            false,
+        )
         .unwrap();
         assert_eq!(
             dirs.target.as_deref(),
             Some(root.join("crates/a/out").as_path())
         );
         assert_eq!(skipped, [1, 2]);
-        let (dirs, skipped) = locate(&request(&["build", "--target-dir=/abs/out"], &[])).unwrap();
+        let (dirs, skipped) =
+            locate(&request(&["build", "--target-dir=/abs/out"], &[]), false).unwrap();
         assert_eq!(dirs.target.as_deref(), Some(Path::new("/abs/out")));
         assert_eq!(skipped, [1]);
-        let (dirs, _) = locate(&request(
-            &["build"],
-            &[("CARGO_TARGET_DIR", "/elsewhere/t/")],
-        ))
+        let (dirs, _) = locate(
+            &request(&["build"], &[("CARGO_TARGET_DIR", "/elsewhere/t/")]),
+            false,
+        )
         .unwrap();
         assert_eq!(dirs.target.as_deref(), Some(Path::new("/elsewhere/t")));
     }

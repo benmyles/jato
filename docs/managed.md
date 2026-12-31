@@ -12,6 +12,13 @@ mode checks the target selected by Cargo. If cloning is unavailable, both
 commands warn and hand the original action and arguments to plain Cargo.
 The private target, profile changes and test history below then stay idle.
 
+For `jato cargo`, Cargo resolves build directory templates such as
+`{workspace-root}/obj` and command-line overrides of
+`CARGO_BUILD_BUILD_DIR`. Jato checks the resolved directory for cloning.
+When it sits outside the target, the target lock cannot protect Cargo's
+freshness records. Cargo decides what to rebuild there and Jato leaves
+whole-build reuse off for the command.
+
 ## One writer per checkout
 
 The canonical workspace and cache paths identify a private directory
@@ -20,6 +27,10 @@ generation. A writer moves the previous generation aside, creates an
 empty one and runs Cargo or restores a complete matching build. Success
 commits the new generation. Failure rolls back. After an interruption,
 the next command takes the lock and recovers before doing any work.
+
+A member that sets `package.workspace` shares its workspace's lock and
+target even when it lives outside the workspace directory. Cargo mode
+checks that workspace's default target for file cloning.
 
 Artifact paths in Cargo's JSON output refer to that generation. The next
 dev command can replace it as soon as the lock is released, even if it
@@ -403,7 +414,11 @@ the caller's shell. The ordinary invocation and each set of overrides
 have separate histories. All other pass conditions still apply.
 
 Doctests, `--nocapture` and `JATO_CACHE_TESTS=0` receive the settings
-and run live. Use the native target without a configured runner,
+and run live. So does a test with `RUST_TEST_NOCAPTURE` set to any
+value except `0`. The value from `--test-env` takes precedence over the
+environment that Cargo supplies.
+
+Use the native target without a configured runner,
 `--target`, `--config`, a custom rustdoc or `--no-run`. Jato declines
 conflicts before starting the build. On a plain Cargo fallback, Cargo
 uses `/usr/bin/env` as its runner and all tests run live. Use UTF-8

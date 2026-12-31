@@ -66,17 +66,40 @@ def exercise(jato, mode, layout, mount, scratch):
         (work.parent / "Cargo.toml").write_text("[workspace]\nexclude = ['excluded']\n")
         target.mkdir()
         (work / "target").symlink_to(target, target_is_directory=True)
+    if layout == "explicit":
+        workspace = scratch / "actual-workspace"
+        workspace.mkdir()
+        (workspace / "Cargo.toml").write_text(
+            "[workspace]\nmembers = ['../workspace']\nresolver = '2'\n"
+            "[profile.dev]\nopt-level = 1\ndebug = 0\n[profile.test]\nopt-level = 2\n"
+        )
+        manifest = work / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace(
+            '[package]\n', "[package]\nworkspace = '../actual-workspace'\n", 1
+        ))
+        target = mount / "target"
+        target.mkdir()
+        (workspace / "target").symlink_to(target, target_is_directory=True)
     cache.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO", "RUSTC", "JATO_"))}
     env.update(CARGO_HOME=str(scratch / "home"), CARGO_NET_OFFLINE="true", CARGO_TERM_COLOR="never",
                JATO_CACHE_DIR=str(cache), TMPDIR=str(scratch), RUSTFLAGS="-Ccodegen-units=1")
 
-    if layout == "build":
+    build_options = []
+    if layout in ("build", "build-template", "build-override"):
         intermediate = mount / "intermediate"
-        (work / ".cargo").mkdir()
-        (work / ".cargo/config.toml").write_text(f"build.build-dir = '{intermediate}'\n")
+        if layout == "build":
+            (work / ".cargo").mkdir()
+            (work / ".cargo/config.toml").write_text(f"build.build-dir = '{intermediate}'\n")
+        elif layout == "build-template":
+            (work / "obj").symlink_to(intermediate, target_is_directory=True)
+            intermediate.mkdir()
+            env["CARGO_BUILD_BUILD_DIR"] = "{workspace-root}/obj"
+        else:
+            env["CARGO_BUILD_BUILD_DIR"] = str(scratch / "cloning-build")
+            build_options = ["--config", f"build.build-dir='{intermediate}'"]
         metadata = subprocess.check_output(
-            ["cargo", "metadata", "--no-deps", "--format-version=1"], cwd=work, env=env
+            ["cargo", "metadata", *build_options, "--no-deps", "--format-version=1"], cwd=work, env=env
         )
         if "build_directory" not in json.loads(metadata):
             print("Cargo has no separate build directory")
@@ -97,21 +120,21 @@ def exercise(jato, mode, layout, mount, scratch):
             args += ["--test", "probe"]
         if action != "build":
             args += ["--", "two words", "--release"]
-        plain = run(["cargo", action, *args], scratch / "control")
+        plain = run(["cargo", action, *build_options, *args], scratch / "control")
         if level:
             assert plain.stdout.startswith(level + " "), plain
         # The command line takes precedence over a cloning CARGO_TARGET_DIR.
         explicit = layout == "target" and action == "test"
         options = ["--target-dir", str(target)] if explicit else []
-        dest = None if layout == "excluded" else scratch / "unused" if explicit else target
-        cmd = [jato, mode, action, *options, *args]
+        dest = None if layout in ("excluded", "explicit") else scratch / "unused" if explicit else target
+        cmd = [jato, mode, action, *options, *build_options, *args]
         for _ in range(2 if action == "test" else 1):
             out = run(cmd, dest)
             warnings = [s for s in out.stderr.splitlines(True) if "file cloning" in s]
             assert len(warnings) == 1 and "plain Cargo" in warnings[0], (layout, cmd, out)
             assert out.stderr.replace(warnings[0], "", 1) == plain.stderr, (layout, cmd, out)
             assert out.stdout == plain.stdout, (layout, cmd, out)
-    if layout == "build":
+    if layout in ("build", "build-template", "build-override"):
         assert intermediate.is_dir()
     assert (target / "debug/plain").is_file() and not (target / "jato-dev").exists()
     assert not (scratch / "unused").exists()
@@ -128,10 +151,12 @@ def main():
     jato = args.jato.resolve(strict=True)
     if clones(args.root):
         parser.error("--root must be on a filesystem without file cloning")
-    for layout in ("all", "cache", "workspace", "target", "build", "excluded"):
+    shared = ("all", "cache", "workspace")
+    cargo_only = ("target", "build", "build-template", "build-override", "excluded", "explicit")
+    for layout in (*shared, *cargo_only):
         if layout == "cache" and not clones(tempfile.gettempdir()):
             parser.error("set TMPDIR to a cloning filesystem for mixed layouts")
-        for mode in (["cargo"] if layout in ("target", "build", "excluded") else ["dev", "cargo"]):
+        for mode in (["cargo"] if layout in cargo_only else ["dev", "cargo"]):
             with tempfile.TemporaryDirectory(dir=args.root.resolve()) as mount, tempfile.TemporaryDirectory() as tmp:
                 exercise(jato, mode, layout, Path(mount), Path(mount if layout == "all" else tmp))
 

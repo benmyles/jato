@@ -430,6 +430,43 @@ fn success(cmd: &mut Command) -> Output {
     out
 }
 
+#[test]
+fn cargo_keeps_freshness_in_a_separate_build_directory() {
+    let p = Project::whole();
+    let build = p.temp.path().join("intermediate");
+    let metadata = success(
+        p.plain_cargo(&p.root)
+            .env("CARGO_BUILD_BUILD_DIR", &build)
+            .args(["metadata", "--no-deps", "--format-version=1"]),
+    );
+    let metadata: Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    // Older Cargo versions ignore this setting and have no build_directory.
+    if metadata.get("build_directory").is_none() {
+        return;
+    }
+    assert_eq!(metadata["build_directory"].as_str(), build.to_str());
+    success(
+        p.plain_cargo(&p.root)
+            .env("CARGO_BUILD_BUILD_DIR", &build)
+            .args(["build", "-j1"]),
+    );
+    let executable = p.root.join("target/debug/app");
+    for expected in ["one:none\n", "one:none\n", "changed:none\n"] {
+        if expected.starts_with("changed") {
+            write(p.root.join("leaf/src/text file"), "changed");
+        }
+        success(
+            p.command()
+                .env("CARGO_BUILD_BUILD_DIR", &build)
+                .args(["build", "-j1"]),
+        );
+        assert_eq!(
+            success(&mut Command::new(&executable)).stdout,
+            expected.as_bytes()
+        );
+    }
+}
+
 /// Find the compiler behind any ccache or sccache links on PATH.
 fn system_cc(path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)

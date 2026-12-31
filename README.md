@@ -22,6 +22,9 @@ target need filesystems that support it. Jato checks by cloning a temporary
 file. If it cannot verify support, it warns once and runs plain Cargo.
 Both modes then use Cargo's profile, target and live tests. A package
 excluded from a parent workspace has its own default Cargo target.
+If Cargo stores intermediate files outside the target, Jato checks that
+directory too. Cargo manages freshness there, and Jato can still reuse
+individual compilations.
 
 For coding agents, run `jato install-agent-kit` once after installing
 Jato and again after upgrades. [Agent setup](#agent-setup) covers the
@@ -217,6 +220,8 @@ can rerun every test in that library's harness. A filtered pass covers
 only that filter. A compile-only run with `--no-run` needs no test runner
 and records no passes. Leave `JATO_CACHE_TESTS` alone for these builds.
 A changed runtime fixture can force a rerun even if the binary was reused.
+Jato checks file identity and timestamps as well as contents because
+tests can inspect metadata through a path or an open file.
 Rustdoc runs doctests live, including merged examples in the 2024 edition.
 
 Failed runs, incomplete observations, persistent writes, network activity
@@ -227,6 +232,8 @@ the original name is still absent. Jato leaves custom runners to Cargo.
 To run every selected test with the dev profile and normal output capture,
 use `JATO_CACHE_TESTS=0 jato dev test`. Jato neither looks up nor records
 passes when the caller or Cargo's `[env]` sets this variable to `0`.
+For live test output, use `-- --nocapture` or `RUST_TEST_NOCAPTURE=1`.
+The latter also works as a test-only assignment through `--test-env`.
 Check for `JATO_CACHE_TESTS=0` in `jato --help`. Older 0.23 builds,
 including the 0.23.3 release, ignored this setting. On those builds use
 `jato dev test -- --nocapture` for live output or `jato cargo test` for

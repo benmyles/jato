@@ -6,6 +6,8 @@ records measurements and reproducible seeds.
 
 ## Development feedback
 
+- [x] Share a checkout lock and target with members that name their workspace outside the package tree.
+- [x] Check runtime metadata through paths, links and open files before skipping a test. Honor live output requests from Cargo and test-only settings.
 - [x] Reproduce per-call compiler misses with isolated live tests. Check reuse after an edit and a change of package selection.
 - [x] Reproduce launcher changes across checkouts, check compiler and script values, and keep tool conflicts and actual locale differences distinct.
 - [x] Check compiler reuse across checkout read-permission changes on embedded files and keep mode-sensitive procedural macros exact.
@@ -61,6 +63,7 @@ records measurements and reproducible seeds.
 
 ## Cargo targets
 
+- [x] Check the intermediate directory selected by Cargo after template expansion and command-line overrides. Exercise a separate directory populated by plain Cargo.
 - [x] Check the host search paths Cargo passes to a leaf and the newer build-script timestamp under the unit's fingerprint directory.
 - [x] Verify rustc's literal and escaped Make rule outputs against the files in the requested target directory.
 - [x] Keep quiet builds free of loader errors with spaces or colons in the cache path.

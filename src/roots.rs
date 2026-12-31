@@ -282,8 +282,8 @@ fn target_above(hint: &Path) -> Option<&Path> {
         .find(|dir| dir.join("CACHEDIR.TAG").is_file())
 }
 
-/// The nearest directory at or above `from` whose manifest declares a
-/// workspace, or failing that the nearest with a manifest at all.
+/// The nearest package's explicit workspace, an enclosing workspace
+/// that includes it, or the nearest directory with a manifest.
 pub fn workspace_above(from: &Path) -> Option<PathBuf> {
     // Resolve parent components without changing the spelling of links.
     let normalized = from.is_absolute().then(|| lexical(from));
@@ -294,7 +294,14 @@ pub fn workspace_above(from: &Path) -> Option<PathBuf> {
         let Ok(text) = std::fs::read_to_string(&manifest) else {
             continue;
         };
-        if declares_workspace(&text) {
+        let declaration = workspace_declaration(&text);
+        // An enclosing package's setting does not apply to another package.
+        if nearest.is_none()
+            && let WorkspaceDeclaration::Named(workspace) = &declaration
+        {
+            return Some(lexical(&dir.join(workspace)));
+        }
+        if matches!(declaration, WorkspaceDeclaration::Root) {
             if nearest
                 .as_deref()
                 .is_some_and(|package| excluded(&text, dir, package))
@@ -337,16 +344,41 @@ fn excluded(text: &str, workspace: &Path, package: &Path) -> bool {
 // A member can have a description containing an entire example
 // Cargo.toml. Only a top-level table marks the workspace. A quoted
 // key can even spell part of its name with Unicode escapes.
-fn declares_workspace(text: &str) -> bool {
+enum WorkspaceDeclaration {
+    Root,
+    Named(String),
+    None,
+}
+
+fn workspace_declaration(text: &str) -> WorkspaceDeclaration {
     // Avoid parsing the rest of a large workspace manifest when the
     // table header is the very first line, outside any string or value.
     if text.starts_with("[workspace]\n") {
-        return true;
+        return WorkspaceDeclaration::Root;
     }
-    (text.contains("workspace") || text.contains('\\'))
-        && text
-            .parse::<toml::Table>()
-            .is_ok_and(|manifest| manifest.get("workspace").is_some_and(toml::Value::is_table))
+    if !text.contains("workspace") && !text.contains('\\') {
+        return WorkspaceDeclaration::None;
+    }
+    let Ok(manifest) = text.parse::<toml::Table>() else {
+        return WorkspaceDeclaration::None;
+    };
+    if manifest.get("workspace").is_some_and(toml::Value::is_table) {
+        return WorkspaceDeclaration::Root;
+    }
+    let workspace = manifest
+        .get("package")
+        .or_else(|| manifest.get("project"))
+        .and_then(toml::Value::as_table)
+        .and_then(|package| package.get("workspace"))
+        .and_then(toml::Value::as_str);
+    workspace.map_or(WorkspaceDeclaration::None, |path| {
+        WorkspaceDeclaration::Named(path.to_owned())
+    })
+}
+
+#[cfg(test)]
+fn declares_workspace(text: &str) -> bool {
+    matches!(workspace_declaration(text), WorkspaceDeclaration::Root)
 }
 
 /// How many directories deep a path is.
@@ -1050,6 +1082,45 @@ mod tests {
         ] {
             assert!(!declares_workspace(manifest), "{manifest}");
         }
+    }
+
+    #[test]
+    fn a_package_can_name_its_workspace_outside_its_ancestors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let package = root.join("member");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let manifest = package.join("Cargo.toml");
+        for text in [
+            "[package]\nworkspace = '../workspace'\n".to_owned(),
+            "['package']\n\"work\\u0073pace\" = '../workspace'\n".to_owned(),
+            "[project]\nworkspace = '../workspace'\n".to_owned(),
+            format!("[package]\nworkspace = '{}'\n", workspace.display()),
+        ] {
+            std::fs::write(&manifest, text).unwrap();
+            assert_eq!(
+                workspace_above(&package.join("src")),
+                Some(workspace.clone())
+            );
+        }
+        let other = root.join("other/via");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(root.join("other/ws")).unwrap();
+        std::fs::create_dir_all(package.join("ws")).unwrap();
+        std::os::unix::fs::symlink(&other, package.join("via")).unwrap();
+        std::fs::write(&manifest, "[package]\nworkspace = 'via/../ws'\n").unwrap();
+        assert_eq!(workspace_above(&package), Some(package.join("ws")));
+        std::fs::write(
+            &manifest,
+            "[package.metadata]\nworkspace = '../workspace'\n",
+        )
+        .unwrap();
+        assert_eq!(workspace_above(&package), Some(package.clone()));
+        // Do not recursively follow a malformed package that points to itself.
+        std::fs::write(&manifest, "[package]\nworkspace = '.'\n").unwrap();
+        assert_eq!(workspace_above(&package), Some(package));
     }
 
     #[test]
