@@ -481,8 +481,17 @@ pub(crate) fn run(words: &[OsString]) -> Result<i32> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .env_remove(&runner)
-            .env_remove("JATO_SESSION")
-            .envs(&settings.vars);
+            .env_remove("JATO_SESSION");
+        // With a runner, rustdoc omits the path its merged harness needs
+        // to start each example separately. An exit(0) could end them all.
+        let path = Path::new(program);
+        if !cargo
+            && path.file_name() == Some(OsStr::new("rust_out"))
+            && path.with_file_name("doctest_runner_2024.rs").is_file()
+        {
+            cmd.env("RUSTDOC_DOCTEST_BIN_PATH", program);
+        }
+        cmd.envs(&settings.vars);
         cmd
     };
     // libtest treats any value other than "0" as a request for live output.

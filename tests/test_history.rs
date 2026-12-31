@@ -228,6 +228,58 @@ pub fn value() -> i32 { 3 }
 }
 
 #[test]
+fn a_successful_exit_cannot_hide_a_later_merged_doctest_failure() {
+    let temp = workspace();
+    let base = temp.path();
+    let package = base.join("work/north");
+    fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname='north'\nversion='1.0.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        package.join("src/lib.rs"),
+        r#"/// ```
+/// std::process::exit(0);
+/// ```
+/// ```
+/// assert_eq!(std::env::var("APP_MODE").as_deref(), Ok("a b=c"));
+/// assert_eq!(std::fs::read_to_string("color").unwrap(), "blue");
+/// ```
+pub fn example() {}"#,
+    )
+    .unwrap();
+    for (explicit, plain) in [(false, false), (true, false), (true, true)] {
+        let run = || {
+            let mut cmd = test(base, "dev");
+            cmd.args(["-p", "north"]).env("RUST_TEST_THREADS", "1");
+            if explicit {
+                cmd.args(["--test-env", "APP_MODE=a b=c"]);
+            } else {
+                cmd.env("APP_MODE", "a b=c");
+            }
+            if plain {
+                cmd.env("JATO_DISABLE", "1");
+            }
+            cmd
+        };
+        fs::write(package.join("color"), "blue").unwrap();
+        let first = success(&mut run());
+        assert!(
+            String::from_utf8_lossy(&first.stdout).contains("2 passed"),
+            "{first:?}"
+        );
+        fs::write(package.join("color"), "red").unwrap();
+        let next = run().output().unwrap();
+        assert_eq!(next.status.code(), Some(101), "{next:?}");
+        assert!(
+            String::from_utf8_lossy(&next.stdout).contains("1 failed"),
+            "{next:?}"
+        );
+    }
+}
+
+#[test]
 fn dev_remembers_each_crate_separately_and_cargo_always_runs_both() {
     let temp = workspace();
     let base = temp.path();

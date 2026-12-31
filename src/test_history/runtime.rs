@@ -72,7 +72,22 @@ impl Runtime {
     // When Jato passes through to Cargo, use Cargo's own runner setting.
     // Encode an argv array so spaces and '=' in values stay literal.
     pub(crate) fn plain(self, args: &mut Vec<OsString>) -> Result<()> {
-        let mut runner = vec![toml::Value::String("/usr/bin/env".into())];
+        // Restore the merged doctest harness's path as in test_history::run.
+        // Cargo puts the program after the assignments. Only its position
+        // goes into the script. env receives every argument verbatim.
+        let n = self.vars.len() + 1;
+        let script = format!(
+            r#"if [ "${{{n}##*/}}" = rust_out ] && [ -f "${{{n}%/*}}/doctest_runner_2024.rs" ]; then
+    export RUSTDOC_DOCTEST_BIN_PATH="${{{n}}}"
+fi
+exec /usr/bin/env "$@""#
+        );
+        let mut runner = vec![
+            toml::Value::String("/bin/sh".into()),
+            toml::Value::String("-c".into()),
+            toml::Value::String(script),
+            toml::Value::String("jato".into()),
+        ];
         for (name, value) in self.vars {
             let value = value
                 .to_str()
