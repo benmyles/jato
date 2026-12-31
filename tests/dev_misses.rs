@@ -260,6 +260,55 @@ fn replacing_jato_rechecks_the_whole_compile_only_test_build() {
 
 #[cfg(target_env = "gnu")]
 #[test]
+fn a_compiler_named_by_cargo_keeps_the_first_script_build_reusable() {
+    if !Path::new("/usr/bin/cc").is_file() {
+        return;
+    }
+    let temp = project("#[test] fn check() {}");
+    let root = temp.path();
+    let tools = root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/cc", tools.join("vendor-cc")).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    fs::create_dir(root.join("project/.cargo")).unwrap();
+    fs::write(
+        root.join("project/.cargo/config.toml"),
+        "[env]\nCC={value='vendor-cc',force=true}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("project/build.rs"),
+        r#"use std::{env, process::Command};
+fn main() {
+    let name = env::var_os("CC").unwrap();
+    let cc = env::split_paths(&env::var_os("PATH").unwrap()).map(|dir| dir.join(&name))
+        .find(|p| p.is_file()).unwrap().canonicalize().unwrap();
+    assert_eq!(cc.file_name().unwrap(), name);
+    assert!(Command::new(cc).arg("--version").status().unwrap().success());
+}"#,
+    )
+    .unwrap();
+    run(Command::new(env!("CARGO"))
+        .current_dir(root.join("project"))
+        .env("CARGO_HOME", root.join("cargo"))
+        .args(["generate-lockfile", "--offline"]));
+    for expected in ["[cargo] stored", "[cargo] hit"] {
+        replace(root, Path::new(env!("CARGO_BIN_EXE_jato")));
+        let (_, trace) = run(installed(root)
+            .env_remove("CC")
+            .env("PATH", &path)
+            .env("JATO_ACCELERATE", "1")
+            .env("JATO_WHOLE_BUILDS", "1")
+            .args(["test", "--no-run", "--locked", "--workspace", "--tests"]));
+        assert!(trace.contains(expected), "{trace}");
+    }
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
 fn replacing_jato_rechecks_and_keeps_build_script_outputs() {
     let temp = project(
         r#"#[test] fn read() { println!("generated {}",include_str!(concat!(env!("OUT_DIR"),"/made"))); }"#,

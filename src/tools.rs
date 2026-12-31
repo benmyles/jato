@@ -376,18 +376,17 @@ pub fn directory(cache: &Path, path: &OsStr) -> Option<PathBuf> {
     // tool's basename even then, for as long as this installation is leased.
     let image = crate::install_lock::image();
     #[cfg(target_os = "linux")]
-    let image = image.or_else(crate::install_lock::script_image);
+    let deferred = image.is_none() && crate::install_lock::script_image().is_some();
+    #[cfg(not(target_os = "linux"))]
+    let deferred = false;
     let mut tools = Vec::new();
     for name in &found {
         let target = if let Some(image) = image {
-            let alias = image.with_file_name(name);
-            if !image_alias(&alias, image)
-                && let Err(e) = fs::hard_link(image, &alias)
-                && (e.kind() != std::io::ErrorKind::AlreadyExists || !image_alias(&alias, image))
-            {
-                return None;
-            }
-            alias
+            link_image(image, name)?
+        } else if deferred {
+            // The runner is being observed. The supervisor will make
+            // these links before it lets the script use this directory.
+            own.with_file_name(name)
         } else {
             own.clone()
         };
@@ -415,9 +414,60 @@ pub fn directory(cache: &Path, path: &OsStr) -> Option<PathBuf> {
     complete(&dir).then_some(dir)
 }
 
+fn link_image(image: &Path, name: &str) -> Option<PathBuf> {
+    let alias = image.with_file_name(name);
+    if !image_alias(&alias, image)
+        && let Err(e) = fs::hard_link(image, &alias)
+        && (e.kind() != std::io::ErrorKind::AlreadyExists || !image_alias(&alias, image))
+    {
+        return None;
+    }
+    Some(alias)
+}
+
+/// Only the script runner knows the compiler names Cargo supplied. Its
+/// private PATH directory identifies the links to finish under our lease.
+#[cfg(target_os = "linux")]
+pub(crate) fn script_aliases(cache: &Path, dir: &Path, image: &Path) -> Option<Vec<PathBuf>> {
+    if dir.parent()? != cache.join("stand-ins") || !fs::symlink_metadata(dir).ok()?.is_dir() {
+        return None;
+    }
+    let mut aliases = Vec::new();
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = invoked_as(&name)?;
+        if aliases.len() >= 128 || fs::read_link(entry.path()).ok()? != image.with_file_name(name) {
+            return None;
+        }
+        aliases.push(link_image(image, name)?);
+    }
+    Some(aliases)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_link_to_the_leased_image_can_stand_in_for_a_compiler() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("jato");
+        fs::write(&image, b"program").unwrap();
+        let cc = link_image(&image, "cc").unwrap();
+        assert_eq!(link_image(&image, "cc").as_ref(), Some(&cc));
+        assert_eq!(
+            fs::metadata(&cc).unwrap().ino(),
+            fs::metadata(&image).unwrap().ino()
+        );
+        fs::remove_file(&cc).unwrap();
+        fs::write(&cc, b"another program").unwrap();
+        assert!(link_image(&image, "cc").is_none());
+        assert_eq!(fs::read(&cc).unwrap(), b"another program");
+        fs::remove_file(&cc).unwrap();
+        std::os::unix::fs::symlink(&image, &cc).unwrap();
+        assert!(link_image(&image, "cc").is_none());
+    }
 
     #[test]
     fn only_builtin_descriptor_sets_inside_out_dir_are_eligible() {

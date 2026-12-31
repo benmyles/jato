@@ -13,6 +13,9 @@ when Cargo replans the manifest, except where a digest of the parsed
 file confirms the settings stayed the same. Custom C and C++ drivers
 now account for inherited settings before a script has announced its
 inputs. A resolved compiler link keeps its name for the lease's lifetime.
+The supervisor makes those links before a script runs, even for names
+Cargo supplied. The first compile-only test build after installation
+can then be recorded and used after another install.
 
 Checked staged packages, script workspaces, paths containing braces,
 runs from outside the checkout, example artifacts, diagnostic source

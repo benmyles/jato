@@ -1344,6 +1344,7 @@ impl Server {
             env,
         };
         let mut build_env = launch::Changes::default();
+        let mut aliases = Vec::new();
         if crate::managed::active() {
             let Some(target) = self.roots.path(crate::roots::TARGET) else {
                 return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
@@ -1357,6 +1358,18 @@ impl Server {
                 || !crate::scripts_cache::managed_paths(&req, target)
             {
                 return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
+            }
+            // Make the runner's tool links in this process. Otherwise the
+            // first build after installation writes outside its target.
+            if let Some(image) = crate::install_lock::image()
+                && let Some(dir) = req.env.get(OsStr::new(crate::tools::DIRECTORY))
+            {
+                let Some(links) =
+                    crate::tools::script_aliases(&self.template.dir, Path::new(dir), image)
+                else {
+                    return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
+                };
+                aliases = links;
             }
             if matches!(self.mode, Mode::Unwatched { .. }) {
                 build_env = launch::for_child(&mut req.env, true);
@@ -1456,6 +1469,7 @@ impl Server {
         // spoiling in-flight builds and keeps cached whole builds valid across
         // patch upgrades that share `EPOCH`.
         ignore.extend(crate::roots::own_jato_paths().iter().cloned());
+        ignore.extend(aliases);
         ignore.extend(
             crate::jobs::TOLD_IN
                 .iter()
