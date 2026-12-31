@@ -653,6 +653,47 @@ fn test_env_selects_a_pass_without_changing_the_build() {
 }
 
 #[test]
+fn test_env_with_unmarked_managed_target() {
+    let temp = workspace();
+    let base = temp.path();
+    let north = base.join("work/north");
+    fs::write(
+        north.join("build.rs"),
+        r#"fn main() {
+    println!("cargo:rerun-if-env-changed=PROBE");
+    assert_eq!(std::env::var("PROBE").as_deref(), Ok("inherited"));
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        north.join("src/lib.rs"),
+        r#"#[test] fn setting() {
+    assert_eq!(std::env::var("PROBE").as_deref(), Ok("value with spaces=equals"));
+}"#,
+    )
+    .unwrap();
+    let cache_parent = base.join("cache parent with spaces");
+    fs::create_dir_all(&cache_parent).unwrap();
+    for live in [false, true] {
+        let mut cmd = test(base, "dev");
+        cmd.env("JATO_CACHE_DIR", cache_parent.join("cache"))
+            .env("PROBE", "inherited")
+            .env("JATO_KEY_ENV", "APP_MODE,PROBE")
+            .args([
+                "-p",
+                "north",
+                "--lib",
+                "--test-env",
+                "PROBE=value with spaces=equals",
+            ]);
+        if live {
+            cmd.args(["--", "--nocapture"]);
+        }
+        check(&mut cmd, &["setting"], &[]);
+    }
+}
+
+#[test]
 fn a_custom_cargo_runner_can_reject_previously_passing_tests() {
     let temp = workspace();
     let base = temp.path();

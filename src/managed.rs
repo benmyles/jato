@@ -508,8 +508,14 @@ pub(crate) fn development(
             outer.insert(1, format!("--config=build.build-dir={value}").into());
         }
         let reuse = Reuse::for_command(args, name)?;
+        // An unmarked target cannot use the managed supervisor. Supply test
+        // settings through Cargo's runner in that case, as for a live run.
+        let plain_tests = tests.is_some()
+            && (reuse == Reuse::Live
+                || !crate::observe::available()
+                || crate::roots::Root::target(&target).is_none());
         let tests = match tests {
-            Some(settings) if reuse == Reuse::Live || !crate::observe::available() => {
+            Some(settings) if plain_tests => {
                 settings.plain(&mut outer)?;
                 None
             }
@@ -532,7 +538,7 @@ pub(crate) fn development(
             cmd.env("RUSTC_WRAPPER", &executable);
             // A compile-only test never invokes a runner. Adding our own
             // here would make the build depend on the test history switch.
-            if name == "test" && !crate::builds_only(name, args) {
+            if name == "test" && !crate::builds_only(name, args) && !plain_tests {
                 crate::test_history::offer(&mut cmd, args, &executable, tests)?;
             }
         }
