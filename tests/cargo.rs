@@ -45531,6 +45531,59 @@ fn main() {
 }
 
 #[test]
+fn custom_driver_observes_previous_output_existence_in_both_directions() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    for (first, second) in [("present", "absent"), ("absent", "present")] {
+        let p = Project::new();
+        let bin = p.temp.path().join("custom-bin");
+        let driver = bin.join("gcc");
+        write(
+            &driver,
+            r#"#!/bin/sh
+while [ "$1" != "-o" ]; do shift; done
+shift
+if [ -e "$1" ]; then value=present; else value=absent; fi
+rm -f "$1"
+printf %s "$value" > "$1"
+"#,
+        );
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env, fs, process::Command};
+fn main() {
+    let obj = format!("{}/x.o", env::var("OUT_DIR").unwrap());
+    if fs::read_to_string("switch").unwrap() == "present" {
+        fs::write(&obj, "old").unwrap();
+    } else {
+        let _ = fs::remove_file(&obj);
+    }
+    assert!(Command::new("gcc").args(["-c", "x.c", "-o", &obj]).status().unwrap().success());
+    println!("cargo:warning=RESULT:{}", fs::read_to_string(&obj).unwrap());
+}
+"#,
+        );
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap();
+        for expected in [first, second] {
+            write(p.root.join("switch"), expected);
+            let out = success(
+                p.jato()
+                    .env("PATH", &path)
+                    .args(["dev", "build", "-j", "1"]),
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(&format!("RESULT:{expected}")), "{stderr}");
+        }
+    }
+}
+
+#[test]
 fn c_compiler_single_object_output_is_omitted_from_inputs_across_empty_and_populated_targets() {
     if !observes() {
         return;

@@ -97,6 +97,8 @@ pub(crate) fn cargo_lock_or_cache(
 /// for running a program directly.
 /// Before v64 an in-place rewrite could carry an earlier file's
 /// permissions into an empty target under a different mask.
+/// Before v65 a custom compiler could lose a probe of its output,
+/// or a stand-in could hide a compiler on a relative search path.
 macro_rules! observation_epoch {
     (native_object) => {
         b"jato managed native object v1"
@@ -108,7 +110,7 @@ macro_rules! observation_epoch {
         b"jato dev project environment v2"
     };
     () => {
-        "v64"
+        "v65"
     };
     ($kind:literal) => {
         if cfg!(target_arch = "aarch64") {
@@ -11136,7 +11138,7 @@ impl Parts {
             let portable = value
                 .as_deref()
                 .filter(|_| apart && !names)
-                .and_then(&text)
+                .and_then(text)
                 .filter(|at| {
                     !at.ends_with(UNPROVEN.as_bytes())
                         && !at.ends_with(FIRST.as_bytes())
@@ -11155,7 +11157,7 @@ impl Parts {
             name == crate::manifest::MOUNT_AT
                 && at
                     .as_deref()
-                    .and_then(&text)
+                    .and_then(text)
                     .is_some_and(|at| !roots::marks_root(&at, roots::TARGET))
         });
         if manifest
@@ -11196,7 +11198,7 @@ impl Parts {
                     b"CARGO_TARGET_DIR" | b"CARGO_BUILD_TARGET_DIR"
                 ) && value
                     .as_deref()
-                    .and_then(&text)
+                    .and_then(text)
                     .is_some_and(|v| roots::marks_root(&v, roots::TARGET))
             })
         {
@@ -19558,7 +19560,8 @@ fn record(
                 &job.request.cwd,
             )
         })
-        .flatten();
+        .flatten()
+        .filter(|_| native::installed_c_compiler(Path::new(&job.request.program)));
     // What this command made itself, here or in one of its parts, cannot
     // also be something it depended on.
     let mut made: HashSet<Place> = parts

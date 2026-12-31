@@ -30,6 +30,42 @@ fn same_program(path: &Path, installed: &str) -> bool {
     fs::canonicalize(installed).is_ok_and(|p| path == p)
 }
 
+// Only installed compiler binaries get the output-probe exception. A custom
+// driver may inspect its destination and use its existence to choose output.
+pub(super) fn installed_c_compiler(program: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !program.is_absolute() {
+        return false;
+    }
+    let Ok(mut file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(program)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file()
+        || ![
+            "/usr/bin/gcc",
+            "/usr/bin/g++",
+            "/usr/bin/clang",
+            "/usr/bin/clang++",
+        ]
+        .iter()
+        .any(|installed| {
+            fs::metadata(installed)
+                .is_ok_and(|other| (meta.dev(), meta.ino()) == (other.dev(), other.ino()))
+        })
+    {
+        return false;
+    }
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+}
+
 // A script, a project-local driver or a program merely named "cc" has
 // no contract about the meaning of -o, OUT_DIR or Rust's codegen flags.
 fn driver(program: &Path) -> Option<Driver> {

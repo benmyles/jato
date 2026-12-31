@@ -58,6 +58,8 @@ records measurements and reproducible seeds.
 
 ## Cargo targets
 
+- [x] Check explicit debug profiles and the default target of an excluded workspace package on a non-cloning filesystem.
+- [x] Preserve compiler selection across relative and empty PATH entries and recheck output probes made by custom C drivers.
 - [x] Keep automatic Rust installation out of hidden Cargo queries and prevent whole builds from restoring rustup installation files.
 - [x] Recheck tool resolution across inherited dev PATH changes, including missing helpers, native compilation, whole builds and test passes.
 - [x] Compare live tests under the default observer, compiler-only observation and Cargo with a private multi-process terminal fixture.

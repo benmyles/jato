@@ -20,6 +20,7 @@ const PROFILE: [&str; 11] = [
 fn explicit_profile(args: &[OsString]) -> bool {
     args.iter().any(|a| {
         a == "--release"
+            || a == "--debug"
             || a == "--profile"
             || a.as_encoded_bytes().starts_with(b"--profile=")
             || a.to_str()

@@ -340,10 +340,15 @@ pub fn directory(cache: &Path, path: &OsStr) -> Option<PathBuf> {
         names.sort_unstable();
         names.dedup();
     }
+    // Relative entries are interpreted in the child's working directory,
+    // which may differ from this launcher's. Do not hide a compiler that
+    // the child could find there.
+    let prefix =
+        env::join_paths(env::split_paths(path).take_while(|dir| dir.is_absolute())).ok()?;
     let found: Vec<_> = names
         .iter()
         .map(String::as_str)
-        .filter(|name| find(name, path).is_some())
+        .filter(|name| find(name, &prefix).is_some())
         .collect();
     if found.is_empty() {
         return None;

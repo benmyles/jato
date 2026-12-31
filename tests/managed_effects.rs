@@ -141,3 +141,59 @@ fn a_managed_wrapper_without_its_supervisor_runs_the_compiler_directly() {
     assert!(out.status.success(), "{out:?}");
     assert!(!base.join("cache").exists());
 }
+
+#[test]
+fn relative_path_entries_find_compilers_in_the_scripts_child_directory() {
+    for (entry, absolute_first) in [("localbin", false), ("", false), ("localbin", true)] {
+        let tmp = project();
+        let base = tmp.path();
+        let child = base.join("app/child");
+        let compiler_dir = child.join(entry);
+        fs::create_dir_all(&compiler_dir).unwrap();
+        let compiler = compiler_dir.join("cc");
+        fs::write(&compiler, "#!/bin/sh\necho CHILD_CC\n").unwrap();
+        fs::set_permissions(&compiler, Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            base.join("app/build.rs"),
+            r#"fn main() {
+    let output = std::process::Command::new("cc")
+        .current_dir("child")
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"CHILD_CC\n");
+}"#,
+        )
+        .unwrap();
+        let mut path = std::ffi::OsString::new();
+        if absolute_first {
+            let first = base.join("first");
+            fs::create_dir(&first).unwrap();
+            let compiler = first.join("cc");
+            fs::write(
+                &compiler,
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo CHILD_CC; else exec /usr/bin/cc \"$@\"; fi\n",
+            )
+            .unwrap();
+            fs::set_permissions(compiler, Permissions::from_mode(0o755)).unwrap();
+            path.push(first);
+            path.push(":");
+            // A different answer here demonstrates that the first absolute
+            // match remains selected ahead of the relative entry.
+            fs::write(child.join(entry).join("cc"), "#!/bin/sh\necho WRONG_CC\n").unwrap();
+        }
+        path.push(entry);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        for mode in ["dev", "cargo"] {
+            let out = command(base, env!("CARGO_BIN_EXE_jato"))
+                .env("PATH", &path)
+                .env("CARGO_TARGET_DIR", base.join(format!("target-{mode}")))
+                .args([mode, "build", "-j1"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "entry={entry:?} mode={mode}: {out:?}");
+        }
+    }
+}

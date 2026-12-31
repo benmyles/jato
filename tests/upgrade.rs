@@ -73,8 +73,7 @@ fn upgrade(whole: bool) {
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_KEEP_FOR", "0")
             .env("JATO_STAMPS_MB", "4")
-            .args((jato == current).then_some("cargo"))
-            .args(["build", "--offline"])
+            .args(["cargo", "build", "--offline"])
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -91,6 +90,9 @@ fn upgrade(whole: bool) {
     fs::write(&file, "first").unwrap();
     build(&previous, "first", false);
     build(&previous, "first", true);
+    // Even identical inputs must be observed again under the new epoch.
+    build(current, "first", false);
+    build(current, "first", true);
     fs::write(&file, "other").unwrap();
     build(current, "other", false);
     build(current, "other", true);

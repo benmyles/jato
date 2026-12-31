@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-30 · Cargo profiles, workspace exclusions and native tools
+
+At 56851e8, Cargo accepted `build --debug` on nightly but Jato added a
+conflicting profile. An excluded package with its own target on tmpfs
+also missed the plain Cargo fallback. The profile now goes through to
+Cargo and the storage check follows the package's workspace membership.
+
+A build script found the system compiler ahead of a relative PATH entry.
+Another driver checked whether its output existed and Jato replayed the
+answer after the file disappeared. Stand-ins now stop at the first
+working-directory-dependent entry. Only known installed C and C++
+compilers can omit the probe of a single object they replace. Observation
+epoch v65 retires results that could contain either mistake.
+
 ## 2026-12-28 · Interrupted rustup installation
 
 Rustup 1.29.3 installed nine tiny local components in a private home.

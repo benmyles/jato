@@ -96,6 +96,38 @@ esac"#,
 
 #[cfg(target_os = "linux")]
 #[test]
+fn debug_selects_cargos_profile_without_injecting_a_dev_profile() {
+    let temp = project();
+    let base = temp.path();
+    let proxy = cargo_proxy(
+        base,
+        r#"
+case "$1" in
+  -V) echo 'cargo 1.100.0' ;;
+  metadata) exit 1 ;;
+  build) printf '%s\n' "$@"; exit 19 ;;
+esac"#,
+    );
+    let output = jato(base)
+        .env("CARGO", proxy)
+        .args(["dev", "build", "--debug"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(19), "{output:?}");
+    let args = String::from_utf8(output.stdout).unwrap();
+    let args: Vec<_> = args.lines().collect();
+    assert_eq!(args.first(), Some(&"build"));
+    assert_eq!(args.last(), Some(&"--debug"));
+    assert!(
+        args[1..args.len() - 1]
+            .iter()
+            .all(|arg| arg.starts_with("--config=build.build-dir=")),
+        "{args:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn rustup_installations_are_neither_recorded_nor_restored() {
     let temp = project();
     let base = temp.path();
@@ -336,6 +368,7 @@ fn run_keeps_positional_arguments_out_of_the_cargo_options() {
                 "--cargo-profile",
                 "--help",
                 "--release",
+                "--debug",
                 "--test-env",
                 "APP=one",
                 "--export-executables",
@@ -351,7 +384,7 @@ fn run_keeps_positional_arguments_out_of_the_cargo_options() {
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
             format!(
-                r#"{level} ["hello", "--cargo-profile", "--help", "--release", "--test-env", "APP=one", "--export-executables", "kept", "--target-dir", "other", "--", "last"]"#
+                r#"{level} ["hello", "--cargo-profile", "--help", "--release", "--debug", "--test-env", "APP=one", "--export-executables", "kept", "--target-dir", "other", "--", "last"]"#
             )
         );
         assert!(!work.join("other").exists());

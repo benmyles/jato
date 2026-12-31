@@ -285,6 +285,9 @@ fn target_above(hint: &Path) -> Option<&Path> {
 /// The nearest directory at or above `from` whose manifest declares a
 /// workspace, or failing that the nearest with a manifest at all.
 pub fn workspace_above(from: &Path) -> Option<PathBuf> {
+    // Resolve parent components without changing the spelling of links.
+    let normalized = from.is_absolute().then(|| lexical(from));
+    let from = normalized.as_deref().unwrap_or(from);
     let mut nearest = None;
     for dir in from.ancestors() {
         let manifest = dir.join("Cargo.toml");
@@ -292,11 +295,43 @@ pub fn workspace_above(from: &Path) -> Option<PathBuf> {
             continue;
         };
         if declares_workspace(&text) {
+            if nearest
+                .as_deref()
+                .is_some_and(|package| excluded(&text, dir, package))
+            {
+                return nearest;
+            }
             return Some(dir.to_owned());
         }
         nearest.get_or_insert_with(|| dir.to_owned());
     }
     nearest
+}
+
+// Cargo treats excluded directories and their descendants as independent
+// packages, unless the package is explicitly named as a member. Unlike
+// members, exclude entries are paths, not glob patterns.
+fn excluded(text: &str, workspace: &Path, package: &Path) -> bool {
+    if !text.contains("exclude") && !text.contains('\\') {
+        return false;
+    }
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return false;
+    };
+    let Some(settings) = table.get("workspace").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    let named = |key: &str| {
+        settings
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(|name| workspace.join(name))
+    };
+    named("exclude").any(|path| package.starts_with(path))
+        && !named("members").any(|member| member == package)
 }
 
 // A member can have a description containing an entire example
@@ -1015,6 +1050,34 @@ mod tests {
         ] {
             assert!(!declares_workspace(manifest), "{manifest}");
         }
+    }
+
+    #[test]
+    fn excluded_packages_are_their_own_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let package = root.join("foo/bar");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("Cargo.toml"),
+            "[package]\nname = 'x'\nversion = '0.1.0'\n",
+        )
+        .unwrap();
+        let workspace = |text: &str| std::fs::write(root.join("Cargo.toml"), text).unwrap();
+        workspace("[workspace]\nexclude = ['foo']\n");
+        assert_eq!(workspace_above(&package), Some(package.clone()));
+        workspace("[workspace]\nexclude = ['foo/*']\n");
+        assert_eq!(workspace_above(&package), Some(root.to_owned()));
+        workspace("[workspace]\nexclude = ['foo']\nmembers = ['foo/bar']\n");
+        assert_eq!(workspace_above(&package), Some(root.to_owned()));
+        workspace("[workspace]\nexclude = ['foo']\nmembers = ['foo/*']\n");
+        assert_eq!(
+            workspace_above(&package.join("../bar")),
+            Some(package.clone())
+        );
+        std::os::unix::fs::symlink(&package, root.join("linked")).unwrap();
+        workspace("[workspace]\nexclude = ['linked']\nmembers = ['linked']\n");
+        assert_eq!(workspace_above(&root.join("linked")), Some(root.to_owned()));
     }
 
     #[test]

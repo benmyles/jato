@@ -58,7 +58,14 @@ def exercise(jato, mode, layout, mount, scratch):
         return (mount if layout in ("all", name) else scratch) / name
 
     work, cache, target = map(place, ("workspace", "cache", "target"))
+    if layout == "excluded":
+        work = work / "excluded"
+        target = mount / "target"
     project(work)
+    if layout == "excluded":
+        (work.parent / "Cargo.toml").write_text("[workspace]\nexclude = ['excluded']\n")
+        target.mkdir()
+        (work / "target").symlink_to(target, target_is_directory=True)
     cache.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO", "RUSTC", "JATO_"))}
     env.update(CARGO_HOME=str(scratch / "home"), CARGO_NET_OFFLINE="true", CARGO_TERM_COLOR="never",
@@ -76,7 +83,10 @@ def exercise(jato, mode, layout, mount, scratch):
             return
 
     def run(cmd, dest):
-        out = subprocess.run(cmd, cwd=work, env=dict(env, CARGO_TARGET_DIR=str(dest)),
+        settings = dict(env)
+        if dest is not None:
+            settings["CARGO_TARGET_DIR"] = str(dest)
+        out = subprocess.run(cmd, cwd=work, env=settings,
                              text=True, capture_output=True, timeout=90)
         assert out.returncode == 0, (layout, cmd, out)
         return out
@@ -93,7 +103,7 @@ def exercise(jato, mode, layout, mount, scratch):
         # The command line takes precedence over a cloning CARGO_TARGET_DIR.
         explicit = layout == "target" and action == "test"
         options = ["--target-dir", str(target)] if explicit else []
-        dest = scratch / "unused" if explicit else target
+        dest = None if layout == "excluded" else scratch / "unused" if explicit else target
         cmd = [jato, mode, action, *options, *args]
         for _ in range(2 if action == "test" else 1):
             out = run(cmd, dest)
@@ -104,7 +114,8 @@ def exercise(jato, mode, layout, mount, scratch):
     if layout == "build":
         assert intermediate.is_dir()
     assert (target / "debug/plain").is_file() and not (target / "jato-dev").exists()
-    assert not (scratch / "unused").exists() and not (work / "target").exists()
+    assert not (scratch / "unused").exists()
+    assert layout == "excluded" or not (work / "target").exists()
     assert not any(cache.iterdir()) and not list(cache.parent.glob(".jato-*")), (layout, mode)
     print(f"{layout} on non-cloning storage, jato {mode} matched Cargo", flush=True)
 
@@ -117,10 +128,10 @@ def main():
     jato = args.jato.resolve(strict=True)
     if clones(args.root):
         parser.error("--root must be on a filesystem without file cloning")
-    for layout in ("all", "cache", "workspace", "target", "build"):
+    for layout in ("all", "cache", "workspace", "target", "build", "excluded"):
         if layout == "cache" and not clones(tempfile.gettempdir()):
             parser.error("set TMPDIR to a cloning filesystem for mixed layouts")
-        for mode in (["cargo"] if layout in ("target", "build") else ["dev", "cargo"]):
+        for mode in (["cargo"] if layout in ("target", "build", "excluded") else ["dev", "cargo"]):
             with tempfile.TemporaryDirectory(dir=args.root.resolve()) as mount, tempfile.TemporaryDirectory() as tmp:
                 exercise(jato, mode, layout, Path(mount), Path(mount if layout == "all" else tmp))
 

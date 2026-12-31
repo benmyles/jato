@@ -20,7 +20,8 @@ jato cargo check|build|test|bench|run|clippy [CARGO_ARGUMENTS...]
 **Jato requires file cloning (reflinks).** The workspace, cache and active
 target need filesystems that support it. Jato checks by cloning a temporary
 file. If it cannot verify support, it warns once and runs plain Cargo.
-Both modes then use Cargo's profile, target and live tests.
+Both modes then use Cargo's profile, target and live tests. A package
+excluded from a parent workspace has its own default Cargo target.
 
 For coding agents, run `jato install-agent-kit` once after installing
 Jato and again after upgrades. [Agent setup](#agent-setup) covers the
@@ -50,6 +51,8 @@ more slowly and use more stack per call. If a thread overflows its stack,
 compare the same test with the project's profile. Use
 `jato dev build --profile NAME` to select a named profile, or
 `jato dev test --cargo-profile` to use Cargo's usual test profile.
+An explicit `--release` or `--debug` also selects Cargo's profile on
+versions of Cargo that support the flag.
 Use `jato cargo` for the project's usual output paths and test behavior.
 
 Both modes accept Cargo's short options, including `run -qp parser` and
@@ -155,6 +158,10 @@ Dev also caches [build-script outputs and native compilations](docs/managed.md#b
 With `JATO_LOG=debug`, a `[script:package] hit` means Jato restored the
 script's outputs and Cargo instructions. A script that runs again can
 still reuse individual NASM and C compilations.
+If a relative or empty `PATH` entry comes before the compiler, Jato
+leaves the lookup to the script so it uses the right working directory.
+Custom compiler drivers can depend on whether their output already exists.
+Jato checks that condition before reusing their work.
 
 [Nested Cargo builds](docs/managed.md#nested-cargo-builds) can reuse
 individual compilers and workspace rustc sessions even when the enclosing
