@@ -323,6 +323,14 @@ fn stats_in(cache: &Path) -> Value {
     }
 }
 
+fn remove_app_depfile(p: &Project) {
+    match fs::remove_file(p.root.join("target/debug/app.d")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("removing outer depfile: {e}"),
+    }
+}
+
 /// Check the bytes delivered by a whole build without giving Cargo another
 /// opportunity to compile them before the fixture examines the result.
 fn built_app(cmd: &mut Command) -> Output {
@@ -16572,11 +16580,7 @@ fn main() {
         // Cargo can reuse an unchanged depfile as an input. Let the outer
         // Cargo write its own so only the nested target has earlier files
         // to account for when starting again from an empty target.
-        match fs::remove_file(p.root.join("target/debug/app.d")) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => panic!("removing outer depfile: {e}"),
-        }
+        remove_app_depfile(&p);
         run("cache", "soft", word);
         let why = p.why();
         assert!(!why.contains("not stored"), "{word}: {why}");
@@ -29409,6 +29413,9 @@ fn a_build_is_recorded_when_compilers_search_a_library_being_written_again() {
     // A target nothing is recorded of as a whole.
     success(p.command().env("JATO_WHOLE_BUILDS", "0").arg("build"));
     let first = program();
+    // Cargo may reuse the existing depfile as an input. Let the measured
+    // build write its own while retaining the earlier library state.
+    remove_app_depfile(&p);
     let (stored, hits) = (p.count("build_stored"), p.count("build_hit"));
     write(p.root.join("base/src/lib.rs"), &slow_library(5));
     let report = build();

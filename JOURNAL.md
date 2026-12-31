@@ -25,6 +25,11 @@ between Jato checking its metadata and reading its bytes. Recording
 now retries a failed read when the timestamp changes on the same
 pack. Each attempt still verifies the bytes it read.
 
+The slow-library replay test sometimes depended on an unchanged
+`app.d` left by a build it had deliberately left unrecorded. The test
+now removes that one Make rule before measuring the rebuild. It keeps
+the earlier libraries and still requires a hit in an empty target.
+
 ## 2026-12-30 · Explicit workspaces and dev test passes
 
 At f1758e4 a sibling member with `workspace = "../ws"` used a second
