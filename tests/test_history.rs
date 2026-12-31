@@ -283,6 +283,63 @@ fn either_the_caller_or_cargo_can_require_live_dev_tests() {
 }
 
 #[test]
+fn nocapture_environment_runs_tests_live_with_runtime_overrides() {
+    let temp = workspace();
+    let base = temp.path();
+    fs::write(
+        base.join("work/north/src/lib.rs"),
+        "#[test] fn output() { println!(\"visible test output\"); }",
+    )
+    .unwrap();
+    let run = |args: &[&str], inherited: Option<&str>| {
+        let mut cmd = test(base, "dev");
+        cmd.args(["-p", "north", "--lib"]).args(args);
+        if let Some(value) = inherited {
+            cmd.env("RUST_TEST_NOCAPTURE", value);
+        }
+        success(&mut cmd)
+    };
+    let visible = |out: Output| {
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("visible test output"),
+            "{out:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("previously passed"),
+            "{out:?}"
+        );
+    };
+    for _ in 0..2 {
+        visible(run(&[], Some("1")));
+        visible(run(&["--test-env", "RUST_TEST_NOCAPTURE=1"], None));
+    }
+    let config = base.join("work/.cargo");
+    fs::create_dir(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[env]\nRUST_TEST_NOCAPTURE = '1'\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        visible(run(&[], None));
+    }
+    fs::remove_file(config.join("config.toml")).unwrap();
+
+    // An explicit zero overrides the inherited request and permits reuse.
+    let args = ["--test-env", "RUST_TEST_NOCAPTURE=0"];
+    let first = run(&args, Some("1"));
+    assert!(
+        !String::from_utf8_lossy(&first.stdout).contains("visible test output"),
+        "{first:?}"
+    );
+    let second = run(&args, Some("1"));
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("previously passed"),
+        "{second:?}"
+    );
+}
+
+#[test]
 fn neither_no_run_nor_a_filtered_pass_counts_as_a_full_pass() {
     let temp = workspace();
     let base = temp.path();
@@ -535,5 +592,133 @@ fn change() {
         fs::write(north.join("color"), "pink").unwrap();
         check(test(base, "dev").args(["-p", "north"]), &["change"], &[]);
         assert_eq!(fs::read(north.join("color")).unwrap(), b"blue");
+    }
+}
+
+#[test]
+fn test_pass_tracks_runtime_file_and_directory_metadata() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let temp = workspace();
+    let base = temp.path();
+    let north = base.join("work/north");
+    let data = north.join("sample");
+    let other = north.join("other");
+    let directory = north.join("samples");
+    fs::write(&data, "same").unwrap();
+    fs::hard_link(&data, &other).unwrap();
+    fs::create_dir(&directory).unwrap();
+    let set_time = |path: &Path, seconds| {
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    };
+    set_time(&data, 1_000_000_000);
+    set_time(&directory, 1_000_000_000);
+    fs::write(
+        north.join("src/lib.rs"),
+        r#"#[test] fn metadata() {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::metadata("sample").unwrap();
+    assert_eq!(file.mtime(), 1_000_000_000);
+    assert_eq!(file.ino(), std::fs::metadata("other").unwrap().ino());
+    assert_eq!(std::fs::metadata("samples").unwrap().mtime(), 1_000_000_000);
+}"#,
+    )
+    .unwrap();
+    let run = || {
+        let mut cmd = test(base, "dev");
+        cmd.args(["-p", "north", "--lib"]);
+        cmd
+    };
+    let warm = || {
+        let first = check(&mut run(), &["metadata"], &[]);
+        check(&mut run(), &[], &[executable(&first, "north")]);
+    };
+    let fails = || {
+        let out = run().output().unwrap();
+        assert_eq!(out.status.code(), Some(101), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("metadata ... FAILED"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("previously passed"));
+    };
+    warm();
+    set_time(&data, 1_000_000_001);
+    fails();
+    set_time(&data, 1_000_000_000);
+    warm();
+    set_time(&directory, 1_000_000_001);
+    fails();
+    set_time(&directory, 1_000_000_000);
+    warm();
+    fs::remove_file(&data).unwrap();
+    fs::write(&data, "same").unwrap();
+    set_time(&data, 1_000_000_000);
+    fails();
+}
+
+#[test]
+fn test_pass_tracks_descriptor_and_symlink_metadata() {
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, UNIX_EPOCH};
+    for (name, assertion) in [
+        (
+            "descriptor",
+            r#"std::fs::File::open("sample").unwrap().metadata().unwrap()"#,
+        ),
+        ("link", r#"std::fs::symlink_metadata("link").unwrap()"#),
+        (
+            "dangling",
+            r#"std::fs::symlink_metadata("dangling").unwrap()"#,
+        ),
+    ] {
+        let temp = workspace();
+        let base = temp.path();
+        let north = base.join("work/north");
+        let file = north.join("sample");
+        fs::write(&file, "same").unwrap();
+        symlink("sample", north.join("link")).unwrap();
+        symlink("absent", north.join("dangling")).unwrap();
+        let path = match name {
+            "descriptor" => file,
+            other => north.join(other),
+        };
+        let set_time = |seconds: u64| {
+            if name == "descriptor" {
+                fs::File::open(&path)
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+                    .unwrap();
+            } else {
+                let status = Command::new("touch")
+                    .args(["-h", "-d", &format!("@{seconds}")])
+                    .arg(&path)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        };
+        set_time(1_000_000_000);
+        fs::write(
+            north.join("src/lib.rs"),
+            format!(
+                r#"#[test] fn metadata() {{
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(({assertion}).mtime(), 1_000_000_000);
+}}"#
+            ),
+        )
+        .unwrap();
+        let run = || {
+            let mut cmd = test(base, "dev");
+            cmd.args(["-p", "north", "--lib"]);
+            cmd
+        };
+        let first = check(&mut run(), &["metadata"], &[]);
+        check(&mut run(), &[], &[executable(&first, "north")]);
+        set_time(1_000_000_001);
+        let out = run().output().unwrap();
+        assert_eq!(out.status.code(), Some(101), "{name}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("metadata ... FAILED"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("previously passed"));
     }
 }

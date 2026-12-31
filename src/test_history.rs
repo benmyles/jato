@@ -22,7 +22,68 @@ pub(crate) use runtime::Runtime;
 
 /// Only the local development runner consults this history.
 pub(crate) const PRODUCER: &str = "test run";
-const PASS: &[u8] = b"jato successful development test v1";
+const PASS: &[u8] = b"jato successful development test v2";
+
+// Each normalized input has one byte in the pass detail. The bits select
+// which metadata went into the digest that follows those bytes.
+const REFERENT: u8 = 1;
+const LINK: u8 = 2;
+
+fn metadata_digest(roots: &Roots, inputs: &[Input], selected: &[u8]) -> Option<Digest> {
+    if inputs.len() != selected.len() || selected.iter().any(|&b| b & !(REFERENT | LINK) != 0) {
+        return None;
+    }
+    let mut hash = command::observed_hasher("jato dev test metadata v2");
+    for (input, &marked) in inputs.iter().zip(selected) {
+        if marked == 0 {
+            continue;
+        }
+        let path = roots.join(input.root, &input.path)?;
+        if marked & REFERENT != 0 {
+            let meta = fs::metadata(&path).ok()?;
+            hash_metadata(
+                &mut hash,
+                Stamp::of(&meta),
+                meta.nlink(),
+                observe::file_mode(&meta),
+            );
+        }
+        if marked & LINK != 0 {
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_symlink() {
+                return None;
+            }
+            hash_metadata(
+                &mut hash,
+                Stamp::of(&meta),
+                meta.nlink(),
+                observe::file_mode(&meta),
+            );
+        }
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
+fn hash_metadata(hash: &mut blake3::Hasher, stamp: Stamp, links: u64, mode: u16) {
+    hash.update(&stamp.dev.to_le_bytes());
+    hash.update(&stamp.ino.to_le_bytes());
+    hash.update(&stamp.size.to_le_bytes());
+    hash.update(&stamp.mtime.to_le_bytes());
+    hash.update(&stamp.ctime.to_le_bytes());
+    hash.update(&links.to_le_bytes());
+    hash.update(&mode.to_le_bytes());
+}
+
+fn metadata_holds(roots: &Roots, pass: &Manifest, detail: &[u8]) -> bool {
+    let Some(body) = detail.strip_prefix(PASS) else {
+        return false;
+    };
+    let Some((selected, digest)) = body.split_at_checked(pass.inputs.len()) else {
+        return false;
+    };
+    digest.len() == 32
+        && metadata_digest(roots, &pass.inputs, selected).is_some_and(|now| now == digest)
+}
 
 // Check the caller before Cargo applies [env], and the runner afterwards.
 // Either can require a live run, even if the other sets a different value.
@@ -227,10 +288,10 @@ impl Invocation {
                     continue;
                 };
                 if pass.outputs.is_empty()
-                    && pass.detail == *blake3::hash(PASS).as_bytes()
-                    && store
-                        .detail(&candidate)
-                        .is_some_and(|(bytes, _)| bytes == PASS)
+                    && store.detail(&candidate).is_some_and(|(bytes, _)| {
+                        pass.detail == *blake3::hash(&bytes).as_bytes()
+                            && metadata_holds(&roots, &pass, &bytes)
+                    })
                     && pass.holds(&mut here, store).is_ok()
                     && self.unchanged()
                 {
@@ -267,8 +328,10 @@ impl Invocation {
             .collect();
         let roots = Roots::default();
         let mut pass = Manifest::default();
+        let mut metadata = std::collections::HashMap::new();
         let dirs = path_dirs(&self.cwd, &self.environment);
         pass.record_searches(&roots, &dirs, &report, []);
+        let links = report.test_links;
         for (path, access) in report.paths {
             if path.ancestors().skip(1).any(|dir| {
                 transient.get(dir).is_some_and(|&made| made < access.first)
@@ -290,6 +353,23 @@ impl Invocation {
                 continue;
             }
             let (root, rel) = roots.split(&path);
+            // Once a file is open the test can query its descriptor
+            // without making another observation by name.
+            if access.read || (access.probed && !access.link_only) {
+                let referent = if matches!(access.kind, Kind::File | Kind::Dir) {
+                    Some((
+                        access.stamp.context("missing test metadata")?,
+                        access.links,
+                        access.mode,
+                    ))
+                } else {
+                    None
+                };
+                let link = links.get(&path).copied();
+                if referent.is_some() || link.is_some() {
+                    metadata.insert(path.clone(), (referent, link));
+                }
+            }
             let state = match access.kind {
                 Kind::Absent | Kind::Failed(_)
                     if access.appeared
@@ -320,9 +400,33 @@ impl Invocation {
                 link: access.link.map(|p| p.into_os_string().into_vec()),
             });
         }
-        pass.detail = *blake3::hash(PASS).as_bytes();
         pass.normalize();
-        store.commit(PRODUCER, &self.key, &pass, PASS, elapsed, &mut [])?;
+        let mut selected = Vec::with_capacity(pass.inputs.len());
+        let mut hash = command::observed_hasher("jato dev test metadata v2");
+        for input in &pass.inputs {
+            let mut flags = 0;
+            if let Some(&(referent, link)) = metadata.get(&input.path) {
+                if let Some((stamp, count, mode)) = referent {
+                    flags |= REFERENT;
+                    hash_metadata(&mut hash, stamp, count, mode);
+                }
+                if let Some((stamp, count, mode)) = link {
+                    flags |= LINK;
+                    hash_metadata(&mut hash, stamp, count, mode);
+                }
+            }
+            selected.push(flags);
+        }
+        let digest = *hash.finalize().as_bytes();
+        ensure!(
+            metadata_digest(&roots, &pass.inputs, &selected) == Some(digest),
+            "test metadata changed while recording"
+        );
+        let mut detail = PASS.to_vec();
+        detail.extend_from_slice(&selected);
+        detail.extend_from_slice(&digest);
+        pass.detail = *blake3::hash(&detail).as_bytes();
+        store.commit(PRODUCER, &self.key, &pass, &detail, elapsed, &mut [])?;
         Ok(())
     }
 }
@@ -366,8 +470,15 @@ pub(crate) fn run(words: &[OsString]) -> Result<i32> {
             .envs(&settings.vars);
         cmd
     };
+    // libtest treats any value other than "0" as a request for live output.
+    // Explicit runtime settings override the environment Cargo supplied.
+    let nocapture = settings
+        .vars
+        .get(OsStr::new("RUST_TEST_NOCAPTURE"))
+        .or_else(|| environment.get(OsStr::new("RUST_TEST_NOCAPTURE")))
+        .is_some_and(|value| value != "0");
     // Temporary rustdoc executables are always live.
-    if !cargo || disabled() || settings.live {
+    if !cargo || disabled() || settings.live || nocapture {
         return command::passthrough(fresh());
     }
     let Ok(mut store) = Store::open() else {

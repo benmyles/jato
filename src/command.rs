@@ -99,6 +99,8 @@ pub(crate) fn cargo_lock_or_cache(
 /// permissions into an empty target under a different mask.
 /// Before v65 a custom compiler could lose a probe of its output,
 /// or a stand-in could hide a compiler on a relative search path.
+/// Before v66 a dev test could pass again on the strength of unchanged
+/// bytes even though the metadata it examined had changed.
 macro_rules! observation_epoch {
     (native_object) => {
         b"jato managed native object v1"
@@ -110,7 +112,7 @@ macro_rules! observation_epoch {
         b"jato dev project environment v2"
     };
     () => {
-        "v65"
+        "v66"
     };
     ($kind:literal) => {
         if cfg!(target_arch = "aarch64") {

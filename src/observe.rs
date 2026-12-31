@@ -1127,6 +1127,9 @@ pub struct Report {
     /// wire: see [`Report::forget_taken_names`].
     refused: HashSet<PathBuf>,
     pub paths: HashMap<PathBuf, Access>,
+    /// A test can ask about a symlink itself, even one with no referent.
+    /// Like the test observer, these stamps stay local to the runner.
+    pub(crate) test_links: HashMap<PathBuf, (Stamp, u64, u16)>,
     /// The stamp cache retains only the latest digest for an inode. Keep
     /// the earlier digest here until the whole build is recorded. Only
     /// the supervisor captures these, never a wrapper sending a report.
@@ -3383,6 +3386,11 @@ mod imp {
                 .unwrap_or_else(|| fs::symlink_metadata(path))
             {
                 Ok(m) if m.file_type().is_symlink() => {
+                    if self.testing {
+                        self.report
+                            .test_links
+                            .insert(path.to_owned(), (Stamp::of(&m), m.nlink(), file_mode(&m)));
+                    }
                     let link = fs::read_link(path).ok();
                     match led_to(path) {
                         Ok(m) => (
