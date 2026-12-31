@@ -265,6 +265,26 @@ impl Checkout {
             .map_or_else(|| self.physical_target(), |dir| dir.join("target"))
     }
 
+    fn build_dir_config(&self, path: &str) -> Result<OsString> {
+        if !path.contains(['{', '}']) {
+            let value = toml::Value::String(path.to_owned());
+            return Ok(format!("--config=build.build-dir={value}").into());
+        }
+        // Cargo expands braces in build-dir before resolving a relative
+        // path from the config file's grandparent. Keep the literal prefix
+        // in the filename, leaving only Jato's own names in the setting.
+        let parent = self.root.parent().context("managed target needs a parent")?;
+        let relative = Path::new(path).strip_prefix(parent)?;
+        let config = self.root.join("build-dir.toml");
+        let setting = format!("build.build-dir='{}'\n", relative.display());
+        if !fs::read(&config).is_ok_and(|old| old == setting.as_bytes()) {
+            let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
+            file.write_all(setting.as_bytes())?;
+            file.persist(&config)?;
+        }
+        Ok(format!("--config={}", config.display()).into())
+    }
+
     /// Bind the generation's *parent of target* so target can still be
     /// installed by rename on an exact hit. Both the observer and Cargo
     /// enter this view. Nothing is translated after a hit. Even a macro
@@ -504,8 +524,7 @@ pub(crate) fn development(
             Export::request(&mut outer);
         }
         if let Some(path) = target.to_str() {
-            let value = toml::Value::String(path.to_owned());
-            outer.insert(1, format!("--config=build.build-dir={value}").into());
+            outer.insert(1, checkout.build_dir_config(path)?);
         }
         let reuse = Reuse::for_command(args, name)?;
         // An unmarked target cannot use the managed supervisor. Supply test

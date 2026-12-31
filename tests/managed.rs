@@ -1083,6 +1083,29 @@ fn dev_check_reports_cargo_diagnostics_after_an_ordinary_success() {
 }
 
 #[test]
+fn managed_build_dirs_keep_braces_in_cache_paths_literal() {
+    for name in ["{workspace-path-hash}", "{v1}"] {
+        let temp = project();
+        let parent = temp.path().join(name);
+        let root = parent.join("project");
+        fs::create_dir(&parent).unwrap();
+        fs::rename(temp.path().join("project"), &root).unwrap();
+        fs::create_dir(root.join(".cargo")).unwrap();
+        fs::write(
+            root.join(".cargo/config.toml"),
+            "[build]\nbuild-dir='../outside'\n",
+        )
+        .unwrap();
+        for revision in ["first", "second"] {
+            success(&mut build(&root, revision));
+            check(&dev(&root), revision);
+        }
+        assert!(!parent.join("outside").exists());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn managed_commands_keep_caller_targets_and_configured_build_dirs_untouched() {
     let temp = project();
     let root = temp.path().join("project");
