@@ -9674,9 +9674,10 @@ fn a_scripts_package_list_depends_on_git_before_the_first_commit() {
     );
     write(p.root.join(".gitignore"), "/target\n");
     success(p.plain_cargo(&p.root).args(["generate-lockfile"]));
-    // To Cargo 1.89 a repository without a commit is an empty one only
-    // while HEAD names the branch that libgit2 would give a new one.
+    // Cargo 1.89 recognizes an empty repository only when HEAD names
+    // libgit2's default branch. Pin both names even if the user chose main.
     git(&p.root, &["init", "-q", "-b", "master"]);
+    git(&p.root, &["config", "init.defaultBranch", "master"]);
     git(&p.root, &["add", "-A"]);
     let exclude = p.root.join(".git/info/exclude");
     write(&exclude, "extra\n");
