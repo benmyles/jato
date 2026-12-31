@@ -46,6 +46,16 @@ to miss. The loader queries stay at the same paths and are checked
 again there. The objects can move if those checks pass. Backdating a
 header edit and changing a generated include still forced recompilation.
 
+The Rust 1.89 nested feature test intermittently reused the outer
+`app.d` from an earlier build. Removing the target then took away a
+real input. The fixture now starts its measured run without that
+depfile and leaves all the nested Cargo files in place.
+
+On b73fdde the managed history matched 51 Cargo commands with seed
+808550. Four runs of 100 randomized steps used interruptions,
+`--no-locks` and `--plain 5`. Seeds 745809, 290031, 615810 and 387104
+passed on 1.89, 1.98, nightly-2026-11-14 and the current nightly.
+
 ## 2026-12-28 · Interrupted rustup installation
 
 Rustup 1.29.3 installed nine tiny local components in a private home.

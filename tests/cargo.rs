@@ -16532,6 +16532,14 @@ fn main() {
         // A target of an earlier Jato, or of none.
         run("earlier", "soft", "one");
         run("earlier", "loud", "one");
+        // Cargo can reuse an unchanged depfile as an input. Let the outer
+        // Cargo write its own so only the nested target has earlier files
+        // to account for when starting again from an empty target.
+        match fs::remove_file(p.root.join("target/debug/app.d")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("removing outer depfile: {e}"),
+        }
         run("cache", "soft", word);
         let why = p.why();
         assert!(!why.contains("not stored"), "{word}: {why}");
