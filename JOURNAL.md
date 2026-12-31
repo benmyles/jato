@@ -9,9 +9,10 @@ its metadata. A failed compilation rolls back earlier harnesses too.
 
 A changed manifest can supply new package settings to every build script,
 including through workspace inheritance. Ask for those scripts again
-when Cargo replans the manifest. Custom C and C++ drivers now account for
-inherited settings before a script has announced its inputs. A resolved
-compiler link keeps its name for as long as the installation is leased.
+when Cargo replans the manifest, except where a digest of the parsed
+file confirms the settings stayed the same. Custom C and C++ drivers
+now account for inherited settings before a script has announced its
+inputs. A resolved compiler link keeps its name for the lease's lifetime.
 
 Checked staged packages, script workspaces, paths containing braces,
 runs from outside the checkout, example artifacts, diagnostic source
@@ -20,7 +21,9 @@ Seed 1798749845 exposed a failure switching between Cargo and Jato.
 A cached library replaced Rust metadata that rustc could later put back
 with its old modification time. Cargo then kept a dependent library
 compiled against different bytes. Let rustc rebuild on that conflict
-and leave its saved sessions alone. The observation epoch stays at v66.
+and leave its saved sessions alone. Cargo versions with a separate
+timestamp for the library already notice the rebuild and can keep the
+hit. The observation epoch stays at v66.
 
 ## 2026-12-31 · Test reports and timing paths
 

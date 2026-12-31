@@ -140,8 +140,9 @@ names the changed input and compilation can proceed.
 
 When switching between ordinary Cargo and `jato cargo`, rustc can
 restore older library metadata from incremental state. If it conflicts
-with a cached result, Jato leaves the compilation to rustc. Both the
-cache entry and the compiler's saved state remain available.
+with a cached result and Cargo relies on that file's modification time,
+Jato leaves the compilation to rustc. Both the cache entry and the
+compiler's saved state remain available.
 
 A whole build can miss on permissions while a Rust library still hits.
 For example, dev can reuse unchanged files embedded with `include_bytes!`
