@@ -283,6 +283,152 @@ fn either_the_caller_or_cargo_can_require_live_dev_tests() {
 }
 
 #[test]
+fn explicit_test_reporting_stays_live() {
+    let temp = workspace();
+    let base = temp.path();
+    for runtime in [false, true] {
+        for format in [&["--format=terse"][..], &["--format", "pretty"]] {
+            for _ in 0..2 {
+                let mut cmd = test(base, "dev");
+                cmd.args(["-p", "north", "--lib"]);
+                if runtime {
+                    cmd.args(["--test-env", "REPORT_SETTING=present"]);
+                }
+                let out = success(cmd.arg("--").args(format));
+                assert!(
+                    String::from_utf8_lossy(&out.stdout).contains("2 passed"),
+                    "{out:?}"
+                );
+                assert!(
+                    !String::from_utf8_lossy(&out.stderr).contains("previously passed"),
+                    "{out:?}"
+                );
+            }
+        }
+    }
+    if let Some(nightly) = std::env::var_os("JATO_TEST_NIGHTLY") {
+        for args in [
+            &["--format=json", "-Z", "unstable-options"][..],
+            &["--report-time", "-Z", "unstable-options"],
+            &["--ensure-time", "-Z", "unstable-options"],
+        ] {
+            for _ in 0..2 {
+                let mut cmd = test(base, "dev");
+                cmd.env("RUSTC", &nightly)
+                    .args(["-p", "north", "--lib", "--"])
+                    .args(args);
+                let out = success(&mut cmd);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if args[0] == "--format=json" {
+                    assert!(
+                        stdout
+                            .lines()
+                            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                            .any(|v| v["type"] == "suite"
+                                && v["event"] == "ok"
+                                && v["passed"] == 2),
+                        "{out:?}"
+                    );
+                } else {
+                    assert!(stdout.contains("2 passed"), "{out:?}");
+                }
+                assert!(
+                    !String::from_utf8_lossy(&out.stderr).contains("previously passed"),
+                    "{out:?}"
+                );
+            }
+        }
+    }
+    let first = check(
+        test(base, "dev").args(["-p", "north", "--lib"]),
+        &["north_files", "north_mode"],
+        &[],
+    );
+    let north = executable(&first, "north");
+    check(
+        test(base, "dev").args(["-p", "north", "--lib"]),
+        &[],
+        &[north],
+    );
+}
+
+#[test]
+fn benchmark_and_unseeded_shuffle_run_live() {
+    let Some(nightly) = std::env::var_os("JATO_TEST_NIGHTLY") else {
+        return;
+    };
+    let temp = workspace();
+    let base = temp.path();
+    fs::write(
+        base.join("work/north/src/lib.rs"),
+        r#"#![feature(test)]
+extern crate test;
+#[bench] fn timing(b: &mut test::Bencher) {
+    b.iter(|| std::hint::black_box(2 + 2));
+}
+#[test] fn first() {}
+#[test] fn second() {}"#,
+    )
+    .unwrap();
+    let run = |inherit: &[(&str, &str)], cargo: &[&str], args: &[&str]| {
+        let mut cmd = test(base, "dev");
+        cmd.env("RUSTC", &nightly)
+            .envs(inherit.iter().copied())
+            .args(["-p", "north", "--lib"])
+            .args(cargo)
+            .arg("--")
+            .args(args);
+        success(&mut cmd)
+    };
+    for args in [&["--bench"][..], &["--bench", "--test"]] {
+        for _ in 0..2 {
+            let out = run(&[], &[], args);
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("ns/iter"),
+                "{out:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("previously passed"),
+                "{out:?}"
+            );
+        }
+    }
+    let shuffle = |env: &[(&str, &str)], cargo: &[&str], flags: &[&str], reusable: bool| {
+        let mut args = vec!["-Z", "unstable-options"];
+        args.extend_from_slice(flags);
+        for repeat in [false, true] {
+            let out = run(env, cargo, &args);
+            let skipped = String::from_utf8_lossy(&out.stderr).contains("previously passed");
+            assert_eq!(skipped, repeat && reusable, "{out:?}");
+            if !reusable {
+                assert!(
+                    String::from_utf8_lossy(&out.stdout).contains("shuffle seed"),
+                    "{out:?}"
+                );
+            }
+        }
+    };
+    let enabled = ("RUST_TEST_SHUFFLE", "1");
+    shuffle(&[], &[], &["--shuffle"], false);
+    shuffle(&[], &[], &["--shuffle", "--", "--shuffle-seed"], false);
+    shuffle(&[enabled], &[], &[], false);
+    shuffle(
+        &[("RUST_TEST_SHUFFLE", "0")],
+        &["--test-env", "RUST_TEST_SHUFFLE=1"],
+        &[],
+        false,
+    );
+    shuffle(&[], &[], &["--shuffle-seed=17"], true);
+    shuffle(&[enabled, ("RUST_TEST_SHUFFLE_SEED", "44")], &[], &[], true);
+    shuffle(
+        &[enabled],
+        &["--test-env", "RUST_TEST_SHUFFLE=0"],
+        &[],
+        true,
+    );
+}
+
+#[test]
 fn nocapture_environment_runs_tests_live_with_runtime_overrides() {
     let temp = workspace();
     let base = temp.path();

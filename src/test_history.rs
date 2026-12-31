@@ -106,13 +106,18 @@ pub(crate) fn owns_runner(path: &Path, value: &OsStr) -> bool {
 }
 
 fn live_output(args: &[OsString]) -> bool {
-    args.iter().any(|arg| {
+    // The first separator starts the harness arguments. After the
+    // harness's own separator even option-like words are test filters.
+    args.split(|arg| arg == "--").take(2).flatten().any(|arg| {
         matches!(
             crate::cargo_option(arg).0,
             b"--list"
                 | b"--nocapture"
                 | b"--no-capture"
                 | b"--show-output"
+                | b"--format"
+                | b"--report-time"
+                | b"--ensure-time"
                 | b"--help"
                 | b"-h"
                 | b"--doc"
@@ -480,13 +485,30 @@ pub(crate) fn run(words: &[OsString]) -> Result<i32> {
     };
     // libtest treats any value other than "0" as a request for live output.
     // Explicit runtime settings override the environment Cargo supplied.
-    let nocapture = settings
-        .vars
-        .get(OsStr::new("RUST_TEST_NOCAPTURE"))
-        .or_else(|| environment.get(OsStr::new("RUST_TEST_NOCAPTURE")))
-        .is_some_and(|value| value != "0");
-    // Temporary rustdoc executables are always live.
-    if !cargo || disabled() || settings.live || nocapture {
+    let setting = |name: &str| {
+        settings
+            .vars
+            .get(OsStr::new(name))
+            .or_else(|| environment.get(OsStr::new(name)))
+    };
+    let nocapture = setting("RUST_TEST_NOCAPTURE").is_some_and(|value| value != "0");
+    let has_arg = |name: &[u8]| {
+        args.iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| crate::cargo_option(arg).0 == name)
+    };
+    let shuffle = has_arg(b"--shuffle") || setting("RUST_TEST_SHUFFLE").is_some_and(|v| v != "0");
+    // A fixed seed repeats the same order and remains eligible for a pass.
+    let seeded = has_arg(b"--shuffle-seed") || setting("RUST_TEST_SHUFFLE_SEED").is_some();
+    // Check --bench on the executable's arguments. Cargo's own --bench
+    // selects a target and does not request benchmark measurements.
+    if !cargo
+        || disabled()
+        || settings.live
+        || nocapture
+        || has_arg(b"--bench")
+        || (shuffle && !seeded)
+    {
         return command::passthrough(fresh());
     }
     let Ok(mut store) = Store::open() else {
