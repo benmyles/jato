@@ -27590,6 +27590,19 @@ fn the_compilers_make_rules_name_the_outputs_cargo_requested() {
             for rule in text.lines().filter(|line| !line.starts_with('#')) {
                 if let Some((output, _)) = rule.split_once(": ") {
                     let path = Path::new(output);
+                    // Newer rustc escapes spaces in rule heads. Accept
+                    // that spelling only if it round-trips to the actual
+                    // output in the requested directory.
+                    let unescaped;
+                    let path = if path.parent() != file.parent()
+                        && target.to_string_lossy().contains(' ')
+                    {
+                        unescaped = output.replace(r"\ ", " ");
+                        assert_eq!(output, unescaped.replace(' ', r"\ "), "{text}");
+                        Path::new(&unescaped)
+                    } else {
+                        path
+                    };
                     assert_eq!(path.parent(), file.parent(), "{text}");
                     assert!(path.is_file(), "{text}");
                     rules += 1;
@@ -37224,23 +37237,31 @@ fn debug_files_nothing_names_go_while_a_later_build_runs() {
             (units, names, events)
         };
         let (units, ..) = build(1, "3600");
-        // Cargo's nightly 1.102 empties a unit's directory before it
-        // compiles the unit. A file no build makes tells which Cargo it is.
+        // A file no build makes tells whether Cargo cleared the directory.
         let first = units.iter().find(|(name, _)| name.starts_with("leaf-"));
         let unmade = first.unwrap().1.with_file_name("made-by-no-build");
         write(&unmade, "");
+        let previous = units;
         let (units, names, _) = build(2, "3600");
         let unnamed: Vec<_> = units
             .keys()
             .filter(|name| !names.contains(*name))
             .cloned()
             .collect();
-        if !unmade.exists() {
-            assert_eq!(unnamed, [""; 0], "{mode}: {names:?}");
+        for name in &unnamed {
+            assert!(
+                previous.contains_key(name),
+                "{mode}: unexpected leftover {name}"
+            );
+        }
+        if unnamed.is_empty() {
+            assert!(
+                !unmade.exists(),
+                "{mode}: Cargo left the marker but no debug files"
+            );
             eprintln!("not run here: this Cargo leaves no file of an earlier run");
             continue;
         }
-        assert!(!unnamed.is_empty(), "{mode}: {units:?} {names:?}");
         if mode == "wrapper" {
             continue;
         }

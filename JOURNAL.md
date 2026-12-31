@@ -19,12 +19,18 @@ epoch v65 retires results that could contain either mistake.
 Cargo 1.103 nightly omitted the host library search on a leaf crate and
 moved a script's start time into its fingerprint directory. The test now
 compares the search with Cargo's compiler invocation. Jato recognizes
-the new timestamp alongside the two older locations.
+the new timestamp alongside the two older locations. The Make rule
+check also handles rustc's new escaping of spaces in output paths.
 
 On the same nightly, rustc added `-main` after the crate hash in its
 incremental directory names. The sweeper left both old sessions behind
 with a one-byte budget. It and the dev session store now accept the new
 spelling when the hash has all 13 lowercase base36 digits.
+
+Split-debug cleanup missed a new session in that layout when it arrived
+during a scan. Cleanup now rechecks the session before removing any
+debug file it references. Cargo also removed a marker while leaving old
+debug files behind. The regression checks those files directly.
 
 A quiet build with a space or colon in the cache directory printed 48
 loader errors. In those directories Jato leaves both preload libraries

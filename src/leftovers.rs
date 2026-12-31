@@ -160,8 +160,10 @@ fn states(profile: &Path, krate: &str) -> io::Result<Vec<PathBuf>> {
     let stem = crate_stem(krate);
     let mut directories = entries(&saved)?;
     directories.retain(|directory| {
-        let name = directory.to_str().and_then(|name| name.rsplit_once('-'));
-        name.is_some_and(|(name, _)| name == stem)
+        directory.to_str().is_some_and(|name| {
+            crate::sweep::split_crate_hash(name) == Some(stem)
+                || name.rsplit_once('-').is_some_and(|(name, _)| name == stem)
+        })
     });
     Ok(directories.iter().map(|name| saved.join(name)).collect())
 }
@@ -1236,6 +1238,27 @@ mod tests {
         assert!(left.contains(&unit("one", "aaaaaaa")), "{left:?}");
         assert!(left.contains(&unit("one", "eeeeeee")), "{left:?}");
         assert!(!left.contains(&unit("one", "bbbbbbb")), "{left:?}");
+    }
+
+    #[test]
+    fn a_new_main_session_alone_protects_its_debug_object() {
+        let bench = Bench::new();
+        let needed = unit("two", "bbbbbbb");
+        let unreferenced = unit("one", "aaaaaaa");
+        let tally = bench
+            .sweep_when(&AtomicBool::new(false), &|_| {
+                let state = bench
+                    .profile
+                    .join("incremental/leaf-0krreagrrriel-main/s-now-this-final");
+                fs::create_dir_all(&state).unwrap();
+                fs::write(state.join("two.o"), object(&[&needed])).unwrap();
+                true
+            })
+            .unwrap();
+        assert!(tally.whole && tally.files > 0);
+        let left = bench.left();
+        assert!(left.contains(&needed), "{left:?}");
+        assert!(!left.contains(&unreferenced), "{left:?}");
     }
 
     #[test]
