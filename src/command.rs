@@ -1561,6 +1561,31 @@ impl Job {
                 field(&mut hash, &roots.mark_os(v));
             }
             hash.finalize().as_bytes().to_vec()
+        } else if admission::exact_only()
+            && crate::tools::c_family(&program)
+            && !native::installed_c_compiler(Path::new(&request.program))
+        {
+            // A project driver can read settings its caller declares with
+            // rerun-if-env-changed. Those names are known only after the
+            // script exits, too late to check a separate compiler hit.
+            let mut hash = blake3::Hasher::new_derive_key("jato custom C driver environment v1");
+            for (name, value) in &request.env {
+                let key = name.as_bytes();
+                if key.starts_with(b"JATO_")
+                    || key.starts_with(b"CARGO_")
+                    || key.starts_with(b"RUSTUP_")
+                    || matches!(
+                        key,
+                        b"PATH" | b"MAKEFLAGS" | b"MFLAGS" | b"CODEX_TOOL_CALL_ID" | b"SHLVL"
+                    )
+                    || crate::managed::environment::keyed(&request.env, name, value)
+                {
+                    continue;
+                }
+                field(&mut hash, key);
+                field(&mut hash, value.as_bytes());
+            }
+            hash.finalize().as_bytes().to_vec()
         } else {
             Vec::new()
         };
