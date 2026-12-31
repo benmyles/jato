@@ -554,11 +554,14 @@ fn cargo_configured_runner_environment_reaches_repeated_tests() {
     fs::create_dir(&config).unwrap();
     let source = base.join("work/north/src/lib.rs");
     for (setting, expected) in [
-        ("'hello'", "hello".to_owned()),
-        ("{ value = 'hello', force = true }", "hello".to_owned()),
+        ("'hello'", "std::ffi::OsString::from(\"hello\")"),
+        (
+            "{ value = 'hello', force = true }",
+            "std::ffi::OsString::from(\"hello\")",
+        ),
         (
             "{ value = 'hello', relative = true }",
-            base.join("work/hello").to_str().unwrap().to_owned(),
+            "std::env::current_dir().unwrap().parent().unwrap().join(\"hello\").into_os_string()",
         ),
     ] {
         fs::write(
@@ -569,7 +572,7 @@ fn cargo_configured_runner_environment_reaches_repeated_tests() {
         fs::write(
             &source,
             format!(
-                "#[test] fn configured() {{ assert_eq!(std::env::var({name:?}).unwrap(), {expected:?}); }}"
+                "#[test] fn configured() {{ assert_eq!(std::env::var_os({name:?}).unwrap(), {expected}); }}"
             ),
         )
         .unwrap();

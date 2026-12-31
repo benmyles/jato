@@ -127,6 +127,14 @@ impl Export {
         })
     }
 
+    pub(super) fn workspace_in_view(&mut self) -> Result<()> {
+        if self.destination.tests {
+            let cwd = std::env::current_dir()?;
+            self.destination.workspace = crate::roots::workspace_above(&cwd);
+        }
+        Ok(())
+    }
+
     pub(super) fn request(args: &mut Vec<OsString>) {
         args.insert(1, "--message-format=json-render-diagnostics".into());
     }

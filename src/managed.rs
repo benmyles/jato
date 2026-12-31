@@ -486,6 +486,13 @@ pub(crate) fn development(
         if share && let Some(root) = shared_checkout(&work, args) {
             checkout.share(&root)?;
         }
+        // An explicit manifest prevents a shared checkout. Otherwise Cargo
+        // sees manifests under the view's spelling, not the original path.
+        if checkout.view.is_some()
+            && let Some(export) = &mut checkout.export
+        {
+            export.workspace_in_view()?;
+        }
         // Pin the outer Cargo's intermediate files even when a settings
         // file redirects build.build-dir. Exporting it would also force
         // nested Cargos with their own --target-dir to share one build lock.
