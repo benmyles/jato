@@ -14961,6 +14961,74 @@ fn a_live_test_checks_the_link_count_even_when_the_bytes_match() {
 }
 
 #[test]
+fn a_warm_incremental_library_can_go_back_to_plain_cargo_after_a_hit() {
+    if !observes() {
+        return;
+    }
+    for (whole, edit) in [(false, true), (true, true), (true, false)] {
+        let p = Project::new();
+        let next = p.temp.path().join("another-checkout");
+        let main = "fn main() { println!(\"{}\", leaf::value()); }";
+        for root in [&p.root, &next] {
+            write(
+                root.join("Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n\
+                 [workspace]\nmembers=['leaf','base']\n\
+                 [dependencies]\nleaf={path='leaf'}\n[features]\nextra=['leaf/extra']\n",
+            );
+            write(root.join("src/main.rs"), main);
+            write(
+                root.join("leaf/Cargo.toml"),
+                "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n\
+                 [dependencies]\nbase={path='../base'}\n[features]\nextra=[]\n",
+            );
+            write(
+                root.join("leaf/src/lib.rs"),
+                "pub fn value()->u32{base::n()}",
+            );
+            write(
+                root.join("base/Cargo.toml"),
+                "[package]\nname='base'\nversion='0.1.0'\nedition='2021'\n",
+            );
+            write(root.join("base/src/lib.rs"), "pub fn n()->u32{1}");
+        }
+        let build = |root: &Path| {
+            success(
+                p.command_in(root)
+                    .env("CARGO_INCREMENTAL", "1")
+                    .env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
+                    .args(["build", "--workspace"]),
+            );
+        };
+        let cargo = |args: &[&str]| {
+            success(
+                p.plain_cargo(&next)
+                    .env("CARGO_INCREMENTAL", "1")
+                    .args(args),
+            )
+        };
+        build(&p.root);
+        cargo(&["build", "-p", "app"]);
+        let base = next.join("base/src/lib.rs");
+        write(&base, "pub fn n()->u32{1}");
+        if edit {
+            write(
+                next.join("leaf/src/lib.rs"),
+                "pub fn value()->u32{base::n()+1}",
+            );
+        }
+        build(&next);
+        // rustc can now give base its original metadata with the original
+        // time. Only the other feature's leaf is compiled alongside it.
+        write(&base, "pub fn n()->u32{1}");
+        cargo(&["build", "-p", "app", "--features", "extra"]);
+        write(next.join("src/main.rs"), &format!("{main}\n"));
+        let run = cargo(&["run", "-q", "-p", "app"]);
+        assert_eq!(run.stdout, if edit { b"2\n" } else { b"1\n" });
+    }
+}
+
+#[test]
 fn a_librarys_metadata_link_count_does_not_cost_a_compiler_hit() {
     use std::os::unix::fs::MetadataExt;
     if !observes() {

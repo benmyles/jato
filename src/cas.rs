@@ -5541,6 +5541,79 @@ impl Store {
         Ok(Some(locks))
     }
 
+    // On its next run rustc can link metadata.rmeta from a previous
+    // incremental session back into deps, with its old modification time.
+    // If we put different metadata there now, Cargo can leave a consumer
+    // of those bytes fresh after rustc has put the old bytes back.
+    fn conflicts_with_incremental_metadata(
+        &mut self,
+        manifest: &Manifest,
+        dests: &[PathBuf],
+        todo: &[usize],
+    ) -> bool {
+        let mut profiles: HashMap<&Path, HashMap<&str, Vec<_>>> = HashMap::new();
+        for &i in todo {
+            let output = &manifest.outputs[i];
+            if output.root != crate::roots::TARGET || output.size == 0 {
+                continue;
+            }
+            let Some(name) = dests[i]
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .and_then(|file| file.strip_suffix(".rmeta"))
+                .and_then(|stem| stem.strip_prefix("lib"))
+                .and_then(crate::sweep::split_crate_hash)
+            else {
+                continue;
+            };
+            let Some(deps) = dests[i].parent().filter(|p| p.ends_with("deps")) else {
+                continue;
+            };
+            let Some(profile) = deps.parent() else {
+                continue;
+            };
+            profiles
+                .entry(profile)
+                .or_default()
+                .entry(name)
+                .or_default()
+                .push(output);
+        }
+        for (profile, crates) in profiles {
+            let Ok(entries) = fs::read_dir(profile.join("incremental")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let filename = entry.file_name();
+                let Some(outputs) = filename
+                    .to_str()
+                    .and_then(crate::sweep::split_crate_hash)
+                    .and_then(|name| crates.get(name))
+                else {
+                    continue;
+                };
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let Some(session) = crate::command::finished_session(&entry.path()) else {
+                    continue;
+                };
+                let path = session.join("metadata.rmeta");
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.is_file()
+                    && !outputs.iter().any(|output| {
+                        meta.len() == output.size
+                            && self.digest_known(&path, Stamp::of(&meta)).ok()
+                                == Some(output.digest)
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Write a result's files where they belong here and return what the
     /// command printed. None if an object is gone or damaged, or the result
     /// names a root this command lacks; nothing is left behind in that case
@@ -5778,6 +5851,12 @@ impl Store {
             todo.clear();
         }
         let left = |i: usize| leave.as_ref().is_some_and(|omit| omit[i]);
+        if !target_missing
+            && !crate::managed::active()
+            && self.conflicts_with_incremental_metadata(manifest, &dests, &todo)
+        {
+            return decline("incremental_metadata", None);
+        }
         // A build can rest on what another command made in its target
         // directory under another umask. There those files are as Cargo
         // leaves them. Anywhere else a compiler would give them the modes
