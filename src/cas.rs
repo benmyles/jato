@@ -5551,7 +5551,12 @@ impl Store {
         target: &Path,
         todo: &[usize],
     ) -> bool {
-        let mut profiles: HashMap<&Path, HashMap<&str, Vec<_>>> = HashMap::new();
+        #[derive(Default)]
+        struct Metadata {
+            found: bool,
+            pending: HashSet<(u64, Digest)>,
+        }
+        let mut profiles: HashMap<&Path, HashMap<&str, Metadata>> = HashMap::new();
         for &i in todo {
             let output = &manifest.outputs[i];
             if output.size == 0 {
@@ -5574,22 +5579,23 @@ impl Store {
                 .or_default()
                 .entry(name)
                 .or_default()
-                .push(output);
+                .pending
+                .insert((output.size, output.digest));
         }
-        for (profile, crates) in profiles {
+        for (profile, mut crates) in profiles {
             let Ok(entries) = fs::read_dir(target.join(profile).join("incremental")) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let filename = entry.file_name();
-                let Some(outputs) = filename
+                let Some(Metadata { found, pending }) = filename
                     .to_str()
                     .and_then(crate::sweep::split_crate_hash)
-                    .and_then(|name| crates.get(name))
+                    .and_then(|name| crates.get_mut(name))
                 else {
                     continue;
                 };
-                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if pending.is_empty() || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     continue;
                 }
                 let Some(session) = crate::command::finished_session(&entry.path()) else {
@@ -5598,14 +5604,21 @@ impl Store {
                 let path = session.join("metadata.rmeta");
                 if let Ok(meta) = fs::symlink_metadata(&path)
                     && meta.is_file()
-                    && !outputs.iter().any(|output| {
-                        meta.len() == output.size
-                            && self.digest_known(&path, Stamp::of(&meta)).ok()
-                                == Some(output.digest)
-                    })
                 {
-                    return true;
+                    *found = true;
+                    if let Ok(digest) = self.digest_known(&path, Stamp::of(&meta)) {
+                        pending.remove(&(meta.len(), digest));
+                    }
                 }
+            }
+            // Check, build and different feature sets can keep separate
+            // sessions of the same crate. Each output needs its own match
+            // when there is metadata that rustc could bring back.
+            if crates
+                .values()
+                .any(|state| state.found && !state.pending.is_empty())
+            {
+                return true;
             }
         }
         false
